@@ -84,6 +84,12 @@ pub struct RunFlags {
     #[clap(short = 'v', long, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
+    /// Suppress the runner's own output: the per-task command line, cache-status
+    /// indicators, and the run summary. The tasks' own output is unaffected.
+    /// Has no effect with `--dry-run`.
+    #[clap(default_value = "false", short = 's', long, conflicts_with = "verbose")]
+    pub silent: bool,
+
     /// Force caching on for all tasks and scripts.
     #[clap(long, conflicts_with = "no_cache")]
     pub cache: bool,

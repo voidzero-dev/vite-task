@@ -58,6 +58,12 @@ steps = [
   { argv = [
     "vt",
     "run",
+    "-s",
+    "build",
+  ], comment = "`--silent` still prints the error" },
+  { argv = [
+    "vt",
+    "run",
     "--last-details",
   ], comment = "the task is reported as failed, with its error" },
   { argv = [
@@ -69,7 +75,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "third run — cache miss, so the task executes" },
+  ], comment = "after clearing the cache — cache miss, so the task executes" },
 ]
 
 [[e2e]]

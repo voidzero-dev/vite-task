@@ -873,22 +873,29 @@ impl<'a> Session<'a> {
         let color_support =
             ColorSupport { stdout: stdout_supports_color(), stderr: stderr_supports_color() };
 
+        // What a dry run prints is what it was asked for, so there is nothing
+        // to silence there.
+        let silent = run_command.flags.silent && run_kind == RunKind::Real;
+
         let inner: Box<dyn reporter::GraphExecutionReporterBuilder> = match log {
             crate::cli::LogMode::Interleaved => Box::new(InterleavedReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
                 color_support,
                 run_kind,
+                silent,
             )),
             crate::cli::LogMode::Labeled => Box::new(LabeledReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
                 color_support,
+                silent,
             )),
             crate::cli::LogMode::Grouped => Box::new(GroupedReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
                 color_support,
+                silent,
             )),
         };
 
@@ -900,6 +907,7 @@ impl<'a> Session<'a> {
             (run_kind == RunKind::Real).then(|| self.make_summary_writer()),
             self.program_name.clone(),
             run_kind,
+            silent,
         ))
     }
 
