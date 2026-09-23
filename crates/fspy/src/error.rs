@@ -19,6 +19,11 @@ pub enum SpawnError {
     #[error("failed to create IPC channel: {0}")]
     ChannelCreation(std::io::Error),
 
+    /// The tracking machinery could not be initialized, for example because
+    /// the preload library or launcher could not be written to disk.
+    #[error("failed to initialize file access tracking: {0}")]
+    Init(std::io::Error),
+
     /// The program was started but could not be prepared for tracking, so it
     /// was killed before it ran. Only on Windows, where fspy injects into the
     /// started process.

@@ -17,7 +17,7 @@ mod os_impl;
 mod command;
 mod resolve;
 
-use std::sync::LazyLock;
+use std::{io, sync::LazyLock};
 
 pub use command::Command;
 pub use error::TrackingIncomplete;
@@ -25,5 +25,4 @@ pub use fspy_protocol::access::{Path, PathAccess};
 pub use ipc::{PathAccessIterable, Tracker};
 use os_impl::SpyImpl;
 
-pub(crate) static SPY_IMPL: LazyLock<SpyImpl> =
-    LazyLock::new(|| SpyImpl::init().expect("Failed to initialize global spy"));
+pub(crate) static SPY_IMPL: LazyLock<io::Result<SpyImpl>> = LazyLock::new(SpyImpl::init);

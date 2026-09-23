@@ -66,6 +66,9 @@ enum Tracking {
     /// The current process is already tracked by an outer fspy session, so
     /// the child was spawned without starting a second tracker.
     Nested,
+    /// Tracking was requested but the tracked spawn failed, so the child ran
+    /// untracked.
+    Unavailable,
 }
 
 /// Outcome of fspy filesystem tracking for a [`PipedMode::Tracked`] child.
@@ -78,6 +81,9 @@ pub enum TrackedAccesses {
     /// The current process is already tracked by an outer fspy session, so the
     /// child was spawned without starting a second tracer.
     NestedTracking,
+    /// Tracking was requested but the tracked spawn failed, so the child ran
+    /// untracked.
+    Unavailable,
 }
 
 /// Result of waiting for a child to exit.
@@ -118,6 +124,11 @@ impl ChildOutcome {
 ///
 /// On builds without `cfg(fspy)`, [`PipedMode::Tracked`] falls back to a
 /// plain tokio process.
+///
+/// When fspy is requested but the tracked spawn itself fails (for example
+/// because tracking cannot start), the command falls back to an untracked
+/// spawn and reports [`TrackedAccesses::Unavailable`], so the run is not
+/// cached. A task must never fail to run because its tracing did.
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn spawn_piped(
     cmd: &SpawnCommand,
@@ -146,7 +157,10 @@ pub fn spawn_piped(
   - Set `input` and `output` for this task in your Vite config. This turns off its automatic file tracking."
                     ));
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    tracing::warn!("fspy spawn failed, falling back to untracked spawn: {err:#}");
+                    Some(Tracking::Unavailable)
+                }
             }
         }
         PipedMode::Plain => None,
@@ -156,7 +170,7 @@ pub fn spawn_piped(
 
     let mut tokio_cmd = build_tokio_command(cmd, extra_envs);
     #[cfg(fspy)]
-    if tracking.is_some() {
+    if matches!(tracking, Some(Tracking::Tracked(_) | Tracking::Nested)) {
         tokio_cmd.env("FSPY", "1");
     }
     tokio_cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -260,6 +274,7 @@ impl TaskProcess {
                     Err(reason) => TrackedAccesses::Incomplete(reason),
                 },
                 Tracking::Nested => TrackedAccesses::NestedTracking,
+                Tracking::Unavailable => TrackedAccesses::Unavailable,
             }),
         })
     }

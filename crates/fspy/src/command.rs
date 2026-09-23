@@ -218,7 +218,8 @@ impl Command {
     /// # Errors
     ///
     /// Returns [`SpawnError::AlreadyTraced`] if the current process is already
-    /// tracked by an outer fspy session, or another [`SpawnError`] if program
+    /// tracked by an outer fspy session, [`SpawnError::Init`] if the tracking
+    /// machinery cannot be initialized, or another [`SpawnError`] if program
     /// resolution fails or the process cannot be spawned.
     ///
     /// # Panics
@@ -234,7 +235,12 @@ impl Command {
         // channel again.
         let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         self.resolve_program(&sender)?;
-        SPY_IMPL.spawn(self, tracker, sender)
+        match &*SPY_IMPL {
+            Ok(spy) => spy.spawn(self, tracker, sender),
+            Err(error) => {
+                Err(SpawnError::Init(std::io::Error::new(error.kind(), error.to_string())))
+            }
+        }
     }
 
     /// Resolves the program name to a full path using the command's `PATH`
