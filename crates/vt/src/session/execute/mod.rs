@@ -1,4 +1,6 @@
 mod cache_update;
+#[cfg(fspy)]
+mod cachedir_tag;
 pub mod cancel;
 mod file_version;
 pub mod fingerprint;
