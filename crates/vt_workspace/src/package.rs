@@ -1,3 +1,4 @@
+use js_semver::{Range, Version};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use vt_str::Str;
@@ -17,6 +18,8 @@ pub enum DependencyType {
 pub struct PackageJson {
     #[serde(default)]
     pub name: Str,
+    #[serde(default)]
+    pub version: Str,
     #[serde(default)]
     pub scripts: FxHashMap<Str, Str>,
     #[serde(default)]
@@ -46,10 +49,16 @@ impl std::fmt::Debug for PackageJson {
 }
 
 impl PackageJson {
+    /// Returns the dependencies that can resolve to a workspace package, each with the version range that package must
+    /// satisfy, `*` for a `workspace:` dependency.
+    ///
+    /// `link_workspace_packages` also returns dependencies that aren't `workspace:`, for package managers that link a
+    /// workspace package whenever its version satisfies the range, as npm, Yarn and Bun do.
     pub(crate) fn get_workspace_dependencies<'a>(
         &'a self,
         catalogs: &'a WorkspaceCatalogs,
-    ) -> impl Iterator<Item = (Str, DependencyType)> + use<'a> {
+        link_workspace_packages: bool,
+    ) -> impl Iterator<Item = (Str, DependencyType, Str)> + use<'a> {
         self.dependencies
             .iter()
             .map(|entry| (entry, DependencyType::Normal))
@@ -60,8 +69,8 @@ impl PackageJson {
                     .strip_prefix("workspace:")
                     .or_else(|| catalogs.resolve(key, value)?.strip_prefix("workspace:"))
                 else {
-                    // TODO: support link-workspace-packages: https://pnpm.io/workspaces#workspace-protocol-workspace)
-                    return None;
+                    // TODO: support pnpm's `linkWorkspacePackages`: https://pnpm.io/settings#linkworkspacepackages
+                    return link_workspace_packages.then(|| (key.clone(), dep_type, value.clone()));
                 };
                 // TODO: support paths: https://github.com/pnpm/pnpm/pull/2972
                 Some((
@@ -71,7 +80,21 @@ impl PackageJson {
                         key.clone()
                     },
                     dep_type,
+                    "*".into(),
                 ))
             })
     }
+}
+
+/// Whether a workspace package at `version` satisfies the dependency `range`, following npm: `*` and an empty range
+/// match any version, prereleases included, and anything that isn't a semver range, like `file:` or a tag, matches
+/// none. Yarn excludes prereleases from `*`; linking them anyway only adds an ordering edge Yarn wouldn't have.
+///
+/// <https://github.com/npm/cli/blob/latest/workspaces/arborist/lib/dep-valid.js>
+pub(crate) fn version_satisfies(version: &str, range: &str) -> bool {
+    let range = range.trim();
+    range.is_empty()
+        || range == "*"
+        || Version::parse(version)
+            .is_ok_and(|version| Range::parse(range).is_ok_and(|range| range.satisfies(&version)))
 }
