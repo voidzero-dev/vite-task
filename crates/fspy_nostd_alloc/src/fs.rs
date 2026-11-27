@@ -170,7 +170,11 @@ pub fn combine_paths_in<R1: Copy, R2: Copy, A: Allocator>(
 #[cfg(any(unix, target_os = "none"))]
 pub fn fd_path<A: Allocator>(allocator: A, fd: BorrowedFd<'_>) -> Result<Option<CString<Fat, A>>> {
     if fd.as_raw_fd() == CWD.as_raw_fd() {
-        return getcwd(allocator).map(Some);
+        return match getcwd(allocator) {
+            Ok(path) => Ok(Some(path)),
+            Err(Error::NOENT) => Ok(None),
+            Err(err) => Err(err),
+        };
     }
 
     #[cfg(any(target_os = "linux", target_os = "none"))]
