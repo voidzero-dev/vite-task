@@ -496,14 +496,6 @@ fn argv_writes_show_in_proc_cmdline() {
 
 #[test]
 #[timeout(10_000)]
-fn environ_writes_show_in_proc_environ() {
-    for fixture in [FIXTURE_VIRT_DYN_PIE, FIXTURE_VIRT_STATIC_EXEC] {
-        check_virt_subcommand(fixture, "envp-environ", b"envp-environ-ok\n");
-    }
-}
-
-#[test]
-#[timeout(10_000)]
 fn blocked_sigsys_stays_pending_until_unblocked() {
     for fixture in [FIXTURE_VIRT_DYN_PIE, FIXTURE_VIRT_STATIC_EXEC] {
         check_virt_subcommand(fixture, "blocked-sigsys-pending", b"blocked-sigsys-pending-ok\n");

@@ -212,7 +212,6 @@ impl Builder {
         argv: impl Iterator<Item = CStr<'a, Thin>>,
         argv_in_place: bool,
         envp: impl Iterator<Item = CStr<'a, Thin>>,
-        envp_in_place: bool,
     ) -> Result<()> {
         let argc_slot = self.word_count;
         self.try_push(0)?;
@@ -233,14 +232,14 @@ impl Builder {
         // the last environment entry back to argv[0], because allocation grows
         // downward. The result is contiguous argv strings followed by envp.
         // libuv relies on contiguous argv when updating the process title.
-        // With `argv_in_place` / `envp_in_place`, those slots keep pointing at
-        // the original kernel strings instead, so writes to them show in
-        // `/proc/<pid>/cmdline` / `/proc/<pid>/environ` as they do natively.
-        let argv_end = add(pointers_start, argument_count);
-        for index in (pointers_start..self.word_count).rev() {
-            let in_place = if index < argv_end { argv_in_place } else { envp_in_place };
+        // With `argv_in_place`, argv keeps pointing at the original contiguous
+        // kernel strings, so writes to them show in `/proc/<pid>/cmdline`, and
+        // only envp is copied.
+        let copy_start =
+            if argv_in_place { add(pointers_start, argument_count) } else { pointers_start };
+        for index in (copy_start..self.word_count).rev() {
             let source = self.words_mut()[index];
-            if source == 0 || in_place {
+            if source == 0 {
                 continue;
             }
             // SAFETY: nonzero slots came from the CStr values above, whose
@@ -290,14 +289,13 @@ pub unsafe fn try_build<'a>(
     argv: impl Iterator<Item = CStr<'a, Thin>>,
     argv_in_place: bool,
     envp: impl Iterator<Item = CStr<'a, Thin>>,
-    envp_in_place: bool,
     inherited: impl Iterator<Item = AuxEntry>,
     image: &Image,
     interpreter: Option<&Image>,
     page: usize,
 ) -> Result<BuiltStack> {
     let mut stack = Builder::try_new(page, image.exec_stack)?;
-    stack.try_args_envs(argv, argv_in_place, envp, envp_in_place)?;
+    stack.try_args_envs(argv, argv_in_place, envp)?;
     for mut entry in inherited {
         let Ok(key) = u32::try_from(entry.key) else {
             stack.try_push(entry.key)?;
@@ -417,7 +415,6 @@ mod tests {
                         args[..argc].iter().copied().map(thin),
                         false,
                         envs[..envc].iter().copied().map(thin),
-                        false,
                     )
                     .unwrap();
                 builder.try_aux(abi::AT_NULL, 0).unwrap();
@@ -472,7 +469,6 @@ mod tests {
                 [thin(c"a")].into_iter(),
                 false,
                 core::iter::empty(),
-                false,
                 inherited.into_iter(),
                 &image,
                 None,

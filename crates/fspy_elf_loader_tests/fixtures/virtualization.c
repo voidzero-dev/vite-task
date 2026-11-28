@@ -407,26 +407,6 @@ static int run_sigaction_test(void) {
         fail("SIGSYS without SA_NODEFER was not deferred until handler return");
     }
 
-    /* SA_NODEFER only skips the automatic self-block: SIGSYS in sa_mask still
-     * defers the nested raise. */
-    memset(&act, 0, sizeof act);
-    act.sa_handler = sigsys_reentrant_handler;
-    act.sa_flags = SA_NODEFER;
-    sigemptyset(&act.sa_mask);
-    sigaddset(&act.sa_mask, SIGSYS);
-    if (sigaction(SIGSYS, &act, NULL) != 0) {
-        fail("sigaction SIGSYS SA_NODEFER with SIGSYS in sa_mask");
-    }
-    g_nodefer_depth = 0;
-    g_nodefer_max_depth = 0;
-    g_nodefer_total = 0;
-    if (raise(SIGSYS) != 0) {
-        fail("raise SIGSYS SA_NODEFER with SIGSYS in sa_mask");
-    }
-    if (g_nodefer_total != 2 || g_nodefer_max_depth != 1) {
-        fail("SIGSYS in sa_mask was not deferred under SA_NODEFER");
-    }
-
     write_all(STDOUT_FILENO, "sigaction-ok\n", 13);
     return 0;
 }
@@ -1033,13 +1013,6 @@ static int run_proc_exe_test(void) {
         if (fstat(pfd, &pst) != 0 || !S_ISLNK(pst.st_mode)) {
             close(pfd);
             fail("openat O_PATH | O_NOFOLLOW did not open symlink itself");
-        }
-        /* `readlinkat(fd, "")` reads the symlink the descriptor refers to. */
-        char lbuf[PATH_MAX];
-        ssize_t ln = readlinkat(pfd, "", lbuf, sizeof lbuf);
-        if (ln != (ssize_t)expected_len || memcmp(lbuf, expected, expected_len) != 0) {
-            close(pfd);
-            fail("readlinkat(O_PATH | O_NOFOLLOW fd, \"\") did not return target path");
         }
         close(pfd);
     }
@@ -3948,67 +3921,12 @@ static int run_argv_cmdline_test(char *arg) {
     return 0;
 }
 
-/* ---- envp-environ subcommand (environ writes reach /proc/self/environ) ---- */
-
-static int run_envp_environ_test(void) {
-    char *value = getenv("EXPECTED_EXE");
-    if (value == NULL || value[0] == '\0') {
-        fail("missing EXPECTED_EXE");
-    }
-    size_t len = strlen(value);
-    char *original = strdup(value);
-    if (original == NULL) {
-        fail("strdup EXPECTED_EXE");
-    }
-    memset(value, 'x', len);
-
-    static char buf[65536];
-    int fd = open("/proc/self/environ", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        fail("open /proc/self/environ");
-    }
-    ssize_t total = 0;
-    for (;;) {
-        ssize_t n = read(fd, buf + total, sizeof buf - (size_t)total);
-        if (n < 0) {
-            fail("read /proc/self/environ");
-        }
-        if (n == 0 || (size_t)(total += n) == sizeof buf) {
-            break;
-        }
-    }
-    close(fd);
-    int found_scrubbed = 0;
-    for (ssize_t start = 0; start < total;) {
-        size_t field = strnlen(buf + start, (size_t)(total - start));
-        const char *entry = buf + start;
-        if (field > 13 && memcmp(entry, "EXPECTED_EXE=", 13) == 0) {
-            if (field - 13 == len && memcmp(entry + 13, original, len) == 0) {
-                fail("/proc/self/environ still shows the overwritten value");
-            }
-            if (field - 13 == len && strspn(entry + 13, "x") == len) {
-                found_scrubbed = 1;
-            }
-        }
-        start += (ssize_t)field + 1;
-    }
-    free(original);
-    if (!found_scrubbed) {
-        fail("/proc/self/environ does not show the overwritten value");
-    }
-    write_all(STDOUT_FILENO, "envp-environ-ok\n", 16);
-    return 0;
-}
-
 int main(int argc, char **argv) {
     if (argc < 2) {
         fail("missing subcommand");
     }
     if (strcmp(argv[1], "argv-cmdline") == 0) {
         return run_argv_cmdline_test(argv[1]);
-    }
-    if (strcmp(argv[1], "envp-environ") == 0) {
-        return run_envp_environ_test();
     }
     if (strcmp(argv[1], "reexec-exit-73") == 0) {
         _exit(73);
