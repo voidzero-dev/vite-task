@@ -124,7 +124,7 @@ pub fn fd_path<A: Allocator>(allocator: A, fd: BorrowedFd<'_>) -> Result<Option<
             return Ok(None);
         };
         let mut proc_buf = [0u8; 32];
-        let proc_path = format_proc_thread_self_fd(&mut proc_buf, raw_fd);
+        let proc_path = format_proc_self_fd(&mut proc_buf, raw_fd);
         match readlinkat(allocator, CWD, proc_path) {
             Ok(mut bytes) => {
                 bytes.try_reserve(1).map_err(|_| Error::NOMEM)?;
@@ -146,17 +146,15 @@ pub fn fd_path<A: Allocator>(allocator: A, fd: BorrowedFd<'_>) -> Result<Option<
     }
 }
 
-/// Formats `/proc/thread-self/fd/<fd>\0` into caller-provided stack storage
-/// without allocating.
+/// Formats `/proc/self/fd/<fd>\0` into caller-provided stack storage without
+/// allocating.
 ///
-/// Unlike `/proc/self/fd`, it keeps working on a thread whose thread-group
-/// leader has exited (`pthread_exit` in `main`), as the descriptor table does.
-/// The 32-byte buffer always fits the 21-byte prefix, up to 10 decimal digits
+/// The 32-byte buffer always fits the 14-byte prefix, up to 10 decimal digits
 /// for any `u32`, and the terminating NUL byte.
 #[cfg(any(target_os = "linux", target_os = "none"))]
 #[must_use]
-pub fn format_proc_thread_self_fd(buf: &mut [u8; 32], mut fd: u32) -> CStr<'_, Thin> {
-    const PREFIX: &[u8] = b"/proc/thread-self/fd/";
+pub fn format_proc_self_fd(buf: &mut [u8; 32], mut fd: u32) -> CStr<'_, Thin> {
+    const PREFIX: &[u8] = b"/proc/self/fd/";
     let mut digits = [0u8; 10];
     let mut num_digits = 0;
     loop {
@@ -266,94 +264,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn format_proc_thread_self_fd_formats_boundary_values() {
+    fn format_proc_self_fd_formats_boundary_values() {
         let mut buf = [0u8; 32];
         assert_eq!(
-            super::format_proc_thread_self_fd(&mut buf, 0).count().as_units_with_nul(),
-            b"/proc/thread-self/fd/0\0"
+            super::format_proc_self_fd(&mut buf, 0).count().as_units_with_nul(),
+            b"/proc/self/fd/0\0"
         );
         assert_eq!(
-            super::format_proc_thread_self_fd(&mut buf, 1).count().as_units_with_nul(),
-            b"/proc/thread-self/fd/1\0"
+            super::format_proc_self_fd(&mut buf, 1).count().as_units_with_nul(),
+            b"/proc/self/fd/1\0"
         );
         assert_eq!(
-            super::format_proc_thread_self_fd(&mut buf, 42).count().as_units_with_nul(),
-            b"/proc/thread-self/fd/42\0"
+            super::format_proc_self_fd(&mut buf, 42).count().as_units_with_nul(),
+            b"/proc/self/fd/42\0"
         );
         assert_eq!(
-            super::format_proc_thread_self_fd(&mut buf, u32::MAX).count().as_units_with_nul(),
-            b"/proc/thread-self/fd/4294967295\0"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    const LEADER_EXIT_FD_ENV: &str = "FSPY_NOSTD_ALLOC_TEST_LEADER_EXIT_FD";
-
-    /// Child mode for the test below. It runs before the test harness starts,
-    /// on the process's only thread: a worker joins the exited leader, then
-    /// resolves the inherited descriptor and exits with the result.
-    #[cfg(target_os = "linux")]
-    #[ctor::ctor(unsafe)]
-    fn leader_exit_child() {
-        extern "C" fn worker(raw: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
-            // SAFETY: `raw` is the leaked `(leader, fd)` pair below.
-            let (leader, fd) = unsafe { *raw.cast::<(libc::pthread_t, i32)>() };
-            // SAFETY: joining the leader returns once it has exited.
-            unsafe { libc::pthread_join(leader, core::ptr::null_mut()) };
-            // SAFETY: `fd` was inherited open from the test.
-            let resolved = super::fd_path(Global, unsafe { BorrowedFd::borrow_raw(fd) });
-            let ok = matches!(resolved, Ok(Some(_)));
-            // SAFETY: ends the process from the worker.
-            unsafe { libc::_exit(i32::from(!ok)) }
-        }
-
-        let Some(fd) = std::env::var(LEADER_EXIT_FD_ENV).ok().and_then(|fd| fd.parse::<i32>().ok())
-        else {
-            return;
-        };
-        // SAFETY: `pthread_self` has no preconditions.
-        let arg =
-            std::boxed::Box::leak(std::boxed::Box::new((unsafe { libc::pthread_self() }, fd)));
-        let mut thread: libc::pthread_t = 0;
-        // SAFETY: `worker` matches the start routine ABI and `arg` is leaked.
-        let rc = unsafe {
-            libc::pthread_create(
-                &raw mut thread,
-                core::ptr::null(),
-                worker,
-                core::ptr::from_mut(arg).cast(),
-            )
-        };
-        if rc != 0 {
-            // SAFETY: ends the process.
-            unsafe { libc::_exit(2) };
-        }
-        // Exit only the leader. The kernel clears and wakes its
-        // `clear_child_tid`, so the worker's join returns.
-        // SAFETY: the worker ends the process with `_exit`.
-        unsafe { libc::syscall(libc::SYS_exit, 0) };
-    }
-
-    /// A worker thread keeps resolving descriptors after the thread-group
-    /// leader exits, when `/proc/self/fd` is no longer available.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fd_path_resolves_after_the_thread_group_leader_exits() {
-        use std::os::unix::process::ExitStatusExt as _;
-
-        let file = File::open("/").unwrap();
-        // SAFETY: `fcntl(F_SETFD, 0)` on an open descriptor only clears
-        // `FD_CLOEXEC`, so the child inherits it.
-        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) }, 0);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .env(LEADER_EXIT_FD_ENV, file.as_raw_fd().to_string())
-            .status()
-            .unwrap();
-        assert_eq!(
-            status.code(),
-            Some(0),
-            "child status {status:?} (signal {:?})",
-            status.signal()
+            super::format_proc_self_fd(&mut buf, u32::MAX).count().as_units_with_nul(),
+            b"/proc/self/fd/4294967295\0"
         );
     }
 

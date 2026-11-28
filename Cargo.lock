@@ -1517,9 +1517,7 @@ version = "0.0.0"
 dependencies = [
  "allocator-api2",
  "bump-scope",
- "ctor",
  "fspy_nostd",
- "libc",
  "tempfile",
 ]
 
