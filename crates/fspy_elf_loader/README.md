@@ -77,7 +77,9 @@ Do not try to close these in this crate unless a real target requires it:
   ELF32 and `binfmt_misc` binaries are rejected with `ENOEXEC`.
 - **Execute-only (`0111`) binaries.** Userland ELF mapping opens the executable
   with `O_RDONLY` to validate headers and `mmap` segments, so execute-only
-  (`chmod 0111`) binaries cannot be mapped and fail with `EACCES`.
+  (`chmod 0111`) binaries cannot be mapped and fail with `EACCES`. The macOS
+  tracker's exec preparation reads the executable too, to resolve `#!`, so
+  they fail there as well.
 - **Real-credential permission checks.** The executable and `PT_INTERP` `X_OK`
   checks use `faccessat` with the real user and group IDs, so they do not
   match kernel exec permission when real and effective IDs differ, including
@@ -96,11 +98,27 @@ Do not try to close these in this crate unless a real target requires it:
   - When a target binary is replaced in place after load (e.g. via `rename`),
     path-following calls on `/proc/self/exe` follow the saved path to the new
     file rather than the original unlinked inode.
+  - Only spellings of the link itself (`/proc/self/exe`, `/proc/<pid>/exe`,
+    and their task forms) are virtualized. A symlink to it, or a path such as
+    `/proc/self/root/proc/self/exe`, reaches the launcher, including when a
+    program re-execs itself through one.
 - **Launcher path visibility across mount changes.** Every tracked `execve`
   re-enters the materialized freestanding launcher binary on disk. If a tracked
   process tree changes its mount namespace or root (`chroot`, `pivot_root`, or
   a private `/tmp` mount hiding the materialized launcher path), subsequent
   child `execve` calls fail with `ENOENT`.
+- **Signals during blocking trapped calls.** Trapped calls other than opens
+  that may block and execs (`stat`, `getdents64`, `rename`, and so on, and
+  `O_NONBLOCK`/`O_PATH` opens) are replayed with maskable signals blocked,
+  which saves two `rt_sigprocmask` calls (about a quarter of a trapped call's
+  cost). If one blocks, for example on FUSE or a soft NFS mount, `SIGINT`,
+  `SIGTERM`, timers, and other handled signals wait until it returns,
+  indefinitely if it never does. Masking can't defer `SIGKILL`, which
+  `vp run` uses to cancel tasks.
+- **Descriptor-relative scripts.** `execveat(dirfd, "script")` hands the
+  script to its interpreter by absolute path rather than as
+  `/dev/fd/<dirfd>/script`, so `$0` differs and the path no longer follows the
+  directory if it is renamed.
 - **Process-relative top-level programs.** A top-level program named through
   an `FD_CLOEXEC` descriptor (`/proc/self/fd/<n>` or `/dev/fd/<n>`) fails with
   `ENOENT`, because exec'ing the launcher closes the descriptor before the
