@@ -17,3 +17,7 @@ workspace = true
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ctor = { workspace = true }
+libc = { workspace = true }
