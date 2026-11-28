@@ -172,7 +172,15 @@ pub unsafe fn try_handle_readlink(
 ) -> Option<isize> {
     let (exe_ptr, exe_len) = target_exe()?;
     // SAFETY: Inspects user path pointer up to `PATH_MAX` bytes.
-    if !unsafe { is_proc_self_exe(dirfd, path_ptr) } {
+    let matches = if unsafe { is_empty_user_path(path_ptr) } {
+        // `readlinkat(fd, "")` reads the symlink `fd` itself refers to, e.g.
+        // one opened with `O_PATH | O_NOFOLLOW` on `/proc/self/exe`.
+        is_proc_self_exe_link_fd(dirfd)
+    } else {
+        // SAFETY: Inspects user path pointer up to `PATH_MAX` bytes.
+        unsafe { is_proc_self_exe(dirfd, path_ptr) }
+    };
+    if !matches {
         return None;
     }
 
@@ -414,6 +422,37 @@ unsafe fn is_proc_self_exe(dirfd: i32, path_ptr: usize) -> bool {
     let mut normalized = Vec::new_in(&bump);
     normalize_abs_path(&joined, &mut normalized)
         && match_normalized_proc_exe(&normalized, pid, tid, task_dir_exists)
+}
+
+/// Returns `true` if `path_ptr` points to an empty C string.
+///
+/// # Safety
+///
+/// Same contract as [`is_proc_self_exe`].
+unsafe fn is_empty_user_path(path_ptr: usize) -> bool {
+    // SAFETY: forwarded from the caller contract; scan is bounded at `PATH_MAX`.
+    unsafe { usermem::user_cstr_bounded(path_ptr, PATH_MAX) }.is_ok_and(<[u8]>::is_empty)
+}
+
+/// Checks whether `dirfd` is a descriptor of the current process's
+/// `/proc/.../exe` symlink itself, whose `/proc/self/fd/<fd>` link names the
+/// symlink path.
+fn is_proc_self_exe_link_fd(dirfd: i32) -> bool {
+    if dirfd == AT_FDCWD {
+        return false;
+    }
+    // SAFETY: `dirfd` comes from the trapped syscall; `-1` yields `None`, and
+    // any invalid fd cleanly returns `Ok(None)` from `fd_path`.
+    let Some(borrowed_dirfd) = (unsafe { BorrowedFd::try_borrow_raw(dirfd) }) else {
+        return false;
+    };
+    let bump = fspy_nostd_alloc::pooled_bump();
+    let Ok(Some(path)) = fspy_nostd_alloc::fs::fd_path(&bump, borrowed_dirfd) else {
+        return false;
+    };
+    let mut normalized = Vec::new_in(&bump);
+    normalize_abs_path(path.as_units(), &mut normalized)
+        && match_normalized_proc_exe(&normalized, getpid(), gettid(), task_dir_exists)
 }
 
 fn ends_with_exe_component(path: &[u8]) -> bool {

@@ -407,6 +407,26 @@ static int run_sigaction_test(void) {
         fail("SIGSYS without SA_NODEFER was not deferred until handler return");
     }
 
+    /* SA_NODEFER only skips the automatic self-block: SIGSYS in sa_mask still
+     * defers the nested raise. */
+    memset(&act, 0, sizeof act);
+    act.sa_handler = sigsys_reentrant_handler;
+    act.sa_flags = SA_NODEFER;
+    sigemptyset(&act.sa_mask);
+    sigaddset(&act.sa_mask, SIGSYS);
+    if (sigaction(SIGSYS, &act, NULL) != 0) {
+        fail("sigaction SIGSYS SA_NODEFER with SIGSYS in sa_mask");
+    }
+    g_nodefer_depth = 0;
+    g_nodefer_max_depth = 0;
+    g_nodefer_total = 0;
+    if (raise(SIGSYS) != 0) {
+        fail("raise SIGSYS SA_NODEFER with SIGSYS in sa_mask");
+    }
+    if (g_nodefer_total != 2 || g_nodefer_max_depth != 1) {
+        fail("SIGSYS in sa_mask was not deferred under SA_NODEFER");
+    }
+
     write_all(STDOUT_FILENO, "sigaction-ok\n", 13);
     return 0;
 }
@@ -1013,6 +1033,13 @@ static int run_proc_exe_test(void) {
         if (fstat(pfd, &pst) != 0 || !S_ISLNK(pst.st_mode)) {
             close(pfd);
             fail("openat O_PATH | O_NOFOLLOW did not open symlink itself");
+        }
+        /* `readlinkat(fd, "")` reads the symlink the descriptor refers to. */
+        char lbuf[PATH_MAX];
+        ssize_t ln = readlinkat(pfd, "", lbuf, sizeof lbuf);
+        if (ln != (ssize_t)expected_len || memcmp(lbuf, expected, expected_len) != 0) {
+            close(pfd);
+            fail("readlinkat(O_PATH | O_NOFOLLOW fd, \"\") did not return target path");
         }
         close(pfd);
     }

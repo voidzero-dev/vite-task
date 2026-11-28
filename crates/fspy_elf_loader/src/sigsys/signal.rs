@@ -1448,7 +1448,10 @@ pub unsafe fn deliver_sigsys_now(mut signum: i32, mut info: *mut siginfo, uconte
                     rt_sigprocmask(SIG_SETMASK, &raw const handler_mask, ptr::null_mut())
                 };
 
-                let defer_sigsys = (user_act.sa_flags & SA_NODEFER as usize) == 0;
+                // `SA_NODEFER` only skips the automatic self-block; `SIGSYS` in
+                // `sa_mask` still defers it.
+                let defer_sigsys = (user_act.sa_flags & SA_NODEFER as usize) == 0
+                    || (user_act.sa_mask & SIGSYS_BIT) != 0;
                 let pid = if defer_sigsys { getpid() } else { 0 };
                 let tid = if defer_sigsys { gettid() } else { 0 };
                 let prev_virtual_blocked =
