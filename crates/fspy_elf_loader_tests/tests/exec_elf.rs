@@ -488,6 +488,14 @@ fn blocking_fifo_open_is_interruptible_by_signal() {
 
 #[test]
 #[timeout(10_000)]
+fn argv_writes_show_in_proc_cmdline() {
+    for fixture in [FIXTURE_VIRT_DYN_PIE, FIXTURE_VIRT_STATIC_EXEC] {
+        check_virt_subcommand(fixture, "argv-cmdline", b"argv-cmdline-ok\n");
+    }
+}
+
+#[test]
+#[timeout(10_000)]
 fn blocked_sigsys_stays_pending_until_unblocked() {
     for fixture in [FIXTURE_VIRT_DYN_PIE, FIXTURE_VIRT_STATIC_EXEC] {
         check_virt_subcommand(fixture, "blocked-sigsys-pending", b"blocked-sigsys-pending-ok\n");

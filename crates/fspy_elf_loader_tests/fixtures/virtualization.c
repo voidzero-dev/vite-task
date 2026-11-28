@@ -2064,6 +2064,13 @@ static int run_blocked_sigsys_pending_test(void) {
     if (sigqueue(getpid(), SIGSYS, sv1) != 0) {
         fail("sigqueue blocked SIGSYS");
     }
+    /* A second SIGSYS coalesces into the pending one, which keeps the first
+     * instance's siginfo. */
+    union sigval sv_coalesced;
+    sv_coalesced.sival_int = 0x2468;
+    if (sigqueue(getpid(), SIGSYS, sv_coalesced) != 0) {
+        fail("sigqueue second blocked SIGSYS");
+    }
     if (raise(SIGUSR1) != 0) {
         fail("raise blocked SIGUSR1");
     }
@@ -2175,6 +2182,18 @@ static int run_blocked_sigsys_pending_test(void) {
 
 /* ---- wait-mask-sigsys subcommand ---- */
 
+static volatile sig_atomic_t g_wait_handler_usr1_blocked = -1;
+
+static void sigsys_wait_mask_probe_handler(int sig) {
+    if (sig == SIGSYS) {
+        sigset_t cur;
+        sigemptyset(&cur);
+        if (pthread_sigmask(SIG_SETMASK, NULL, &cur) == 0) {
+            g_wait_handler_usr1_blocked = sigismember(&cur, SIGUSR1);
+        }
+    }
+}
+
 static void *send_sigsys_delayed_thread(void *raw) {
     struct storm_arg *arg = (struct storm_arg *)raw;
     struct timespec ts = {0, 10 * 1000 * 1000}; /* 10 ms */
@@ -2270,6 +2289,40 @@ static int run_wait_mask_sigsys_test(void) {
     }
     if (g_sigsys_plain_count != 1) {
         fail("SIGSYS deferred during epoll_pwait was not delivered on return");
+    }
+
+    /* 4. A SIGSYS already pending when ppoll's wait mask unblocks it runs its
+     *    handler under the wait mask (SIGUSR1 unblocked here), and ppoll then
+     *    restores the caller's mask (SIGSYS and SIGUSR1 blocked). */
+    act.sa_handler = sigsys_wait_mask_probe_handler;
+    if (sigaction(SIGSYS, &act, NULL) != 0) {
+        fail("sigaction SIGSYS wait-mask probe");
+    }
+    sigset_t sigsys_usr1;
+    sigemptyset(&sigsys_usr1);
+    sigaddset(&sigsys_usr1, SIGSYS);
+    sigaddset(&sigsys_usr1, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &sigsys_usr1, NULL) != 0) {
+        fail("block SIGSYS+SIGUSR1 wait-mask probe");
+    }
+    g_wait_handler_usr1_blocked = -1;
+    if (raise(SIGSYS) != 0) {
+        fail("raise SIGSYS wait-mask probe");
+    }
+    errno = 0;
+    if (ppoll(NULL, 0, &short_tmo, &empty) != -1 || errno != EINTR) {
+        fail("ppoll(&empty) did not return EINTR for pending SIGSYS");
+    }
+    if (g_wait_handler_usr1_blocked != 0) {
+        fail("pending SIGSYS handler did not run under ppoll's wait mask");
+    }
+    sigemptyset(&cur);
+    if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0 || sigismember(&cur, SIGSYS) != 1
+        || sigismember(&cur, SIGUSR1) != 1) {
+        fail("ppoll did not restore the caller's mask after the SIGSYS handler");
+    }
+    if (sigprocmask(SIG_UNBLOCK, &sigsys_usr1, NULL) != 0) {
+        fail("unblock SIGSYS+SIGUSR1 wait-mask probe");
     }
 
     write_all(STDOUT_FILENO, "wait-mask-sigsys-ok\n", 20);
@@ -3861,9 +3914,46 @@ static int run_validate_exec_eexist_test(void) {
     return 0;
 }
 
+/* ---- argv-cmdline subcommand (argv writes reach /proc/self/cmdline) ---- */
+
+static int run_argv_cmdline_test(char *arg) {
+    size_t len = strlen(arg);
+    memset(arg, 'x', len);
+
+    char buf[4096];
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        fail("open /proc/self/cmdline");
+    }
+    ssize_t n = read(fd, buf, sizeof buf);
+    close(fd);
+    if (n <= 0) {
+        fail("read /proc/self/cmdline");
+    }
+    int found_scrubbed = 0;
+    for (ssize_t start = 0; start < n;) {
+        size_t field = strnlen(buf + start, (size_t)(n - start));
+        if (field == strlen("argv-cmdline") && memcmp(buf + start, "argv-cmdline", field) == 0) {
+            fail("/proc/self/cmdline still shows the overwritten argument");
+        }
+        if (field == len && strspn(buf + start, "x") == len) {
+            found_scrubbed = 1;
+        }
+        start += (ssize_t)field + 1;
+    }
+    if (!found_scrubbed) {
+        fail("/proc/self/cmdline does not show the overwritten argument");
+    }
+    write_all(STDOUT_FILENO, "argv-cmdline-ok\n", 16);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fail("missing subcommand");
+    }
+    if (strcmp(argv[1], "argv-cmdline") == 0) {
+        return run_argv_cmdline_test(argv[1]);
     }
     if (strcmp(argv[1], "reexec-exit-73") == 0) {
         _exit(73);

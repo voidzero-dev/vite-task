@@ -247,10 +247,12 @@ pub fn validate_exec(fd: BorrowedFd<'_>) -> Result<()> {
 /// link invariants or an installed interceptor function pointer lies outside
 /// the launcher's `PF_X` range.
 #[cfg(any(target_os = "linux", target_os = "none"))]
+#[expect(clippy::too_many_arguments, reason = "exec_elf inputs plus the readiness hook")]
 pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
     elf_file: OwnedFd,
     execfn: CStr<'a, Thin>,
     argv: impl Iterator<Item = CStr<'a, Thin>>,
+    argv_in_place: bool,
     envp: impl Iterator<Item = CStr<'a, Thin>>,
     inherited_auxv: &[AuxEntry],
     interceptor: Option<SyscallInterceptor>,
@@ -297,8 +299,8 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
     };
     let interpreter = match interp_fd.as_ref() {
         Some(fd) => {
-            let file = image::File::open(fd.as_fd())?;
-            let layout = file.validate_segments(page_size)?;
+            let file = image::open_interpreter_image(fd.as_fd())?;
+            let layout = file.validate_segments(page_size).map_err(image::interpreter_error)?;
             Some((file, layout))
         }
         None => None,
@@ -315,6 +317,7 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
         stack::try_build(
             execfn,
             argv,
+            argv_in_place,
             envp,
             inherited_auxv.iter().copied(),
             &executable_image,
@@ -375,9 +378,14 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
 /// there is no interpreter).
 ///
 /// `execfn` is the original execution name used for `AT_EXECFN` and
-/// `PR_SET_NAME`; it need not match `argv[0]`. Arguments and environment
-/// entries are copied to the new stack. `inherited_auxv` borrows entries from
-/// the launcher's original kernel stack, excluding `AT_NULL`.
+/// `PR_SET_NAME`; it need not match `argv[0]`. Environment entries are copied
+/// to the new stack. Arguments are copied too, unless `argv_in_place` is set:
+/// then the target's `argv` points at the given strings themselves, which must
+/// be contiguous, stay mapped and writable for the target's lifetime, and are
+/// normally the launcher's own kernel argument strings, so writes to them
+/// (process titles, scrubbed secrets) show in `/proc/<pid>/cmdline`.
+/// `inherited_auxv` borrows entries from the launcher's original kernel stack,
+/// excluding `AT_NULL`.
 ///
 /// # Safety
 ///
@@ -404,13 +412,24 @@ pub unsafe fn exec_elf<'a>(
     elf_file: OwnedFd,
     execfn: CStr<'a, Thin>,
     argv: impl Iterator<Item = CStr<'a, Thin>>,
+    argv_in_place: bool,
     envp: impl Iterator<Item = CStr<'a, Thin>>,
     inherited_auxv: &[AuxEntry],
     interceptor: Option<SyscallInterceptor>,
 ) -> ! {
     // SAFETY: forwarded from caller contract.
-    match unsafe { try_exec_elf(elf_file, execfn, argv, envp, inherited_auxv, interceptor, || {}) }
-    {
+    match unsafe {
+        try_exec_elf(
+            elf_file,
+            execfn,
+            argv,
+            argv_in_place,
+            envp,
+            inherited_auxv,
+            interceptor,
+            || {},
+        )
+    } {
         Ok(never) => match never {},
         Err(err) if err == Error::from_raw_os_error(EEXIST.cast_signed()) => {
             panic!("cannot reserve fixed ELF address range: {err:?}")

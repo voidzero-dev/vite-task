@@ -274,6 +274,7 @@ fn rejects_unterminated_and_empty_pt_interp() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one table of validate_exec cases")]
 fn validate_exec_checks_valid_and_invalid_images_without_closing_fd() {
     let page = fspy_nostd::param::page_size();
 
@@ -390,6 +391,21 @@ fn validate_exec_checks_valid_and_invalid_images_without_closing_fd() {
 
     std::fs::write(dyn_interp_file.path(), &exec_bytes).unwrap();
     assert_eq!(crate::validate_exec(valid_dyn_fd.as_fd()), Ok(()));
+
+    // A PT_INTERP that is not an ELF image -> ELIBBAD, not ENOEXEC, as Linux
+    // reports it.
+    let text = [b"#!/bin/sh\n".as_slice(), &[b'#'; EHDR_SIZE]].concat();
+    std::fs::write(dyn_interp_file.path(), text).unwrap();
+    assert_eq!(
+        crate::validate_exec(valid_dyn_fd.as_fd()),
+        Err(Error::from_raw_os_error(linux_raw_sys::errno::ELIBBAD.cast_signed()))
+    );
+    // ...and one too short for an ELF header -> EIO.
+    std::fs::write(dyn_interp_file.path(), &exec_bytes[..32]).unwrap();
+    assert_eq!(
+        crate::validate_exec(valid_dyn_fd.as_fd()),
+        Err(Error::from_raw_os_error(linux_raw_sys::errno::EIO.cast_signed()))
+    );
 }
 
 #[test]
