@@ -235,3 +235,37 @@ fn fork_ipc(runtime: &str) -> anyhow::Result<()> {
     assert_contains(&accesses, &data_path, PathAccess::Read);
     Ok(())
 }
+
+/// `process.title` overwrites the argv strings. The tracked program keeps the
+/// kernel's argument strings, so `/proc/self/cmdline` shows the new title, both
+/// when spawned directly and after a nested `exec`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires node"]
+fn process_title_shows_in_proc_cmdline() -> anyhow::Result<()> {
+    let (node, path) = resolve_runtime("node")?;
+    let script = "process.title = 'fspy-title-probe'; \
+         const cmdline = require('node:fs').readFileSync('/proc/self/cmdline', 'latin1'); \
+         if (!cmdline.startsWith('fspy-title-probe\\0')) { \
+           console.error(JSON.stringify(cmdline)); process.exit(1); \
+         }";
+    for nested in [false, true] {
+        let mut command = if nested {
+            let mut command = fspy::Command::new("/bin/sh");
+            command.args(["-c", "exec \"$0\" -e \"$1\""]).arg(&node).arg(script);
+            command
+        } else {
+            let mut command = fspy::Command::new(&node);
+            command.arg("-e").arg(script);
+            command
+        };
+        command.envs(vars_os()).env("PATH", &path);
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let child = command.spawn(tokio_util::sync::CancellationToken::new()).await?;
+            let termination = child.wait_handle.await?;
+            assert!(termination.status.success(), "nested={nested}: {:?}", termination.status);
+            anyhow::Ok(())
+        })?;
+    }
+    Ok(())
+}

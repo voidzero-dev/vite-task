@@ -165,6 +165,7 @@ mod runtime {
     }
 
     #[expect(clippy::needless_pass_by_value, reason = "signature required by fspy_nostd::main!")]
+    #[expect(clippy::too_many_lines, reason = "bootstrap decoding plus both target entry paths")]
     fn run(stack: InitialStack<'_>) -> ! {
         // SAFETY: `run` executes once in a fresh single-threaded process.
         let bump: &'static PageBump = unsafe { &*STARTUP_BUMP.0.get() };
@@ -220,9 +221,14 @@ mod runtime {
                 };
 
                 let execfn = leak_cstr(&resolved.execfn, bump);
+                let argv_in_place = args_match_kernel(&exec.args, stack.args());
                 let mut argv = Vec::with_capacity_in(exec.args.len(), bump);
-                for arg in &exec.args {
-                    argv.push(leak_cstr(arg, bump));
+                if argv_in_place {
+                    argv.extend(stack.args().iter().copied());
+                } else {
+                    for arg in &exec.args {
+                        argv.push(leak_cstr(arg, bump));
+                    }
                 }
 
                 let on_ready = || {
@@ -246,6 +252,7 @@ mod runtime {
                         resolved.file,
                         execfn,
                         argv.into_iter(),
+                        argv_in_place,
                         filtered_envs,
                         stack.auxv(),
                         Some(INTERCEPTOR),
@@ -275,7 +282,9 @@ mod runtime {
                     fspy_elf_loader::try_exec_elf(
                         file,
                         execfn_cstr.as_c_str().as_thin(),
+                        // The interceptor exec'd us with the target's final argv.
                         stack.args().iter().copied(),
+                        true,
                         filtered_envs,
                         stack.auxv(),
                         Some(INTERCEPTOR),
@@ -290,6 +299,17 @@ mod runtime {
                 }
             }
         }
+    }
+
+    /// Returns whether resolved `args` byte-match the kernel's argument strings
+    /// (no userland shebang expansion), so the target can keep using those and
+    /// writes to its argv show in `/proc/<pid>/cmdline` as they do natively.
+    fn args_match_kernel<T: core::ops::Deref<Target = [u8]>>(
+        args: &[T],
+        kernel: &[CStr<'_, Thin>],
+    ) -> bool {
+        args.len() == kernel.len()
+            && args.iter().zip(kernel).all(|(arg, kernel)| **arg == *kernel.count().as_units())
     }
 
     fn scrub_bootstrap_env(entries: &[(*mut u8, usize)]) {

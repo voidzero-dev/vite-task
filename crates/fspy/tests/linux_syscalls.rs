@@ -801,3 +801,16 @@ async fn execveat_sets_kernel_matching_at_execfn_while_preserving_proc_self_exe(
     let _accesses = test_utils::spawn_command(cmd).await?;
     Ok(())
 }
+
+/// A top-level `/proc/self/exe` names the spawning process's executable, as it
+/// does when a forked child execs it natively, not the launcher's.
+#[test(tokio::test)]
+async fn top_level_proc_self_exe_runs_the_spawning_executable() -> anyhow::Result<()> {
+    let mut command = fspy::Command::new("/proc/self/exe");
+    // libtest lists the tests and exits 0 without running them.
+    command.arg("--list").stdout(std::process::Stdio::null());
+    let child = command.spawn(tokio_util::sync::CancellationToken::new()).await?;
+    let termination = child.wait_handle.await?;
+    assert!(termination.status.success(), "{:?}", termination.status);
+    Ok(())
+}

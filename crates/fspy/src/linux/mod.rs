@@ -1,7 +1,11 @@
 use std::{
+    ffi::OsStr,
     io,
     mem::offset_of,
-    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        unix::ffi::OsStrExt as _,
+    },
     path::Path,
     sync::RwLock,
 };
@@ -115,7 +119,9 @@ impl SpyImpl {
             .map_err(SpawnError::OsSpawn)?;
         let write_raw_fd = write_end.as_raw_fd();
 
-        let target_path: &IpcStr = command.target_program().into();
+        let exe_link_target = resolve_process_exe_link(command.target_program());
+        let target_path: &IpcStr =
+            exe_link_target.as_deref().map_or(command.target_program(), OsStr::new).into();
         let bootstrap = Bootstrap {
             ipc_channel_conf: ipc_receiver.conf(),
             preload_path: &preload_path,
@@ -260,6 +266,23 @@ fn spawn_untracked(
         .map(|f| f?)
         .boxed(),
     })
+}
+
+/// Resolves a program that names this process's own executable link
+/// (`/proc/self/exe`, `/proc/thread-self/exe`, or `/proc/<pid>/exe`) to the
+/// executable's path. Natively the forked child execs it before its image
+/// changes, so it means this process's executable, while the launcher would
+/// resolve it to itself. Other `/proc` paths keep resolving in the child, which
+/// may depend on its setup (such as `/proc/self/cwd` after `current_dir`).
+fn resolve_process_exe_link(program: &OsStr) -> Option<std::path::PathBuf> {
+    let link = program.as_bytes().strip_prefix(b"/proc/")?.strip_suffix(b"/exe")?;
+    let is_own = link == b"self"
+        || link == b"thread-self"
+        || link == std::process::id().to_string().as_bytes();
+    if !is_own {
+        return None;
+    }
+    std::fs::canonicalize(program).ok()
 }
 
 fn clone_ipc_str(s: &IpcStr) -> Box<IpcStr> {
