@@ -8,7 +8,8 @@
 //! - `openat2` invalid `how_ptr` / invalid `size` (`EFAULT` / `EINVAL`)
 //! - `openat(O_RDONLY | O_CREAT)` / `openat(O_RDONLY | O_TRUNC)` recording `ReadWrite`,
 //!   and `renameat2(RENAME_EXCHANGE)` recording both paths
-//! - Legacy x86-64 `SYS_open`, `SYS_stat`, and `SYS_lstat`
+//! - Legacy x86-64 `SYS_open`, `SYS_stat`, and `SYS_lstat`, and `SYS_creat` on a FIFO
+//!   interrupted by a signal
 #![cfg(target_os = "linux")]
 
 mod test_utils;
@@ -614,6 +615,53 @@ async fn legacy_x86_64_open_creat_stat_lstat_syscalls_are_tracked() -> anyhow::R
     assert_includes(&accesses, &creat_target, PathAccess::Write);
     assert_includes(&accesses, &stat_target, PathAccess::Read);
     assert_includes(&accesses, &lstat_target, PathAccess::Read);
+    Ok(())
+}
+
+/// A signal interrupts `SYS_creat` blocked on a FIFO without a reader, as it
+/// does natively.
+#[cfg(target_arch = "x86_64")]
+#[test(tokio::test)]
+async fn legacy_x86_64_creat_on_fifo_is_interruptible_by_signal() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::tempdir()?;
+    let fifo = tmp_dir.path().canonicalize()?.join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
+
+    let accesses = track_fn!(fifo.to_str().unwrap().to_owned(), |fifo: String| {
+        use std::{ffi::CString, ptr};
+
+        extern "C" fn on_alarm(_: libc::c_int) {}
+
+        let c_fifo = CString::new(fifo).unwrap();
+        let handler: extern "C" fn(libc::c_int) = on_alarm;
+        // SAFETY: a zeroed `sigaction` is valid. Without `SA_RESTART`, an
+        // interrupted `creat` fails with `EINTR`.
+        let rc = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as libc::sighandler_t;
+            libc::sigaction(libc::SIGALRM, &raw const action, ptr::null_mut())
+        };
+        assert_eq!(rc, 0);
+        // Raise `SIGALRM` every 10 ms so one arrives while `creat` waits for a reader.
+        let tick = libc::timeval { tv_sec: 0, tv_usec: 10_000 };
+        let timer = libc::itimerval { it_interval: tick, it_value: tick };
+        // SAFETY: `timer` is a valid `itimerval`.
+        let rc = unsafe { libc::setitimer(libc::ITIMER_REAL, &raw const timer, ptr::null_mut()) };
+        assert_eq!(rc, 0);
+
+        // SAFETY: valid C string; `SYS_creat` takes `(path, mode)`.
+        let fd = unsafe { libc::syscall(libc::SYS_creat, c_fifo.as_ptr(), 0o644) };
+        let err = errno();
+        let zero = libc::timeval { tv_sec: 0, tv_usec: 0 };
+        let off = libc::itimerval { it_interval: zero, it_value: zero };
+        // SAFETY: `off` is a valid `itimerval` that disarms the timer.
+        let rc = unsafe { libc::setitimer(libc::ITIMER_REAL, &raw const off, ptr::null_mut()) };
+        assert_eq!(rc, 0);
+        assert_eq!((fd, err), (-1, libc::EINTR));
+    })
+    .await?;
+
+    assert_includes(&accesses, &fifo, PathAccess::Write);
     Ok(())
 }
 

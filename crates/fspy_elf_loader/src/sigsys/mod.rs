@@ -646,8 +646,8 @@ unsafe fn dispatch_phase1(
     }
 
     // 5. Return to the entry stack to replay the (possibly rewritten) syscall.
-    //    Unmask signals for potentially blocking `open*` (e.g. FIFO without
-    //    `O_NONBLOCK`) and directly-replayed `execve`/`execveat`, unless all
+    //    Unmask signals for potentially blocking `open*`/`creat` (e.g. FIFO
+    //    without `O_NONBLOCK`) and directly-replayed `execve`/`execveat`, unless all
     //    maskable signals were already blocked by the caller.
     packet.inv = inv;
     // SAFETY: Inspects `openat2`'s `open_how` safely via `usermem` if not already prefetched.
@@ -675,7 +675,7 @@ unsafe fn dispatch_phase1(
 
 /// Returns `true` if replaying `sysno` on the entry stack should temporarily
 /// restore the caller's signal mask (`open`/`openat`/`openat2` without
-/// `O_NONBLOCK`/`O_PATH`, or `execve`/`execveat`).
+/// `O_NONBLOCK`/`O_PATH`, `creat`, or `execve`/`execveat`).
 ///
 /// # Safety
 ///
@@ -690,6 +690,9 @@ unsafe fn needs_unmasked_replay(
     match sysno {
         #[cfg(target_arch = "x86_64")]
         Sysno::open => ((inv.args[1] as u32) & NON_BLOCKING_FLAGS) == 0,
+        // `creat` is `open(O_CREAT | O_WRONLY | O_TRUNC)`, which blocks on a FIFO.
+        #[cfg(target_arch = "x86_64")]
+        Sysno::creat => true,
         Sysno::openat => ((inv.args[2] as u32) & NON_BLOCKING_FLAGS) == 0,
         Sysno::openat2 => {
             let how = if let Some(how) = prefetched_open_how {
