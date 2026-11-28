@@ -3,12 +3,11 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    ffi::{CString, OsStr},
-    fs::Permissions,
+    ffi::OsStr,
     mem::{offset_of, size_of},
     os::unix::{
         ffi::OsStrExt as _,
-        fs::{self as unix_fs, PermissionsExt as _},
+        fs as unix_fs,
         process::{CommandExt as _, ExitStatusExt as _},
     },
     process::{Command, Output, Stdio},
@@ -496,14 +495,6 @@ fn argv_writes_show_in_proc_cmdline() {
 
 #[test]
 #[timeout(10_000)]
-fn environ_writes_show_in_proc_environ() {
-    for fixture in [FIXTURE_VIRT_DYN_PIE, FIXTURE_VIRT_STATIC_EXEC] {
-        check_virt_subcommand(fixture, "envp-environ", b"envp-environ-ok\n");
-    }
-}
-
-#[test]
-#[timeout(10_000)]
 fn blocked_sigsys_stays_pending_until_unblocked() {
     for fixture in [FIXTURE_VIRT_DYN_PIE, FIXTURE_VIRT_STATIC_EXEC] {
         check_virt_subcommand(fixture, "blocked-sigsys-pending", b"blocked-sigsys-pending-ok\n");
@@ -926,25 +917,6 @@ fn rejects_malformed_images() {
     let mut corrupt_interp_path = corrupt_interp_file.path().as_os_str().as_bytes().to_vec();
     corrupt_interp_path.push(0);
     let corrupt_interp = with_interp(&corrupt_interp_path);
-    // Linux `open_exec` rejects interpreters that are not executable regular
-    // files with `EACCES`, and must not block opening a FIFO.
-    let interp_dir = tempfile::tempdir().unwrap();
-    let real_interp = &base[usize::try_from(segments[interp_index].p_offset).unwrap()..]
-        [..usize::try_from(segments[interp_index].p_filesz).unwrap()];
-    let real_interp = OsStr::from_bytes(real_interp.strip_suffix(b"\0").unwrap());
-    let non_executable_interp_path = interp_dir.path().join("non-executable-interp");
-    std::fs::copy(real_interp, &non_executable_interp_path).unwrap();
-    std::fs::set_permissions(&non_executable_interp_path, Permissions::from_mode(0o644)).unwrap();
-    let non_executable_interp = with_interp(
-        CString::new(non_executable_interp_path.as_os_str().as_bytes())
-            .unwrap()
-            .as_bytes_with_nul(),
-    );
-    let fifo_interp_path = interp_dir.path().join("fifo-interp");
-    let fifo_interp_cstr = CString::new(fifo_interp_path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `fifo_interp_cstr` is a valid NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(fifo_interp_cstr.as_ptr(), 0o755) }, 0);
-    let fifo_interp = with_interp(fifo_interp_cstr.as_bytes_with_nul());
 
     for (case, bytes) in [
         ("truncated header", b"not ELF".to_vec()),
@@ -959,8 +931,6 @@ fn rejects_malformed_images() {
         ("non-page-congruent PT_LOAD", incongruent_load),
         ("missing PT_INTERP", missing_interp),
         ("corrupt PT_INTERP", corrupt_interp),
-        ("non-executable PT_INTERP", non_executable_interp),
-        ("FIFO PT_INTERP", fifo_interp),
     ] {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), bytes).unwrap();

@@ -407,26 +407,6 @@ static int run_sigaction_test(void) {
         fail("SIGSYS without SA_NODEFER was not deferred until handler return");
     }
 
-    /* SA_NODEFER only skips the automatic self-block: SIGSYS in sa_mask still
-     * defers the nested raise. */
-    memset(&act, 0, sizeof act);
-    act.sa_handler = sigsys_reentrant_handler;
-    act.sa_flags = SA_NODEFER;
-    sigemptyset(&act.sa_mask);
-    sigaddset(&act.sa_mask, SIGSYS);
-    if (sigaction(SIGSYS, &act, NULL) != 0) {
-        fail("sigaction SIGSYS SA_NODEFER with SIGSYS in sa_mask");
-    }
-    g_nodefer_depth = 0;
-    g_nodefer_max_depth = 0;
-    g_nodefer_total = 0;
-    if (raise(SIGSYS) != 0) {
-        fail("raise SIGSYS SA_NODEFER with SIGSYS in sa_mask");
-    }
-    if (g_nodefer_total != 2 || g_nodefer_max_depth != 1) {
-        fail("SIGSYS in sa_mask was not deferred under SA_NODEFER");
-    }
-
     write_all(STDOUT_FILENO, "sigaction-ok\n", 13);
     return 0;
 }
@@ -1033,13 +1013,6 @@ static int run_proc_exe_test(void) {
         if (fstat(pfd, &pst) != 0 || !S_ISLNK(pst.st_mode)) {
             close(pfd);
             fail("openat O_PATH | O_NOFOLLOW did not open symlink itself");
-        }
-        /* `readlinkat(fd, "")` reads the symlink the descriptor refers to. */
-        char lbuf[PATH_MAX];
-        ssize_t ln = readlinkat(pfd, "", lbuf, sizeof lbuf);
-        if (ln != (ssize_t)expected_len || memcmp(lbuf, expected, expected_len) != 0) {
-            close(pfd);
-            fail("readlinkat(O_PATH | O_NOFOLLOW fd, \"\") did not return target path");
         }
         close(pfd);
     }
@@ -2064,13 +2037,6 @@ static int run_blocked_sigsys_pending_test(void) {
     if (sigqueue(getpid(), SIGSYS, sv1) != 0) {
         fail("sigqueue blocked SIGSYS");
     }
-    /* A second SIGSYS coalesces into the pending one, which keeps the first
-     * instance's siginfo. */
-    union sigval sv_coalesced;
-    sv_coalesced.sival_int = 0x2468;
-    if (sigqueue(getpid(), SIGSYS, sv_coalesced) != 0) {
-        fail("sigqueue second blocked SIGSYS");
-    }
     if (raise(SIGUSR1) != 0) {
         fail("raise blocked SIGUSR1");
     }
@@ -2182,18 +2148,6 @@ static int run_blocked_sigsys_pending_test(void) {
 
 /* ---- wait-mask-sigsys subcommand ---- */
 
-static volatile sig_atomic_t g_wait_handler_usr1_blocked = -1;
-
-static void sigsys_wait_mask_probe_handler(int sig) {
-    if (sig == SIGSYS) {
-        sigset_t cur;
-        sigemptyset(&cur);
-        if (pthread_sigmask(SIG_SETMASK, NULL, &cur) == 0) {
-            g_wait_handler_usr1_blocked = sigismember(&cur, SIGUSR1);
-        }
-    }
-}
-
 static void *send_sigsys_delayed_thread(void *raw) {
     struct storm_arg *arg = (struct storm_arg *)raw;
     struct timespec ts = {0, 10 * 1000 * 1000}; /* 10 ms */
@@ -2289,40 +2243,6 @@ static int run_wait_mask_sigsys_test(void) {
     }
     if (g_sigsys_plain_count != 1) {
         fail("SIGSYS deferred during epoll_pwait was not delivered on return");
-    }
-
-    /* 4. A SIGSYS already pending when ppoll's wait mask unblocks it runs its
-     *    handler under the wait mask (SIGUSR1 unblocked here), and ppoll then
-     *    restores the caller's mask (SIGSYS and SIGUSR1 blocked). */
-    act.sa_handler = sigsys_wait_mask_probe_handler;
-    if (sigaction(SIGSYS, &act, NULL) != 0) {
-        fail("sigaction SIGSYS wait-mask probe");
-    }
-    sigset_t sigsys_usr1;
-    sigemptyset(&sigsys_usr1);
-    sigaddset(&sigsys_usr1, SIGSYS);
-    sigaddset(&sigsys_usr1, SIGUSR1);
-    if (sigprocmask(SIG_BLOCK, &sigsys_usr1, NULL) != 0) {
-        fail("block SIGSYS+SIGUSR1 wait-mask probe");
-    }
-    g_wait_handler_usr1_blocked = -1;
-    if (raise(SIGSYS) != 0) {
-        fail("raise SIGSYS wait-mask probe");
-    }
-    errno = 0;
-    if (ppoll(NULL, 0, &short_tmo, &empty) != -1 || errno != EINTR) {
-        fail("ppoll(&empty) did not return EINTR for pending SIGSYS");
-    }
-    if (g_wait_handler_usr1_blocked != 0) {
-        fail("pending SIGSYS handler did not run under ppoll's wait mask");
-    }
-    sigemptyset(&cur);
-    if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0 || sigismember(&cur, SIGSYS) != 1
-        || sigismember(&cur, SIGUSR1) != 1) {
-        fail("ppoll did not restore the caller's mask after the SIGSYS handler");
-    }
-    if (sigprocmask(SIG_UNBLOCK, &sigsys_usr1, NULL) != 0) {
-        fail("unblock SIGSYS+SIGUSR1 wait-mask probe");
     }
 
     write_all(STDOUT_FILENO, "wait-mask-sigsys-ok\n", 20);
@@ -3948,67 +3868,12 @@ static int run_argv_cmdline_test(char *arg) {
     return 0;
 }
 
-/* ---- envp-environ subcommand (environ writes reach /proc/self/environ) ---- */
-
-static int run_envp_environ_test(void) {
-    char *value = getenv("EXPECTED_EXE");
-    if (value == NULL || value[0] == '\0') {
-        fail("missing EXPECTED_EXE");
-    }
-    size_t len = strlen(value);
-    char *original = strdup(value);
-    if (original == NULL) {
-        fail("strdup EXPECTED_EXE");
-    }
-    memset(value, 'x', len);
-
-    static char buf[65536];
-    int fd = open("/proc/self/environ", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        fail("open /proc/self/environ");
-    }
-    ssize_t total = 0;
-    for (;;) {
-        ssize_t n = read(fd, buf + total, sizeof buf - (size_t)total);
-        if (n < 0) {
-            fail("read /proc/self/environ");
-        }
-        if (n == 0 || (size_t)(total += n) == sizeof buf) {
-            break;
-        }
-    }
-    close(fd);
-    int found_scrubbed = 0;
-    for (ssize_t start = 0; start < total;) {
-        size_t field = strnlen(buf + start, (size_t)(total - start));
-        const char *entry = buf + start;
-        if (field > 13 && memcmp(entry, "EXPECTED_EXE=", 13) == 0) {
-            if (field - 13 == len && memcmp(entry + 13, original, len) == 0) {
-                fail("/proc/self/environ still shows the overwritten value");
-            }
-            if (field - 13 == len && strspn(entry + 13, "x") == len) {
-                found_scrubbed = 1;
-            }
-        }
-        start += (ssize_t)field + 1;
-    }
-    free(original);
-    if (!found_scrubbed) {
-        fail("/proc/self/environ does not show the overwritten value");
-    }
-    write_all(STDOUT_FILENO, "envp-environ-ok\n", 16);
-    return 0;
-}
-
 int main(int argc, char **argv) {
     if (argc < 2) {
         fail("missing subcommand");
     }
     if (strcmp(argv[1], "argv-cmdline") == 0) {
         return run_argv_cmdline_test(argv[1]);
-    }
-    if (strcmp(argv[1], "envp-environ") == 0) {
-        return run_envp_environ_test();
     }
     if (strcmp(argv[1], "reexec-exit-73") == 0) {
         _exit(73);

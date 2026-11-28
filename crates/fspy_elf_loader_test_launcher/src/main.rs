@@ -164,10 +164,9 @@ mod freestanding {
                 file,
                 path,
                 args,
-                // Both are the kernel's own strings.
+                // `args` are the kernel's own argument strings.
                 true,
                 stack.envs().iter().copied(),
-                true,
                 stack.auxv(),
                 interceptor,
             )

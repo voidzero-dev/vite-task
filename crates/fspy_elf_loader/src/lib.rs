@@ -256,7 +256,6 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
     argv: impl Iterator<Item = CStr<'a, Thin>>,
     argv_in_place: bool,
     envp: impl Iterator<Item = CStr<'a, Thin>>,
-    envp_in_place: bool,
     inherited_auxv: &[AuxEntry],
     interceptor: Option<SyscallInterceptor>,
     on_ready: F,
@@ -297,13 +296,18 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
     // Static and static-PIE images omit it; the executable is the startup image.
     let interp_path = executable.interpreter()?;
     let interp_fd = match interp_path {
-        Some(path) => Some(image::open_interpreter(path)?),
+        Some(path) => Some(fspy_nostd::fs::openat(
+            fspy_nostd::CWD,
+            path,
+            fspy_nostd::fs::OFlags::RDONLY | fspy_nostd::fs::OFlags::CLOEXEC,
+            fspy_nostd::fs::Mode::empty(),
+        )?),
         None => None,
     };
     let interpreter = match interp_fd.as_ref() {
         Some(fd) => {
-            let file = image::open_interpreter_image(fd.as_fd())?;
-            let layout = file.validate_segments(page_size).map_err(image::interpreter_error)?;
+            let file = image::File::open(fd.as_fd())?;
+            let layout = file.validate_segments(page_size)?;
             Some((file, layout))
         }
         None => None,
@@ -322,7 +326,6 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
             argv,
             argv_in_place,
             envp,
-            envp_in_place,
             inherited_auxv.iter().copied(),
             &executable_image,
             interpreter_image.as_ref(),
@@ -382,13 +385,12 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
 /// there is no interpreter).
 ///
 /// `execfn` is the original execution name used for `AT_EXECFN` and
-/// `PR_SET_NAME`; it need not match `argv[0]`. Arguments and environment
-/// entries are copied to the new stack, unless `argv_in_place` /
-/// `envp_in_place` is set: then the target's `argv` / `envp` points at the
-/// given strings themselves, which must stay mapped and writable for the
-/// target's lifetime (`argv` must also be contiguous). They are normally the
-/// launcher's own kernel strings, so writes to them (process titles, scrubbed
-/// secrets) show in `/proc/<pid>/cmdline` / `/proc/<pid>/environ`.
+/// `PR_SET_NAME`; it need not match `argv[0]`. Environment entries are copied
+/// to the new stack. Arguments are copied too, unless `argv_in_place` is set:
+/// then the target's `argv` points at the given strings themselves, which must
+/// be contiguous, stay mapped and writable for the target's lifetime, and are
+/// normally the launcher's own kernel argument strings, so writes to them
+/// (process titles, scrubbed secrets) show in `/proc/<pid>/cmdline`.
 /// `inherited_auxv` borrows entries from the launcher's original kernel stack,
 /// excluding `AT_NULL`.
 ///
@@ -413,14 +415,12 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
 /// unsupported or malformed image, runs out of stack capacity, fails to map or
 /// open a file, or fails to install the `SIGSYS`/seccomp runtime.
 #[cfg(any(target_os = "linux", target_os = "none"))]
-#[expect(clippy::too_many_arguments, reason = "loader inputs plus per-list in-place flags")]
 pub unsafe fn exec_elf<'a>(
     elf_file: OwnedFd,
     execfn: CStr<'a, Thin>,
     argv: impl Iterator<Item = CStr<'a, Thin>>,
     argv_in_place: bool,
     envp: impl Iterator<Item = CStr<'a, Thin>>,
-    envp_in_place: bool,
     inherited_auxv: &[AuxEntry],
     interceptor: Option<SyscallInterceptor>,
 ) -> ! {
@@ -432,7 +432,6 @@ pub unsafe fn exec_elf<'a>(
             argv,
             argv_in_place,
             envp,
-            envp_in_place,
             inherited_auxv,
             interceptor,
             || {},

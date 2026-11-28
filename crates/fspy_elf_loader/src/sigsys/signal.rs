@@ -730,11 +730,6 @@ fn record_pending_sigsys(pid: i32, tid: i32, info: *const siginfo) {
     let Some(key) = make_key(pid, tid) else {
         return;
     };
-    // Like Linux standard signals, a `SIGSYS` arriving while one is already
-    // pending coalesces into it and keeps the first instance's `siginfo`.
-    if (lookup_tid_flags(pid, tid) & BIT_PENDING) != 0 {
-        return;
-    }
     let saved = if info.is_null() {
         synthetic_sigsys_info()
     } else {
@@ -1051,18 +1046,11 @@ const fn finish_masked_wait(ucontext: &mut Ucontext, rc: isize) {
 /// AFTER writing the syscall return value so `SA_SIGINFO` handlers observe the
 /// real return value and any edits they make to `ucontext` survive.
 #[inline(never)]
-unsafe fn finish_masked_wait_with_pending(
-    ucontext: &mut Ucontext,
-    rc: isize,
-    mut info: siginfo,
-    handler_base_mask: u64,
-) {
+unsafe fn finish_masked_wait_with_pending(ucontext: &mut Ucontext, rc: isize, mut info: siginfo) {
     set_syscall_result(ucontext, rc);
     *uc_sigmask_mut(ucontext) &= !SIGSYS_BIT;
     // SAFETY: `info` is valid stack storage and `ucontext` is writable.
-    unsafe {
-        deliver_sigsys_with_base_mask(SIGSYS_I32, &raw mut info, ucontext, handler_base_mask);
-    };
+    unsafe { deliver_sigsys_now(SIGSYS_I32, &raw mut info, ucontext) };
 }
 
 /// Handles masked-wait syscalls where `args[mask_idx]` is a `*const u64`
@@ -1122,7 +1110,7 @@ pub unsafe fn handle_masked_wait(
     let filtered = raw_mask & !(SIGSYS_BIT | UNBLOCKABLE_MASK);
     inv.args[mask_idx] = (&raw const filtered).addr();
     // SAFETY: `filtered` lives on the entry stack for the wait duration.
-    unsafe { run_wait_with_virtual_sigsys(inv, ucontext, filtered, (raw_mask & SIGSYS_BIT) != 0) };
+    unsafe { run_wait_with_virtual_sigsys(inv, ucontext, (raw_mask & SIGSYS_BIT) != 0) };
 }
 
 /// Handles `pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask_struct)`.
@@ -1174,7 +1162,7 @@ pub unsafe fn handle_pselect6(mut inv: SyscallInvocation, ucontext: &mut Ucontex
     let local_wrapper = PselectSigmask { ss: &raw const filtered, ss_len: KERNEL_SIGSET_SIZE };
     inv.args[5] = (&raw const local_wrapper).addr();
     // SAFETY: `local_wrapper` and `filtered` live on the entry stack for the wait.
-    unsafe { run_wait_with_virtual_sigsys(inv, ucontext, filtered, (raw_mask & SIGSYS_BIT) != 0) };
+    unsafe { run_wait_with_virtual_sigsys(inv, ucontext, (raw_mask & SIGSYS_BIT) != 0) };
 }
 
 #[inline]
@@ -1323,19 +1311,15 @@ unsafe fn run_wait_toggling_sigsys(
     tid: i32,
     inv: SyscallInvocation,
     ucontext: &mut Ucontext,
-    wait_mask: u64,
     wait_blocks_sigsys: bool,
 ) {
     if !wait_blocks_sigsys {
         // Wait mask temporarily unblocks `SIGSYS`. If one is already pending,
         // write `-EINTR` to `ucontext` first and then deliver it immediately
-        // (matching Linux `sigsuspend`): the handler runs with the wait mask,
-        // and `rt_sigreturn` restores the caller's mask from `ucontext`.
+        // (matching Linux `sigsuspend`).
         if let Some(info) = take_pending_sigsys(pid, tid) {
             // SAFETY: Delivering pending virtual `SIGSYS` on entry stack.
-            unsafe {
-                finish_masked_wait_with_pending(ucontext, neg_errno(EINTR), info, wait_mask);
-            };
+            unsafe { finish_masked_wait_with_pending(ucontext, neg_errno(EINTR), info) };
             return;
         }
         let _ = set_tid_blocked(pid, tid, false);
@@ -1354,11 +1338,8 @@ unsafe fn run_wait_toggling_sigsys(
     let rc = unsafe { replay_masked_wait_deferring_sigsys(pid, tid, inv, ucontext) };
     let _ = set_tid_blocked(pid, tid, false);
     if let Some(info) = take_pending_sigsys(pid, tid) {
-        // A `SIGSYS` deferred during the wait is delivered after it, under
-        // the caller's restored mask.
-        let caller_mask = ucontext.uc_sigmask;
         // SAFETY: Writes `rc` before delivering any deferred `SIGSYS`.
-        unsafe { finish_masked_wait_with_pending(ucontext, rc, info, caller_mask) };
+        unsafe { finish_masked_wait_with_pending(ucontext, rc, info) };
     } else {
         finish_masked_wait(ucontext, rc);
     }
@@ -1369,7 +1350,6 @@ unsafe fn run_wait_toggling_sigsys(
 unsafe fn run_wait_with_virtual_sigsys(
     inv: SyscallInvocation,
     ucontext: &mut Ucontext,
-    wait_mask: u64,
     wait_blocks_sigsys: bool,
 ) {
     let pid = getpid();
@@ -1378,7 +1358,7 @@ unsafe fn run_wait_with_virtual_sigsys(
 
     if wait_blocks_sigsys != was_blocked {
         // SAFETY: forwarded from caller contract.
-        unsafe { run_wait_toggling_sigsys(pid, tid, inv, ucontext, wait_mask, wait_blocks_sigsys) };
+        unsafe { run_wait_toggling_sigsys(pid, tid, inv, ucontext, wait_blocks_sigsys) };
         return;
     }
 
@@ -1432,25 +1412,7 @@ pub unsafe fn forward_non_seccomp_sigsys(signum: i32, info: *mut siginfo, uconte
 /// # Safety
 ///
 /// Must be called on the entry stack with valid `info` and writable `ucontext`.
-pub unsafe fn deliver_sigsys_now(signum: i32, info: *mut siginfo, ucontext: &mut Ucontext) {
-    let base_mask = ucontext.uc_sigmask;
-    // SAFETY: forwarded from the caller contract.
-    unsafe { deliver_sigsys_with_base_mask(signum, info, ucontext, base_mask) };
-}
-
-/// Like [`deliver_sigsys_now`], but runs the target handler with
-/// `base_mask | sa_mask` (for example a masked wait's temporary mask) while
-/// `ucontext.uc_sigmask` keeps the mask `rt_sigreturn` restores.
-///
-/// # Safety
-///
-/// Same as [`deliver_sigsys_now`].
-unsafe fn deliver_sigsys_with_base_mask(
-    mut signum: i32,
-    mut info: *mut siginfo,
-    ucontext: &mut Ucontext,
-    base_mask: u64,
-) {
+pub unsafe fn deliver_sigsys_now(mut signum: i32, mut info: *mut siginfo, ucontext: &mut Ucontext) {
     let mut deferred_info: siginfo;
     loop {
         let user_act = if is_shared_vm_child() {
@@ -1476,19 +1438,17 @@ unsafe fn deliver_sigsys_with_base_mask(
             handler_addr => {
                 // Our `SIGSYS` `sa_mask` blocked all maskable signals (including
                 // `SIGSYS`) on entry; install the exact mask the target handler
-                // expects (`base_mask | user_act.sa_mask`, with `SIGSYS` unblocked
+                // expects (`orig_mask | user_act.sa_mask`, with `SIGSYS` unblocked
                 // in the kernel so trapped syscalls inside the handler keep working).
+                let orig_mask = ucontext.uc_sigmask;
                 let handler_mask =
-                    (base_mask | user_act.sa_mask) & !(SIGSYS_BIT | UNBLOCKABLE_MASK);
+                    (orig_mask | user_act.sa_mask) & !(SIGSYS_BIT | UNBLOCKABLE_MASK);
                 // SAFETY: `handler_mask` is a valid stack-local `u64`.
                 let _ = unsafe {
                     rt_sigprocmask(SIG_SETMASK, &raw const handler_mask, ptr::null_mut())
                 };
 
-                // `SA_NODEFER` only skips the automatic self-block; `SIGSYS` in
-                // `sa_mask` still defers it.
-                let defer_sigsys = (user_act.sa_flags & SA_NODEFER as usize) == 0
-                    || (user_act.sa_mask & SIGSYS_BIT) != 0;
+                let defer_sigsys = (user_act.sa_flags & SA_NODEFER as usize) == 0;
                 let pid = if defer_sigsys { getpid() } else { 0 };
                 let tid = if defer_sigsys { gettid() } else { 0 };
                 let prev_virtual_blocked =
