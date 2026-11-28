@@ -1052,3 +1052,41 @@ async fn posix_spawn_addfchdir_np_child_only_fd_and_realloc_actions() -> anyhow:
 
     Ok(())
 }
+
+/// When resolving a relative path fails (here opening `.` hits `EMFILE`)
+/// while the call itself still succeeds, the trace is reported incomplete
+/// instead of complete without the access.
+#[test(tokio::test)]
+async fn unresolvable_relative_path_reports_tracking_incomplete() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::tempdir()?;
+    let root = tmp_dir.path().canonicalize()?;
+    fs::write(root.join("input"), "data")?;
+
+    let cmd = test_utils::command_for_fn!(root.to_str().unwrap().to_owned(), |root: String| {
+        std::env::set_current_dir(root).unwrap();
+        // Fill the descriptor table, so the tracker can't open `.`.
+        let mut fds = Vec::new();
+        loop {
+            // SAFETY: opening `/dev/null` read-only has no preconditions.
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+            if fd < 0 {
+                break;
+            }
+            fds.push(fd);
+        }
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: valid NUL-terminated relative path and writable `stat` storage.
+        let rc = unsafe { libc::stat(c"input".as_ptr(), st.as_mut_ptr()) };
+        for fd in fds {
+            // SAFETY: closing descriptors this closure opened.
+            unsafe { libc::close(fd) };
+        }
+        assert_eq!(rc, 0, "stat(input) failed");
+    });
+    let tracked =
+        fspy::Command::from(cmd).spawn(tokio_util::sync::CancellationToken::new()).await?;
+    let termination = tracked.wait_handle.await?;
+    assert!(termination.status.success(), "the child failed: {:?}", termination.status);
+    assert!(matches!(termination.path_accesses, Err(fspy::TrackingIncomplete)));
+    Ok(())
+}

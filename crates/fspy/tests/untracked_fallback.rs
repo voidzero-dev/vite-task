@@ -224,6 +224,29 @@ async fn unresolvable_exec_path_reports_tracking_incomplete() {
     assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
 }
 
+/// After the working directory is unlinked, a relative access through `..`
+/// still succeeds while its path can't be resolved, so the trace is reported
+/// incomplete.
+#[test(tokio::test)]
+async fn access_from_deleted_cwd_reports_tracking_incomplete() {
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    fs::write(dir.path().join("input"), "data").expect("failed to write input");
+    let cmd = command_for_fn!(dir.path().to_str().unwrap().to_owned(), |dir: String| {
+        std::env::set_current_dir(dir).unwrap();
+        fs::create_dir("gone").unwrap();
+        std::env::set_current_dir("gone").unwrap();
+        fs::remove_dir("../gone").unwrap();
+        assert_eq!(fs::read("../input").unwrap(), b"data");
+    });
+    let tracked = fspy::Command::from(cmd)
+        .spawn(CancellationToken::new())
+        .await
+        .expect("failed to spawn the child");
+    let termination = tracked.wait_handle.await.expect("failed to wait for the child");
+    assert!(termination.status.success(), "the child failed: {:?}", termination.status);
+    assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
+}
+
 /// A relative `TMPDIR` names the launcher relative to the parent's directory,
 /// so tracked processes that change directory keep executing commands.
 #[test]

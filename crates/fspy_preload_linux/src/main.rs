@@ -558,8 +558,10 @@ mod runtime {
         }
     }
 
+    /// Returns whether `fd` is an open descriptor, counting `AT_FDCWD`: the
+    /// working directory stays usable for relative paths even once unlinked.
     fn is_open_fd(fd: BorrowedFd<'_>) -> bool {
-        fspy_nostd::fs::fcntl_is_cloexec(fd).is_ok()
+        fd.as_raw_fd() == CWD.as_raw_fd() || fspy_nostd::fs::fcntl_is_cloexec(fd).is_ok()
     }
 
     /// Marks the trace incomplete, so the run is reported as untracked
