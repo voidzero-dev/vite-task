@@ -66,13 +66,11 @@ const fn trim_sp_tab(mut bytes: &[u8]) -> &[u8] {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ParseShebangOptions {
-    pub split_arguments: bool,
     /// How many bytes of the file the kernel reads to find the shebang line.
     pub max_line_len: usize,
-    /// Whether the line must end within `max_line_len` bytes.
-    pub require_line_end: bool,
-    /// Whether `#` ends the line like a newline does (XNU `IS_EOL`).
-    pub hash_ends_line: bool,
+    /// Whether to parse like XNU (see [`parse_xnu_shebang_line`]) rather than
+    /// Linux `binfmt_script`.
+    pub xnu: bool,
 }
 
 impl ParseShebangOptions {
@@ -82,12 +80,7 @@ impl ParseShebangOptions {
     )]
     #[must_use]
     pub const fn macos() -> Self {
-        Self {
-            split_arguments: true,
-            max_line_len: MACOS_MAX_LINE_LEN,
-            require_line_end: true,
-            hash_ends_line: true,
-        }
+        Self { max_line_len: MACOS_MAX_LINE_LEN, xnu: true }
     }
 
     #[cfg_attr(
@@ -96,12 +89,7 @@ impl ParseShebangOptions {
     )]
     #[must_use]
     pub const fn linux() -> Self {
-        Self {
-            split_arguments: false,
-            max_line_len: LINUX_MAX_LINE_LEN,
-            require_line_end: false,
-            hash_ends_line: false,
-        }
+        Self { max_line_len: LINUX_MAX_LINE_LEN, xnu: false }
     }
 }
 
@@ -119,12 +107,12 @@ pub fn parse_shebang_bytes<A: Allocator + Clone>(
     let Some(line) = buf.strip_prefix(b"#!") else {
         return Ok(None);
     };
+    if options.xnu {
+        return parse_xnu_shebang_line(line, allocator).map(Some);
+    }
 
-    let line_ends: &[u8] = if options.hash_ends_line { b"\n#\0" } else { b"\n\0" };
-    let line = if let Some(line_end) = line.find_byteset(line_ends) {
+    let line = if let Some(line_end) = line.find_byteset(b"\n\0") {
         &line[..line_end]
-    } else if options.require_line_end {
-        return Err(Error::NOEXEC);
     } else if buf.len() < options.max_line_len {
         // The whole file fits in the buffer, so nothing was cut off.
         line
@@ -144,19 +132,47 @@ pub fn parse_shebang_bytes<A: Allocator + Clone>(
     if interpreter.is_empty() {
         return Err(Error::NOEXEC);
     }
-    let arguments_buf = trim_sp_tab_start(&line[interpreter.len()..]).as_bstr();
-
+    // Linux passes everything after the interpreter as one argument.
+    let arguments_buf = trim_sp_tab_start(&line[interpreter.len()..]);
     let mut arguments = Vec::new_in(allocator.clone());
-    if options.split_arguments {
-        arguments.extend(arguments_buf.split(|ch| is_whitespace(*ch)).filter_map(|arg| {
-            let arg = trim_sp_tab(arg);
-            if arg.is_empty() { None } else { Some(to_vec_in(arg, allocator.clone())) }
-        }));
-    } else if !arguments_buf.is_empty() {
+    if !arguments_buf.is_empty() {
         arguments.push(to_vec_in(arguments_buf, allocator.clone()));
     }
 
     Ok(Some(Shebang { interpreter: to_vec_in(interpreter, allocator), arguments }))
+}
+
+/// Parses the bytes after `#!` like XNU `exec_shell_imgact`: the line must end
+/// with `\n` or `#` within the window, and trailing spaces and tabs are
+/// stripped from it. XNU then reads it as a C string, so a NUL cuts it short,
+/// and splits it on spaces and tabs into the interpreter and its arguments,
+/// where a space or tab right before that NUL yields one empty argument.
+fn parse_xnu_shebang_line<A: Allocator + Clone>(line: &[u8], allocator: A) -> Result<Shebang<A>> {
+    let Some(line_end) = line.find_byteset(b"\n#") else {
+        return Err(Error::NOEXEC);
+    };
+    let line = trim_sp_tab(&line[..line_end]);
+    let mut rest = line.find_byte(0).map_or(line, |nul| &line[..nul]);
+    let mut interpreter = None;
+    let mut arguments = Vec::new_in(allocator.clone());
+    loop {
+        let len = rest.iter().position(|ch| is_whitespace(*ch)).unwrap_or(rest.len());
+        let token = to_vec_in(&rest[..len], allocator.clone());
+        if interpreter.is_none() {
+            interpreter = Some(token);
+        } else {
+            arguments.push(token);
+        }
+        if len == rest.len() {
+            break;
+        }
+        rest = trim_sp_tab_start(&rest[len + 1..]);
+    }
+    let interpreter = interpreter.unwrap_or_else(|| Vec::new_in(allocator));
+    if interpreter.is_empty() {
+        return Err(Error::NOEXEC);
+    }
+    Ok(Shebang { interpreter, arguments })
 }
 
 /// Rewrites `exec` for a parsed `#!` hop, inserting `shebang.interpreter`,
@@ -229,6 +245,23 @@ mod tests {
         );
         assert_eq!(parse(b"#! \n", ParseShebangOptions::linux()).unwrap_err(), Error::NOEXEC);
         assert!(parse(b"\x7fELF", ParseShebangOptions::linux()).unwrap().is_none());
+
+        // XNU needs `\n` or `#` within its window even after a NUL, then reads
+        // the line as a C string: the NUL ends both the interpreter and the
+        // arguments, and a space right before it yields one empty argument.
+        let macos = ParseShebangOptions::macos();
+        assert_eq!(parse(b"#!/bin/sh\0", macos).unwrap_err(), Error::NOEXEC);
+        let nul = parse(b"#!/bin/sh\0ignored\n", macos).unwrap().unwrap();
+        assert_eq!(nul.interpreter.as_slice(), b"/bin/sh");
+        assert!(nul.arguments.is_empty());
+        let nul_arg = parse(b"#!helper one\0junk two\n", macos).unwrap().unwrap();
+        assert_eq!(nul_arg.interpreter.as_slice(), b"helper");
+        assert_eq!(nul_arg.arguments, [b"one"]);
+        let nul_empty = parse(b"#!helper \0x\n", macos).unwrap().unwrap();
+        assert_eq!(nul_empty.arguments, [b""]);
+        let split = parse(b"#!  /bin/sh  -e  -x  \n", macos).unwrap().unwrap();
+        assert_eq!(split.interpreter.as_slice(), b"/bin/sh");
+        assert_eq!(split.arguments, [b"-e".as_slice(), b"-x"]);
 
         // Linux & XNU stop at NUL and only trim space/tab (NOT `\r`).
         let crlf = parse(b"#!/bin/sh\r\n", ParseShebangOptions::linux()).unwrap().unwrap();
