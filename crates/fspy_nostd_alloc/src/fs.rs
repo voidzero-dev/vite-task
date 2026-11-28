@@ -286,6 +286,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     const LEADER_EXIT_FD_ENV: &str = "FSPY_NOSTD_ALLOC_TEST_LEADER_EXIT_FD";
 
     /// Child mode for the test below. It runs before the test harness starts,
