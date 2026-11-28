@@ -91,6 +91,31 @@ async fn top_level_spawn_exec_errors_return_os_spawn_with_expected_errno() -> an
         libc::EACCES,
     );
 
+    // 5. ELF whose `PT_INTERP` names an executable text file -> ELIBBAD, not
+    // ENOEXEC (which `execvp` would retry with `/bin/sh`). musl test binaries
+    // are static, so there is no `PT_INTERP` to point elsewhere.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    {
+        let mut image = fs::read(std::env::current_exe()?)?;
+        let parsed = elf::ElfBytes::<elf::endian::AnyEndian>::minimal_parse(&image)?;
+        let interp = parsed
+            .segments()
+            .and_then(|segments| segments.iter().find(|ph| ph.p_type == elf::abi::PT_INTERP))
+            .expect("the test binary is dynamically linked");
+        let start = usize::try_from(interp.p_offset)?;
+        let end = start + usize::try_from(interp.p_filesz)?;
+        image[start..end].fill(0);
+        image[start..start + 5].copy_from_slice(b"itext");
+        let bad_interp = root.join("bad_interp");
+        fs::write(&bad_interp, image)?;
+        fs::set_permissions(&bad_interp, fs::Permissions::from_mode(0o755))?;
+        fs::write(root.join("itext"), format!("#!/bin/sh\n{}\n", "#".repeat(64)))?;
+        fs::set_permissions(root.join("itext"), fs::Permissions::from_mode(0o755))?;
+        let mut command = fspy::Command::new(&bad_interp);
+        command.current_dir(&root);
+        assert_os_spawn_errno(command.spawn(CancellationToken::new()).await, libc::ELIBBAD);
+    }
+
     // Direct top-level spawns of a non-executable 0o644 file or a directory are
     // rejected during `resolve_program()` with `SpawnError::Which`.
     assert!(matches!(
