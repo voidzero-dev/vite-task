@@ -452,11 +452,32 @@ pub fn validate_exec_fd(fd: BorrowedFd<'_>, page: usize) -> Result<()> {
         let interp_fd = open_interpreter(interp_path)?;
         // Like Linux, accept an ET_EXEC interpreter and ignore its own
         // PT_INTERP and PT_GNU_STACK.
-        let interp = File::open(interp_fd.as_fd())?;
-        let interp_layout = interp.validate_segments(page)?;
+        let interp = open_interpreter_image(interp_fd.as_fd())?;
+        let interp_layout = interp.validate_segments(page).map_err(interpreter_error)?;
         interp.reject_launcher_region_overlap(&interp_layout)?;
     }
     Ok(())
+}
+
+/// Parses a `PT_INTERP` image with Linux `load_elf_binary`'s errors: `EIO` when
+/// the file is too short for an ELF header, and `ELIBBAD` when its header or
+/// program headers are unusable.
+pub fn open_interpreter_image(fd: BorrowedFd<'_>) -> Result<File<'_>> {
+    if usize::try_from(fs::fstat(fd)?.st_size).is_ok_and(|len| len < EHDR_SIZE) {
+        return Err(Error::from_raw_os_error(linux_raw_sys::errno::EIO.cast_signed()));
+    }
+    File::open(fd).map_err(interpreter_error)
+}
+
+/// Maps `ENOEXEC` from an unusable `PT_INTERP` image to `ELIBBAD`, as Linux
+/// does, so callers such as `execvp` do not mistake it for an unrecognized
+/// executable and run it with `/bin/sh`.
+pub fn interpreter_error(err: Error) -> Error {
+    if err == Error::NOEXEC {
+        Error::from_raw_os_error(linux_raw_sys::errno::ELIBBAD.cast_signed())
+    } else {
+        err
+    }
 }
 
 /// Opens a `PT_INTERP` path with the checks Linux `open_exec` applies to
