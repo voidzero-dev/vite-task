@@ -503,6 +503,12 @@ mod runtime {
 
     /// Reports a path-based syscall to the IPC channel. `path_ptr` is the
     /// trapped syscall's own argument, which `fspy_elf_loader` assumes valid.
+    ///
+    /// A path that can't be resolved marks the trace incomplete, except when
+    /// the program's own seccomp policy denies the lookup (`getcwd` or
+    /// `readlinkat`) with `EPERM`. Sandboxes such as Chromium's renderer deny
+    /// every filesystem syscall that way and reach files only through
+    /// descriptors and brokers whose opens are tracked where they happen.
     fn report_path_at(
         dirfd: Option<BorrowedFd<'_>>,
         path_ptr: usize,
@@ -537,6 +543,7 @@ mod runtime {
             Ok(Some(resolved)) => send_path(mode, BStr::new(resolved.as_units())),
             // The syscall fails with `EBADF` and accesses nothing.
             Ok(None) if dirfd.is_none_or(|fd| !is_open_fd(fd)) => {}
+            Err(Error::PERM) => {}
             // The access happens, but its path is unknown (for example a cwd
             // longer than `PATH_MAX`), so the trace is incomplete.
             Ok(None) | Err(_) => report_loss(),
@@ -548,6 +555,7 @@ mod runtime {
         match fd_path(&arena, fd) {
             Ok(Some(resolved)) => send_path(mode, BStr::new(resolved.as_units())),
             Ok(None) if !is_open_fd(fd) => {}
+            Err(Error::PERM) => {}
             Ok(None) | Err(_) => report_loss(),
         }
     }
