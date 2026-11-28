@@ -16,7 +16,7 @@
 
 use core::{mem::size_of, ptr, slice};
 
-use fspy_nostd::{CStr, Error, Result, Thin};
+use fspy_nostd::{Error, Result};
 
 /// Minimum valid user-space address (page 0 is never mapped on Linux).
 const MIN_USER_ADDR: usize = 4096;
@@ -76,25 +76,6 @@ pub unsafe fn write_user_bytes(addr: usize, src: &[u8]) -> Result<()> {
         ptr::copy_nonoverlapping(src.as_ptr(), ptr::with_exposed_provenance_mut(addr), src.len());
     }
     Ok(())
-}
-
-/// Borrows a NUL-terminated C string directly from user address `addr`,
-/// returning [`Error::FAULT`] if `addr` is in the first page (such as `NULL`).
-///
-/// Prefer [`user_cstr_bounded`] for pathname inspection so malformed or
-/// unterminated strings cannot scan arbitrarily far past `PATH_MAX`.
-///
-/// # Safety
-///
-/// Any other `addr` must point to a readable NUL-terminated C string that
-/// remains valid and unmodified for `'a`.
-pub unsafe fn user_cstr<'a>(addr: usize) -> Result<CStr<'a, Thin>> {
-    if addr < MIN_USER_ADDR {
-        return Err(Error::FAULT);
-    }
-    // SAFETY: caller guarantees `addr` points to a readable NUL-terminated C
-    // string valid for `'a`.
-    Ok(unsafe { CStr::<Thin>::from_ptr(ptr::with_exposed_provenance(addr)) })
 }
 
 /// Scans at most `max_len` bytes starting at user address `addr` for a NUL

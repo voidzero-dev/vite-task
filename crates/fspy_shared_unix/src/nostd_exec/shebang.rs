@@ -25,10 +25,6 @@ pub const MACOS_MAX_RECURSION: usize = 1;
 pub const MACOS_MAX_LINE_LEN: usize = 512;
 
 /// Size of the buffer the Linux kernel reads the shebang line into (`BINPRM_BUF_SIZE`).
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "none", test)),
-    expect(dead_code, reason = "used on Linux and in cross-platform unit tests")
-)]
 pub const LINUX_MAX_LINE_LEN: usize = 256;
 
 #[derive(Debug, Clone)]
@@ -66,8 +62,6 @@ const fn trim_sp_tab(mut bytes: &[u8]) -> &[u8] {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ParseShebangOptions {
-    /// How many bytes of the file the kernel reads to find the shebang line.
-    pub max_line_len: usize,
     /// Whether to parse like XNU (see [`parse_xnu_shebang_line`]) rather than
     /// Linux `binfmt_script`.
     pub xnu: bool,
@@ -80,7 +74,7 @@ impl ParseShebangOptions {
     )]
     #[must_use]
     pub const fn macos() -> Self {
-        Self { max_line_len: MACOS_MAX_LINE_LEN, xnu: true }
+        Self { xnu: true }
     }
 
     #[cfg_attr(
@@ -89,13 +83,13 @@ impl ParseShebangOptions {
     )]
     #[must_use]
     pub const fn linux() -> Self {
-        Self { max_line_len: LINUX_MAX_LINE_LEN, xnu: false }
+        Self { xnu: false }
     }
 }
 
-/// Parses the shebang line from an already-peeked file prefix (`buf.len() <=
-/// options.max_line_len`), copying the interpreter and arguments into
-/// `allocator`.
+/// Parses the shebang line from an already-peeked file prefix (at most
+/// [`LINUX_MAX_LINE_LEN`] or [`MACOS_MAX_LINE_LEN`] bytes), copying the
+/// interpreter and arguments into `allocator`.
 ///
 /// Returns [`Error::NOEXEC`] where the kernel would refuse the script instead
 /// of running a truncated interpreter path.
@@ -110,36 +104,63 @@ pub fn parse_shebang_bytes<A: Allocator + Clone>(
     if options.xnu {
         return parse_xnu_shebang_line(line, allocator).map(Some);
     }
+    parse_linux_shebang_line(buf, allocator).map(Some)
+}
 
-    let line = if let Some(line_end) = line.find_byteset(b"\n\0") {
-        &line[..line_end]
-    } else if buf.len() < options.max_line_len {
-        // The whole file fits in the buffer, so nothing was cut off.
-        line
-    } else {
-        // https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_script.c
-        // The interpreter path must be followed by a space or tab, or it may be
-        // cut off. Like the kernel, look for one in the whole buffer but keep
-        // its last byte as a terminator.
-        if !line.iter().skip_while(|ch| is_whitespace(**ch)).any(|ch| is_whitespace(*ch)) {
-            return Err(Error::NOEXEC);
-        }
-        &line[..line.len() - 1]
+/// Parses a `#!` line exactly like Linux `binfmt_script`, which works on the
+/// file's first [`LINUX_MAX_LINE_LEN`] bytes in a zero-padded buffer:
+/// <https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_script.c>.
+///
+/// The line ends at the first `\n` before any NUL. Without one, it runs to the
+/// buffer's last byte, provided the interpreter is followed by a space, tab, or
+/// NUL (otherwise it may be cut off). Trailing spaces and tabs are then
+/// trimmed, which keeps those right before padding NULs, so `#!/bin/sh x `
+/// at EOF passes `"x "`. Everything after the interpreter and its separator
+/// is one argument, read up to its NUL.
+fn parse_linux_shebang_line<A: Allocator + Clone>(buf: &[u8], allocator: A) -> Result<Shebang<A>> {
+    let mut kbuf = [0u8; LINUX_MAX_LINE_LEN];
+    let len = buf.len().min(LINUX_MAX_LINE_LEN);
+    kbuf[..len].copy_from_slice(&buf[..len]);
+    let buf_end = LINUX_MAX_LINE_LEN - 1;
+    let next_non_spacetab =
+        |kbuf: &[u8], first: usize, last: usize| (first..=last).find(|&i| !is_whitespace(kbuf[i]));
+    let next_terminator = |kbuf: &[u8], first: usize, last: usize| {
+        (first..=last).find(|&i| is_whitespace(kbuf[i]) || kbuf[i] == 0)
     };
 
-    let line = trim_sp_tab(line);
-    let interpreter = line.split(|ch| is_whitespace(*ch)).next().unwrap_or_default();
-    if interpreter.is_empty() {
-        return Err(Error::NOEXEC);
+    let mut i_end =
+        if let Some(newline) = kbuf.iter().take_while(|&&ch| ch != 0).position(|&ch| ch == b'\n') {
+            newline
+        } else {
+            let first = next_non_spacetab(&kbuf, 2, buf_end).ok_or(Error::NOEXEC)?;
+            next_terminator(&kbuf, first, buf_end).ok_or(Error::NOEXEC)?;
+            buf_end
+        };
+    // `kbuf[1]` is `!`, so trimming stops before the `#!` prefix.
+    while is_whitespace(kbuf[i_end - 1]) {
+        i_end -= 1;
     }
-    // Linux passes everything after the interpreter as one argument.
-    let arguments_buf = trim_sp_tab_start(&line[interpreter.len()..]);
-    let mut arguments = Vec::new_in(allocator.clone());
-    if !arguments_buf.is_empty() {
-        arguments.push(to_vec_in(arguments_buf, allocator.clone()));
+    let i_name = next_non_spacetab(&kbuf, 2, i_end)
+        .filter(|&i_name| i_name != i_end)
+        .ok_or(Error::NOEXEC)?;
+    let i_sep = next_terminator(&kbuf, i_name, i_end);
+    let i_arg = i_sep
+        .filter(|&i_sep| kbuf[i_sep] != 0)
+        .and_then(|i_sep| next_non_spacetab(&kbuf, i_sep, i_end));
+    kbuf[i_end] = 0;
+    if let (Some(i_sep), Some(_)) = (i_sep, i_arg) {
+        kbuf[i_sep] = 0;
     }
 
-    Ok(Some(Shebang { interpreter: to_vec_in(interpreter, allocator), arguments }))
+    let c_string_at = |start: usize| {
+        let bytes = &kbuf[start..];
+        &bytes[..bytes.find_byte(0).unwrap_or(bytes.len())]
+    };
+    let mut arguments = Vec::new_in(allocator.clone());
+    if let Some(i_arg) = i_arg {
+        arguments.push(to_vec_in(c_string_at(i_arg), allocator.clone()));
+    }
+    Ok(Shebang { interpreter: to_vec_in(c_string_at(i_name), allocator), arguments })
 }
 
 /// Parses the bytes after `#!` like XNU `exec_shell_imgact`: the line must end
@@ -202,7 +223,8 @@ mod tests {
     use super::*;
 
     fn parse(content: &[u8], options: ParseShebangOptions) -> Result<Option<Shebang<Global>>> {
-        let len = content.len().min(options.max_line_len);
+        let max_line_len = if options.xnu { MACOS_MAX_LINE_LEN } else { LINUX_MAX_LINE_LEN };
+        let len = content.len().min(max_line_len);
         parse_shebang_bytes(&content[..len], options, Global)
     }
 
@@ -262,6 +284,25 @@ mod tests {
         let split = parse(b"#!  /bin/sh  -e  -x  \n", macos).unwrap().unwrap();
         assert_eq!(split.interpreter.as_slice(), b"/bin/sh");
         assert_eq!(split.arguments, [b"-e".as_slice(), b"-x"]);
+
+        // Linux trims trailing spaces only where `binfmt_script` does: before a
+        // newline, or at the end of a full buffer, but not before the padding
+        // NULs after a short file or before an embedded NUL.
+        let linux = ParseShebangOptions::linux();
+        assert_eq!(parse(b"#!/bin/sh x \n", linux).unwrap().unwrap().arguments, [b"x"]);
+        assert_eq!(parse(b"#!/bin/sh x ", linux).unwrap().unwrap().arguments, [b"x "]);
+        assert_eq!(parse(b"#!/bin/sh ", linux).unwrap().unwrap().arguments, [b""]);
+        assert_eq!(parse(b"#!/bin/sh x \0junk\n", linux).unwrap().unwrap().arguments, [b"x "]);
+        assert!(parse(b"#!/bin/sh\n", linux).unwrap().unwrap().arguments.is_empty());
+        let padded = |len: usize| {
+            let mut script = b"#!/bin/sh ".to_vec();
+            script.resize(len - 1, b'a');
+            script.push(b' ');
+            script
+        };
+        let arg = |len| parse(&padded(len), linux).unwrap().unwrap().arguments[0].clone();
+        assert_eq!(arg(254).last(), Some(&b' '), "254-byte EOF keeps the trailing space");
+        assert_eq!(arg(255).last(), Some(&b'a'), "255-byte EOF trims it");
 
         // Linux & XNU stop at NUL and only trim space/tab (NOT `\r`).
         let crlf = parse(b"#!/bin/sh\r\n", ParseShebangOptions::linux()).unwrap().unwrap();

@@ -7,13 +7,12 @@ use bstr::BStr;
 use fspy_nostd::{
     BorrowedFd, CStr, CWD, Error, OwnedFd, RawFd, Result, Thin,
     fs::{
-        AccessFlags, Mode, OFlags, faccessat, fcntl_dupfd, fcntl_dupfd_cloexec, fcntl_is_cloexec,
-        fstat, openat,
+        AccessFlags, Mode, OFlags, faccessat, fcntl_dupfd_cloexec, fcntl_is_cloexec, fstat, openat,
     },
 };
 use fspy_nostd_alloc::{
     CString,
-    fs::{fd_path, format_proc_self_fd, resolve_path_at},
+    fs::{fd_path, format_proc_thread_self_fd, resolve_path_at},
 };
 use fspy_shared::ipc::{IpcStr, channel::ChannelConf};
 use wincode::{SchemaRead, SchemaWrite};
@@ -50,16 +49,11 @@ bitflags! {
 
 /// Output of [`resolve_exec`].
 ///
-/// Contains the open final binary descriptor, the original execution name for
-/// `AT_EXECFN`, and any extra non-`CLOEXEC` readable script descriptor opened
-/// when `execveat(..., AT_EMPTY_PATH)` targeted an `O_PATH` `#!` script.
+/// Contains the open final binary descriptor and the original execution name
+/// for `AT_EXECFN`.
 pub struct ResolvedExec<A: Allocator> {
     pub file: OwnedFd,
     pub execfn: Vec<u8, A>,
-    /// Readable non-`CLOEXEC` duplicate of an `O_PATH` shebang script passed to
-    /// the interpreter as `/dev/fd/<fd>`. Kept open across `SYS_execve` and
-    /// closed on exec failure.
-    pub extra_fd: Option<OwnedFd>,
 }
 
 /// What the freshly exec'd `fspy_preload_linux` binary should load and run.
@@ -170,16 +164,13 @@ pub fn resolve_exec<A: Allocator + Clone>(
     let allocator = exec.allocator().clone();
     let mut peek_buf = [0u8; LINUX_MAX_LINE_LEN];
 
-    let (execfn, extra_fd, mut depth, mut cur_dirfd, mut cur_nofollow) = if exec.program.is_empty()
-    {
+    let (execfn, mut depth, mut cur_dirfd, mut cur_nofollow) = if exec.program.is_empty() {
         if !flags.contains(ExecAtFlags::EMPTY_PATH) {
             return Err(Error::NOENT);
         }
         match resolve_empty_path(exec, dirfd, &mut peek_buf, &mut on_path_read)? {
             EmptyPathStep::Resolved(resolved) => return Ok(resolved),
-            EmptyPathStep::Shebang { execfn, extra_fd } => {
-                (execfn, extra_fd, 1usize, Some(CWD), false)
-            }
+            EmptyPathStep::Shebang { execfn } => (execfn, 1usize, Some(CWD), false),
         }
     } else {
         // Linux `fs/exec.c` (`do_execveat_common`) formats `AT_EXECFN` as
@@ -193,7 +184,7 @@ pub fn resolve_exec<A: Allocator + Clone>(
         } else {
             to_vec_in(&exec.program, allocator.clone())
         };
-        (execfn, None, 0usize, dirfd, flags.contains(ExecAtFlags::SYMLINK_NOFOLLOW))
+        (execfn, 0usize, dirfd, flags.contains(ExecAtFlags::SYMLINK_NOFOLLOW))
     };
 
     loop {
@@ -256,13 +247,13 @@ pub fn resolve_exec<A: Allocator + Clone>(
             continue;
         }
 
-        return Ok(ResolvedExec { file, execfn, extra_fd });
+        return Ok(ResolvedExec { file, execfn });
     }
 }
 
 enum EmptyPathStep<A: Allocator> {
     Resolved(ResolvedExec<A>),
-    Shebang { execfn: Vec<u8, A>, extra_fd: Option<OwnedFd> },
+    Shebang { execfn: Vec<u8, A> },
 }
 
 fn resolve_empty_path<A: Allocator + Clone>(
@@ -281,22 +272,28 @@ fn resolve_empty_path<A: Allocator + Clone>(
     if fd.as_raw_fd() == CWD.as_raw_fd() {
         return Err(Error::ACCES);
     }
-    if !fstat(fd)?.is_regular_file() {
+    let stat = fstat(fd)?;
+    // An `O_PATH | O_NOFOLLOW` descriptor of a symlink fails like the
+    // symlink itself would under `AT_SYMLINK_NOFOLLOW`.
+    if stat.is_symlink() {
+        return Err(Error::LOOP);
+    }
+    if !stat.is_regular_file() {
         return Err(Error::ACCES);
     }
     let raw_fd = u32::try_from(fd.as_raw_fd()).map_err(|_| Error::BADF)?;
     let mut proc_buf = [0u8; 32];
-    let proc_fd = format_proc_self_fd(&mut proc_buf, raw_fd);
+    let proc_fd = format_proc_thread_self_fd(&mut proc_buf, raw_fd);
     faccessat(CWD, proc_fd, AccessFlags::X_OK)?;
 
     if let Some(p) = fd_path(allocator.clone(), fd)? {
         on_path_read(BStr::new(p.as_units()));
     }
 
-    let (file, n, reopened_from_o_path) = match pread_header(fd, peek_buf) {
-        Ok(n) => (fcntl_dupfd_cloexec(fd, 0)?, n, false),
+    let (file, n) = match pread_header(fd, peek_buf) {
+        Ok(n) => (fcntl_dupfd_cloexec(fd, 0)?, n),
         Err(Error::BADF) => {
-            // `fd` may have been opened with `O_PATH`; reopen read-only via `/proc/self/fd`.
+            // `fd` may have been opened with `O_PATH`; reopen read-only via `/proc/thread-self/fd`.
             let reopened = openat(
                 CWD,
                 proc_fd,
@@ -304,7 +301,7 @@ fn resolve_empty_path<A: Allocator + Clone>(
                 Mode::empty(),
             )?;
             let n = pread_header(reopened.as_fd(), peek_buf)?;
-            (reopened, n, true)
+            (reopened, n)
         }
         Err(err) => return Err(err),
     };
@@ -316,7 +313,7 @@ fn resolve_empty_path<A: Allocator + Clone>(
     let Some(shebang) =
         parse_shebang_bytes(&peek_buf[..n], ParseShebangOptions::linux(), allocator.clone())?
     else {
-        return Ok(EmptyPathStep::Resolved(ResolvedExec { file, execfn, extra_fd: None }));
+        return Ok(EmptyPathStep::Resolved(ResolvedExec { file, execfn }));
     };
 
     // Matches Linux `binfmt_script`: an `FD_CLOEXEC` script fd cannot be
@@ -325,21 +322,12 @@ fn resolve_empty_path<A: Allocator + Clone>(
         return Err(Error::NOENT);
     }
 
-    // If `fd` was opened with `O_PATH`, the interpreter cannot read through
-    // `/dev/fd/<raw_fd>` (`EBADF`); hand it a non-`CLOEXEC` duplicate of the
-    // readable descriptor we reopened above instead.
-    let (script_fd_num, extra_fd) = if reopened_from_o_path {
-        let readable = fcntl_dupfd(file.as_fd(), 3)?;
-        drop(file);
-        let readable_num = u32::try_from(readable.as_raw_fd()).map_err(|_| Error::BADF)?;
-        (readable_num, Some(readable))
-    } else {
-        drop(file);
-        (raw_fd, None)
-    };
-    let script_arg = format_dev_fd(script_fd_num, allocator);
+    // The interpreter opens `/dev/fd/<raw_fd>` itself, which reopens the
+    // file even when `fd` was opened with `O_PATH`.
+    drop(file);
+    let script_arg = format_dev_fd(raw_fd, allocator);
     apply_shebang(exec, shebang, script_arg);
-    Ok(EmptyPathStep::Shebang { execfn, extra_fd })
+    Ok(EmptyPathStep::Shebang { execfn })
 }
 
 /// Copies `bytes` into a NUL-terminated [`CString`], rejecting interior NULs
@@ -357,8 +345,8 @@ fn bytes_to_cstring<A: Allocator>(
 
 fn format_dev_fd<A: Allocator>(fd: u32, allocator: A) -> Vec<u8, A> {
     let mut buf = [0u8; 32];
-    let proc_fd = format_proc_self_fd(&mut buf, fd).count().as_units();
-    let digits = proc_fd.strip_prefix(b"/proc/self/fd/").unwrap_or(proc_fd);
+    let proc_fd = format_proc_thread_self_fd(&mut buf, fd).count().as_units();
+    let digits = proc_fd.strip_prefix(b"/proc/thread-self/fd/").unwrap_or(proc_fd);
     let mut out = Vec::with_capacity_in(b"/dev/fd/".len() + digits.len(), allocator);
     out.extend_from_slice(b"/dev/fd/");
     out.extend_from_slice(digits);
@@ -367,8 +355,8 @@ fn format_dev_fd<A: Allocator>(fd: u32, allocator: A) -> Vec<u8, A> {
 
 fn format_dev_fd_rel<A: Allocator>(fd: u32, rel: &[u8], allocator: A) -> Vec<u8, A> {
     let mut buf = [0u8; 32];
-    let proc_fd = format_proc_self_fd(&mut buf, fd).count().as_units();
-    let digits = proc_fd.strip_prefix(b"/proc/self/fd/").unwrap_or(proc_fd);
+    let proc_fd = format_proc_thread_self_fd(&mut buf, fd).count().as_units();
+    let digits = proc_fd.strip_prefix(b"/proc/thread-self/fd/").unwrap_or(proc_fd);
     let mut out =
         Vec::with_capacity_in(b"/dev/fd/".len() + digits.len() + 1 + rel.len(), allocator);
     out.extend_from_slice(b"/dev/fd/");
@@ -391,6 +379,7 @@ mod tests {
     };
 
     use allocator_api2::alloc::Global;
+    use fspy_nostd::fs::fcntl_dupfd;
     use fspy_shared::ipc::channel::channel;
 
     use super::*;
@@ -564,8 +553,8 @@ mod tests {
                 .is_ok()
         );
 
-        // AT_EMPTY_PATH on non-CLOEXEC O_PATH shebang script reopens readable
-        // and passes `/dev/fd/<extra_fd>` (non-CLOEXEC) to the interpreter.
+        // AT_EMPTY_PATH on a non-CLOEXEC O_PATH shebang script passes
+        // `/dev/fd/<fd>` to the interpreter.
         // Open directly via `openat(O_PATH)` because Rust's `OpenOptions::custom_flags`
         // masks off `O_ACCMODE`, which on musl includes `O_PATH` (`O_SEARCH`).
         let script_c = bytes_to_cstring(script.as_os_str().as_bytes(), Global).unwrap();
@@ -580,10 +569,42 @@ mod tests {
         let resolved =
             resolve_exec(&mut exec, Some(o_path_owned.as_fd()), ExecAtFlags::EMPTY_PATH, |_| {})
                 .unwrap();
-        let extra = resolved.extra_fd.as_ref().expect("expected reopened readable script fd");
-        assert!(!fcntl_is_cloexec(extra.as_fd()).unwrap());
-        let expected_dev_fd = format!("/dev/fd/{}", extra.as_raw_fd());
+        // The interpreter reopens `/dev/fd/<fd>` itself, which works for an
+        // `O_PATH` descriptor too, so no duplicate is needed.
+        let expected_dev_fd = format!("/dev/fd/{}", o_path_owned.as_raw_fd());
         assert_eq!(exec.args.last().unwrap().as_slice(), expected_dev_fd.as_bytes());
+
+        // `AT_EMPTY_PATH` on an `O_PATH | O_NOFOLLOW` descriptor of a symlink
+        // -> ELOOP, with or without `AT_SYMLINK_NOFOLLOW`; a directory -> EACCES.
+        let script_link = dir.path().join("script_link");
+        symlink(&script, &script_link).unwrap();
+        let link_c = bytes_to_cstring(script_link.as_os_str().as_bytes(), Global).unwrap();
+        let link_fd = openat(
+            CWD,
+            link_c.as_c_str().as_thin(),
+            OFlags::from_bits_retain(
+                linux_raw_sys::general::O_PATH | linux_raw_sys::general::O_NOFOLLOW,
+            ),
+            Mode::empty(),
+        )
+        .unwrap();
+        for flags in
+            [ExecAtFlags::EMPTY_PATH, ExecAtFlags::EMPTY_PATH | ExecAtFlags::SYMLINK_NOFOLLOW]
+        {
+            let mut exec = make_exec(b"", &[]);
+            assert_eq!(
+                resolve_exec(&mut exec, Some(link_fd.as_fd()), flags, |_| {}).err(),
+                Some(Error::LOOP)
+            );
+        }
+        let dir_file = File::open(dir.path()).unwrap();
+        // SAFETY: `dir_file` remains open for the call.
+        let dir_fd = unsafe { BorrowedFd::borrow_raw(dir_file.as_raw_fd()) };
+        let mut exec = make_exec(b"", &[]);
+        assert_eq!(
+            resolve_exec(&mut exec, Some(dir_fd), ExecAtFlags::EMPTY_PATH, |_| {}).err(),
+            Some(Error::ACCES)
+        );
         assert_eq!(
             resolved.execfn.as_slice(),
             format!("/dev/fd/{}", o_path_owned.as_raw_fd()).as_bytes()

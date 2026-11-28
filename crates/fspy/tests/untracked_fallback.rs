@@ -115,3 +115,93 @@ fn seccomp_blocked_sandbox_falls_back_to_untracked() {
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+/// When a descriptor-relative path can't be resolved (here because the program
+/// denies `readlinkat`, which resolving its directory descriptor needs), the
+/// access still happens, so the trace is reported incomplete instead of
+/// complete without it.
+#[test(tokio::test)]
+async fn unresolvable_relative_path_reports_tracking_incomplete() {
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    fs::write(dir.path().join("input"), "data").expect("failed to write input");
+    let cmd = command_for_fn!(dir.path().to_str().unwrap().to_owned(), |dir: String| {
+        use std::os::fd::AsRawFd as _;
+
+        let dir = fs::File::open(dir).unwrap();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cBPF opcodes and offsets fit in u16/u32"
+        )]
+        let filter = [
+            sock_filter {
+                code: (BPF_LD | BPF_W | BPF_ABS) as u16,
+                jt: 0,
+                jf: 0,
+                k: offset_of!(seccomp_data, nr) as u32,
+            },
+            sock_filter {
+                code: (BPF_JMP | BPF_JEQ | BPF_K) as u16,
+                jt: 0,
+                jf: 1,
+                k: Sysno::readlinkat as u32,
+            },
+            sock_filter {
+                code: (BPF_RET | BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA),
+            },
+            sock_filter { code: (BPF_RET | BPF_K) as u16, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+        ];
+        let prog = sock_fprog { len: 4, filter: filter.as_ptr().cast_mut() };
+        // SAFETY: installs a valid 4-instruction seccomp filter on this tracked
+        // process, which already runs with `no_new_privs`.
+        unsafe {
+            syscalls::syscall!(Sysno::prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).unwrap();
+            syscalls::syscall!(Sysno::seccomp, SECCOMP_SET_MODE_FILTER, 0, &raw const prog)
+                .unwrap();
+        }
+        // SAFETY: valid directory descriptor and NUL-terminated relative path.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), c"input".as_ptr(), libc::O_RDONLY) };
+        assert!(fd >= 0, "openat(dirfd, input) failed");
+    });
+    let tracked = fspy::Command::from(cmd)
+        .spawn(CancellationToken::new())
+        .await
+        .expect("failed to spawn the child");
+    let termination = tracked.wait_handle.await.expect("failed to wait for the child");
+    assert!(termination.status.success(), "the child failed: {:?}", termination.status);
+    assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
+}
+
+/// A relative `TMPDIR` names the launcher relative to the parent's directory,
+/// so tracked processes that change directory keep executing commands.
+#[test]
+fn relative_temp_dir_survives_cd_in_tracked_process() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let cmd = command_for_fn!(tmp_dir.path().to_str().unwrap().to_owned(), |dir: String| {
+        std::env::set_current_dir(&dir).unwrap();
+        fs::create_dir("relativetmp").unwrap();
+        fs::create_dir("child").unwrap();
+        // SAFETY: this test subprocess is still single-threaded, and `fspy`
+        // reads `TMPDIR` only on first spawn.
+        unsafe { std::env::set_var("TMPDIR", "relativetmp") };
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut command = fspy::Command::new("/bin/sh");
+            command.args(["-c", "cd child && /bin/true"]).stdin(Stdio::null());
+            let tracked = command.spawn(CancellationToken::new()).await.unwrap();
+            let termination = tracked.wait_handle.await.unwrap();
+            assert!(termination.status.success(), "{:?}", termination.status);
+        });
+    });
+
+    let output = std::process::Command::from(cmd).output().expect("failed to run TMPDIR test");
+    assert!(
+        output.status.success(),
+        "relative TMPDIR subprocess failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

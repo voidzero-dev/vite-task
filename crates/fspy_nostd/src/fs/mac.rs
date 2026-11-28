@@ -21,6 +21,7 @@ pub(super) const S_IRUSR: ModeBits = libc::S_IRUSR;
 pub(super) const S_IWUSR: ModeBits = libc::S_IWUSR;
 pub(super) const S_IFMT: ModeBits = libc::S_IFMT;
 pub(super) const S_IFREG: ModeBits = libc::S_IFREG;
+pub(super) const S_IFLNK: ModeBits = libc::S_IFLNK;
 
 #[expect(clippy::needless_pass_by_value, reason = "CStr is a borrowed value type")]
 pub(super) fn faccessat<R>(

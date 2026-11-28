@@ -90,10 +90,9 @@ mod runtime {
         used_set_tid_address: bool,
         arena: UnsafeCell<Option<PageBump>>,
         duped_fd: UnsafeCell<RawFd>,
-        extra_fd: UnsafeCell<RawFd>,
     }
 
-    // SAFETY: `arena`, `duped_fd`, and `extra_fd` are mutated only by the
+    // SAFETY: `arena` and `duped_fd` are mutated only by the
     // exec'ing thread before it leaves the VM or sets `active_tid` to `0`
     // (`Release`), and dropped by a reclaimer only after confirming the child
     // is gone (via `on_vfork_return`, `kcmp(KCMP_VM) != 0`, or `active_tid == 0`
@@ -254,6 +253,8 @@ mod runtime {
                         argv.into_iter(),
                         argv_in_place,
                         filtered_envs,
+                        // The kernel's own strings, minus the bootstrap entry.
+                        true,
                         stack.auxv(),
                         Some(INTERCEPTOR),
                         on_ready,
@@ -286,6 +287,7 @@ mod runtime {
                         stack.args().iter().copied(),
                         true,
                         filtered_envs,
+                        true,
                         stack.auxv(),
                         Some(INTERCEPTOR),
                         || scrub_bootstrap_env(&bootstrap_entries),
@@ -463,7 +465,9 @@ mod runtime {
 
     fn send_path(mode: AccessMode, path: &BStr) {
         let bytes: &[u8] = path.as_ref();
-        if bytes.starts_with(b"/dev/")
+        // `/dev/shm` is an ordinary tmpfs that can hold a workspace.
+        let dev_shm = bytes == b"/dev/shm" || bytes.starts_with(b"/dev/shm/");
+        if (bytes.starts_with(b"/dev/") && !dev_shm)
             || bytes.starts_with(b"/proc/")
             || bytes.starts_with(b"/sys/")
         {
@@ -511,8 +515,10 @@ mod runtime {
             }
             return;
         }
+        // A path with no NUL within `PATH_MAX` fails with `ENAMETOOLONG`, so
+        // the syscall accesses nothing.
         // SAFETY: `path_ptr` is the trapped syscall's path argument.
-        let Ok(c_path) = (unsafe { fspy_elf_loader::user_cstr(path_ptr) }) else {
+        let Ok(c_path) = (unsafe { fspy_elf_loader::user_path(path_ptr) }) else {
             return;
         };
         let raw = c_path.count().as_units();
@@ -527,15 +533,34 @@ mod runtime {
             return;
         }
         let arena = pooled_bump();
-        if let Ok(Some(resolved)) = resolve_path_at(&arena, dirfd, c_path) {
-            send_path(mode, BStr::new(resolved.as_units()));
+        match resolve_path_at(&arena, dirfd, c_path) {
+            Ok(Some(resolved)) => send_path(mode, BStr::new(resolved.as_units())),
+            // The syscall fails with `EBADF` and accesses nothing.
+            Ok(None) if dirfd.is_none_or(|fd| !is_open_fd(fd)) => {}
+            // The access happens, but its path is unknown (for example a cwd
+            // longer than `PATH_MAX`), so the trace is incomplete.
+            Ok(None) | Err(_) => report_loss(),
         }
     }
 
     fn report_fd(fd: BorrowedFd<'_>, mode: AccessMode) {
         let arena = pooled_bump();
-        if let Ok(Some(resolved)) = fd_path(&arena, fd) {
-            send_path(mode, BStr::new(resolved.as_units()));
+        match fd_path(&arena, fd) {
+            Ok(Some(resolved)) => send_path(mode, BStr::new(resolved.as_units())),
+            Ok(None) if !is_open_fd(fd) => {}
+            Ok(None) | Err(_) => report_loss(),
+        }
+    }
+
+    fn is_open_fd(fd: BorrowedFd<'_>) -> bool {
+        fspy_nostd::fs::fcntl_is_cloexec(fd).is_ok()
+    }
+
+    /// Marks the trace incomplete, so the run is reported as untracked
+    /// instead of cached with a missing access.
+    fn report_loss() {
+        if let Some(sender) = runtime().sender.as_ref() {
+            sender.report_loss();
         }
     }
 
@@ -829,7 +854,7 @@ mod runtime {
             if reclaimable {
                 // SAFETY: The child left this memory (or failure cleanup
                 // released the node), so nothing references `cur`. Its
-                // `duped_fd` / `extra_fd` belonged to the child's descriptor table.
+                // `duped_fd` belonged to the child's descriptor table.
                 unsafe { free_exec_scratch(cur) };
             } else {
                 // SAFETY: `cur` is still in use by its child; park it again.
@@ -844,18 +869,12 @@ mod runtime {
     unsafe fn cleanup_exec_scratch(raw: *mut c_void) {
         let node = raw.cast::<ExecScratch>();
         // SAFETY: `node` is the scratch of this failed exec, still owned by
-        // the calling thread, and `duped_fd`/`extra_fd` are open in its
-        // descriptor table.
+        // the calling thread, and `duped_fd` is open in its descriptor table.
         unsafe {
             let fd = *(*node).duped_fd.get();
             *(*node).duped_fd.get() = -1;
             if fd >= 0 {
                 drop(OwnedFd::from_raw_fd(fd));
-            }
-            let extra = *(*node).extra_fd.get();
-            *(*node).extra_fd.get() = -1;
-            if extra >= 0 {
-                drop(OwnedFd::from_raw_fd(extra));
             }
             if (*node).parked {
                 // Already published: release its arena and mark reclaimable.
@@ -902,12 +921,11 @@ mod runtime {
                 used_set_tid_address: false,
                 arena: UnsafeCell::new(Some(page_bump())),
                 duped_fd: UnsafeCell::new(-1),
-                extra_fd: UnsafeCell::new(-1),
             });
         }
         // SAFETY: `arena` was just set and lives until the node is freed.
         let arena: &'static PageBump = unsafe { (*(*node).arena.get()).as_ref().unwrap() };
-        let (raw_out, duped_fd, extra_fd) = match prepare_exec_in(
+        let (raw_out, duped_fd) = match prepare_exec_in(
             dirfd,
             prog_ptr,
             argv_ptr,
@@ -927,7 +945,6 @@ mod runtime {
         // SAFETY: the node is owned by this thread until published below.
         unsafe {
             *(*node).duped_fd.get() = duped_fd;
-            *(*node).extra_fd.get() = extra_fd;
             if is_shared_vm_child {
                 let use_set_tid = !KCMP_VM_AVAILABLE.load(Ordering::Relaxed);
                 (*node).owner_pid = current_pid();
@@ -963,7 +980,7 @@ mod runtime {
         sigmask: u64,
         sigsys_ignored: bool,
         arena: &'static PageBump,
-    ) -> Result<(RawExec, RawFd, RawFd)> {
+    ) -> Result<(RawExec, RawFd)> {
         let raw = RawExec {
             prog: ptr::with_exposed_provenance(prog_ptr),
             argv: ptr::with_exposed_provenance(argv_ptr),
@@ -979,9 +996,9 @@ mod runtime {
         // and `/proc/self/fd/N` targets close with `FD_CLOEXEC` on exec. Keep
         // `duped_fd` open across `SYS_execve` (`fcntl_dupfd` clears
         // `FD_CLOEXEC`). If `prepare_exec_in` fails below, `OwnedFd` closes it
-        // (and any `resolved.extra_fd`) automatically; once handed back as raw
-        // fds, `cleanup_exec_scratch` closes them on `SYS_execve` failure while
-        // a successful exec transfers them to the child.
+        // automatically; once handed back as a raw fd, `cleanup_exec_scratch`
+        // closes it on `SYS_execve` failure while a successful exec transfers
+        // it to the child.
         let duped_fd = fcntl_dupfd(resolved.file.as_fd(), 3)?;
 
         let rt = runtime();
@@ -1002,9 +1019,7 @@ mod runtime {
         exec.program = copy_bytes(rt.preload_path.as_bytes(), arena);
         let raw_out = RawExec::from_exec(exec);
         let duped_raw = duped_fd.as_raw_fd();
-        let extra_raw = resolved.extra_fd.as_ref().map_or(-1, OwnedFd::as_raw_fd);
         core::mem::forget(duped_fd);
-        core::mem::forget(resolved.extra_fd);
-        Ok((raw_out, duped_raw, extra_raw))
+        Ok((raw_out, duped_raw))
     }
 }

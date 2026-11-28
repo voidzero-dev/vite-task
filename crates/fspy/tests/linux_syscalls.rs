@@ -814,3 +814,75 @@ async fn top_level_proc_self_exe_runs_the_spawning_executable() -> anyhow::Resul
     assert!(termination.status.success(), "{:?}", termination.status);
     Ok(())
 }
+
+/// Files under `/dev/shm`, an ordinary tmpfs that can hold a workspace, are
+/// tracked like any other path.
+#[test(tokio::test)]
+async fn dev_shm_paths_are_tracked() -> anyhow::Result<()> {
+    let shm_dir = tempfile::tempdir_in("/dev/shm")?;
+    let input = shm_dir.path().join("input");
+    fs::write(&input, b"shm")?;
+
+    let accesses = track_fn!(input.to_str().unwrap().to_owned(), |input: String| {
+        assert_eq!(fs::read(input).unwrap(), b"shm");
+    })
+    .await?;
+    assert_contains(&accesses, &input, PathAccess::Read);
+    Ok(())
+}
+
+/// A path with no NUL within `PATH_MAX`, ending at an unreadable page, fails
+/// with `ENAMETOOLONG` as it does natively instead of crashing the tracker.
+#[test(tokio::test)]
+async fn unterminated_path_fails_with_enametoolong() -> anyhow::Result<()> {
+    let _accesses = track_fn!((), |()| {
+        const PAGE: usize = 1 << 16; // at least the page size on every Linux target
+        // SAFETY: maps two fresh anonymous regions of `PAGE` bytes.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        // Fill the bytes right before the guard with non-NUL bytes.
+        let start = PAGE - 4096;
+        // SAFETY: `base..base + PAGE` is writable, and the guard region after
+        // it becomes unreadable.
+        let rc = unsafe {
+            std::ptr::write_bytes(base.cast::<u8>().add(start), b'a', 4096);
+            libc::mprotect(base.cast::<u8>().add(PAGE).cast(), PAGE, libc::PROT_NONE)
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: the path's 4096 bytes are readable; the kernel stops there.
+        let fd = unsafe { libc::open(base.cast::<u8>().add(start).cast(), libc::O_RDONLY) };
+        assert_eq!((fd, errno()), (-1, libc::ENAMETOOLONG));
+    })
+    .await?;
+    Ok(())
+}
+
+/// The tracked program keeps the kernel's environment strings, so overwriting
+/// a value it got from `getenv` (scrubbing a secret) changes
+/// `/proc/self/environ`, as it does natively.
+#[test(tokio::test)]
+async fn environment_writes_show_in_proc_environ() -> anyhow::Result<()> {
+    let mut cmd = test_utils::command_for_fn!((), |()| {
+        // SAFETY: the literal is NUL-terminated.
+        let value = unsafe { libc::getenv(c"FSPY_TEST_SCRUBBED_SECRET".as_ptr()) };
+        assert!(!value.is_null());
+        // SAFETY: `getenv` returned this process's own writable value string.
+        unsafe { std::ptr::write_bytes(value, b'x', libc::strlen(value)) };
+        let environ = fs::read("/proc/self/environ").unwrap();
+        let entries: Vec<&[u8]> = environ.split(|&byte| byte == 0).collect();
+        assert!(entries.contains(&b"FSPY_TEST_SCRUBBED_SECRET=xxxxxx".as_slice()));
+        assert!(!entries.contains(&b"FSPY_TEST_SCRUBBED_SECRET=secret".as_slice()));
+    });
+    cmd.envs.insert("FSPY_TEST_SCRUBBED_SECRET".into(), "secret".into());
+    let _accesses = test_utils::spawn_command(cmd).await?;
+    Ok(())
+}

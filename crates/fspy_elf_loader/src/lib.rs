@@ -168,24 +168,26 @@ pub struct SyscallInterceptor {
     pub on_vfork_return: Option<unsafe fn(i32)>,
 }
 
-/// Borrows a NUL-terminated C string directly from a trapped syscall's user
-/// pointer.
+/// Borrows a trapped syscall's path argument from its user pointer, scanning
+/// at most `PATH_MAX` bytes for the NUL as the kernel does.
 ///
 /// # Errors
 ///
 /// Returns [`fspy_nostd::Error::FAULT`] if `addr` is in the first page (such as
-/// `NULL`).
+/// `NULL`), and [`fspy_nostd::Error::NAMETOOLONG`] if no NUL appears within
+/// `PATH_MAX` bytes.
 ///
 /// # Safety
 ///
-/// Any other `addr` must point to a readable NUL-terminated string valid for
-/// `'a`. Like the macOS and Windows preloads, the runtime assumes the pointers
-/// programs pass to syscalls are valid; a bad one crashes the process instead
-/// of failing with `EFAULT`.
+/// Any other `addr` must be readable up to its NUL or `PATH_MAX` bytes,
+/// whichever comes first, and stay unchanged for `'a`. Like the macOS and
+/// Windows preloads, the runtime assumes the pointers programs pass to
+/// syscalls are valid; a pointer into an unmapped page crashes the process
+/// instead of failing with `EFAULT`.
 #[cfg(any(target_os = "linux", target_os = "none"))]
-pub unsafe fn user_cstr<'a>(addr: usize) -> Result<CStr<'a, Thin>> {
+pub unsafe fn user_path<'a>(addr: usize) -> Result<CStr<'a, Thin>> {
     // SAFETY: forwarded from caller contract.
-    unsafe { sigsys::user_cstr(addr) }
+    unsafe { sigsys::user_path(addr) }
 }
 
 /// Copies a `Copy` value from a trapped syscall's user pointer.
