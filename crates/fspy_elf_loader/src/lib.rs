@@ -136,15 +136,8 @@ pub unsafe fn exec_elf<'a>(
     // dynamic linking and libc startup to the program's own interpreter.
     // Static and static-PIE images omit it; the executable is the startup image.
     let interp_path = executable.interpreter().expect("invalid PT_INTERP");
-    let interp_fd = interp_path.map(|path| {
-        fspy_nostd::fs::openat(
-            fspy_nostd::CWD,
-            path,
-            fspy_nostd::fs::OFlags::RDONLY | fspy_nostd::fs::OFlags::CLOEXEC,
-            fspy_nostd::fs::Mode::empty(),
-        )
-        .expect("cannot open ELF interpreter")
-    });
+    let interp_fd =
+        interp_path.map(|path| image::open_interpreter(path).expect("cannot open ELF interpreter"));
     let interpreter = interp_fd.as_ref().map(|fd| {
         let file = image::File::open(fd.as_fd()).expect("invalid ELF interpreter");
         let layout = file.validate_segments(page_size).expect("invalid ELF interpreter segments");
