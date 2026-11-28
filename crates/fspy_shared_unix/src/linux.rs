@@ -219,6 +219,16 @@ pub fn resolve_exec<A: Allocator + Clone>(
         if let Some(shebang) =
             parse_shebang_bytes(&peek_buf[..n], ParseShebangOptions::linux(), allocator.clone())?
         {
+            // Matches Linux `alloc_bprm` + `binfmt_script`: a script reached through
+            // a relative path under an `FD_CLOEXEC` `dirfd` is inaccessible to the
+            // interpreter as `/dev/fd/<dirfd>/<path>`, so exec fails with `ENOENT`.
+            if !is_abs
+                && let Some(d) = cur_dirfd
+                && d.as_raw_fd() != CWD.as_raw_fd()
+                && fcntl_is_cloexec(d)?
+            {
+                return Err(Error::NOENT);
+            }
             depth += 1;
             if depth > LINUX_MAX_RECURSION {
                 return Err(Error::LOOP);
@@ -537,6 +547,23 @@ mod tests {
             Some(Error::NOENT)
         );
 
+        // Relative shebang script under a CLOEXEC non-CWD dirfd -> ENOENT; under
+        // a non-CLOEXEC dirfd it resolves.
+        let dir_file = File::open(dir.path()).unwrap(); // Rust opens with O_CLOEXEC.
+        // SAFETY: `dir_file` remains open for the call.
+        let cloexec_dirfd = unsafe { BorrowedFd::borrow_raw(dir_file.as_raw_fd()) };
+        let mut exec = make_exec(b"script.sh", &[b"script.sh"]);
+        assert_eq!(
+            resolve_exec(&mut exec, Some(cloexec_dirfd), ExecAtFlags::empty(), |_| {}).err(),
+            Some(Error::NOENT)
+        );
+        let plain_dirfd = fcntl_dupfd(cloexec_dirfd, 3).unwrap();
+        let mut exec = make_exec(b"script.sh", &[b"script.sh"]);
+        assert!(
+            resolve_exec(&mut exec, Some(plain_dirfd.as_fd()), ExecAtFlags::empty(), |_| {})
+                .is_ok()
+        );
+
         // AT_EMPTY_PATH on non-CLOEXEC O_PATH shebang script reopens readable
         // and passes `/dev/fd/<extra_fd>` (non-CLOEXEC) to the interpreter.
         // Open directly via `openat(O_PATH)` because Rust's `OpenOptions::custom_flags`
@@ -602,21 +629,24 @@ mod tests {
         );
 
         // 3. Relative path with real `dirfd` -> `/dev/fd/<dirfd>/<rel>` (both binary & script).
+        //    The `dirfd` is non-`CLOEXEC` so the script stays reachable after exec.
         let dir_file = File::open(dir.path()).unwrap();
         // SAFETY: `dir_file` stays open for the call.
-        let dir_fd = unsafe { BorrowedFd::borrow_raw(dir_file.as_raw_fd()) };
+        let dir_owned =
+            fcntl_dupfd(unsafe { BorrowedFd::borrow_raw(dir_file.as_raw_fd()) }, 3).unwrap();
+        let dir_fd = dir_owned.as_fd();
         let mut exec = make_exec(b"bin", &[b"bin"]);
         let resolved = resolve_exec(&mut exec, Some(dir_fd), ExecAtFlags::empty(), |_| {}).unwrap();
         assert_eq!(
             resolved.execfn.as_slice(),
-            format!("/dev/fd/{}/bin", dir_file.as_raw_fd()).as_bytes()
+            format!("/dev/fd/{}/bin", dir_fd.as_raw_fd()).as_bytes()
         );
 
         let mut exec = make_exec(b"script.sh", &[b"script.sh"]);
         let resolved = resolve_exec(&mut exec, Some(dir_fd), ExecAtFlags::empty(), |_| {}).unwrap();
         assert_eq!(
             resolved.execfn.as_slice(),
-            format!("/dev/fd/{}/script.sh", dir_file.as_raw_fd()).as_bytes()
+            format!("/dev/fd/{}/script.sh", dir_fd.as_raw_fd()).as_bytes()
         );
 
         // 4. Absolute path (even with real `dirfd`) preserves `exec.program`.
