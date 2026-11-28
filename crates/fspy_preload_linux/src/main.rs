@@ -210,7 +210,7 @@ mod runtime {
                 };
 
                 let resolved = match resolve_exec(&mut exec, Some(CWD), ExecAtFlags::empty(), |p| {
-                    send_path(AccessMode::Read, p);
+                    report_exec_read(p);
                 }) {
                     Ok(resolved) => resolved,
                     Err(err) => {
@@ -549,6 +549,15 @@ mod runtime {
             Ok(Some(resolved)) => send_path(mode, BStr::new(resolved.as_units())),
             Ok(None) if !is_open_fd(fd) => {}
             Ok(None) | Err(_) => report_loss(),
+        }
+    }
+
+    /// Records a file exec resolution read, or a loss when it was read but its
+    /// path is unknown.
+    fn report_exec_read(path: Option<&BStr>) {
+        match path {
+            Some(path) => send_path(AccessMode::Read, path),
+            None => report_loss(),
         }
     }
 
@@ -988,7 +997,7 @@ mod runtime {
         };
         // SAFETY: the pointers are the trapped syscall's own `execve` arguments.
         let mut exec = unsafe { raw.to_exec(arena) }?;
-        let resolved = resolve_exec(&mut exec, dirfd, flags, |p| send_path(AccessMode::Read, p))?;
+        let resolved = resolve_exec(&mut exec, dirfd, flags, report_exec_read)?;
         fspy_elf_loader::validate_exec(resolved.file.as_fd())?;
 
         // Hand the validated descriptor itself to the new image instead of a

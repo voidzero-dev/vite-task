@@ -174,6 +174,56 @@ async fn unresolvable_relative_path_reports_tracking_incomplete() {
     assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
 }
 
+/// An exec whose relative path can't be resolved (here under a working
+/// directory longer than `PATH_MAX`) still runs, and the trace is reported
+/// incomplete instead of complete without the executable.
+#[test(tokio::test)]
+async fn unresolvable_exec_path_reports_tracking_incomplete() {
+    const DEPTH: usize = 30; // 30 nested 200-byte components exceed `PATH_MAX`.
+    let component = "d".repeat(200);
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    // Build the tree untracked; tracked `mkdir`s there would report a loss too.
+    let args = (dir.path().to_str().unwrap().to_owned(), component);
+    let build = command_for_fn!(args.clone(), |(dir, component): (String, String)| {
+        std::env::set_current_dir(dir).unwrap();
+        for _ in 0..DEPTH {
+            fs::create_dir(&component).unwrap();
+            std::env::set_current_dir(&component).unwrap();
+        }
+        std::os::unix::fs::symlink("/bin/true", "child").unwrap();
+    });
+    let status = std::process::Command::from(build).status().expect("failed to build the tree");
+    assert!(status.success());
+
+    let cmd = command_for_fn!(args, |(dir, component): (String, String)| {
+        // `chdir` isn't tracked, so only the exec below meets the deep cwd.
+        std::env::set_current_dir(dir).unwrap();
+        for _ in 0..DEPTH {
+            std::env::set_current_dir(&component).unwrap();
+        }
+        // SAFETY: `fork` is followed by `execv` or `_exit` in the child.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let argv = [c"child".as_ptr(), std::ptr::null()];
+            // SAFETY: valid NUL-terminated path and NULL-terminated argv.
+            unsafe { libc::execv(c"./child".as_ptr(), argv.as_ptr()) };
+            // SAFETY: the exec failed; end the forked child.
+            unsafe { libc::_exit(127) };
+        }
+        let mut status = 0;
+        // SAFETY: `pid` is our child and `status` is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status:#x}");
+    });
+    let tracked = fspy::Command::from(cmd)
+        .spawn(CancellationToken::new())
+        .await
+        .expect("failed to spawn the deep-cwd child");
+    let termination = tracked.wait_handle.await.expect("failed to wait for the deep-cwd child");
+    assert!(termination.status.success(), "the deep-cwd child failed: {:?}", termination.status);
+    assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
+}
+
 /// A relative `TMPDIR` names the launcher relative to the parent's directory,
 /// so tracked processes that change directory keep executing commands.
 #[test]
