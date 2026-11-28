@@ -365,7 +365,7 @@ fn validate_exec_checks_valid_and_invalid_images_without_closing_fd() {
 
     // Valid PT_INTERP pointing to a valid ET_DYN or (as Linux allows) ET_EXEC
     // interpreter succeeds.
-    let dyn_interp_file = tempfile::NamedTempFile::new().unwrap();
+    let dyn_interp_file = executable_temp_file();
     std::fs::write(dyn_interp_file.path(), fixture(page, 0x180, abi::PF_R | abi::PF_W)).unwrap();
     let dyn_interp_path =
         std::ffi::CString::new(dyn_interp_file.path().as_os_str().as_encoded_bytes()).unwrap();
@@ -486,7 +486,7 @@ fn validate_exec_rejects_et_exec_overlapping_launcher_region_with_eexist() {
 
     // 4. PIE executable with a fixed-address (ET_EXEC) PT_INTERP overlapping
     //    LAUNCHER_REGION -> EEXIST.
-    let interp_file = tempfile::NamedTempFile::new().unwrap();
+    let interp_file = executable_temp_file();
     std::fs::write(interp_file.path(), make_et_exec(region_base + 2 * page, page)).unwrap();
     let interp_path =
         std::ffi::CString::new(interp_file.path().as_os_str().as_encoded_bytes()).unwrap();
@@ -619,6 +619,14 @@ fn map_bytes(bytes: &[u8]) -> Image {
     let file = File::open(fd.as_fd()).unwrap();
     let layout = file.validate_segments(page).unwrap();
     file.map(page, &layout)
+}
+
+/// A temp file that passes the `PT_INTERP` execute-permission check.
+fn executable_temp_file() -> tempfile::NamedTempFile {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    file
 }
 
 fn open_bytes(bytes: &[u8]) -> OwnedFd {
