@@ -17,7 +17,7 @@ use elf::{
     segment::{ProgramHeader, SegmentTable},
 };
 use fspy_nostd::{
-    BorrowedFd, CStr, Error, Fat, OwnedFd, Result, fs,
+    BorrowedFd, CStr, Error, Fat, Result, fs,
     mm::{self, MapFlags, MprotectFlags, ProtFlags},
 };
 
@@ -449,50 +449,17 @@ pub fn validate_exec_fd(fd: BorrowedFd<'_>, page: usize) -> Result<()> {
     let layout = executable.validate_segments(page)?;
     executable.reject_launcher_region_overlap(&layout)?;
     if let Some(interp_path) = executable.interpreter()? {
-        let interp_fd = open_interpreter(interp_path)?;
+        let interp_fd = fs::openat(
+            fspy_nostd::CWD,
+            interp_path,
+            fs::OFlags::RDONLY | fs::OFlags::CLOEXEC,
+            fs::Mode::empty(),
+        )?;
         // Like Linux, accept an ET_EXEC interpreter and ignore its own
         // PT_INTERP and PT_GNU_STACK.
-        let interp = open_interpreter_image(interp_fd.as_fd())?;
-        let interp_layout = interp.validate_segments(page).map_err(interpreter_error)?;
+        let interp = File::open(interp_fd.as_fd())?;
+        let interp_layout = interp.validate_segments(page)?;
         interp.reject_launcher_region_overlap(&interp_layout)?;
     }
     Ok(())
-}
-
-/// Parses a `PT_INTERP` image with Linux `load_elf_binary`'s errors: `EIO` when
-/// the file is too short for an ELF header, and `ELIBBAD` when its header or
-/// program headers are unusable.
-pub fn open_interpreter_image(fd: BorrowedFd<'_>) -> Result<File<'_>> {
-    if usize::try_from(fs::fstat(fd)?.st_size).is_ok_and(|len| len < EHDR_SIZE) {
-        return Err(Error::from_raw_os_error(linux_raw_sys::errno::EIO.cast_signed()));
-    }
-    File::open(fd).map_err(interpreter_error)
-}
-
-/// Maps `ENOEXEC` from an unusable `PT_INTERP` image to `ELIBBAD`, as Linux
-/// does, so callers such as `execvp` do not mistake it for an unrecognized
-/// executable and run it with `/bin/sh`.
-pub fn interpreter_error(err: Error) -> Error {
-    if err == Error::NOEXEC {
-        Error::from_raw_os_error(linux_raw_sys::errno::ELIBBAD.cast_signed())
-    } else {
-        err
-    }
-}
-
-/// Opens a `PT_INTERP` path with the checks Linux `open_exec` applies to
-/// interpreters: a FIFO must not block the open, and the interpreter must be a
-/// regular file with execute permission (`EACCES` otherwise).
-pub fn open_interpreter(path: CStr<'_, Fat>) -> Result<OwnedFd> {
-    let fd = fs::openat(
-        fspy_nostd::CWD,
-        path,
-        fs::OFlags::RDONLY | fs::OFlags::CLOEXEC | fs::OFlags::NONBLOCK,
-        fs::Mode::empty(),
-    )?;
-    if !fs::fstat(fd.as_fd())?.is_regular_file() {
-        return Err(Error::ACCES);
-    }
-    fs::faccessat(fspy_nostd::CWD, path, fs::AccessFlags::X_OK)?;
-    Ok(fd)
 }
