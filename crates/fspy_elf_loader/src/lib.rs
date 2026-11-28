@@ -207,7 +207,7 @@ pub unsafe fn user_path<'a>(addr: usize) -> Result<CStr<'a, Thin>> {
 /// # Safety
 ///
 /// `T` must be valid for any bit pattern, and any other `addr` must be
-/// readable for `size_of::<T>()` bytes (see [`user_cstr`]).
+/// readable for `size_of::<T>()` bytes (see [`user_path`]).
 #[cfg(any(target_os = "linux", target_os = "none"))]
 pub unsafe fn copy_user_value<T: Copy>(addr: usize) -> Result<T> {
     // SAFETY: forwarded from caller contract.
