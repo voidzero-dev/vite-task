@@ -134,6 +134,10 @@ Do not try to close these in this crate unless a real target requires it:
   descriptors a tracked `execve` opens stay open in the processes still sharing
   the table after the exec, so repeated execs from such children can exhaust
   descriptors (`EMFILE`).
+- **Free descriptor slots.** A tracked `execve` opens the target (and its
+  interpreter) and duplicates a handoff descriptor before the kernel closes
+  `FD_CLOEXEC` descriptors, so an exec from a full descriptor table fails with
+  `EMFILE` where native exec, which needs no free slot, succeeds.
 - **`kcmp`-denied environments.** Where `kcmp` is denied, a shared-VM child
   created with `CLONE_CHILD_CLEARTID` that execs does not have its
   `clear_child_tid` word cleared and woken, so a parent waiting on that futex
@@ -178,6 +182,14 @@ Do not try to close these in this crate unless a real target requires it:
     even if another signal's handler also interrupted it (for example one
     that raised `SIGSYS`), so it can swallow that `EINTR`: it returns at its
     timeout, or keeps waiting without one.
+  - The virtual state lives in fixed tables: 2048 threads with virtual
+    `SIGSYS` state at once, and 64 concurrently pending virtual `SIGSYS`
+    signals. Past 2048 threads, an `rt_sigprocmask` change that needs a new
+    slot fails with `ENOMEM`, and implicit updates (deferring `SIGSYS` around
+    handlers and masked waits, marking it pending) are dropped, so deferral and
+    delivery can go wrong. Past 64 pending signals, a further one is delivered
+    with a synthetic `SI_TKILL` `siginfo` instead of its own, losing its
+    sender, `si_code`, and value.
 - GNU properties, other arches, growable stack (fixed 8–64 MiB from
   `RLIMIT_STACK` + guard), and personality cleanup.
 
