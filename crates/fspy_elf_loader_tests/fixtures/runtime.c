@@ -102,7 +102,9 @@ int main(int argc, char **argv, char **envp) {
         fail("argv2");
     }
     {
-        /* Verify Linux's ascending, contiguous argv + envp string layout. */
+        /* Verify Linux's ascending, contiguous argv and envp string layouts.
+         * The loader may keep argv in the launcher's kernel strings, so envp
+         * need not directly follow argv. */
         const char *prev_end = NULL;
         int arg_i;
         size_t env_i;
@@ -112,6 +114,7 @@ int main(int argc, char **argv, char **envp) {
             }
             prev_end = argv[arg_i] + strlen(argv[arg_i]) + 1;
         }
+        prev_end = NULL;
         for (env_i = 0; envp[env_i] != NULL; env_i++) {
             if (prev_end != NULL && envp[env_i] != prev_end) {
                 fail("envp contiguity");
