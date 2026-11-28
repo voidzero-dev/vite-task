@@ -29,6 +29,7 @@ impl Error {
     pub const NOMEM: Self = Self(errno::NOMEM);
     pub const NOTDIR: Self = Self(errno::NOTDIR);
     pub const OVERFLOW: Self = Self(errno::OVERFLOW);
+    pub const PERM: Self = Self(errno::PERM);
     pub const RANGE: Self = Self(errno::RANGE);
 
     /// Creates an error from a raw errno value.
@@ -105,6 +106,7 @@ mod errno {
     pub const NOMEM: i32 = linux_raw_sys::errno::ENOMEM.cast_signed();
     pub const NOTDIR: i32 = linux_raw_sys::errno::ENOTDIR.cast_signed();
     pub const OVERFLOW: i32 = linux_raw_sys::errno::EOVERFLOW.cast_signed();
+    pub const PERM: i32 = linux_raw_sys::errno::EPERM.cast_signed();
     pub const RANGE: i32 = linux_raw_sys::errno::ERANGE.cast_signed();
 }
 
@@ -122,6 +124,7 @@ mod errno {
     pub const NOMEM: i32 = libc::ENOMEM;
     pub const NOTDIR: i32 = libc::ENOTDIR;
     pub const OVERFLOW: i32 = libc::EOVERFLOW;
+    pub const PERM: i32 = libc::EPERM;
     pub const RANGE: i32 = libc::ERANGE;
 }
 
