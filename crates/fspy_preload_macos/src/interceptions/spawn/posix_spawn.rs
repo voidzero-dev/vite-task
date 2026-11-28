@@ -253,25 +253,24 @@ fn append_relative_chdir(key: usize, rel: &[u8]) {
     drop(spare);
 }
 
-fn rekey_spawn_chdir(old_key: usize, new_key: usize) {
-    if old_key == new_key
-        || old_key == 0
-        || new_key == 0
-        || ACTIVE_CHDIRS.load(Ordering::Acquire) == 0
-    {
-        return;
-    }
-    ensure_init();
-    // SAFETY: `SPAWN_CHDIRS.mutex` serializes access to `entries`, and updating
-    // a key in place performs no heap allocation or deallocation.
-    unsafe {
-        libc::pthread_mutex_lock(SPAWN_CHDIRS.mutex.get());
-        let map = &mut *SPAWN_CHDIRS.entries.get();
-        if let Some(entry) = map.iter_mut().find(|(k, _)| *k == old_key) {
-            entry.0 = new_key;
+/// Runs a libc `posix_spawn_file_actions_*` call that may `realloc` (and so
+/// free) `*file_actions`, even when it then fails. The list's chdir entry is
+/// detached first and reinserted under the resulting handle afterwards, so no
+/// entry ever names an address libc may have freed and handed to another list,
+/// whose own entry could otherwise be confused with or overwritten by this one.
+fn call_detaching_chdir(
+    file_actions: *const libc::posix_spawn_file_actions_t,
+    call: impl FnOnce() -> c_int,
+) -> c_int {
+    let detached = take_spawn_chdir(read_actions_key(file_actions));
+    let ret = call();
+    if let Some(entry) = detached {
+        let key = read_actions_key(file_actions);
+        if key != 0 {
+            set_spawn_chdir(key, entry);
         }
-        libc::pthread_mutex_unlock(SPAWN_CHDIRS.mutex.get());
     }
+    ret
 }
 
 fn read_actions_key(file_actions: *const libc::posix_spawn_file_actions_t) -> usize {
@@ -284,13 +283,18 @@ fn read_actions_key(file_actions: *const libc::posix_spawn_file_actions_t) -> us
 }
 
 fn remove_spawn_chdir(key: usize) {
-    if ACTIVE_CHDIRS.load(Ordering::Acquire) == 0 {
-        return;
+    // The removed `SpawnChdir` is dropped strictly after unlocking.
+    drop(take_spawn_chdir(key));
+}
+
+fn take_spawn_chdir(key: usize) -> Option<SpawnChdir> {
+    if key == 0 || ACTIVE_CHDIRS.load(Ordering::Acquire) == 0 {
+        return None;
     }
     ensure_init();
-    // SAFETY: `SPAWN_CHDIRS.mutex` serializes access to `entries`; the removed
-    // `SpawnChdir` is dropped strictly after unlocking.
-    let removed = unsafe {
+    // SAFETY: `SPAWN_CHDIRS.mutex` serializes access to `entries`; removing an
+    // entry performs no heap allocation or deallocation.
+    unsafe {
         libc::pthread_mutex_lock(SPAWN_CHDIRS.mutex.get());
         let map = &mut *SPAWN_CHDIRS.entries.get();
         let removed = map.iter().position(|(k, _)| *k == key).map(|pos| {
@@ -299,9 +303,8 @@ fn remove_spawn_chdir(key: usize) {
             entry
         });
         libc::pthread_mutex_unlock(SPAWN_CHDIRS.mutex.get());
-        removed
-    };
-    drop(removed);
+        removed.map(|(_, entry)| entry)
+    }
 }
 
 enum ResolvedChdir<A: allocator_api2::alloc::Allocator> {
@@ -444,16 +447,12 @@ unsafe extern "C" fn posix_spawn_file_actions_addopen(
     oflag: c_int,
     mode: libc::mode_t,
 ) -> c_int {
-    let old_key = read_actions_key(file_actions);
-    // SAFETY: forwarding caller arguments to the original libc function.
-    let ret = unsafe {
-        posix_spawn_file_actions_addopen::original()(file_actions, filedes, path, oflag, mode)
-    };
-    if ret == 0 {
-        // libsystem may `realloc` `*file_actions` as the action list grows.
-        rekey_spawn_chdir(old_key, read_actions_key(file_actions));
-    }
-    ret
+    call_detaching_chdir(file_actions, || {
+        // SAFETY: forwarding caller arguments to the original libc function.
+        unsafe {
+            posix_spawn_file_actions_addopen::original()(file_actions, filedes, path, oflag, mode)
+        }
+    })
 }
 
 intercept!(posix_spawn_file_actions_addclose: unsafe extern "C" fn(
@@ -464,13 +463,10 @@ unsafe extern "C" fn posix_spawn_file_actions_addclose(
     file_actions: *mut libc::posix_spawn_file_actions_t,
     filedes: c_int,
 ) -> c_int {
-    let old_key = read_actions_key(file_actions);
-    // SAFETY: forwarding caller arguments to the original libc function.
-    let ret = unsafe { posix_spawn_file_actions_addclose::original()(file_actions, filedes) };
-    if ret == 0 {
-        rekey_spawn_chdir(old_key, read_actions_key(file_actions));
-    }
-    ret
+    call_detaching_chdir(file_actions, || {
+        // SAFETY: forwarding caller arguments to the original libc function.
+        unsafe { posix_spawn_file_actions_addclose::original()(file_actions, filedes) }
+    })
 }
 
 intercept!(posix_spawn_file_actions_adddup2: unsafe extern "C" fn(
@@ -483,14 +479,10 @@ unsafe extern "C" fn posix_spawn_file_actions_adddup2(
     filedes: c_int,
     newfiledes: c_int,
 ) -> c_int {
-    let old_key = read_actions_key(file_actions);
-    // SAFETY: forwarding caller arguments to the original libc function.
-    let ret =
-        unsafe { posix_spawn_file_actions_adddup2::original()(file_actions, filedes, newfiledes) };
-    if ret == 0 {
-        rekey_spawn_chdir(old_key, read_actions_key(file_actions));
-    }
-    ret
+    call_detaching_chdir(file_actions, || {
+        // SAFETY: forwarding caller arguments to the original libc function.
+        unsafe { posix_spawn_file_actions_adddup2::original()(file_actions, filedes, newfiledes) }
+    })
 }
 
 intercept!(posix_spawn_file_actions_addinherit_np: unsafe extern "C" fn(
@@ -501,13 +493,10 @@ unsafe extern "C" fn posix_spawn_file_actions_addinherit_np(
     file_actions: *mut libc::posix_spawn_file_actions_t,
     filedes: c_int,
 ) -> c_int {
-    let old_key = read_actions_key(file_actions);
-    // SAFETY: forwarding caller arguments to the original libc function.
-    let ret = unsafe { posix_spawn_file_actions_addinherit_np::original()(file_actions, filedes) };
-    if ret == 0 {
-        rekey_spawn_chdir(old_key, read_actions_key(file_actions));
-    }
-    ret
+    call_detaching_chdir(file_actions, || {
+        // SAFETY: forwarding caller arguments to the original libc function.
+        unsafe { posix_spawn_file_actions_addinherit_np::original()(file_actions, filedes) }
+    })
 }
 
 intercept!(posix_spawn_file_actions_addchdir_np: unsafe extern "C" fn(
@@ -518,12 +507,12 @@ unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
     file_actions: *mut libc::posix_spawn_file_actions_t,
     path: *const c_char,
 ) -> c_int {
-    let old_key = read_actions_key(file_actions);
-    // SAFETY: forwarding caller arguments to the original libc function.
-    let ret = unsafe { posix_spawn_file_actions_addchdir_np::original()(file_actions, path) };
+    let ret = call_detaching_chdir(file_actions, || {
+        // SAFETY: forwarding caller arguments to the original libc function.
+        unsafe { posix_spawn_file_actions_addchdir_np::original()(file_actions, path) }
+    });
     if ret == 0 && !file_actions.is_null() && !path.is_null() {
         let key = read_actions_key(file_actions);
-        rekey_spawn_chdir(old_key, key);
         if key != 0 {
             // SAFETY: non-null `path` is a valid NUL-terminated C string.
             let c_path = unsafe { CStr::<Thin>::from_ptr(path.cast()) };
@@ -549,12 +538,12 @@ unsafe extern "C" fn posix_spawn_file_actions_addfchdir_np(
     file_actions: *mut libc::posix_spawn_file_actions_t,
     fd: c_int,
 ) -> c_int {
-    let old_key = read_actions_key(file_actions);
-    // SAFETY: forwarding caller arguments to the original libc function.
-    let ret = unsafe { posix_spawn_file_actions_addfchdir_np::original()(file_actions, fd) };
+    let ret = call_detaching_chdir(file_actions, || {
+        // SAFETY: forwarding caller arguments to the original libc function.
+        unsafe { posix_spawn_file_actions_addfchdir_np::original()(file_actions, fd) }
+    });
     if ret == 0 && !file_actions.is_null() {
         let key = read_actions_key(file_actions);
-        rekey_spawn_chdir(old_key, key);
         if key != 0 {
             set_spawn_chdir(key, SpawnChdir { base: ChdirBase::Fd(fd), tail: Box::from([]) });
         }
@@ -691,5 +680,50 @@ unsafe extern "C" fn posix_spawn(
             argv,
             envp,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+
+    use allocator_api2::alloc::Global;
+
+    use super::*;
+
+    fn abs_chdir(path: &[u8]) -> SpawnChdir {
+        SpawnChdir { base: ChdirBase::Abs(Box::from(path)), tail: Box::from([]) }
+    }
+
+    fn resolved_dir(handle: usize) -> Option<std::vec::Vec<u8>> {
+        let handle = handle as libc::posix_spawn_file_actions_t;
+        match resolve_spawn_chdir_in(&raw const handle, Global) {
+            ResolvedChdir::Dir(dir) => Some(dir.to_vec()),
+            ResolvedChdir::None | ResolvedChdir::Unresolvable => None,
+        }
+    }
+
+    /// A libc call may free list A's storage and hand that address to a new
+    /// list B before failing. A's entry follows A to its new address, and B's
+    /// entry at the old address stays B's own.
+    #[test]
+    fn chdir_entry_follows_reallocated_list_without_touching_reused_address() {
+        const A_OLD: usize = 0x5eed_0000;
+        const A_NEW: usize = 0x5eed_1000;
+        set_spawn_chdir(A_OLD, abs_chdir(b"/a"));
+
+        let handle = Cell::new(A_OLD as libc::posix_spawn_file_actions_t);
+        let ret = call_detaching_chdir(handle.as_ptr(), || {
+            // B is created at A's freed address and records its own chdir.
+            set_spawn_chdir(A_OLD, abs_chdir(b"/b"));
+            handle.set(A_NEW as libc::posix_spawn_file_actions_t);
+            libc::ENAMETOOLONG
+        });
+
+        assert_eq!(ret, libc::ENAMETOOLONG);
+        assert_eq!(resolved_dir(A_NEW).as_deref(), Some(b"/a".as_slice()));
+        assert_eq!(resolved_dir(A_OLD).as_deref(), Some(b"/b".as_slice()));
+        remove_spawn_chdir(A_NEW);
+        remove_spawn_chdir(A_OLD);
     }
 }

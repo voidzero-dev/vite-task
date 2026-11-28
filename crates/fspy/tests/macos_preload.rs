@@ -921,6 +921,60 @@ async fn posix_spawn_addfchdir_np_child_only_fd_and_realloc_actions() -> anyhow:
                 libc::WIFEXITED(status2) && libc::WEXITSTATUS(status2) == 0,
                 "child2 failed with raw status {status2:#x}"
             );
+
+            // 3. A failing add can still grow (and move) the list: libsystem grows
+            //    a full list before rejecting an overlong chdir path with
+            //    `ENAMETOOLONG`. `addchdir_np(sub)` + `addopen` fill the initial
+            //    two slots, so the chdir must follow the list through that call.
+            let overlong =
+                CString::new(vec![b'a'; usize::try_from(libc::PATH_MAX).unwrap()]).unwrap();
+            let mut grown_actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+            // SAFETY: valid uninitialized handle and NUL-terminated paths.
+            unsafe {
+                assert_eq!(libc::posix_spawn_file_actions_init(&raw mut grown_actions), 0);
+                assert_eq!(
+                    posix_spawn_file_actions_addchdir_np(&raw mut grown_actions, sub_c.as_ptr()),
+                    0
+                );
+                assert_eq!(
+                    libc::posix_spawn_file_actions_addopen(
+                        &raw mut grown_actions,
+                        child_fd,
+                        c"/dev/null".as_ptr(),
+                        libc::O_RDONLY,
+                        0,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    posix_spawn_file_actions_addchdir_np(&raw mut grown_actions, overlong.as_ptr()),
+                    libc::ENAMETOOLONG
+                );
+            }
+            let mut child3: libc::pid_t = 0;
+            // SAFETY: all pointers are valid C strings/arrays and `grown_actions` is initialized.
+            let rc3 = unsafe {
+                libc::posix_spawn(
+                    &raw mut child3,
+                    prog.as_ptr(),
+                    &raw const grown_actions,
+                    std::ptr::null(),
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                )
+            };
+            // SAFETY: destroying initialized `grown_actions`.
+            unsafe {
+                assert_eq!(libc::posix_spawn_file_actions_destroy(&raw mut grown_actions), 0);
+            }
+            assert_eq!(rc3, 0, "posix_spawn(./helper) after a failed growing add failed: {rc3}");
+            let mut status3: libc::c_int = 0;
+            // SAFETY: `child3` is our child and `status3` is writable.
+            assert_eq!(unsafe { libc::waitpid(child3, &raw mut status3, 0) }, child3);
+            assert!(
+                libc::WIFEXITED(status3) && libc::WEXITSTATUS(status3) == 0,
+                "child3 failed with raw status {status3:#x}"
+            );
         })
         .await?;
 
