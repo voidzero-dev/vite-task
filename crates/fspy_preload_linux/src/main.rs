@@ -43,7 +43,7 @@ mod runtime {
     };
     use linux_raw_sys::general::{
         AT_EMPTY_PATH, AT_FDCWD, O_ACCMODE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
-        RENAME_EXCHANGE, SIG_SETMASK, open_how,
+        RENAME_EXCHANGE, SIG_SETMASK, STATX_INO, open_how, statx,
     };
     use syscalls::Sysno;
 
@@ -69,6 +69,8 @@ mod runtime {
         ipc_channel_conf: ChannelConf<'static>,
         preload_path: &'static IpcStr,
         sender: Option<Sender>,
+        /// The root directory when this image started (see [`report_unresolved`]).
+        start_root: Option<RootId>,
     }
 
     /// Scratch memory for one `execve` re-routed through the launcher: the
@@ -176,6 +178,7 @@ mod runtime {
 
         let bootstrap = Bootstrap::from_env(stack.envs(), bump);
         let sender = bootstrap.ipc_channel_conf.sender(bump);
+        let start_root = root_identity().ok();
 
         // SAFETY: single-threaded startup before arming seccomp.
         unsafe {
@@ -183,6 +186,7 @@ mod runtime {
                 ipc_channel_conf: bootstrap.ipc_channel_conf,
                 preload_path: bootstrap.preload_path,
                 sender,
+                start_root,
             });
         }
 
@@ -504,11 +508,12 @@ mod runtime {
     /// Reports a path-based syscall to the IPC channel. `path_ptr` is the
     /// trapped syscall's own argument, which `fspy_elf_loader` assumes valid.
     ///
-    /// A path that can't be resolved marks the trace incomplete, except when
-    /// the program's own seccomp policy denies the lookup (`getcwd` or
-    /// `readlinkat`) with `EPERM`. Sandboxes such as Chromium's renderer deny
-    /// every filesystem syscall that way and reach files only through
-    /// descriptors and brokers whose opens are tracked where they happen.
+    /// A path that can't be resolved marks the trace incomplete (see
+    /// [`report_unresolved`]), except when the program's own seccomp policy
+    /// denies the lookup (`getcwd` or `readlinkat`) with `EPERM`. Sandboxes
+    /// such as Chromium's renderer deny every filesystem syscall that way and
+    /// reach files only through descriptors and brokers whose opens are
+    /// tracked where they happen.
     fn report_path_at(
         dirfd: Option<BorrowedFd<'_>>,
         path_ptr: usize,
@@ -546,7 +551,7 @@ mod runtime {
             Err(Error::PERM) => {}
             // The access happens, but its path is unknown (for example a cwd
             // longer than `PATH_MAX`), so the trace is incomplete.
-            Ok(None) | Err(_) => report_loss(),
+            Ok(None) | Err(_) => report_unresolved(),
         }
     }
 
@@ -556,7 +561,7 @@ mod runtime {
             Ok(Some(resolved)) => send_path(mode, BStr::new(resolved.as_units())),
             Ok(None) if !is_open_fd(fd) => {}
             Err(Error::PERM) => {}
-            Ok(None) | Err(_) => report_loss(),
+            Ok(None) | Err(_) => report_unresolved(),
         }
     }
 
@@ -565,7 +570,7 @@ mod runtime {
     fn report_exec_read(path: Option<&BStr>) {
         match path {
             Some(path) => send_path(AccessMode::Read, path),
-            None => report_loss(),
+            None => report_unresolved(),
         }
     }
 
@@ -573,6 +578,43 @@ mod runtime {
     /// working directory stays usable for relative paths even once unlinked.
     fn is_open_fd(fd: BorrowedFd<'_>) -> bool {
         fd.as_raw_fd() == CWD.as_raw_fd() || fspy_nostd::fs::fcntl_is_cloexec(fd).is_ok()
+    }
+
+    /// Identity of a root directory: its device major and minor, and inode.
+    type RootId = (u32, u32, u64);
+
+    /// Returns the identity of the process's current root directory.
+    fn root_identity() -> Result<RootId> {
+        let mut stx = core::mem::MaybeUninit::<statx>::zeroed();
+        // SAFETY: `statx` writes at most `size_of::<statx>()` bytes to `stx`,
+        // and the path is a static NUL-terminated string.
+        unsafe {
+            syscalls::syscall!(
+                Sysno::statx,
+                CWD.as_raw_fd().cast_unsigned(),
+                c"/".as_ptr(),
+                0,
+                STATX_INO,
+                stx.as_mut_ptr()
+            )
+        }?;
+        // SAFETY: zero-initialized, and `statx` filled the fields read below.
+        let stx = unsafe { stx.assume_init() };
+        Ok((stx.stx_dev_major, stx.stx_dev_minor, stx.stx_ino))
+    }
+
+    /// Marks the trace incomplete for an access whose path can't be resolved,
+    /// unless the process changed its root directory since this image
+    /// started. Paths inside such a `chroot` can't name files of the tracked
+    /// filesystem anyway. Chromium's sandbox confines its zygote and
+    /// renderers to an empty, deleted directory without `/proc`, where every
+    /// lookup fails, and reaches files only through descriptors opened before.
+    fn report_unresolved() {
+        match root_identity() {
+            Ok(now) if runtime().start_root.is_some_and(|start| start != now) => {}
+            Err(Error::PERM) => {}
+            _ => report_loss(),
+        }
     }
 
     /// Marks the trace incomplete, so the run is reported as untracked
