@@ -580,7 +580,7 @@ mod runtime {
             return false;
         }
         // SAFETY: `call.args[1]` is the trapped `faccessat` pathname pointer.
-        let Ok(c_path) = (unsafe { fspy_elf_loader::user_cstr(call.args[1]) }) else {
+        let Ok(c_path) = (unsafe { fspy_elf_loader::user_path(call.args[1]) }) else {
             return false;
         };
         c_path.count().as_units() == NESTED_PROBE_PATH_UNIX_BYTES

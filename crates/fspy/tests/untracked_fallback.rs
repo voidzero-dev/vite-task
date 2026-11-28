@@ -171,7 +171,7 @@ async fn unresolvable_relative_path_reports_tracking_incomplete() {
         .expect("failed to spawn the child");
     let termination = tracked.wait_handle.await.expect("failed to wait for the child");
     assert!(termination.status.success(), "the child failed: {:?}", termination.status);
-    assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
+    assert!(matches!(termination.path_accesses, Err(UntrackedReason::Incomplete)));
 }
 
 /// An exec whose relative path can't be resolved (here under a working
@@ -221,7 +221,7 @@ async fn unresolvable_exec_path_reports_tracking_incomplete() {
         .expect("failed to spawn the deep-cwd child");
     let termination = tracked.wait_handle.await.expect("failed to wait for the deep-cwd child");
     assert!(termination.status.success(), "the deep-cwd child failed: {:?}", termination.status);
-    assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
+    assert!(matches!(termination.path_accesses, Err(UntrackedReason::Incomplete)));
 }
 
 /// After the working directory is unlinked, a relative access through `..`
@@ -244,7 +244,7 @@ async fn access_from_deleted_cwd_reports_tracking_incomplete() {
         .expect("failed to spawn the child");
     let termination = tracked.wait_handle.await.expect("failed to wait for the child");
     assert!(termination.status.success(), "the child failed: {:?}", termination.status);
-    assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
+    assert!(matches!(termination.path_accesses, Err(UntrackedReason::Incomplete)));
 }
 
 /// A relative `TMPDIR` names the launcher relative to the parent's directory,

@@ -1087,6 +1087,6 @@ async fn unresolvable_relative_path_reports_tracking_incomplete() -> anyhow::Res
         fspy::Command::from(cmd).spawn(tokio_util::sync::CancellationToken::new()).await?;
     let termination = tracked.wait_handle.await?;
     assert!(termination.status.success(), "the child failed: {:?}", termination.status);
-    assert!(matches!(termination.path_accesses, Err(fspy::TrackingIncomplete)));
+    assert!(matches!(termination.path_accesses, Err(fspy::UntrackedReason::Incomplete)));
     Ok(())
 }
