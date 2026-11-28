@@ -68,7 +68,10 @@ Do not try to close these in this crate unless a real target requires it:
   still works via mmap; leave brk alone.
 - **External `/proc` views.** `/proc/self/exe` and `/proc/<pid>/exe` are
   virtualized inside the tracked process, while external `/proc/<pid>/exe`
-  observers still see the launcher binary.
+  observers still see the launcher binary. `/proc/self/auxv` still holds the
+  kernel's vector for the launcher, so its `AT_PHDR`, `AT_PHNUM`, `AT_ENTRY`,
+  and `AT_BASE` differ from what `getauxval` and the startup stack report, and
+  inspecting program headers through it finds the launcher's.
 - **Privileged / unsupported binaries.** `PR_SET_NO_NEW_PRIVS` is enabled for
   seccomp (so setuid/setgid and file-capability escalations do not apply), and
   ELF32 and `binfmt_misc` binaries are rejected with `ENOEXEC`.
@@ -98,6 +101,15 @@ Do not try to close these in this crate unless a real target requires it:
   process tree changes its mount namespace or root (`chroot`, `pivot_root`, or
   a private `/tmp` mount hiding the materialized launcher path), subsequent
   child `execve` calls fail with `ENOENT`.
+- **Shared descriptor tables.** In a child that shares its parent's descriptor
+  table (`CLONE_FILES` without `CLONE_THREAD`, with or without `CLONE_VM`), the
+  descriptors a tracked `execve` opens stay open in the processes still sharing
+  the table after the exec, so repeated execs from such children can exhaust
+  descriptors (`EMFILE`).
+- **`kcmp`-denied environments.** Where `kcmp` is denied, a shared-VM child
+  created with `CLONE_CHILD_CLEARTID` that execs does not have its
+  `clear_child_tid` word cleared and woken, so a parent waiting on that futex
+  can hang.
 - **Signal stacks.** A trapped syscall delivers `SIGSYS` on the current stack
   before switching to a private one, so a handler that makes a trapped syscall
   on a `sigaltstack` needs room for one more kernel signal frame (about
@@ -122,8 +134,15 @@ Do not try to close these in this crate unless a real target requires it:
     `SIGSYS` handler installed in a raw `CLONE_VM` child is replaced by the
     fatal default.
   - A virtually pending `SIGSYS` is lost across `exec`.
-  - A `SIGSYS` sent while virtually blocked can interrupt otherwise untrapped
-    blocking I/O with `EINTR`.
+  - A handler that blocks `SIGSYS` by editing its `ucontext`'s `uc_sigmask`
+    (including with `sigfillset`) leaves the real `SIGSYS` blocked after it
+    returns, so the next trapped syscall terminates the process.
+  - An asynchronous, non-seccomp `SIGSYS` (from `kill`, `tgkill`, or a timer)
+    interrupts otherwise untrapped blocking syscalls with `EINTR` when it is
+    virtually blocked, when `SIGSYS` is ignored, and when the target's handler
+    was installed with `SA_RESTART`. A process-directed one can stay pending
+    indefinitely on a thread that virtually blocks it, even while another
+    thread has it unblocked.
 - GNU properties, other arches, growable stack (fixed 8–64 MiB from
   `RLIMIT_STACK` + guard), and personality cleanup.
 
