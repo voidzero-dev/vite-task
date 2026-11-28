@@ -7,12 +7,13 @@ use std::{
 };
 
 use allocator_api2::vec::Vec as AllocVec;
-use fspy_nostd::{BorrowedFd, CStr, CWD, Thin};
+use fspy_nostd::{BorrowedFd, CStr, CWD, Error, Result, Thin};
 use fspy_nostd_alloc::fs::fd_path;
+use fspy_shared::ipc::AccessMode;
 use fspy_shared_unix::RawExec;
 use libc::{c_char, c_int};
 
-use crate::{client::global_client, macros::intercept};
+use crate::{client::global_client, macros::intercept, which};
 
 type PosixSpawnFn = unsafe extern "C" fn(
     pid: *mut libc::pid_t,
@@ -589,7 +590,7 @@ unsafe fn handle_posix_spawn(
 
     let arena = fspy_nostd_alloc::pooled_bump();
     let raw_in = RawExec { prog: file, argv: argv.cast(), envp: envp.cast() };
-    let raw_command = match resolve_spawn_chdir_in(file_actions, &arena) {
+    let spawn_cwd = match resolve_spawn_chdir_in(file_actions, &arena) {
         ResolvedChdir::Unresolvable
             if file.addr() >= 4096 && {
                 // SAFETY: `file` is non-null and outside page 0, forwarded from `posix_spawn(p)`.
@@ -605,34 +606,53 @@ unsafe fn handle_posix_spawn(
             if let Err(err) = client.inject_env(&mut exec) {
                 return err.raw_os_error();
             }
-            RawExec::from_exec(exec)
-        }
-        resolved => {
-            let spawn_cwd = match resolved {
-                ResolvedChdir::Dir(dir) => Some(dir),
-                ResolvedChdir::None | ResolvedChdir::Unresolvable => None,
+            let raw_command = RawExec::from_exec(exec);
+            // SAFETY: caller's pointers are forwarded unchanged, and `raw_command`'s
+            // strings and arrays live in `arena`, which outlives this call.
+            return unsafe {
+                original(
+                    pid,
+                    raw_command.prog,
+                    file_actions,
+                    attrp,
+                    raw_command.argv.cast(),
+                    raw_command.envp.cast(),
+                )
             };
-            // SAFETY: file, argv, and envp are valid pointers forwarded from posix_spawn(p).
-            match unsafe {
-                client.handle_exec_in_dir(search_path, spawn_cwd.as_deref(), raw_in, &arena)
-            } {
-                Ok(raw) => raw,
-                Err(err) => return err.raw_os_error(),
-            }
+        }
+        ResolvedChdir::Dir(dir) => Some(dir),
+        ResolvedChdir::None | ResolvedChdir::Unresolvable => None,
+    };
+    // Prepares and spawns one candidate program.
+    let spawn_program = |prog: *const c_char| -> Result<()> {
+        let raw_in = RawExec { prog, argv: argv.cast(), envp: envp.cast() };
+        // SAFETY: argv and envp are valid pointers forwarded from posix_spawn(p).
+        let raw = unsafe { client.handle_exec_in_dir(spawn_cwd.as_deref(), raw_in, &arena) }?;
+        // SAFETY: caller's pointers are forwarded unchanged, and `raw`'s strings
+        // and arrays live in `arena`, which outlives this call.
+        match unsafe {
+            original(pid, raw.prog, file_actions, attrp, raw.argv.cast(), raw.envp.cast())
+        } {
+            0 => Ok(()),
+            err => Err(Error::from_raw_os_error(err)),
         }
     };
-    // SAFETY: caller's pointers are forwarded unchanged, and `raw_command`'s
-    // strings and arrays live in `arena`, which outlives this call.
-    unsafe {
-        original(
-            pid,
-            raw_command.prog,
-            file_actions,
-            attrp,
-            raw_command.argv.cast(),
-            raw_command.envp.cast(),
+    let result = if search_path && file.addr() >= 4096 {
+        // SAFETY: `file` is non-null and outside page 0, forwarded from `posix_spawnp`.
+        let file_bytes = unsafe { CStr::<Thin>::from_ptr(file.cast()) }.count();
+        which::try_path_candidates(
+            file_bytes.as_units(),
+            spawn_cwd.as_deref(),
+            &arena,
+            |candidate| client.send_path(AccessMode::Read, candidate),
+            |candidate| spawn_program(candidate.as_ptr().cast()),
+            // Darwin `posix_spawnp` has no `/bin/sh` fallback.
+            |_| Err(Error::NOEXEC),
         )
-    }
+    } else {
+        spawn_program(file)
+    };
+    result.map_or_else(Error::raw_os_error, |()| 0)
 }
 
 intercept!(posix_spawnp(64): PosixSpawnFn);

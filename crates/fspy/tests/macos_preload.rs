@@ -191,17 +191,38 @@ async fn which_path_search_handles_unset_empty_and_directory_entries() -> anyhow
         &format!("#!/bin/sh\ncat \"{}\" >/dev/null\n", empty_marker.display()),
     )?;
 
+    // A `broken_tool` whose interpreter is missing in the first PATH entry, a
+    // working one in the second, and a script without `#!`, which `execvp`
+    // (unlike `posix_spawnp`) runs with `/bin/sh`.
+    let dir_with_broken = root.join("dir_with_broken");
+    fs::create_dir(&dir_with_broken)?;
+    write_executable(&dir_with_broken.join("broken_tool"), "#!/nonexistent/fspy-interpreter\n")?;
+    let broken_skip_marker = root.join("marker_broken_skip");
+    fs::write(&broken_skip_marker, "ok")?;
+    write_executable(
+        &dir_with_real.join("broken_tool"),
+        &format!("#!/bin/sh\ncat \"{}\" >/dev/null\n", broken_skip_marker.display()),
+    )?;
+    let no_shebang_marker = root.join("marker_no_shebang");
+    fs::write(&no_shebang_marker, "ok")?;
+    write_executable(
+        &dir_with_real.join("no_shebang"),
+        &format!("cat \"{}\" >/dev/null\n", no_shebang_marker.display()),
+    )?;
+
     let args = (
         dir_with_subdir.to_str().unwrap().to_owned(),
         dir_with_real.to_str().unwrap().to_owned(),
         empty_entry_cwd.to_str().unwrap().to_owned(),
+        dir_with_broken.to_str().unwrap().to_owned(),
     );
 
-    let accesses = track_fn!(args, |(dir_with_subdir, dir_with_real, empty_entry_cwd): (
-        String,
-        String,
-        String
-    )| {
+    let accesses = track_fn!(args, |(
+        dir_with_subdir,
+        dir_with_real,
+        empty_entry_cwd,
+        dir_with_broken,
+    ): (String, String, String, String)| {
         // 1. Directory on PATH is skipped in favor of a later regular executable.
         run_in_fork(|| {
             let path = format!("{dir_with_subdir}:{dir_with_real}:/bin:/usr/bin");
@@ -252,11 +273,60 @@ async fn which_path_search_handles_unset_empty_and_directory_entries() -> anyhow
             // SAFETY: `prog` and `argv` are valid.
             unsafe { libc::execvp(prog.as_ptr(), argv.as_ptr()) };
         });
+
+        // 5. A candidate that fails to exec (its interpreter is missing) moves on
+        //    to the next PATH entry, for `execvp` and `posix_spawnp` alike.
+        let broken_path = format!("{dir_with_broken}:{dir_with_real}:/bin:/usr/bin");
+        run_in_fork(|| {
+            // SAFETY: single-threaded forked child.
+            unsafe { std::env::set_var("PATH", &broken_path) };
+            let prog = c"broken_tool";
+            let argv = [prog.as_ptr(), null()];
+            // SAFETY: `prog` and `argv` are valid.
+            unsafe { libc::execvp(prog.as_ptr(), argv.as_ptr()) };
+        });
+        run_in_fork(|| {
+            // SAFETY: single-threaded forked child.
+            unsafe { std::env::set_var("PATH", &broken_path) };
+            let prog = c"broken_tool";
+            let argv = [prog.as_ptr().cast_mut(), std::ptr::null_mut()];
+            let mut pid: libc::pid_t = 0;
+            // SAFETY: all pointers are valid, and `environ` is this process's environment.
+            let rc = unsafe {
+                libc::posix_spawnp(
+                    &raw mut pid,
+                    prog.as_ptr(),
+                    null(),
+                    null(),
+                    argv.as_ptr(),
+                    (*libc::_NSGetEnviron()).cast_const(),
+                )
+            };
+            assert_eq!(rc, 0, "posix_spawnp(broken_tool) failed: {rc}");
+            let mut status = 0;
+            // SAFETY: `pid` is our child and `status` is writable.
+            assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+            // SAFETY: exit the forked child cleanly.
+            unsafe { libc::_exit(0) };
+        });
+
+        // 6. `execvp` runs an executable without a recognized format with `/bin/sh`.
+        run_in_fork(|| {
+            // SAFETY: single-threaded forked child.
+            unsafe { std::env::set_var("PATH", &dir_with_real) };
+            let prog = c"no_shebang";
+            let argv = [prog.as_ptr(), null()];
+            // SAFETY: `prog` and `argv` are valid.
+            unsafe { libc::execvp(prog.as_ptr(), argv.as_ptr()) };
+        });
     })
     .await?;
 
     assert_contains(&accesses, &skipped_marker, PathAccess::Read);
     assert_contains(&accesses, &empty_marker, PathAccess::Read);
+    assert_contains(&accesses, &broken_skip_marker, PathAccess::Read);
+    assert_contains(&accesses, &no_shebang_marker, PathAccess::Read);
 
     Ok(())
 }

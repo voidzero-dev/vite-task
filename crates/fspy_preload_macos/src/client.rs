@@ -8,8 +8,6 @@ use fspy_shared::ipc::{AccessMode, IpcPath, channel::Sender};
 use fspy_shared_unix::{Exec, RawExec, macos::EncodedPayload};
 use libc::{c_char, c_int};
 
-use crate::which;
-
 pub struct Client<'a> {
     encoded_payload: EncodedPayload<'a>,
     ipc_sender: Option<Sender>,
@@ -44,7 +42,8 @@ impl Client<'_> {
         ipc_sender.send(&mode.with_path(IpcPath::from_bytes(bytes)));
     }
 
-    /// Resolves and prepares an exec call, optionally searching `PATH` first.
+    /// Prepares an exec call for an already chosen program (callers search
+    /// `PATH` with [`crate::which::try_path_candidates`]).
     ///
     /// # Safety
     ///
@@ -53,16 +52,14 @@ impl Client<'_> {
     ///
     /// # Errors
     ///
-    /// Returns OS-compatible `errno` values from `PATH` lookup or exec
-    /// preparation.
+    /// Returns OS-compatible `errno` values from exec preparation.
     pub unsafe fn handle_exec<A: Allocator>(
         &self,
-        search_path: bool,
         raw_exec: RawExec,
         allocator: &A,
     ) -> Result<RawExec> {
         // SAFETY: caller upholds `RawExec::to_exec`'s pointer contract.
-        unsafe { self.handle_exec_in_dir(search_path, None, raw_exec, allocator) }
+        unsafe { self.handle_exec_in_dir(None, raw_exec, allocator) }
     }
 
     /// Resolves and prepares an exec call, resolving relative paths against
@@ -76,22 +73,15 @@ impl Client<'_> {
     ///
     /// # Errors
     ///
-    /// Returns OS-compatible `errno` values from `PATH` lookup or exec
-    /// preparation.
+    /// Returns OS-compatible `errno` values from exec preparation.
     pub unsafe fn handle_exec_in_dir<A: Allocator>(
         &self,
-        search_path: bool,
         cwd: Option<&[u8]>,
         raw_exec: RawExec,
         allocator: &A,
     ) -> Result<RawExec> {
         // SAFETY: caller upholds `RawExec::to_exec`'s pointer contract.
         let mut exec = unsafe { raw_exec.to_exec(allocator) }?;
-        if search_path {
-            exec.program = which::resolve_in_path(&exec.program, cwd, allocator, |candidate| {
-                self.send_path(AccessMode::Read, candidate);
-            })?;
-        }
         self.encoded_payload.prepare_exec_in_dir(&mut exec, cwd, |path| {
             self.send_path(AccessMode::Read, path);
         })?;
