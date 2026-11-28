@@ -286,12 +286,10 @@ fn clone_ipc_str(s: &IpcStr) -> Box<IpcStr> {
 }
 
 fn materialize_preload() -> Option<Box<IpcStr>> {
-    PRELOAD_LINUX
-        .materialize()
-        .executable()
-        .at_user_temp_dir("vp_run")
-        .ok()
-        .map(|p| p.as_path().into())
+    let path = PRELOAD_LINUX.materialize().executable().at_user_temp_dir("vp_run").ok()?;
+    // Every tracked exec re-enters the launcher by this path, so a relative
+    // `TMPDIR` must not be resolved against a tracked process's own cwd.
+    std::path::absolute(&path).ok().map(|path| path.as_path().into())
 }
 
 /// Probes once on a dedicated short-lived OS thread whether

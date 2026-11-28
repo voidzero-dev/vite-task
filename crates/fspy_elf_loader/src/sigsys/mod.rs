@@ -50,14 +50,17 @@ pub fn handler_addr() -> usize {
     (sigsys_trampoline as *const ()).addr()
 }
 
-/// Borrows a user C string directly from `addr`.
+/// Borrows a user path from `addr`, scanning at most `PATH_MAX` bytes as the
+/// kernel does.
 ///
 /// # Safety
 ///
-/// See [`usermem::user_cstr`].
-pub unsafe fn user_cstr<'a>(addr: usize) -> Result<CStr<'a, Thin>> {
+/// See [`usermem::user_cstr_bounded`].
+pub unsafe fn user_path<'a>(addr: usize) -> Result<CStr<'a, Thin>> {
     // SAFETY: forwarded from caller contract.
-    unsafe { usermem::user_cstr(addr) }
+    let path = unsafe { usermem::user_cstr_bounded(addr, fspy_nostd::fs::PATH_MAX) }?;
+    // SAFETY: `path` is followed by its NUL terminator and valid for `'a`.
+    Ok(unsafe { CStr::<Thin>::from_ptr(path.as_ptr()) })
 }
 
 /// Copies a user `Copy` value.

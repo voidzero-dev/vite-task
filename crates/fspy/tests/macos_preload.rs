@@ -191,17 +191,38 @@ async fn which_path_search_handles_unset_empty_and_directory_entries() -> anyhow
         &format!("#!/bin/sh\ncat \"{}\" >/dev/null\n", empty_marker.display()),
     )?;
 
+    // A `broken_tool` whose interpreter is missing in the first PATH entry, a
+    // working one in the second, and a script without `#!`, which `execvp`
+    // (unlike `posix_spawnp`) runs with `/bin/sh`.
+    let dir_with_broken = root.join("dir_with_broken");
+    fs::create_dir(&dir_with_broken)?;
+    write_executable(&dir_with_broken.join("broken_tool"), "#!/nonexistent/fspy-interpreter\n")?;
+    let broken_skip_marker = root.join("marker_broken_skip");
+    fs::write(&broken_skip_marker, "ok")?;
+    write_executable(
+        &dir_with_real.join("broken_tool"),
+        &format!("#!/bin/sh\ncat \"{}\" >/dev/null\n", broken_skip_marker.display()),
+    )?;
+    let no_shebang_marker = root.join("marker_no_shebang");
+    fs::write(&no_shebang_marker, "ok")?;
+    write_executable(
+        &dir_with_real.join("no_shebang"),
+        &format!("cat \"{}\" >/dev/null\n", no_shebang_marker.display()),
+    )?;
+
     let args = (
         dir_with_subdir.to_str().unwrap().to_owned(),
         dir_with_real.to_str().unwrap().to_owned(),
         empty_entry_cwd.to_str().unwrap().to_owned(),
+        dir_with_broken.to_str().unwrap().to_owned(),
     );
 
-    let accesses = track_fn!(args, |(dir_with_subdir, dir_with_real, empty_entry_cwd): (
-        String,
-        String,
-        String
-    )| {
+    let accesses = track_fn!(args, |(
+        dir_with_subdir,
+        dir_with_real,
+        empty_entry_cwd,
+        dir_with_broken,
+    ): (String, String, String, String)| {
         // 1. Directory on PATH is skipped in favor of a later regular executable.
         run_in_fork(|| {
             let path = format!("{dir_with_subdir}:{dir_with_real}:/bin:/usr/bin");
@@ -252,11 +273,60 @@ async fn which_path_search_handles_unset_empty_and_directory_entries() -> anyhow
             // SAFETY: `prog` and `argv` are valid.
             unsafe { libc::execvp(prog.as_ptr(), argv.as_ptr()) };
         });
+
+        // 5. A candidate that fails to exec (its interpreter is missing) moves on
+        //    to the next PATH entry, for `execvp` and `posix_spawnp` alike.
+        let broken_path = format!("{dir_with_broken}:{dir_with_real}:/bin:/usr/bin");
+        run_in_fork(|| {
+            // SAFETY: single-threaded forked child.
+            unsafe { std::env::set_var("PATH", &broken_path) };
+            let prog = c"broken_tool";
+            let argv = [prog.as_ptr(), null()];
+            // SAFETY: `prog` and `argv` are valid.
+            unsafe { libc::execvp(prog.as_ptr(), argv.as_ptr()) };
+        });
+        run_in_fork(|| {
+            // SAFETY: single-threaded forked child.
+            unsafe { std::env::set_var("PATH", &broken_path) };
+            let prog = c"broken_tool";
+            let argv = [prog.as_ptr().cast_mut(), std::ptr::null_mut()];
+            let mut pid: libc::pid_t = 0;
+            // SAFETY: all pointers are valid, and `environ` is this process's environment.
+            let rc = unsafe {
+                libc::posix_spawnp(
+                    &raw mut pid,
+                    prog.as_ptr(),
+                    null(),
+                    null(),
+                    argv.as_ptr(),
+                    (*libc::_NSGetEnviron()).cast_const(),
+                )
+            };
+            assert_eq!(rc, 0, "posix_spawnp(broken_tool) failed: {rc}");
+            let mut status = 0;
+            // SAFETY: `pid` is our child and `status` is writable.
+            assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+            // SAFETY: exit the forked child cleanly.
+            unsafe { libc::_exit(0) };
+        });
+
+        // 6. `execvp` runs an executable without a recognized format with `/bin/sh`.
+        run_in_fork(|| {
+            // SAFETY: single-threaded forked child.
+            unsafe { std::env::set_var("PATH", &dir_with_real) };
+            let prog = c"no_shebang";
+            let argv = [prog.as_ptr(), null()];
+            // SAFETY: `prog` and `argv` are valid.
+            unsafe { libc::execvp(prog.as_ptr(), argv.as_ptr()) };
+        });
     })
     .await?;
 
     assert_contains(&accesses, &skipped_marker, PathAccess::Read);
     assert_contains(&accesses, &empty_marker, PathAccess::Read);
+    assert_contains(&accesses, &broken_skip_marker, PathAccess::Read);
+    assert_contains(&accesses, &no_shebang_marker, PathAccess::Read);
 
     Ok(())
 }
@@ -921,10 +991,102 @@ async fn posix_spawn_addfchdir_np_child_only_fd_and_realloc_actions() -> anyhow:
                 libc::WIFEXITED(status2) && libc::WEXITSTATUS(status2) == 0,
                 "child2 failed with raw status {status2:#x}"
             );
+
+            // 3. A failing add can still grow (and move) the list: libsystem grows
+            //    a full list before rejecting an overlong chdir path with
+            //    `ENAMETOOLONG`. `addchdir_np(sub)` + `addopen` fill the initial
+            //    two slots, so the chdir must follow the list through that call.
+            let overlong =
+                CString::new(vec![b'a'; usize::try_from(libc::PATH_MAX).unwrap()]).unwrap();
+            let mut grown_actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+            // SAFETY: valid uninitialized handle and NUL-terminated paths.
+            unsafe {
+                assert_eq!(libc::posix_spawn_file_actions_init(&raw mut grown_actions), 0);
+                assert_eq!(
+                    posix_spawn_file_actions_addchdir_np(&raw mut grown_actions, sub_c.as_ptr()),
+                    0
+                );
+                assert_eq!(
+                    libc::posix_spawn_file_actions_addopen(
+                        &raw mut grown_actions,
+                        child_fd,
+                        c"/dev/null".as_ptr(),
+                        libc::O_RDONLY,
+                        0,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    posix_spawn_file_actions_addchdir_np(&raw mut grown_actions, overlong.as_ptr()),
+                    libc::ENAMETOOLONG
+                );
+            }
+            let mut child3: libc::pid_t = 0;
+            // SAFETY: all pointers are valid C strings/arrays and `grown_actions` is initialized.
+            let rc3 = unsafe {
+                libc::posix_spawn(
+                    &raw mut child3,
+                    prog.as_ptr(),
+                    &raw const grown_actions,
+                    std::ptr::null(),
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                )
+            };
+            // SAFETY: destroying initialized `grown_actions`.
+            unsafe {
+                assert_eq!(libc::posix_spawn_file_actions_destroy(&raw mut grown_actions), 0);
+            }
+            assert_eq!(rc3, 0, "posix_spawn(./helper) after a failed growing add failed: {rc3}");
+            let mut status3: libc::c_int = 0;
+            // SAFETY: `child3` is our child and `status3` is writable.
+            assert_eq!(unsafe { libc::waitpid(child3, &raw mut status3, 0) }, child3);
+            assert!(
+                libc::WIFEXITED(status3) && libc::WEXITSTATUS(status3) == 0,
+                "child3 failed with raw status {status3:#x}"
+            );
         })
         .await?;
 
     assert_contains(&accesses, &marker, PathAccess::Read);
 
+    Ok(())
+}
+
+/// When resolving a relative path fails (here opening `.` hits `EMFILE`)
+/// while the call itself still succeeds, the trace is reported incomplete
+/// instead of complete without the access.
+#[test(tokio::test)]
+async fn unresolvable_relative_path_reports_tracking_incomplete() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::tempdir()?;
+    let root = tmp_dir.path().canonicalize()?;
+    fs::write(root.join("input"), "data")?;
+
+    let cmd = test_utils::command_for_fn!(root.to_str().unwrap().to_owned(), |root: String| {
+        std::env::set_current_dir(root).unwrap();
+        // Fill the descriptor table, so the tracker can't open `.`.
+        let mut fds = Vec::new();
+        loop {
+            // SAFETY: opening `/dev/null` read-only has no preconditions.
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+            if fd < 0 {
+                break;
+            }
+            fds.push(fd);
+        }
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: valid NUL-terminated relative path and writable `stat` storage.
+        let rc = unsafe { libc::stat(c"input".as_ptr(), st.as_mut_ptr()) };
+        for fd in fds {
+            // SAFETY: closing descriptors this closure opened.
+            unsafe { libc::close(fd) };
+        }
+        assert_eq!(rc, 0, "stat(input) failed");
+    });
+    let tracked =
+        fspy::Command::from(cmd).spawn(tokio_util::sync::CancellationToken::new()).await?;
+    let termination = tracked.wait_handle.await?;
+    assert!(termination.status.success(), "the child failed: {:?}", termination.status);
+    assert!(matches!(termination.path_accesses, Err(fspy::TrackingIncomplete)));
     Ok(())
 }

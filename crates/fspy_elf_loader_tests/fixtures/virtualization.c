@@ -3845,9 +3845,46 @@ static int run_validate_exec_eexist_test(void) {
     return 0;
 }
 
+/* ---- argv-cmdline subcommand (argv writes reach /proc/self/cmdline) ---- */
+
+static int run_argv_cmdline_test(char *arg) {
+    size_t len = strlen(arg);
+    memset(arg, 'x', len);
+
+    char buf[4096];
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        fail("open /proc/self/cmdline");
+    }
+    ssize_t n = read(fd, buf, sizeof buf);
+    close(fd);
+    if (n <= 0) {
+        fail("read /proc/self/cmdline");
+    }
+    int found_scrubbed = 0;
+    for (ssize_t start = 0; start < n;) {
+        size_t field = strnlen(buf + start, (size_t)(n - start));
+        if (field == strlen("argv-cmdline") && memcmp(buf + start, "argv-cmdline", field) == 0) {
+            fail("/proc/self/cmdline still shows the overwritten argument");
+        }
+        if (field == len && strspn(buf + start, "x") == len) {
+            found_scrubbed = 1;
+        }
+        start += (ssize_t)field + 1;
+    }
+    if (!found_scrubbed) {
+        fail("/proc/self/cmdline does not show the overwritten argument");
+    }
+    write_all(STDOUT_FILENO, "argv-cmdline-ok\n", 16);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fail("missing subcommand");
+    }
+    if (strcmp(argv[1], "argv-cmdline") == 0) {
+        return run_argv_cmdline_test(argv[1]);
     }
     if (strcmp(argv[1], "reexec-exit-73") == 0) {
         _exit(73);

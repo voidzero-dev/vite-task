@@ -8,8 +8,6 @@ use fspy_shared::ipc::{AccessMode, IpcPath, channel::Sender};
 use fspy_shared_unix::{Exec, RawExec, macos::EncodedPayload};
 use libc::{c_char, c_int};
 
-use crate::which;
-
 pub struct Client<'a> {
     encoded_payload: EncodedPayload<'a>,
     ipc_sender: Option<Sender>,
@@ -33,6 +31,14 @@ impl<'a> Client<'a> {
 }
 
 impl Client<'_> {
+    /// Marks the trace incomplete, so the run is reported as untracked
+    /// instead of cached with a missing access.
+    pub fn report_loss(&self) {
+        if let Some(ipc_sender) = &self.ipc_sender {
+            ipc_sender.report_loss();
+        }
+    }
+
     pub fn send_path(&self, mode: AccessMode, path: &BStr) {
         let Some(ipc_sender) = &self.ipc_sender else {
             return;
@@ -44,7 +50,8 @@ impl Client<'_> {
         ipc_sender.send(&mode.with_path(IpcPath::from_bytes(bytes)));
     }
 
-    /// Resolves and prepares an exec call, optionally searching `PATH` first.
+    /// Prepares an exec call for an already chosen program (callers search
+    /// `PATH` with [`crate::which::try_path_candidates`]).
     ///
     /// # Safety
     ///
@@ -53,16 +60,14 @@ impl Client<'_> {
     ///
     /// # Errors
     ///
-    /// Returns OS-compatible `errno` values from `PATH` lookup or exec
-    /// preparation.
+    /// Returns OS-compatible `errno` values from exec preparation.
     pub unsafe fn handle_exec<A: Allocator>(
         &self,
-        search_path: bool,
         raw_exec: RawExec,
         allocator: &A,
     ) -> Result<RawExec> {
         // SAFETY: caller upholds `RawExec::to_exec`'s pointer contract.
-        unsafe { self.handle_exec_in_dir(search_path, None, raw_exec, allocator) }
+        unsafe { self.handle_exec_in_dir(None, raw_exec, allocator) }
     }
 
     /// Resolves and prepares an exec call, resolving relative paths against
@@ -76,22 +81,15 @@ impl Client<'_> {
     ///
     /// # Errors
     ///
-    /// Returns OS-compatible `errno` values from `PATH` lookup or exec
-    /// preparation.
+    /// Returns OS-compatible `errno` values from exec preparation.
     pub unsafe fn handle_exec_in_dir<A: Allocator>(
         &self,
-        search_path: bool,
         cwd: Option<&[u8]>,
         raw_exec: RawExec,
         allocator: &A,
     ) -> Result<RawExec> {
         // SAFETY: caller upholds `RawExec::to_exec`'s pointer contract.
         let mut exec = unsafe { raw_exec.to_exec(allocator) }?;
-        if search_path {
-            exec.program = which::resolve_in_path(&exec.program, cwd, allocator, |candidate| {
-                self.send_path(AccessMode::Read, candidate);
-            })?;
-        }
         self.encoded_payload.prepare_exec_in_dir(&mut exec, cwd, |path| {
             self.send_path(AccessMode::Read, path);
         })?;
@@ -180,9 +178,20 @@ pub unsafe fn handle_open_at(dirfd: c_int, path: *const c_char, mode: AccessMode
     let arena = fspy_nostd_alloc::pooled_bump();
     // SAFETY: `dirfd` is `-1` or open, and `path` is a non-null C string.
     let dirfd = unsafe { BorrowedFd::try_borrow_raw(dirfd) };
-    if let Ok(Some(resolved)) = resolve_path_at(&arena, dirfd, c_path) {
-        client.send_path(mode, BStr::new(resolved.as_units()));
+    match resolve_path_at(&arena, dirfd, c_path) {
+        Ok(Some(resolved)) => client.send_path(mode, BStr::new(resolved.as_units())),
+        // The call fails with `EBADF` and accesses nothing.
+        Ok(None) if dirfd.is_none_or(|fd| !is_open_fd(fd)) => {}
+        // The access may happen, but its path is unknown (for example when
+        // opening `.` fails with `EMFILE`), so the trace is incomplete.
+        Ok(None) | Err(_) => client.report_loss(),
     }
+}
+
+/// Returns whether `fd` is an open descriptor, counting `AT_FDCWD`.
+fn is_open_fd(fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: `F_GETFD` only queries the descriptor's flags.
+    fd.as_raw_fd() == CWD.as_raw_fd() || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } != -1
 }
 
 /// Reports an access on an open descriptor (such as `fdopendir`).
@@ -199,8 +208,10 @@ pub unsafe fn handle_open_fd(fd: c_int, mode: AccessMode) {
         return;
     };
     let arena = fspy_nostd_alloc::pooled_bump();
-    if let Ok(Some(resolved)) = fd_path(&arena, fd) {
-        client.send_path(mode, BStr::new(resolved.as_units()));
+    match fd_path(&arena, fd) {
+        Ok(Some(resolved)) => client.send_path(mode, BStr::new(resolved.as_units())),
+        Ok(None) if !is_open_fd(fd) => {}
+        Ok(None) | Err(_) => client.report_loss(),
     }
 }
 

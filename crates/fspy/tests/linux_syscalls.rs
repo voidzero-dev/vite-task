@@ -732,3 +732,54 @@ async fn execveat_sets_kernel_matching_at_execfn_while_preserving_proc_self_exe(
     let _accesses = test_utils::spawn_command(cmd).await?;
     Ok(())
 }
+
+/// Files under `/dev/shm`, an ordinary tmpfs that can hold a workspace, are
+/// tracked like any other path.
+#[test(tokio::test)]
+async fn dev_shm_paths_are_tracked() -> anyhow::Result<()> {
+    let shm_dir = tempfile::tempdir_in("/dev/shm")?;
+    let input = shm_dir.path().join("input");
+    fs::write(&input, b"shm")?;
+
+    let accesses = track_fn!(input.to_str().unwrap().to_owned(), |input: String| {
+        assert_eq!(fs::read(input).unwrap(), b"shm");
+    })
+    .await?;
+    assert_contains(&accesses, &input, PathAccess::Read);
+    Ok(())
+}
+
+/// A path with no NUL within `PATH_MAX`, ending at an unreadable page, fails
+/// with `ENAMETOOLONG` as it does natively instead of crashing the tracker.
+#[test(tokio::test)]
+async fn unterminated_path_fails_with_enametoolong() -> anyhow::Result<()> {
+    let _accesses = track_fn!((), |()| {
+        const PAGE: usize = 1 << 16; // at least the page size on every Linux target
+        // SAFETY: maps two fresh anonymous regions of `PAGE` bytes.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        // Fill the bytes right before the guard with non-NUL bytes.
+        let start = PAGE - 4096;
+        // SAFETY: `base..base + PAGE` is writable, and the guard region after
+        // it becomes unreadable.
+        let rc = unsafe {
+            std::ptr::write_bytes(base.cast::<u8>().add(start), b'a', 4096);
+            libc::mprotect(base.cast::<u8>().add(PAGE).cast(), PAGE, libc::PROT_NONE)
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: the path's 4096 bytes are readable; the kernel stops there.
+        let fd = unsafe { libc::open(base.cast::<u8>().add(start).cast(), libc::O_RDONLY) };
+        assert_eq!((fd, errno()), (-1, libc::ENAMETOOLONG));
+    })
+    .await?;
+    Ok(())
+}

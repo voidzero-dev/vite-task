@@ -210,6 +210,7 @@ impl Builder {
     fn try_args_envs<'a>(
         &mut self,
         argv: impl Iterator<Item = CStr<'a, Thin>>,
+        argv_in_place: bool,
         envp: impl Iterator<Item = CStr<'a, Thin>>,
     ) -> Result<()> {
         let argc_slot = self.word_count;
@@ -230,8 +231,13 @@ impl Builder {
         // These slots temporarily point into the original strings. Copy from
         // the last environment entry back to argv[0], because allocation grows
         // downward. The result is contiguous argv strings followed by envp.
-        // libuv relies on this layout when updating the process title.
-        for index in (pointers_start..self.word_count).rev() {
+        // libuv relies on contiguous argv when updating the process title.
+        // With `argv_in_place`, argv keeps pointing at the original contiguous
+        // kernel strings, so writes to them show in `/proc/<pid>/cmdline`, and
+        // only envp is copied.
+        let copy_start =
+            if argv_in_place { add(pointers_start, argument_count) } else { pointers_start };
+        for index in (copy_start..self.word_count).rev() {
             let source = self.words_mut()[index];
             if source == 0 {
                 continue;
@@ -277,9 +283,11 @@ impl Builder {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "mirrors try_exec_elf's inputs")]
 pub unsafe fn try_build<'a>(
     execfn: CStr<'a, Thin>,
     argv: impl Iterator<Item = CStr<'a, Thin>>,
+    argv_in_place: bool,
     envp: impl Iterator<Item = CStr<'a, Thin>>,
     inherited: impl Iterator<Item = AuxEntry>,
     image: &Image,
@@ -287,7 +295,7 @@ pub unsafe fn try_build<'a>(
     page: usize,
 ) -> Result<BuiltStack> {
     let mut stack = Builder::try_new(page, image.exec_stack)?;
-    stack.try_args_envs(argv, envp)?;
+    stack.try_args_envs(argv, argv_in_place, envp)?;
     for mut entry in inherited {
         let Ok(key) = u32::try_from(entry.key) else {
             stack.try_push(entry.key)?;
@@ -405,6 +413,7 @@ mod tests {
                 builder
                     .try_args_envs(
                         args[..argc].iter().copied().map(thin),
+                        false,
                         envs[..envc].iter().copied().map(thin),
                     )
                     .unwrap();
@@ -458,6 +467,7 @@ mod tests {
             try_build(
                 thin(c"prog"),
                 [thin(c"a")].into_iter(),
+                false,
                 core::iter::empty(),
                 inherited.into_iter(),
                 &image,
