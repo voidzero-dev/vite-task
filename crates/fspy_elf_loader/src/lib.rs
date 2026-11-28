@@ -292,12 +292,7 @@ pub unsafe fn try_exec_elf<'a, F: FnOnce()>(
     // Static and static-PIE images omit it; the executable is the startup image.
     let interp_path = executable.interpreter()?;
     let interp_fd = match interp_path {
-        Some(path) => Some(fspy_nostd::fs::openat(
-            fspy_nostd::CWD,
-            path,
-            fspy_nostd::fs::OFlags::RDONLY | fspy_nostd::fs::OFlags::CLOEXEC,
-            fspy_nostd::fs::Mode::empty(),
-        )?),
+        Some(path) => Some(image::open_interpreter(path)?),
         None => None,
     };
     let interpreter = match interp_fd.as_ref() {

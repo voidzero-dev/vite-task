@@ -17,7 +17,7 @@ use elf::{
     segment::{ProgramHeader, SegmentTable},
 };
 use fspy_nostd::{
-    BorrowedFd, CStr, Error, Fat, Result, fs,
+    BorrowedFd, CStr, Error, Fat, OwnedFd, Result, fs,
     mm::{self, MapFlags, MprotectFlags, ProtFlags},
 };
 
@@ -444,12 +444,7 @@ pub fn validate_exec_fd(fd: BorrowedFd<'_>, page: usize) -> Result<()> {
     let layout = executable.validate_segments(page)?;
     executable.reject_launcher_region_overlap(&layout)?;
     if let Some(interp_path) = executable.interpreter()? {
-        let interp_fd = fs::openat(
-            fspy_nostd::CWD,
-            interp_path,
-            fs::OFlags::RDONLY | fs::OFlags::CLOEXEC,
-            fs::Mode::empty(),
-        )?;
+        let interp_fd = open_interpreter(interp_path)?;
         // Like Linux, accept an ET_EXEC interpreter and ignore its own
         // PT_INTERP and PT_GNU_STACK.
         let interp = File::open(interp_fd.as_fd())?;
@@ -457,4 +452,21 @@ pub fn validate_exec_fd(fd: BorrowedFd<'_>, page: usize) -> Result<()> {
         interp.reject_launcher_region_overlap(&interp_layout)?;
     }
     Ok(())
+}
+
+/// Opens a `PT_INTERP` path with the checks Linux `open_exec` applies to
+/// interpreters: a FIFO must not block the open, and the interpreter must be a
+/// regular file with execute permission (`EACCES` otherwise).
+pub fn open_interpreter(path: CStr<'_, Fat>) -> Result<OwnedFd> {
+    let fd = fs::openat(
+        fspy_nostd::CWD,
+        path,
+        fs::OFlags::RDONLY | fs::OFlags::CLOEXEC | fs::OFlags::NONBLOCK,
+        fs::Mode::empty(),
+    )?;
+    if !fs::fstat(fd.as_fd())?.is_regular_file() {
+        return Err(Error::ACCES);
+    }
+    fs::faccessat(fspy_nostd::CWD, path, fs::AccessFlags::X_OK)?;
+    Ok(fd)
 }
