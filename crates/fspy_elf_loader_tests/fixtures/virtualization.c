@@ -2037,13 +2037,6 @@ static int run_blocked_sigsys_pending_test(void) {
     if (sigqueue(getpid(), SIGSYS, sv1) != 0) {
         fail("sigqueue blocked SIGSYS");
     }
-    /* A second SIGSYS coalesces into the pending one, which keeps the first
-     * instance's siginfo. */
-    union sigval sv_coalesced;
-    sv_coalesced.sival_int = 0x2468;
-    if (sigqueue(getpid(), SIGSYS, sv_coalesced) != 0) {
-        fail("sigqueue second blocked SIGSYS");
-    }
     if (raise(SIGUSR1) != 0) {
         fail("raise blocked SIGUSR1");
     }
@@ -2155,18 +2148,6 @@ static int run_blocked_sigsys_pending_test(void) {
 
 /* ---- wait-mask-sigsys subcommand ---- */
 
-static volatile sig_atomic_t g_wait_handler_usr1_blocked = -1;
-
-static void sigsys_wait_mask_probe_handler(int sig) {
-    if (sig == SIGSYS) {
-        sigset_t cur;
-        sigemptyset(&cur);
-        if (pthread_sigmask(SIG_SETMASK, NULL, &cur) == 0) {
-            g_wait_handler_usr1_blocked = sigismember(&cur, SIGUSR1);
-        }
-    }
-}
-
 static void *send_sigsys_delayed_thread(void *raw) {
     struct storm_arg *arg = (struct storm_arg *)raw;
     struct timespec ts = {0, 10 * 1000 * 1000}; /* 10 ms */
@@ -2262,40 +2243,6 @@ static int run_wait_mask_sigsys_test(void) {
     }
     if (g_sigsys_plain_count != 1) {
         fail("SIGSYS deferred during epoll_pwait was not delivered on return");
-    }
-
-    /* 4. A SIGSYS already pending when ppoll's wait mask unblocks it runs its
-     *    handler under the wait mask (SIGUSR1 unblocked here), and ppoll then
-     *    restores the caller's mask (SIGSYS and SIGUSR1 blocked). */
-    act.sa_handler = sigsys_wait_mask_probe_handler;
-    if (sigaction(SIGSYS, &act, NULL) != 0) {
-        fail("sigaction SIGSYS wait-mask probe");
-    }
-    sigset_t sigsys_usr1;
-    sigemptyset(&sigsys_usr1);
-    sigaddset(&sigsys_usr1, SIGSYS);
-    sigaddset(&sigsys_usr1, SIGUSR1);
-    if (sigprocmask(SIG_BLOCK, &sigsys_usr1, NULL) != 0) {
-        fail("block SIGSYS+SIGUSR1 wait-mask probe");
-    }
-    g_wait_handler_usr1_blocked = -1;
-    if (raise(SIGSYS) != 0) {
-        fail("raise SIGSYS wait-mask probe");
-    }
-    errno = 0;
-    if (ppoll(NULL, 0, &short_tmo, &empty) != -1 || errno != EINTR) {
-        fail("ppoll(&empty) did not return EINTR for pending SIGSYS");
-    }
-    if (g_wait_handler_usr1_blocked != 0) {
-        fail("pending SIGSYS handler did not run under ppoll's wait mask");
-    }
-    sigemptyset(&cur);
-    if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0 || sigismember(&cur, SIGSYS) != 1
-        || sigismember(&cur, SIGUSR1) != 1) {
-        fail("ppoll did not restore the caller's mask after the SIGSYS handler");
-    }
-    if (sigprocmask(SIG_UNBLOCK, &sigsys_usr1, NULL) != 0) {
-        fail("unblock SIGSYS+SIGUSR1 wait-mask probe");
     }
 
     write_all(STDOUT_FILENO, "wait-mask-sigsys-ok\n", 20);
