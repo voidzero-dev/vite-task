@@ -19,7 +19,6 @@ pub(super) const S_IRUSR: ModeBits = linux_raw_sys::general::S_IRUSR;
 pub(super) const S_IWUSR: ModeBits = linux_raw_sys::general::S_IWUSR;
 pub(super) const S_IFMT: ModeBits = linux_raw_sys::general::S_IFMT;
 pub(super) const S_IFREG: ModeBits = linux_raw_sys::general::S_IFREG;
-pub(super) const S_IFLNK: ModeBits = linux_raw_sys::general::S_IFLNK;
 
 fn raw_fd_from_syscall(fd: usize) -> Result<RawFd> {
     RawFd::try_from(fd).map_err(|_| Error::OVERFLOW)

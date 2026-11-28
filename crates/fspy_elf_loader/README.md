@@ -80,10 +80,10 @@ Do not try to close these in this crate unless a real target requires it:
   (`chmod 0111`) binaries cannot be mapped and fail with `EACCES`. The macOS
   tracker's exec preparation reads the executable too, to resolve `#!`, so
   they fail there as well.
-- **Real-credential permission checks.** The executable and `PT_INTERP` `X_OK`
-  checks use `faccessat` with the real user and group IDs, so they do not
-  match kernel exec permission when real and effective IDs differ, including
-  IDs inherited from the parent.
+- **Real-credential permission checks.** The executable's `X_OK` check uses
+  `faccessat` with the real user and group IDs, so it does not match kernel
+  exec permission when real and effective IDs differ, including IDs inherited
+  from the parent.
 - **No executable write protection.** The target is mapped from an ordinary
   read-only descriptor rather than kernel-execed, so Linux's `ETXTBSY` write
   exclusion does not apply. Opening a running target for writing succeeds, and
@@ -119,12 +119,11 @@ Do not try to close these in this crate unless a real target requires it:
   script to its interpreter by absolute path rather than as
   `/dev/fd/<dirfd>/script`, so `$0` differs and the path no longer follows the
   directory if it is renamed.
-- **Process-relative top-level programs.** A top-level program named through
-  an `FD_CLOEXEC` descriptor (`/proc/self/fd/<n>` or `/dev/fd/<n>`) fails with
-  `ENOENT`, because exec'ing the launcher closes the descriptor before the
-  target is resolved. A non-`CLOEXEC` descriptor works, `/proc/self/exe` is
-  resolved before spawning, and execs inside tracked processes resolve such
-  paths before exec'ing the launcher.
+- **Process-relative top-level programs.** The top-level program is resolved
+  after the launcher is exec'd, so `/proc/self/exe` names the launcher (and
+  fails with `EEXIST`), and a program named through an `FD_CLOEXEC` descriptor
+  (`/proc/self/fd/<n>` or `/dev/fd/<n>`) fails with `ENOENT`. Execs inside
+  tracked processes resolve such paths before exec'ing the launcher.
 - **Copied argv after shebang expansion.** The target keeps the launcher's
   kernel argument strings, so writes to its `argv` (a process title, a
   scrubbed secret) show in `/proc/<pid>/cmdline`. When userland shebang

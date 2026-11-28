@@ -8,8 +8,7 @@
 //! - `openat2` invalid `how_ptr` / invalid `size` (`EFAULT` / `EINVAL`)
 //! - `openat(O_RDONLY | O_CREAT)` / `openat(O_RDONLY | O_TRUNC)` recording `ReadWrite`,
 //!   and `renameat2(RENAME_EXCHANGE)` recording both paths
-//! - Legacy x86-64 `SYS_open`, `SYS_stat`, and `SYS_lstat`, and `SYS_creat` on a FIFO
-//!   interrupted by a signal
+//! - Legacy x86-64 `SYS_open`, `SYS_stat`, and `SYS_lstat`
 #![cfg(target_os = "linux")]
 
 mod test_utils;
@@ -618,53 +617,6 @@ async fn legacy_x86_64_open_creat_stat_lstat_syscalls_are_tracked() -> anyhow::R
     Ok(())
 }
 
-/// A signal interrupts `SYS_creat` blocked on a FIFO without a reader, as it
-/// does natively.
-#[cfg(target_arch = "x86_64")]
-#[test(tokio::test)]
-async fn legacy_x86_64_creat_on_fifo_is_interruptible_by_signal() -> anyhow::Result<()> {
-    let tmp_dir = tempfile::tempdir()?;
-    let fifo = tmp_dir.path().canonicalize()?.join("fifo");
-    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
-
-    let accesses = track_fn!(fifo.to_str().unwrap().to_owned(), |fifo: String| {
-        use std::{ffi::CString, ptr};
-
-        extern "C" fn on_alarm(_: libc::c_int) {}
-
-        let c_fifo = CString::new(fifo).unwrap();
-        let handler: extern "C" fn(libc::c_int) = on_alarm;
-        // SAFETY: a zeroed `sigaction` is valid. Without `SA_RESTART`, an
-        // interrupted `creat` fails with `EINTR`.
-        let rc = unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = handler as libc::sighandler_t;
-            libc::sigaction(libc::SIGALRM, &raw const action, ptr::null_mut())
-        };
-        assert_eq!(rc, 0);
-        // Raise `SIGALRM` every 10 ms so one arrives while `creat` waits for a reader.
-        let tick = libc::timeval { tv_sec: 0, tv_usec: 10_000 };
-        let timer = libc::itimerval { it_interval: tick, it_value: tick };
-        // SAFETY: `timer` is a valid `itimerval`.
-        let rc = unsafe { libc::setitimer(libc::ITIMER_REAL, &raw const timer, ptr::null_mut()) };
-        assert_eq!(rc, 0);
-
-        // SAFETY: valid C string; `SYS_creat` takes `(path, mode)`.
-        let fd = unsafe { libc::syscall(libc::SYS_creat, c_fifo.as_ptr(), 0o644) };
-        let err = errno();
-        let zero = libc::timeval { tv_sec: 0, tv_usec: 0 };
-        let off = libc::itimerval { it_interval: zero, it_value: zero };
-        // SAFETY: `off` is a valid `itimerval` that disarms the timer.
-        let rc = unsafe { libc::setitimer(libc::ITIMER_REAL, &raw const off, ptr::null_mut()) };
-        assert_eq!(rc, 0);
-        assert_eq!((fd, err), (-1, libc::EINTR));
-    })
-    .await?;
-
-    assert_includes(&accesses, &fifo, PathAccess::Write);
-    Ok(())
-}
-
 #[test(tokio::test)]
 async fn execveat_sets_kernel_matching_at_execfn_while_preserving_proc_self_exe()
 -> anyhow::Result<()> {
@@ -781,19 +733,6 @@ async fn execveat_sets_kernel_matching_at_execfn_while_preserving_proc_self_exe(
     Ok(())
 }
 
-/// A top-level `/proc/self/exe` names the spawning process's executable, as it
-/// does when a forked child execs it natively, not the launcher's.
-#[test(tokio::test)]
-async fn top_level_proc_self_exe_runs_the_spawning_executable() -> anyhow::Result<()> {
-    let mut command = fspy::Command::new("/proc/self/exe");
-    // libtest lists the tests and exits 0 without running them.
-    command.arg("--list").stdout(std::process::Stdio::null());
-    let child = command.spawn(tokio_util::sync::CancellationToken::new()).await?;
-    let termination = child.wait_handle.await?;
-    assert!(termination.status.success(), "{:?}", termination.status);
-    Ok(())
-}
-
 /// Files under `/dev/shm`, an ordinary tmpfs that can hold a workspace, are
 /// tracked like any other path.
 #[test(tokio::test)]
@@ -842,26 +781,5 @@ async fn unterminated_path_fails_with_enametoolong() -> anyhow::Result<()> {
         assert_eq!((fd, errno()), (-1, libc::ENAMETOOLONG));
     })
     .await?;
-    Ok(())
-}
-
-/// The tracked program keeps the kernel's environment strings, so overwriting
-/// a value it got from `getenv` (scrubbing a secret) changes
-/// `/proc/self/environ`, as it does natively.
-#[test(tokio::test)]
-async fn environment_writes_show_in_proc_environ() -> anyhow::Result<()> {
-    let mut cmd = test_utils::command_for_fn!((), |()| {
-        // SAFETY: the literal is NUL-terminated.
-        let value = unsafe { libc::getenv(c"FSPY_TEST_SCRUBBED_SECRET".as_ptr()) };
-        assert!(!value.is_null());
-        // SAFETY: `getenv` returned this process's own writable value string.
-        unsafe { std::ptr::write_bytes(value, b'x', libc::strlen(value)) };
-        let environ = fs::read("/proc/self/environ").unwrap();
-        let entries: Vec<&[u8]> = environ.split(|&byte| byte == 0).collect();
-        assert!(entries.contains(&b"FSPY_TEST_SCRUBBED_SECRET=xxxxxx".as_slice()));
-        assert!(!entries.contains(&b"FSPY_TEST_SCRUBBED_SECRET=secret".as_slice()));
-    });
-    cmd.envs.insert("FSPY_TEST_SCRUBBED_SECRET".into(), "secret".into());
-    let _accesses = test_utils::spawn_command(cmd).await?;
     Ok(())
 }

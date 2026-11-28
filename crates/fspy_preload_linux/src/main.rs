@@ -253,8 +253,6 @@ mod runtime {
                         argv.into_iter(),
                         argv_in_place,
                         filtered_envs,
-                        // The kernel's own strings, minus the bootstrap entry.
-                        true,
                         stack.auxv(),
                         Some(INTERCEPTOR),
                         on_ready,
@@ -287,7 +285,6 @@ mod runtime {
                         stack.args().iter().copied(),
                         true,
                         filtered_envs,
-                        true,
                         stack.auxv(),
                         Some(INTERCEPTOR),
                         || scrub_bootstrap_env(&bootstrap_entries),

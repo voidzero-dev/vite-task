@@ -70,13 +70,6 @@ impl Stat {
     pub const fn is_regular_file(&self) -> bool {
         (self.st_mode & imp::S_IFMT) == imp::S_IFREG
     }
-
-    /// Returns `true` when the file is a symbolic link (`S_ISLNK`), as an
-    /// `O_PATH | O_NOFOLLOW` descriptor of one is.
-    #[must_use]
-    pub const fn is_symlink(&self) -> bool {
-        (self.st_mode & imp::S_IFMT) == imp::S_IFLNK
-    }
 }
 
 /// The platform's maximum pathname size, including the terminating NUL.

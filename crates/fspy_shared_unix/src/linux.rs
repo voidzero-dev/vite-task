@@ -12,7 +12,7 @@ use fspy_nostd::{
 };
 use fspy_nostd_alloc::{
     CString,
-    fs::{fd_path, format_proc_thread_self_fd, resolve_path_at},
+    fs::{fd_path, format_proc_self_fd, resolve_path_at},
 };
 use fspy_shared::ipc::{IpcStr, channel::ChannelConf};
 use wincode::{SchemaRead, SchemaWrite};
@@ -269,18 +269,12 @@ fn resolve_empty_path<A: Allocator + Clone>(
     if fd.as_raw_fd() == CWD.as_raw_fd() {
         return Err(Error::ACCES);
     }
-    let stat = fstat(fd)?;
-    // An `O_PATH | O_NOFOLLOW` descriptor of a symlink fails like the
-    // symlink itself would under `AT_SYMLINK_NOFOLLOW`.
-    if stat.is_symlink() {
-        return Err(Error::LOOP);
-    }
-    if !stat.is_regular_file() {
+    if !fstat(fd)?.is_regular_file() {
         return Err(Error::ACCES);
     }
     let raw_fd = u32::try_from(fd.as_raw_fd()).map_err(|_| Error::BADF)?;
     let mut proc_buf = [0u8; 32];
-    let proc_fd = format_proc_thread_self_fd(&mut proc_buf, raw_fd);
+    let proc_fd = format_proc_self_fd(&mut proc_buf, raw_fd);
     faccessat(CWD, proc_fd, AccessFlags::X_OK)?;
 
     // `fd` is open (`fstat` succeeded), so a missing path means it is unknown.
@@ -289,7 +283,7 @@ fn resolve_empty_path<A: Allocator + Clone>(
     let (file, n) = match pread_header(fd, peek_buf) {
         Ok(n) => (fcntl_dupfd_cloexec(fd, 0)?, n),
         Err(Error::BADF) => {
-            // `fd` may have been opened with `O_PATH`; reopen read-only via `/proc/thread-self/fd`.
+            // `fd` may have been opened with `O_PATH`; reopen read-only via `/proc/self/fd`.
             let reopened = openat(
                 CWD,
                 proc_fd,
@@ -341,8 +335,8 @@ fn bytes_to_cstring<A: Allocator>(
 
 fn format_dev_fd<A: Allocator>(fd: u32, allocator: A) -> Vec<u8, A> {
     let mut buf = [0u8; 32];
-    let proc_fd = format_proc_thread_self_fd(&mut buf, fd).count().as_units();
-    let digits = proc_fd.strip_prefix(b"/proc/thread-self/fd/").unwrap_or(proc_fd);
+    let proc_fd = format_proc_self_fd(&mut buf, fd).count().as_units();
+    let digits = proc_fd.strip_prefix(b"/proc/self/fd/").unwrap_or(proc_fd);
     let mut out = Vec::with_capacity_in(b"/dev/fd/".len() + digits.len(), allocator);
     out.extend_from_slice(b"/dev/fd/");
     out.extend_from_slice(digits);
@@ -351,8 +345,8 @@ fn format_dev_fd<A: Allocator>(fd: u32, allocator: A) -> Vec<u8, A> {
 
 fn format_dev_fd_rel<A: Allocator>(fd: u32, rel: &[u8], allocator: A) -> Vec<u8, A> {
     let mut buf = [0u8; 32];
-    let proc_fd = format_proc_thread_self_fd(&mut buf, fd).count().as_units();
-    let digits = proc_fd.strip_prefix(b"/proc/thread-self/fd/").unwrap_or(proc_fd);
+    let proc_fd = format_proc_self_fd(&mut buf, fd).count().as_units();
+    let digits = proc_fd.strip_prefix(b"/proc/self/fd/").unwrap_or(proc_fd);
     let mut out =
         Vec::with_capacity_in(b"/dev/fd/".len() + digits.len() + 1 + rel.len(), allocator);
     out.extend_from_slice(b"/dev/fd/");
@@ -375,7 +369,6 @@ mod tests {
     };
 
     use allocator_api2::alloc::Global;
-    use fspy_nostd::fs::fcntl_dupfd;
     use fspy_shared::ipc::channel::channel;
 
     use super::*;
@@ -554,37 +547,6 @@ mod tests {
         let expected_dev_fd = format!("/dev/fd/{}", o_path_owned.as_raw_fd());
         assert_eq!(exec.args.last().unwrap().as_slice(), expected_dev_fd.as_bytes());
 
-        // `AT_EMPTY_PATH` on an `O_PATH | O_NOFOLLOW` descriptor of a symlink
-        // -> ELOOP, with or without `AT_SYMLINK_NOFOLLOW`; a directory -> EACCES.
-        let script_link = dir.path().join("script_link");
-        symlink(&script, &script_link).unwrap();
-        let link_c = bytes_to_cstring(script_link.as_os_str().as_bytes(), Global).unwrap();
-        let link_fd = openat(
-            CWD,
-            link_c.as_c_str().as_thin(),
-            OFlags::from_bits_retain(
-                linux_raw_sys::general::O_PATH | linux_raw_sys::general::O_NOFOLLOW,
-            ),
-            Mode::empty(),
-        )
-        .unwrap();
-        for flags in
-            [ExecAtFlags::EMPTY_PATH, ExecAtFlags::EMPTY_PATH | ExecAtFlags::SYMLINK_NOFOLLOW]
-        {
-            let mut exec = make_exec(b"", &[]);
-            assert_eq!(
-                resolve_exec(&mut exec, Some(link_fd.as_fd()), flags, |_| {}).err(),
-                Some(Error::LOOP)
-            );
-        }
-        let dir_file = File::open(dir.path()).unwrap();
-        // SAFETY: `dir_file` remains open for the call.
-        let dir_fd = unsafe { BorrowedFd::borrow_raw(dir_file.as_raw_fd()) };
-        let mut exec = make_exec(b"", &[]);
-        assert_eq!(
-            resolve_exec(&mut exec, Some(dir_fd), ExecAtFlags::EMPTY_PATH, |_| {}).err(),
-            Some(Error::ACCES)
-        );
         assert_eq!(
             resolved.execfn.as_slice(),
             format!("/dev/fd/{}", o_path_owned.as_raw_fd()).as_bytes()
