@@ -75,6 +75,15 @@ Do not try to close these in this crate unless a real target requires it:
 - **Execute-only (`0111`) binaries.** Userland ELF mapping opens the executable
   with `O_RDONLY` to validate headers and `mmap` segments, so execute-only
   (`chmod 0111`) binaries cannot be mapped and fail with `EACCES`.
+- **Real-credential permission checks.** The executable and `PT_INTERP` `X_OK`
+  checks use `faccessat` with the real user and group IDs, so they do not
+  match kernel exec permission when real and effective IDs differ, including
+  IDs inherited from the parent.
+- **No executable write protection.** The target is mapped from an ordinary
+  read-only descriptor rather than kernel-execed, so Linux's `ETXTBSY` write
+  exclusion does not apply. Opening a running target for writing succeeds, and
+  truncating or overwriting it can crash the process with `SIGBUS` or corrupt
+  its code. Executing a file that is still open for writing also succeeds.
 - **Deleted or replaced `/proc/self/exe` targets.** Virtualized `/proc/self/exe`
   stores the target's path at load time rather than keeping an extra target fd
   open (which would break clean FD-table invariants):
@@ -89,6 +98,32 @@ Do not try to close these in this crate unless a real target requires it:
   process tree changes its mount namespace or root (`chroot`, `pivot_root`, or
   a private `/tmp` mount hiding the materialized launcher path), subsequent
   child `execve` calls fail with `ENOENT`.
+- **Signal stacks.** A trapped syscall delivers `SIGSYS` on the current stack
+  before switching to a private one, so a handler that makes a trapped syscall
+  on a `sigaltstack` needs room for one more kernel signal frame (about
+  `AT_MINSIGSTKSZ`) plus trampoline headroom, or it overflows. The dispatcher
+  always uses `SA_ONSTACK`, so a forwarded target `SIGSYS` handler (including
+  `SIGSYS` from the target's own seccomp filter) runs on the alternate stack
+  even when installed without `SA_ONSTACK`.
+- **Thread cancellation.** Trapped syscalls are replayed from launcher code,
+  outside glibc's PC-checked cancellation region, so `pthread_cancel` of a
+  thread blocked in a trapped syscall (such as an `open` waiting on a FIFO or
+  device) can hang instead of cancelling.
+- **Virtualized `SIGSYS` state.** Only `rt_sigaction`, `rt_sigprocmask`,
+  `rt_sigpending`, and masked waits see the target's virtual `SIGSYS` blocked
+  and pending state:
+  - The `sigwait` family and `signalfd` cannot consume a virtually pending
+    `SIGSYS`.
+  - Another handler's `sa_mask` (including `sigfillset`) does not defer
+    `SIGSYS` while that handler runs.
+  - Shared-VM children (`vfork`, raw `clone(CLONE_VM)`) do not inherit the
+    virtual blocked bit, so `vfork` followed by `exec` starts with `SIGSYS`
+    unblocked (glibc `pthread_create` threads re-apply their mask). A custom
+    `SIGSYS` handler installed in a raw `CLONE_VM` child is replaced by the
+    fatal default.
+  - A virtually pending `SIGSYS` is lost across `exec`.
+  - A `SIGSYS` sent while virtually blocked can interrupt otherwise untrapped
+    blocking I/O with `EINTR`.
 - GNU properties, other arches, growable stack (fixed 8–64 MiB from
   `RLIMIT_STACK` + guard), and personality cleanup.
 
