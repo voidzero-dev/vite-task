@@ -12,7 +12,7 @@ use fspy_nostd::{CStr, Error, Result, Thin};
 pub type Env<A> = (Vec<u8, A>, Option<Vec<u8, A>>);
 
 /// Minimum valid user-space address (page 0 is never mapped, matching
-/// `fspy_elf_loader`'s `usermem::user_cstr`).
+/// `fspy_elf_loader`'s `usermem::user_cstr_bounded`).
 const MIN_USER_ADDR: usize = 4096;
 
 /// Copies `bytes` into a `Vec` in `allocator`.
