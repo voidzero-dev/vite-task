@@ -174,6 +174,11 @@ Do not try to close these in this crate unless a real target requires it:
     was installed with `SA_RESTART`. A process-directed one can stay pending
     indefinitely on a thread that virtually blocks it, even while another
     thread has it unblocked.
+  - A masked wait (`ppoll`, `pselect6`, `epoll_pwait`) whose mask blocks
+    `SIGSYS` retries after `EINTR` whenever a `SIGSYS` was deferred meanwhile,
+    even if another signal's handler also interrupted it (for example one
+    that raised `SIGSYS`), so it can swallow that `EINTR`: it returns at its
+    timeout, or keeps waiting without one.
 - GNU properties, other arches, growable stack (fixed 8–64 MiB from
   `RLIMIT_STACK` + guard), and personality cleanup.
 
