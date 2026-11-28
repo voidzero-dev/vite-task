@@ -1014,6 +1014,13 @@ static int run_proc_exe_test(void) {
             close(pfd);
             fail("openat O_PATH | O_NOFOLLOW did not open symlink itself");
         }
+        /* `readlinkat(fd, "")` reads the symlink the descriptor refers to. */
+        char lbuf[PATH_MAX];
+        ssize_t ln = readlinkat(pfd, "", lbuf, sizeof lbuf);
+        if (ln != (ssize_t)expected_len || memcmp(lbuf, expected, expected_len) != 0) {
+            close(pfd);
+            fail("readlinkat(O_PATH | O_NOFOLLOW fd, \"\") did not return target path");
+        }
         close(pfd);
     }
 #ifdef SYS_openat2
