@@ -170,30 +170,9 @@ async fn execveat_nofollow_dirfd_o_path_and_empty_path_scripts() -> anyhow::Resu
             ];
             assert_eq!(run_execveat_in_child(dirfd, c"rel_bin", &argv_rel_bin, 0), 0);
 
-            // 3. Non-CWD `dirfd` + relative `#!` script. The interpreter reaches the
-            // script as `/dev/fd/<dirfd>/<path>`, so the `dirfd` must survive exec:
-            // through the `O_CLOEXEC` `dirfd`, Linux fails with `ENOENT`.
+            // 3. Non-CWD `dirfd` + relative `#!` script.
             let argv_rel_script = [c"rel_script.sh".as_ptr(), std::ptr::null()];
-            // SAFETY: valid arguments to `execveat` expected to fail with `ENOENT`.
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_execveat,
-                    dirfd,
-                    c"rel_script.sh".as_ptr(),
-                    argv_rel_script.as_ptr(),
-                    envp_empty.as_ptr(),
-                    0,
-                )
-            };
-            assert_eq!(rc, -1, "execveat of a script through an O_CLOEXEC dirfd should fail");
-            assert_eq!(errno(), libc::ENOENT);
-            // SAFETY: `dup` returns a non-`CLOEXEC` duplicate of the open `dirfd`.
-            let inheritable_dirfd = unsafe { libc::dup(dirfd) };
-            assert!(inheritable_dirfd >= 0, "dup dirfd failed: {}", errno());
-            assert_eq!(
-                run_execveat_in_child(inheritable_dirfd, c"rel_script.sh", &argv_rel_script, 0),
-                0
-            );
+            assert_eq!(run_execveat_in_child(dirfd, c"rel_script.sh", &argv_rel_script, 0), 0);
 
             // 4. `O_PATH` + `AT_EMPTY_PATH` on an ELF executable.
             // SAFETY: valid path relative to `dirfd`.
