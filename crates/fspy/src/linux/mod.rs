@@ -121,7 +121,7 @@ impl SpyImpl {
 
         let exe_link_target = resolve_process_exe_link(command.target_program());
         let target_path: &IpcStr =
-            exe_link_target.as_deref().map_or(command.target_program(), OsStr::new).into();
+            exe_link_target.as_deref().map_or_else(|| command.target_program(), OsStr::new).into();
         let bootstrap = Bootstrap {
             ipc_channel_conf: ipc_receiver.conf(),
             preload_path: &preload_path,
