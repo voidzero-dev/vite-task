@@ -101,6 +101,17 @@ Do not try to close these in this crate unless a real target requires it:
   process tree changes its mount namespace or root (`chroot`, `pivot_root`, or
   a private `/tmp` mount hiding the materialized launcher path), subsequent
   child `execve` calls fail with `ENOENT`.
+- **Process-relative top-level programs.** A top-level program named through
+  an `FD_CLOEXEC` descriptor (`/proc/self/fd/<n>` or `/dev/fd/<n>`) fails with
+  `ENOENT`, because exec'ing the launcher closes the descriptor before the
+  target is resolved. A non-`CLOEXEC` descriptor works, `/proc/self/exe` is
+  resolved before spawning, and execs inside tracked processes resolve such
+  paths before exec'ing the launcher.
+- **Copied argv after shebang expansion.** The target keeps the launcher's
+  kernel argument strings, so writes to its `argv` (a process title, a
+  scrubbed secret) show in `/proc/<pid>/cmdline`. When userland shebang
+  expansion changes a top-level task's argv, the target gets copies instead,
+  and `/proc/<pid>/cmdline` keeps the original arguments for its lifetime.
 - **Shared descriptor tables.** In a child that shares its parent's descriptor
   table (`CLONE_FILES` without `CLONE_THREAD`, with or without `CLONE_VM`), the
   descriptors a tracked `execve` opens stay open in the processes still sharing
@@ -134,6 +145,8 @@ Do not try to close these in this crate unless a real target requires it:
     `SIGSYS` handler installed in a raw `CLONE_VM` child is replaced by the
     fatal default.
   - A virtually pending `SIGSYS` is lost across `exec`.
+  - A successful raw `rt_sigpending` with a `sigsetsize` shorter than 8
+    bytes omits a virtually pending `SIGSYS` (libc always passes 8).
   - A handler that blocks `SIGSYS` by editing its `ucontext`'s `uc_sigmask`
     (including with `sigfillset`) leaves the real `SIGSYS` blocked after it
     returns, so the next trapped syscall terminates the process.
