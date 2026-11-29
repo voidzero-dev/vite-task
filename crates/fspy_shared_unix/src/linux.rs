@@ -140,9 +140,6 @@ pub fn ensure_bootstrap_env<A: Allocator + Clone>(
 /// handling and recursive `#!` shebang expansion, reporting every read path via
 /// `on_path_read`.
 ///
-/// `on_path_read` gets `None` for a file it opened whose path can't be
-/// resolved, for example under a working directory longer than `PATH_MAX`.
-///
 /// On success, `exec.program` and `exec.args` reflect the final binary, and
 /// [`ResolvedExec::file`] holds an open `O_CLOEXEC` descriptor to that binary
 /// ready for ELF validation or loading.
@@ -162,7 +159,7 @@ pub fn resolve_exec<A: Allocator + Clone>(
     exec: &mut Exec<A>,
     dirfd: Option<BorrowedFd<'_>>,
     flags: ExecAtFlags,
-    mut on_path_read: impl FnMut(Option<&BStr>),
+    mut on_path_read: impl FnMut(&BStr),
 ) -> Result<ResolvedExec<A>> {
     let allocator = exec.allocator().clone();
     let mut peek_buf = [0u8; LINUX_MAX_LINE_LEN];
@@ -203,15 +200,11 @@ pub fn resolve_exec<A: Allocator + Clone>(
         let abs_path =
             resolve_path_at(&allocator, cur_dirfd, c_path.as_c_str().as_thin()).ok().flatten();
         if let Some(resolved) = abs_path {
-            on_path_read(Some(BStr::new(resolved.as_units())));
+            on_path_read(BStr::new(resolved.as_units()));
         }
 
         let open_dirfd = if is_abs { CWD } else { cur_dirfd.ok_or(Error::BADF)? };
         let file = open_executable(open_dirfd, c_path.as_c_str().as_thin(), cur_nofollow)?;
-        if abs_path.is_none() {
-            // The file exists and is read, but its path is unknown.
-            on_path_read(None);
-        }
         let n = pread_header(file.as_fd(), &mut peek_buf)?;
 
         if let Some(shebang) =
@@ -257,7 +250,7 @@ fn resolve_empty_path<A: Allocator + Clone>(
     exec: &mut Exec<A>,
     dirfd: Option<BorrowedFd<'_>>,
     peek_buf: &mut [u8; LINUX_MAX_LINE_LEN],
-    on_path_read: &mut impl FnMut(Option<&BStr>),
+    on_path_read: &mut impl FnMut(&BStr),
 ) -> Result<EmptyPathStep<A>> {
     let allocator = exec.allocator().clone();
     let Some(fd) = dirfd else {
@@ -277,8 +270,9 @@ fn resolve_empty_path<A: Allocator + Clone>(
     let proc_fd = format_proc_self_fd(&mut proc_buf, raw_fd);
     faccessat(CWD, proc_fd, AccessFlags::X_OK)?;
 
-    // `fd` is open (`fstat` succeeded), so a missing path means it is unknown.
-    on_path_read(fd_path(allocator.clone(), fd)?.as_ref().map(|p| BStr::new(p.as_units())));
+    if let Some(p) = fd_path(allocator.clone(), fd)? {
+        on_path_read(BStr::new(p.as_units()));
+    }
 
     let (file, n) = match pread_header(fd, peek_buf) {
         Ok(n) => (fcntl_dupfd_cloexec(fd, 0)?, n),
@@ -461,10 +455,9 @@ mod tests {
 
         let mut seen = std::vec::Vec::new();
         let mut exec = make_exec(s1.as_os_str().as_bytes(), &[b"orig0", b"user"]);
-        let resolved = resolve_exec(&mut exec, Some(CWD), ExecAtFlags::empty(), |p| {
-            seen.push(p.unwrap().to_vec());
-        })
-        .unwrap();
+        let resolved =
+            resolve_exec(&mut exec, Some(CWD), ExecAtFlags::empty(), |p| seen.push(p.to_vec()))
+                .unwrap();
         assert_eq!(resolved.execfn.as_slice(), s1.as_os_str().as_bytes());
         assert_eq!(exec.program.as_slice(), bin.as_os_str().as_bytes());
         assert_eq!(seen.len(), 6);
@@ -569,7 +562,7 @@ mod tests {
         let mut seen = std::vec::Vec::new();
         let mut exec = make_exec(b"", &[b"bin"]);
         let resolved = resolve_exec(&mut exec, Some(bin_fd), ExecAtFlags::EMPTY_PATH, |p| {
-            seen.push(p.unwrap().to_vec());
+            seen.push(p.to_vec());
         })
         .unwrap();
         assert_eq!(

@@ -31,14 +31,6 @@ impl<'a> Client<'a> {
 }
 
 impl Client<'_> {
-    /// Marks the trace incomplete, so the run is reported as untracked
-    /// instead of cached with a missing access.
-    pub fn report_loss(&self) {
-        if let Some(ipc_sender) = &self.ipc_sender {
-            ipc_sender.report_loss();
-        }
-    }
-
     pub fn send_path(&self, mode: AccessMode, path: &BStr) {
         let Some(ipc_sender) = &self.ipc_sender else {
             return;
@@ -178,20 +170,9 @@ pub unsafe fn handle_open_at(dirfd: c_int, path: *const c_char, mode: AccessMode
     let arena = fspy_nostd_alloc::pooled_bump();
     // SAFETY: `dirfd` is `-1` or open, and `path` is a non-null C string.
     let dirfd = unsafe { BorrowedFd::try_borrow_raw(dirfd) };
-    match resolve_path_at(&arena, dirfd, c_path) {
-        Ok(Some(resolved)) => client.send_path(mode, BStr::new(resolved.as_units())),
-        // The call fails with `EBADF` and accesses nothing.
-        Ok(None) if dirfd.is_none_or(|fd| !is_open_fd(fd)) => {}
-        // The access may happen, but its path is unknown (for example when
-        // opening `.` fails with `EMFILE`), so the trace is incomplete.
-        Ok(None) | Err(_) => client.report_loss(),
+    if let Ok(Some(resolved)) = resolve_path_at(&arena, dirfd, c_path) {
+        client.send_path(mode, BStr::new(resolved.as_units()));
     }
-}
-
-/// Returns whether `fd` is an open descriptor, counting `AT_FDCWD`.
-fn is_open_fd(fd: BorrowedFd<'_>) -> bool {
-    // SAFETY: `F_GETFD` only queries the descriptor's flags.
-    fd.as_raw_fd() == CWD.as_raw_fd() || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } != -1
 }
 
 /// Reports an access on an open descriptor (such as `fdopendir`).
@@ -208,10 +189,8 @@ pub unsafe fn handle_open_fd(fd: c_int, mode: AccessMode) {
         return;
     };
     let arena = fspy_nostd_alloc::pooled_bump();
-    match fd_path(&arena, fd) {
-        Ok(Some(resolved)) => client.send_path(mode, BStr::new(resolved.as_units())),
-        Ok(None) if !is_open_fd(fd) => {}
-        Ok(None) | Err(_) => client.report_loss(),
+    if let Ok(Some(resolved)) = fd_path(&arena, fd) {
+        client.send_path(mode, BStr::new(resolved.as_units()));
     }
 }
 
