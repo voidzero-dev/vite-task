@@ -103,6 +103,13 @@ impl<M: AsRawSlice> ShmWriter<M> {
     pub fn claim_frame(&self, frame_size: NonZeroUsize) -> Result<FrameMut<'_>, ClaimError> {
         let mapped = self.mapped;
 
+        // Best-effort fast path: bail before reserving payload bytes when the
+        // gate is already shut, avoiding unnecessary atomic RMWs and spurious
+        // `Capacity` errors for late writers.
+        if self.is_closed() {
+            return Err(ClaimError::Closed);
+        }
+
         // The loss report (rule 1): the gate marks the frames incomplete
         // and shuts the channel down for later claims.
         let report_loss = || {

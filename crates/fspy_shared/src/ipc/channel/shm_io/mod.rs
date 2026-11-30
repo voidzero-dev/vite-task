@@ -354,16 +354,21 @@ mod tests {
         assert!(iter.next().unwrap() == b"foo");
         assert!(iter.next() == None);
 
-        // The seal set the gate: a late writer's claim fails cleanly and
-        // does not mark the channel incomplete, since that record belongs
-        // after the receiver stopped collecting.
+        // The seal set the gate: a late writer's claim fails cleanly without
+        // bumping either counter or marking the channel incomplete, since
+        // that record belongs after the receiver stopped collecting.
         assert!(writer.is_closed());
-        let before = shm.peek_u64(0);
+        let claims_before = shm.peek_u64(0);
+        let payload_before = shm.peek_u64(8);
         for _ in 0..100 {
             assert!(writer.claim_frame(5.try_into().unwrap()).unwrap_err() == ClaimError::Closed);
         }
-        // Each refusal still counted its claim, and the gate stayed set.
-        assert!(shm.peek_u64(0) == before + 100);
+        assert!(shm.peek_u64(0) == claims_before);
+        assert!(shm.peek_u64(8) == payload_before);
+        // Even an oversized late frame is rejected as Closed rather than
+        // reporting capacity loss after the seal.
+        assert!(writer.claim_frame(2048.try_into().unwrap()).unwrap_err() == ClaimError::Closed);
+        assert!(shm.peek_u64(8) == payload_before);
     }
 
     #[test]
