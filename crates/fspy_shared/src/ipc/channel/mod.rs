@@ -240,7 +240,7 @@ impl Sender {
     /// [`RecordsLost`], so the run is treated as untracked rather than
     /// cached from a partial trace.
     pub fn report_loss(&self) {
-        self.writer.report_loss();
+        self.writer.abort();
     }
 
     /// Serializes one record into a committed frame.
@@ -377,9 +377,10 @@ impl<A: Allocator> Receiver<A> {
         drop(keeper);
         match sealed {
             Ok(reader) => Ok(reader),
-            // This receiver is the only one that could have sealed, and it
-            // is gone by now, so the gate can only be a sender's report.
-            Err(SealError::Closed) => Err(RecordsLost),
+            Err(SealError::Capacity | SealError::Aborted) => Err(RecordsLost),
+            Err(SealError::AlreadySealed) => {
+                panic!("the unique receiver cannot have already sealed the channel")
+            }
             Err(SealError::UnsupportedRegion) => {
                 panic!("the shared-memory region cannot hold the channel")
             }

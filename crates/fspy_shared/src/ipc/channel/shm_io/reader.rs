@@ -22,7 +22,7 @@ use std::{
 
 use super::{
     AsRawSlice,
-    layout::{CLOSED, MappedLayout, SlotState, to_usize},
+    layout::{GATE_ABORTED, GATE_OVERFLOW, GATE_SEALED, MappedLayout, SlotState, to_usize},
 };
 
 /// Why a channel could not be sealed.
@@ -32,12 +32,17 @@ pub enum SealError {
     /// [`MappedLayout::new`]).
     #[error("the shared-memory region cannot host the channel")]
     UnsupportedRegion,
-    /// The channel was already closed when the seal ran. A claim had
-    /// failed, or someone sealed earlier and this seal cannot say what was
-    /// refused since. Either way the frames are not all of them, so the
-    /// reader hands back none.
-    #[error("the shared-memory channel was closed before it was sealed")]
-    Closed,
+    /// `ShmReader::seal` was already called on this channel; a second seal
+    /// cannot account for claims refused since the first.
+    #[error("the shared-memory channel was already sealed")]
+    AlreadySealed,
+    /// A writer's claim exceeded the region's slot table, payload space, or
+    /// 32-bit descriptor length limit.
+    #[error("the shared-memory channel ran out of capacity")]
+    Capacity,
+    /// A writer explicitly aborted the channel via [`ShmWriter::abort`](super::ShmWriter::abort).
+    #[error("a writer aborted the shared-memory channel")]
+    Aborted,
 }
 
 /// A reader over the committed frames of a sealed channel, serving them
@@ -88,7 +93,9 @@ impl<M: AsRawSlice> ShmReader<M> {
     /// # Errors
     ///
     /// [`SealError`]: the mapping cannot hold the protocol, or the channel
-    /// was already closed before this call.
+    /// was already closed before this call. When multiple close gates are set,
+    /// they are reported in precedence order: [`SealError::AlreadySealed`],
+    /// then [`SealError::Aborted`], then [`SealError::Capacity`].
     pub unsafe fn seal(mem: M, slots: usize) -> Result<Self, SealError> {
         // SAFETY: forwarded from this function's contract, which keeps the
         // region valid for as long as the reader lives, and so for every
@@ -98,22 +105,26 @@ impl<M: AsRawSlice> ShmReader<M> {
             return Err(SealError::UnsupportedRegion);
         };
 
-        // Draw the boundary and shut the gate in one step (rule 1): this
-        // returns the claim count at the instant no later claim can
-        // succeed. Replacing the count rather than keeping it is fine,
-        // since nothing reads it from here on: a later claim fails on the
-        // gate before it uses its slot index, and a later seal only tests
-        // the bit.
-        let claims = mapped.claims().swap(CLOSED, Ordering::Relaxed);
-        // The same value says whether anything was lost. A gate already
-        // set means a failed claim, which rule 1 puts before this
-        // boundary, or an earlier seal this one cannot account for.
-        if claims & CLOSED != 0 {
-            return Err(SealError::Closed);
+        // Draw the boundary and shut the seal gate in one step (rule 1): this
+        // returns the prior gate bits and claim count at the instant no later
+        // claim can succeed. Using `fetch_or` preserves any gate bits already
+        // set by earlier seals, aborts, or capacity overflows.
+        let prev = mapped.claims().fetch_or(GATE_SEALED, Ordering::Relaxed);
+        if prev & GATE_SEALED != 0 {
+            return Err(SealError::AlreadySealed);
         }
+        if prev & GATE_ABORTED != 0 {
+            return Err(SealError::Aborted);
+        }
+        if prev & GATE_OVERFLOW != 0 {
+            return Err(SealError::Capacity);
+        }
+        // All three gate bits were clear in `prev`, so `prev` is the pure
+        // claim count.
+        //
         // The count runs past the table whenever writers attempt more
         // claims than there are slots: one bumps the counter, finds its
-        // index out of range, and only then sets the gate, so a seal
+        // index out of range, and only then sets `GATE_OVERFLOW`, so a seal
         // landing in that window reads the higher count with the gate
         // still clear. Such a count names slots that do not exist, so the
         // fall-back reads the whole table.
@@ -122,7 +133,7 @@ impl<M: AsRawSlice> ShmReader<M> {
         // failed to record only after this boundary, and if it died first
         // it never performed one at all.
         let slots = mapped.table();
-        let admitted = slots.get(..to_usize(claims)).unwrap_or(slots);
+        let admitted = slots.get(..to_usize(prev)).unwrap_or(slots);
 
         // The admitted slots, kept as a raw pointer so the reader needs
         // no lifetime.
