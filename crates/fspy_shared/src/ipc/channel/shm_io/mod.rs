@@ -208,7 +208,7 @@ mod tests {
         // of them, so the seal hands back none of them.
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Capacity);
+        assert!(matches!(sealed, Err(SealError::Capacity)));
     }
 
     #[test]
@@ -229,23 +229,212 @@ mod tests {
 
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Capacity);
+        assert!(matches!(sealed, Err(SealError::Capacity)));
     }
 
     #[test]
-    fn abort_fails_seal_with_aborted_and_gates_claims() {
+    fn abort_with_payload_roundtrips_and_gates_claims() {
         let shm = MockedShm::alloc(1024);
         // SAFETY: see `single_thread_basic`.
         let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
         assert!(writer.try_write_frame(b"kept"));
 
-        writer.abort();
+        assert!(writer.try_abort(b"seccomp denied"));
         assert!(writer.is_closed());
         assert!(writer.claim_frame(5.try_into().unwrap()).unwrap_err() == ClaimError::Closed);
+        assert!(!writer.try_abort(b"second abort ignored"));
+
+        // SAFETY: see `collect_frames`.
+        let Err(SealError::Aborted(frame)) = (unsafe { ShmReader::seal(shm, S) }) else {
+            panic!("expected SealError::Aborted");
+        };
+        assert!(frame.as_bytes() == b"seccomp denied");
+    }
+
+    #[test]
+    fn abort_with_empty_payload_roundtrips() {
+        let shm = MockedShm::alloc(1024);
+        // SAFETY: see `single_thread_basic`.
+        let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
+        assert!(writer.try_abort(b""));
+        assert!(writer.is_closed());
+        assert!(shm.peek_u64(8) == 0);
+
+        // SAFETY: see `collect_frames`.
+        let Err(SealError::Aborted(frame)) = (unsafe { ShmReader::seal(shm, S) }) else {
+            panic!("expected SealError::Aborted");
+        };
+        assert!(frame.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn abandoned_abort_frame_leaves_channel_complete() {
+        let shm = MockedShm::alloc(1024);
+        // SAFETY: see `single_thread_basic`.
+        let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
+        assert!(writer.try_write_frame(b"foo"));
+
+        // Dropping an unfinished abort frame simulates a crash before the
+        // writer performed its unrecorded operation: the channel stays open
+        // and complete.
+        {
+            let mut abort = writer.claim_abort(8).unwrap();
+            abort[..4].copy_from_slice(b"half");
+        }
+        assert!(!writer.is_closed());
+        assert!(writer.try_write_frame(b"bar"));
+
+        let frames = collect_frames(&shm);
+        assert!(frames.iter().collect::<Vec<_>>() == [b"foo".as_slice(), b"bar".as_slice()]);
+    }
+
+    #[test]
+    fn abort_when_region_full_reports_capacity() {
+        let shm = MockedShm::alloc(1024);
+        // SAFETY: see `single_thread_basic`.
+        let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
+        assert!(writer.claim_abort(2048).unwrap_err() == ClaimError::Capacity);
+        assert!(writer.is_closed());
 
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Aborted);
+        assert!(matches!(sealed, Err(SealError::Capacity)));
+    }
+
+    #[test]
+    fn abort_after_seal_does_not_corrupt_reader() {
+        let shm = MockedShm::alloc(1024);
+        // SAFETY: see `single_thread_basic`.
+        let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
+        assert!(writer.try_write_frame(b"before"));
+
+        // Claim an abort before sealing, then seal before it finishes.
+        let mut abort = writer.claim_abort(5).unwrap();
+        abort.copy_from_slice(b"later");
+
+        let frames = collect_frames(&shm);
+        abort.finish();
+
+        assert!(frames.iter().collect::<Vec<_>>() == [b"before".as_slice()]);
+        // A second seal still reports AlreadySealed.
+        // SAFETY: see `collect_frames`.
+        let second = unsafe { ShmReader::seal(shm, S) };
+        assert!(matches!(second, Err(SealError::AlreadySealed)));
+    }
+
+    #[test]
+    fn concurrent_aborts_first_wins_without_data_race() {
+        let shm = MockedShm::alloc(4096);
+        let barrier = Barrier::new(5);
+        // SAFETY: see `concurrent`.
+        let observer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
+        thread::scope(|s| {
+            let writers: Vec<_> = (0u8..4)
+                .map(|id| {
+                    let shm = shm.clone();
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        // SAFETY: see `concurrent`.
+                        let writer = unsafe { ShmWriter::new(shm, S) }.unwrap();
+                        let payload = [id + 1; 32];
+                        barrier.wait();
+                        let _ = writer.try_abort(&payload);
+                    })
+                })
+                .collect();
+
+            barrier.wait();
+            // Spin on the Relaxed `is_closed()` check (which establishes no
+            // happens-before on its own), then seal and read the payload bytes
+            // BEFORE joining the writer threads so Miri verifies rule 4's
+            // Release/Acquire ordering on the payload itself.
+            while !observer.is_closed() {
+                thread::yield_now();
+            }
+            // SAFETY: see `collect_frames`.
+            let Err(SealError::Aborted(frame)) = (unsafe { ShmReader::seal(shm.clone(), S) })
+            else {
+                panic!("expected SealError::Aborted");
+            };
+            let bytes = frame.as_bytes();
+            assert!(bytes.len() == 32);
+            let winner = bytes[0];
+            assert!((1..=4).contains(&winner));
+            assert!(bytes.iter().all(|&b| b == winner));
+            drop(frame);
+
+            for w in writers {
+                w.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn abort_racing_with_seal_is_sound() {
+        let shm = MockedShm::alloc(4096);
+        let barrier = Barrier::new(3);
+        thread::scope(|s| {
+            let writers = [1u8, 2u8].map(|id| {
+                let shm = shm.clone();
+                let barrier = &barrier;
+                s.spawn(move || {
+                    // SAFETY: see `concurrent`.
+                    let writer = unsafe { ShmWriter::new(shm, S) }.unwrap();
+                    let payload = [id; 24];
+                    barrier.wait();
+                    let _ = writer.try_abort(&payload);
+                })
+            });
+            barrier.wait();
+            // SAFETY: see `collect_frames`.
+            let sealed = unsafe { ShmReader::seal(shm.clone(), S) };
+            // Inspect the sealed result and payload bytes BEFORE joining the
+            // writer threads so Miri verifies rule 4's Release/Acquire ordering
+            // without relying on thread-join happens-before.
+            match sealed {
+                Ok(reader) => assert!(reader.iter().next().is_none()),
+                Err(SealError::Aborted(frame)) => {
+                    let bytes = frame.as_bytes();
+                    assert!(bytes.len() == 24);
+                    let winner = bytes[0];
+                    assert!(winner == 1 || winner == 2);
+                    assert!(bytes.iter().all(|&b| b == winner));
+                }
+                Err(other) => panic!("unexpected seal error: {other:?}"),
+            }
+            for w in writers {
+                w.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn seal_error_precedence_is_already_sealed_then_aborted_then_capacity() {
+        let shm = MockedShm::alloc(1024);
+        // SAFETY: see `single_thread_basic`.
+        let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
+
+        let mut abort = writer.claim_abort(4).unwrap();
+        abort.copy_from_slice(b"loss");
+        // Set `GATE_OVERFLOW` before `abort.finish()` sets `GATE_ABORTED`.
+        assert!(writer.claim_frame(2048.try_into().unwrap()).unwrap_err() == ClaimError::Capacity);
+        abort.finish();
+        assert!(shm.peek_u64(0) & layout::GATE_OVERFLOW != 0);
+        assert!(shm.peek_u64(0) & layout::GATE_ABORTED != 0);
+
+        // When both `GATE_ABORTED` and `GATE_OVERFLOW` are set, `Aborted` wins
+        // and carries the committed payload.
+        // SAFETY: see `collect_frames`.
+        let Err(SealError::Aborted(frame)) = (unsafe { ShmReader::seal(shm.clone(), S) }) else {
+            panic!("expected SealError::Aborted");
+        };
+        assert!(frame.as_bytes() == b"loss");
+        drop(frame);
+
+        // Once `GATE_SEALED` is also set, `AlreadySealed` takes precedence over
+        // both `Aborted` and `Capacity`.
+        // SAFETY: see `collect_frames`.
+        assert!(matches!(unsafe { ShmReader::seal(shm, S) }, Err(SealError::AlreadySealed)));
     }
 
     #[test]
@@ -354,7 +543,7 @@ mod tests {
         // Fifteen frames landed, but the sixteenth was lost.
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Capacity);
+        assert!(matches!(sealed, Err(SealError::Capacity)));
     }
 
     #[test]
@@ -411,7 +600,7 @@ mod tests {
         // cannot say what was refused since then.
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::AlreadySealed);
+        assert!(matches!(sealed, Err(SealError::AlreadySealed)));
     }
 
     #[test]
@@ -471,7 +660,7 @@ mod tests {
         assert!(writer.is_closed());
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Capacity);
+        assert!(matches!(sealed, Err(SealError::Capacity)));
     }
 
     #[test]

@@ -9,7 +9,9 @@ use core::{
 
 use super::{
     AsRawSlice,
-    layout::{ANY_CLOSED, GATE_ABORTED, GATE_OVERFLOW, MappedLayout, SlotState, to_usize},
+    layout::{
+        ANY_CLOSED, AbortSlotState, GATE_ABORTED, GATE_OVERFLOW, MappedLayout, SlotState, to_usize,
+    },
 };
 
 /// A shared-memory frame writer, usable from many threads and processes at
@@ -36,7 +38,7 @@ unsafe impl<M: Sync> Sync for ShmWriter<M> {}
 #[derive(thiserror::Error, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClaimError {
     /// A close gate is set, by a seal, by an earlier failed claim, or by
-    /// [`ShmWriter::abort`]. Dropping the record is right in every
+    /// [`AbortFrameMut::finish`]. Dropping the record is right in every
     /// case: the receiver had stopped collecting, or that same gate already
     /// fails its seal.
     #[error("the channel has been closed")]
@@ -71,17 +73,80 @@ impl<M: AsRawSlice> ShmWriter<M> {
     }
 
     /// Whether any close gate is set, by a seal, by a failed claim, or by
-    /// [`ShmWriter::abort`].
+    /// [`AbortFrameMut::finish`].
     pub fn is_closed(&self) -> bool {
         self.mapped.claims().load(Ordering::Relaxed) & ANY_CLOSED != 0
     }
 
-    /// Marks the channel aborted, shutting it against further claims.
+    /// Claims an opaque abort payload of `payload_size` bytes to abort the
+    /// channel (rule 4).
     ///
-    /// A subsequent seal fails with [`SealError::Aborted`](super::SealError::Aborted)
-    /// (unless the receiver already sealed before this call took effect).
-    pub fn abort(&self) {
-        self.mapped.claims().fetch_or(GATE_ABORTED, Ordering::Relaxed);
+    /// Unlike [`Self::claim_frame`], `payload_size` may be zero (which needs no
+    /// payload bytes and cannot fail on capacity). The channel stays open until
+    /// [`AbortFrameMut::finish`] runs; dropping the returned handle abandons
+    /// the abort cleanly, as if the writer died before performing the
+    /// unrecorded action.
+    ///
+    /// If the payload area has no room for `payload_size` bytes (or it exceeds
+    /// `u32::MAX`), this sets `GATE_OVERFLOW` and returns
+    /// [`ClaimError::Capacity`] so the receiver still knows records were lost.
+    pub fn claim_abort(&self, payload_size: usize) -> Result<AbortFrameMut<'_>, ClaimError> {
+        let mapped = self.mapped;
+        if self.is_closed() {
+            return Err(ClaimError::Closed);
+        }
+
+        let Some(payload_size) = NonZeroUsize::new(payload_size) else {
+            return Ok(AbortFrameMut {
+                claims: self.mapped.claims(),
+                abort_slot: self.mapped.abort_slot(),
+                slot_to_commit: AbortSlotState::CommittedEmpty.encode(),
+                content: &mut [],
+            });
+        };
+
+        let mark_overflow = || {
+            self.mark_overflow();
+            ClaimError::Capacity
+        };
+
+        let Ok(payload_size) = NonZeroU32::try_from(payload_size) else {
+            return Err(mark_overflow());
+        };
+        let reservation = u64::from(payload_size.get());
+        let payload_start = mapped.payload_reserved().fetch_add(reservation, Ordering::Relaxed);
+        let Some(payload_offset) =
+            fitted_offset(payload_start, payload_size.get(), mapped.payload_len)
+        else {
+            return Err(mark_overflow());
+        };
+
+        // SAFETY: the reservation owns this span exclusively inside the payload
+        // area; nothing reads it until `AbortFrameMut::finish` publishes its
+        // descriptor into `abort_slot` and sets `GATE_ABORTED`.
+        let content = unsafe {
+            slice::from_raw_parts_mut(
+                mapped.payload_start.add(to_usize(payload_offset)).as_ptr(),
+                to_usize(payload_size.get()),
+            )
+        };
+        Ok(AbortFrameMut {
+            claims: self.mapped.claims(),
+            abort_slot: self.mapped.abort_slot(),
+            slot_to_commit: AbortSlotState::Committed { offset: payload_offset, len: payload_size }
+                .encode(),
+            content,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn try_abort(&self, payload: &[u8]) -> bool {
+        let Ok(mut frame) = self.claim_abort(payload.len()) else {
+            return false;
+        };
+        frame.copy_from_slice(payload);
+        frame.finish();
+        true
     }
 
     /// Marks the channel overflowed, shutting it against further claims.
@@ -224,5 +289,54 @@ impl FrameMut<'_> {
         // Rule 2: `Release` orders every payload write before the
         // descriptor. This writer owns the slot, so a store is enough.
         self.slot.store(self.slot_to_commit, Ordering::Release);
+    }
+}
+
+/// An exclusively owned abort payload, claimed but not yet published.
+///
+/// [`AbortFrameMut::finish`] publishes the payload into the channel's abort
+/// slot (first writer wins) and sets `GATE_ABORTED`. Dropping without calling
+/// `finish` abandons the abort cleanly, leaving the channel open.
+#[derive(Debug)]
+pub struct AbortFrameMut<'a> {
+    claims: &'a AtomicU64,
+    abort_slot: &'a AtomicU64,
+    slot_to_commit: u64,
+    content: &'a mut [u8],
+}
+
+impl Deref for AbortFrameMut<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.content
+    }
+}
+
+impl DerefMut for AbortFrameMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.content
+    }
+}
+
+impl AbortFrameMut<'_> {
+    /// Commits the abort payload and shuts the channel against further claims.
+    ///
+    /// First writer wins `abort_slot`; concurrent losers still synchronize with
+    /// the winner and ensure `GATE_ABORTED` is visible before returning
+    /// (rule 4).
+    ///
+    /// If a writer dies in the single-instruction window between winning
+    /// `abort_slot` and setting `GATE_ABORTED`, `seal` succeeds unless another
+    /// writer later aborts, in which case `seal` observes `GATE_ABORTED` with
+    /// the first writer's already-committed payload.
+    pub fn finish(self) {
+        let _ = self.abort_slot.compare_exchange(
+            0,
+            self.slot_to_commit,
+            Ordering::Release,
+            Ordering::Acquire,
+        );
+        self.claims.fetch_or(GATE_ABORTED, Ordering::Release);
     }
 }

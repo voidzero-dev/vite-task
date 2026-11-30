@@ -29,7 +29,7 @@ pub const GATE_ABORTED: u64 = 1 << 61;
 /// claims.
 pub const ANY_CLOSED: u64 = GATE_SEALED | GATE_OVERFLOW | GATE_ABORTED;
 
-/// The two counters at the start of the region, as one `repr(C)` struct
+/// The header counters at the start of the region, as one `repr(C)` struct
 /// that starts zeroed. The descriptor table follows them, and payloads
 /// take the rest of the mapping.
 #[repr(C)]
@@ -38,8 +38,12 @@ pub struct Counters {
     /// [`GATE_SEALED`]). The low bits count claims that got as far as reserving
     /// payload space, which is where a slot is taken.
     pub claims: AtomicU64,
-    /// Payload bytes ever reserved, failed claims included.
+    /// Payload bytes ever reserved, failed claims and abort payloads included.
     pub payload_reserved: AtomicU64,
+    /// Descriptor of the first committed abort payload (see [`AbortSlotState`]).
+    /// Starts zeroed (`AbortSlotState::Empty`) and transitions at most once to
+    /// a committed state before `GATE_ABORTED` is set.
+    pub abort_slot: AtomicU64,
 }
 
 // The mapping starts at a `u64`-aligned address and is cast to
@@ -58,7 +62,7 @@ const _: () = assert!(size_of::<Counters>().is_multiple_of(align_of::<AtomicU64>
 // because every byte they point at sits inside an atomic. This catches a
 // field being added or padding appearing; it cannot catch a field changing
 // type, so keep that in mind when editing the struct.
-const _: () = assert!(size_of::<Counters>() == 2 * size_of::<AtomicU64>());
+const _: () = assert!(size_of::<Counters>() == 3 * size_of::<AtomicU64>());
 
 // --- The descriptor slot codec ---------------------------------------------
 //
@@ -111,6 +115,19 @@ const _: () = assert!(size_of::<Counters>() == 2 * size_of::<AtomicU64>());
 //    enough.
 // 3. **Receiver read.** `Iter` loads each descriptor with `Acquire`, so a
 //    descriptor it sees brings the payload bytes along.
+// 4. **Writer abort and reader seal.** `AbortFrameMut::finish` publishes its
+//    descriptor into `abort_slot` with `compare_exchange(0, desc, Release,
+//    Acquire)` and then sets `GATE_ABORTED` in `claims` with `Release`.
+//    - The winning writer's `Release` store orders its payload writes before
+//      `abort_slot` and before `GATE_ABORTED`.
+//    - Any concurrent aborting writer that loses the CAS synchronizes-with
+//      the winning writer via the CAS failure `Acquire` load, so the winner's
+//      payload writes happen-before the loser's `fetch_or(GATE_ABORTED,
+//      Release)`.
+//    - `ShmReader::seal` runs `claims.fetch_or(GATE_SEALED, Acquire)`. If it
+//      observes `GATE_ABORTED`, that `Acquire` synchronizes-with whichever
+//      writer set `GATE_ABORTED`, so `abort_slot` is guaranteed non-zero and
+//      the winning writer's payload bytes are visible.
 
 /// Converts an integer into a `usize`.
 ///
@@ -205,6 +222,72 @@ impl SlotState {
     }
 }
 
+/// Sentinel stored in [`Counters::abort_slot`] for a committed 0-byte abort
+/// payload.
+///
+/// Distinct from `0` (`Empty`) and impossible for any non-empty payload (whose
+/// length field is nonzero).
+const EMPTY_ABORT_SLOT: u64 = bytemuck::must_cast::<[u32; 2], u64>([u32::MAX, 0]);
+
+/// Decoded state of [`Counters::abort_slot`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AbortSlotState {
+    /// No abort payload has been committed yet.
+    #[cfg_attr(
+        target_os = "none",
+        expect(
+            dead_code,
+            reason = "target-none builds only the writer; the hosted reader uses it"
+        )
+    )]
+    Empty,
+    /// A 0-byte abort payload has been committed.
+    CommittedEmpty,
+    /// A non-empty abort payload has been committed inside the payload area.
+    Committed {
+        /// Byte offset of the abort payload from the start of the payload area.
+        offset: u32,
+        /// Byte length of the abort payload.
+        len: NonZeroU32,
+    },
+}
+
+impl AbortSlotState {
+    /// Decodes a raw `abort_slot` value into its state.
+    #[cfg_attr(
+        target_os = "none",
+        expect(
+            dead_code,
+            reason = "target-none builds only the writer; the hosted reader uses it"
+        )
+    )]
+    pub const fn decode(slot_value: u64) -> Self {
+        if slot_value == 0 {
+            return Self::Empty;
+        }
+        if slot_value == EMPTY_ABORT_SLOT {
+            return Self::CommittedEmpty;
+        }
+        let [offset, len] = bytemuck::must_cast::<u64, [u32; 2]>(slot_value);
+        // The protocol never writes a nonzero word with `len == 0` other than
+        // `EMPTY_ABORT_SLOT`; under the protocol trust model, treat any other
+        // zero-length word as empty (matching `SlotState::decode`).
+        let Some(len) = NonZeroU32::new(len) else {
+            return Self::Empty;
+        };
+        Self::Committed { offset, len }
+    }
+
+    /// Encodes this state as a raw `abort_slot` value; the inverse of [`Self::decode`].
+    pub const fn encode(self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::CommittedEmpty => EMPTY_ABORT_SLOT,
+            Self::Committed { offset, len } => bytemuck::must_cast([offset, len.get()]),
+        }
+    }
+}
+
 impl MappedLayout {
     /// Locates the parts of a shared mapping whose table holds `slots`
     /// descriptors, or returns `None` when the mapping cannot hold the
@@ -270,6 +353,11 @@ impl MappedLayout {
         &self.counters().payload_reserved
     }
 
+    /// The abort-payload descriptor slot.
+    pub const fn abort_slot(&self) -> &AtomicU64 {
+        &self.counters().abort_slot
+    }
+
     /// The descriptor table.
     pub const fn table(&self) -> &[AtomicU64] {
         // SAFETY: see `counters`; the table is a run of atomics inside the
@@ -318,10 +406,29 @@ mod tests {
     }
 
     #[test]
+    fn abort_slot_codec_roundtrips() {
+        assert!(AbortSlotState::decode(0) == AbortSlotState::Empty);
+        assert!(AbortSlotState::Empty.encode() == 0);
+
+        let empty_encoded = AbortSlotState::CommittedEmpty.encode();
+        assert!(empty_encoded != 0);
+        assert!(AbortSlotState::decode(empty_encoded) == AbortSlotState::CommittedEmpty);
+
+        for (offset, len) in [(0, 1), (3, 5), (u32::MAX - 1, 1), (0, u32::MAX)] {
+            let len = NonZeroU32::new(len).unwrap();
+            let state = AbortSlotState::Committed { offset, len };
+            let encoded = state.encode();
+            assert!(encoded != 0 && encoded != empty_encoded);
+            assert!(AbortSlotState::decode(encoded) == state);
+        }
+    }
+
+    #[test]
     fn a_region_too_small_for_the_table_is_rejected() {
-        let mut mem = [0u64; 4];
-        let raw = std::ptr::slice_from_raw_parts_mut(mem.as_mut_ptr().cast::<u8>(), 32);
-        // Two counters and two slots exactly fill it; a third slot does not.
+        let mut mem = [0u64; 5];
+        let raw = std::ptr::slice_from_raw_parts_mut(mem.as_mut_ptr().cast::<u8>(), 40);
+        // Three counters (24 bytes) and two slots (16 bytes) exactly fill it;
+        // a third slot does not.
         // SAFETY: the array is live, aligned and zeroed, and nothing else
         // touches it.
         assert!(unsafe { MappedLayout::new(raw, 2) }.is_some());
