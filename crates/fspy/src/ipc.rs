@@ -1,5 +1,5 @@
 use allocator_api2::alloc::Global;
-use fspy_shared::ipc::{AccessReader, AccessReceiver, PathAccess};
+use fspy_shared::ipc::{AccessCloseError, AccessReader, AccessReceiver, PathAccess};
 
 use crate::error::TrackingIncomplete;
 
@@ -51,7 +51,11 @@ impl TryFrom<AccessReceiver<Global>> for ChannelAccesses {
     /// something it went on to do. What did arrive is then a subset of
     /// what the run really touched, so none of it is handed back.
     fn try_from(receiver: AccessReceiver<Global>) -> Result<Self, TrackingIncomplete> {
-        Ok(Self { reader: receiver.close().map_err(|_| TrackingIncomplete)? })
+        match receiver.close() {
+            Ok(reader) => Ok(Self { reader }),
+            Err(AccessCloseError::Capacity) => Err(TrackingIncomplete::ChannelCapacityExceeded),
+            Err(AccessCloseError::Reported) => Err(TrackingIncomplete::Reported),
+        }
     }
 }
 
