@@ -1947,4 +1947,37 @@ mod tests {
         );
         assert!(summary.as_str().contains("• 1 failed"), "{summary}");
     }
+
+    #[cfg(fspy)]
+    #[test]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "fspy::TrackingIncomplete::SeccompInstallFailed takes std::path::PathBuf"
+    )]
+    fn full_summary_formats_seccomp_tracking_incomplete_reason() {
+        let reason = CacheNotUpdatedReason::TrackingIncomplete(
+            fspy::TrackingIncomplete::SeccompInstallFailed {
+                program: std::path::PathBuf::from("/usr/bin/esbuild"),
+                errno: 1,
+            },
+        );
+        let summary = full_summary(vec![TaskSummary {
+            package_name: Str::from("pkg"),
+            task_name: Str::from("build"),
+            command: Str::from("esbuild"),
+            cwd: Str::default(),
+            result: TaskResult::Spawned {
+                cache_status: SpawnedCacheStatus::Miss(SavedCacheMissReason::NotFound),
+                outcome: SpawnOutcome::Success(SavedCacheOutcome::NotUpdated(
+                    SavedCacheNotUpdatedReason::from_reason(&reason),
+                )),
+            },
+        }]);
+        assert!(
+            summary.as_str().contains(
+                "→ Not cached: automatic file tracking couldn't record everything this task did: could not install seccomp filter for `/usr/bin/esbuild`:"
+            ),
+            "{summary}"
+        );
+    }
 }

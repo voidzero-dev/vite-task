@@ -27,7 +27,7 @@ use core::ptr::slice_from_raw_parts_mut;
 
 use fspy_shm::Mapping;
 #[cfg(not(target_os = "none"))]
-pub use reader::{Iter, SealError, ShmReader};
+pub use reader::{AbortFrame, Iter, SealError, ShmReader};
 // Only tests name a claim's failure; a sender skips the record either
 // way, so production matches on `Ok`/`Err` alone.
 #[cfg(test)]

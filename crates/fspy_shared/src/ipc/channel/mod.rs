@@ -24,7 +24,7 @@ use fspy_shm::Mapping;
 use fspy_shm::ShmHandle;
 use shm_io::ShmWriter;
 #[cfg(not(target_os = "none"))]
-use shm_io::{SealError, ShmReader};
+use shm_io::{AbortFrame, SealError, ShmReader};
 #[cfg(not(target_os = "none"))]
 use uuid::Uuid;
 use wincode::{
@@ -38,14 +38,20 @@ use super::IpcStr;
 
 /// Wire schema for a typed IPC channel.
 ///
-/// [`Self::Record`] may borrow from the channel's shared mapping on the
-/// receiving end (zero-copy) and from caller stack or arena buffers on the
-/// sending end (`no_std`-compatible, zero heap allocation).
+/// Both [`Self::Record`] and [`Self::Loss`] may borrow from the channel's
+/// shared mapping on the receiving end (zero-copy) and from caller stack or
+/// arena buffers on the sending end (`no_std`-compatible, zero heap
+/// allocation).
 pub trait ChannelProtocol {
     /// Record type carried through [`Sender::send`] and yielded by
     /// [`RecordReader::iter`].
     type Record<'a>: SchemaWrite<DefaultConfig, Src = Self::Record<'a>>
         + SchemaRead<'a, DefaultConfig, Dst = Self::Record<'a>>;
+
+    /// Structured loss reason carried through [`Sender::report_loss`] and
+    /// decoded via [`LossReport::decode`].
+    type Loss<'a>: SchemaWrite<DefaultConfig, Src = Self::Loss<'a>>
+        + SchemaRead<'a, DefaultConfig, Dst = Self::Loss<'a>>;
 }
 
 /// Prefix of shared-memory backing file names inside the system temporary
@@ -295,15 +301,36 @@ pub struct Sender<P> {
 
 impl<P: ChannelProtocol> Sender<P> {
     /// Reports that this sender could not record an operation it is about to
-    /// perform, aborting the channel so the receiver does not mistake a
-    /// partial set of records for a complete one.
+    /// perform, recording `loss` on the channel and shutting it against
+    /// further claims.
     ///
-    /// Must be called before performing the unrecorded operation. The receiver's
-    /// close then fails with [`CloseError::Reported`].
-    pub fn report_loss(&self) {
-        if let Ok(frame) = self.writer.claim_abort(0) {
-            frame.finish();
-        }
+    /// Must be called before performing the unrecorded operation. The first
+    /// loss reported wins; the receiver's close then fails with
+    /// [`CloseError::Reported`]. If the channel has no room left for the
+    /// serialized loss payload, the channel marks capacity overflow so close
+    /// fails with [`CloseError::Capacity`] instead of silently dropping the
+    /// loss. If the channel is already closed (sealed, overflowed, or already
+    /// aborted), this is a no-op: an earlier failure will already fail close,
+    /// and a call after the receiver sealed describes an operation performed
+    /// past the receiver's boundary, so dropping it is right under the
+    /// publish-before-act rule.
+    ///
+    /// # Panics
+    ///
+    /// When `loss` cannot report its serialized size or disagrees with the
+    /// bytes it writes.
+    pub fn report_loss(&self, loss: &P::Loss<'_>) {
+        let serialized_size = <P::Loss<'_>>::serialized_size(loss)
+            .expect("a loss record cannot report its serialized size");
+        let frame_size = usize::try_from(serialized_size).unwrap_or(usize::MAX);
+        let Ok(mut frame) = self.writer.claim_abort(frame_size) else {
+            return;
+        };
+        let mut buf: &mut [u8] = &mut frame;
+        <P::Loss<'_>>::serialize_into(&mut buf, loss)
+            .expect("a loss record will not serialize into its own frame");
+        assert!(buf.is_empty(), "a loss record wrote fewer bytes than the size it reported");
+        frame.finish();
     }
 
     /// Serializes one record into a committed frame.
@@ -493,7 +520,7 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
     ///
     /// When the region cannot hold the protocol, which [`channel`] proved
     /// it could before any sender saw it.
-    pub fn close(self) -> Result<RecordReader<P>, CloseError> {
+    pub fn close(self) -> Result<RecordReader<P>, CloseError<P>> {
         let Self { keeper, handle, mapping, _protocol } = self;
         drop(handle);
         // SAFETY: `mapping` was created zero-initialized by `channel`, its
@@ -508,7 +535,9 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
         match sealed {
             Ok(inner) => Ok(RecordReader { inner, _protocol: PhantomData }),
             Err(SealError::Capacity) => Err(CloseError::Capacity),
-            Err(SealError::Aborted(_)) => Err(CloseError::Reported),
+            Err(SealError::Aborted(frame)) => {
+                Err(CloseError::Reported(LossReport { frame, _protocol: PhantomData }))
+            }
             Err(SealError::AlreadySealed) => {
                 panic!("the unique receiver cannot have already sealed the channel")
             }
@@ -519,18 +548,62 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
     }
 }
 
-/// Why [`Receiver::close`] could not hand back a complete set of records.
-#[derive(thiserror::Error, Clone, Copy, PartialEq, Eq, Debug)]
+/// A loss payload reported by a sender through [`Sender::report_loss`].
+///
+/// Owns the shared-memory mapping so [`Self::decode`] can deserialize
+/// borrowed views directly in place without copying; drop this value once the
+/// decoded reason has been inspected or converted to owned data to release the
+/// mapping.
 #[cfg(not(target_os = "none"))]
-pub enum CloseError {
+pub struct LossReport<P> {
+    frame: AbortFrame<Mapping>,
+    _protocol: PhantomData<fn() -> P>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl<P> fmt::Debug for LossReport<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LossReport").field("frame", &self.frame).finish()
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+impl<P: ChannelProtocol> LossReport<P> {
+    /// Decodes the wincode-encoded loss payload straight out of shared memory.
+    ///
+    /// # Panics
+    ///
+    /// When the committed abort frame does not decode as `P::Loss<'_>`, which
+    /// cannot happen when every writer uses [`Sender::report_loss`].
+    #[must_use]
+    pub fn decode(&self) -> P::Loss<'_> {
+        wincode::deserialize_exact::<P::Loss<'_>>(self.frame.as_bytes())
+            .expect("committed abort frame is complete under the channel protocol")
+    }
+}
+
+/// Why [`Receiver::close`] could not hand back a complete set of records.
+#[derive(thiserror::Error)]
+#[cfg(not(target_os = "none"))]
+pub enum CloseError<P> {
     /// A sender ran out of room in the shared-memory region (descriptor slots,
     /// payload bytes, or the 32-bit single-frame limit).
     #[error("a sender ran out of room in the shared-memory channel")]
     Capacity,
     /// A sender explicitly reported that it could not record an operation via
-    /// [`Sender::report_loss`].
+    /// [`Sender::report_loss`], carrying its wincode-encoded payload.
     #[error("a sender reported that records were lost")]
-    Reported,
+    Reported(LossReport<P>),
+}
+
+#[cfg(not(target_os = "none"))]
+impl<P> fmt::Debug for CloseError<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity => f.write_str("Capacity"),
+            Self::Reported(report) => f.debug_tuple("Reported").field(report).finish(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -545,9 +618,18 @@ mod tests {
     use super::*;
     use crate::ipc::{AccessProtocol, IpcPath, PathAccess};
 
-    /// Simple protocol carrying `u16` records for channel-level unit tests.
+    /// Simple protocol carrying `u16` records and `&str` loss reasons for
+    /// channel-level unit tests.
     struct U16Protocol;
     impl ChannelProtocol for U16Protocol {
+        type Loss<'a> = &'a str;
+        type Record<'a> = u16;
+    }
+
+    /// Protocol with a zero-sized loss type to verify 0-byte wincode aborts.
+    struct UnitLossProtocol;
+    impl ChannelProtocol for UnitLossProtocol {
+        type Loss<'a> = ();
         type Record<'a> = u16;
     }
 
@@ -633,10 +715,42 @@ mod tests {
         let receiver = channel::<U16Protocol, _>(CAPACITY, Global).unwrap();
         let sender = receiver.conf().sender(Global).unwrap();
         sender.send(&7);
-        sender.report_loss();
+        sender.report_loss(&"unsupported child");
         // New senders see the closed gate and give up without attaching.
         assert!(receiver.conf().sender(Global).is_none());
-        assert!(receiver.close().unwrap_err() == CloseError::Reported);
+        let Err(CloseError::Reported(report)) = receiver.close() else {
+            panic!("expected CloseError::Reported");
+        };
+        assert!(report.decode() == "unsupported child");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_loss_across_processes_round_trips_payload() {
+        let receiver = channel::<U16Protocol, _>(CAPACITY, Global).unwrap();
+        let conf = wincode::serialize(&receiver.conf()).unwrap();
+        let cmd = command_for_fn!(conf, |conf: Vec<u8>| {
+            let conf: ChannelConf<'_, U16Protocol> = wincode::deserialize(&conf).unwrap();
+            let sender = conf.sender(Global).unwrap();
+            sender.send(&1);
+            sender.report_loss(&"cross-process loss");
+        });
+        assert!(std::process::Command::from(cmd).status().unwrap().success());
+
+        let Err(CloseError::Reported(report)) = receiver.close() else {
+            panic!("expected CloseError::Reported");
+        };
+        assert!(report.decode() == "cross-process loss");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_loss_supports_zero_sized_payload() {
+        let receiver = channel::<UnitLossProtocol, _>(CAPACITY, Global).unwrap();
+        let sender = receiver.conf().sender(Global).unwrap();
+        sender.report_loss(&());
+        let Err(CloseError::Reported(report)) = receiver.close() else {
+            panic!("expected CloseError::Reported");
+        };
+        assert!(report.decode() == ());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -648,7 +762,18 @@ mod tests {
         sender.send(&1);
         sender.send(&2);
         sender.send(&3);
-        assert!(receiver.close().unwrap_err() == CloseError::Capacity);
+        assert!(matches!(receiver.close(), Err(CloseError::Capacity)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_loss_when_region_full_falls_back_to_capacity() {
+        // Descriptor table (512 MiB) + 24-byte counters + 4 bytes of payload
+        // room: not enough for a longer wincode-encoded `&str` loss reason, so
+        // it must still report Capacity.
+        let receiver = channel::<U16Protocol, _>(SLOTS * 8 + 28, Global).unwrap();
+        let sender = receiver.conf().sender(Global).unwrap();
+        sender.report_loss(&"longer than four bytes");
+        assert!(matches!(receiver.close(), Err(CloseError::Capacity)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
