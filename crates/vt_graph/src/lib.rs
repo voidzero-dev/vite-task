@@ -93,6 +93,13 @@ pub enum TaskGraphLoadError {
         error: Box<SpecifierLookupError>,
     },
 
+    #[error("Failed to resolve global cache config in {package_path}")]
+    ResolveGlobalCacheError {
+        package_path: Arc<AbsolutePath>,
+        #[source]
+        error: crate::config::ResolveGlobalCacheConfigError,
+    },
+
     #[error("`cache` can only be set in the workspace root config, but found in {package_path}")]
     CacheInNonRootPackage { package_path: Arc<AbsolutePath> },
 

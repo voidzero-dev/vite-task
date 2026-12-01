@@ -1,0 +1,13 @@
+{
+  "cache": {
+    "remote": {
+      "url": "https://cache.example/projects/test",
+      "headers": {
+        "Host": "evil.example"
+      }
+    }
+  },
+  "tasks": {
+    "build": "echo build"
+  }
+}

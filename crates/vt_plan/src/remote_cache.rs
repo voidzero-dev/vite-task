@@ -1,11 +1,13 @@
 //! Remote cache settings: the mode requested with `--remote-cache` or
 //! `VP_REMOTE_CACHE`, and the access and auth resolved for each `vp run` level.
 
-use std::{ffi::OsStr, fmt, sync::Arc};
+use std::{ffi::OsStr, sync::Arc};
 
 use rustc_hash::FxHashMap;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use vt_casefold::EnvName;
+use vt_graph::config::remote_cache::ResolvedGlobalRemoteCacheConfig;
+pub use vt_graph::config::remote_cache::Secret;
 
 use crate::Error;
 
@@ -67,38 +69,6 @@ pub struct GithubOidcAuth {
     pub audience: Arc<str>,
 }
 
-/// A credential. Debug output and serialized plans show a placeholder
-/// instead of its value.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Secret(Arc<str>);
-
-impl Secret {
-    const REDACTED: &str = "<redacted>";
-
-    #[must_use]
-    pub const fn new(value: Arc<str>) -> Self {
-        Self(value)
-    }
-
-    /// The value, for sending it where it's needed.
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(Self::REDACTED)
-    }
-}
-
-impl Serialize for Secret {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(Self::REDACTED)
-    }
-}
-
 /// Remote cache access after resolution. `off` resolves to no remote cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -119,7 +89,7 @@ fn env_value<'a>(
 /// Resolves remote cache access for one `vp run` level from the envs visible at
 /// that level. See `PlanContext::resolved_remote_cache` for what they include.
 pub(crate) fn resolve(
-    configured_url: Option<&Arc<str>>,
+    configured: &ResolvedGlobalRemoteCacheConfig,
     envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
 ) -> Result<Option<ResolvedRemoteCacheConfig>, Error> {
     let mode = match env_value(envs, MODE_ENV) {
@@ -135,7 +105,7 @@ pub(crate) fn resolve(
         Some(value) => Some(Arc::<str>::from(
             value.to_str().ok_or_else(|| Error::InvalidRemoteCacheUrlEnv(Arc::clone(value)))?,
         )),
-        None => configured_url.filter(|url| !url.is_empty()).cloned(),
+        None => configured.url.as_ref().filter(|url| !url.is_empty()).cloned(),
     };
 
     let (access, url) = match (mode, url) {
@@ -197,7 +167,7 @@ mod tests {
             ("vp_remote_cache", OsStr::new("read-write")),
             ("vp_remote_cache_url", OsStr::new("https://cache.example")),
         ]);
-        let resolved = resolve(None, &envs).unwrap();
+        let resolved = resolve(&ResolvedGlobalRemoteCacheConfig::default(), &envs).unwrap();
         if cfg!(windows) {
             let resolved = resolved.unwrap();
             assert_eq!(resolved.access, RemoteCacheAccess::ReadWrite);
@@ -213,7 +183,8 @@ mod tests {
             ("ACTIONS_ID_TOKEN_REQUEST_URL", OsStr::new("https://token.example/?api-version=2.0")),
             ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", OsStr::new("request-token")),
         ]);
-        let auth = resolve(None, &envs).unwrap().unwrap().auth;
+        let auth =
+            resolve(&ResolvedGlobalRemoteCacheConfig::default(), &envs).unwrap().unwrap().auth;
         let RemoteCacheAuth::GithubOidc(github_oidc) = &auth else {
             panic!("expected GitHub OIDC, got {auth:?}");
         };
@@ -246,7 +217,7 @@ mod tests {
             ("ACTIONS_ID_TOKEN_REQUEST_URL", OsStr::new("https://token.example")),
             ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", token.as_os_str()),
         ]);
-        let error = resolve(None, &envs).unwrap_err();
+        let error = resolve(&ResolvedGlobalRemoteCacheConfig::default(), &envs).unwrap_err();
         assert_eq!(
             error.to_string(),
             "Invalid value for ACTIONS_ID_TOKEN_REQUEST_TOKEN: not valid UTF-8"
