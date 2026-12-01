@@ -537,8 +537,12 @@ pub const DEFAULT_UNTRACKED_ENV: &[&str] = &[
     "COMPOSE_*",
     // Playwright specific
     "PLAYWRIGHT_*",
-    // OpenTelemetry SDK settings, such as the exporter endpoint and service name
+    // OpenTelemetry SDK settings and context propagation environment carriers
+    // https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/context/env-carriers.md
     "OTEL_*",
+    "TRACEPARENT",
+    "TRACESTATE",
+    "BAGGAGE",
     // Vite+ internal (not fingerprinted — internal state, not build-affecting)
     "VP_*",
     // Token patterns

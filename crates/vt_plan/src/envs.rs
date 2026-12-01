@@ -622,6 +622,9 @@ mod tests {
         let mut envs = create_test_envs(vec![
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
             ("OTEL_SERVICE_NAME", "build"),
+            ("TRACEPARENT", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            ("TRACESTATE", "vendor=value"),
+            ("BAGGAGE", "env=ci,team=core"),
             ("OTHER_VAR", "should-be-filtered"),
         ]);
 
@@ -629,6 +632,9 @@ mod tests {
 
         assert!(envs.contains_key(EnvName::from_ref(OsStr::new("OTEL_EXPORTER_OTLP_ENDPOINT"))));
         assert!(envs.contains_key(EnvName::from_ref(OsStr::new("OTEL_SERVICE_NAME"))));
+        assert!(envs.contains_key(EnvName::from_ref(OsStr::new("TRACEPARENT"))));
+        assert!(envs.contains_key(EnvName::from_ref(OsStr::new("TRACESTATE"))));
+        assert!(envs.contains_key(EnvName::from_ref(OsStr::new("BAGGAGE"))));
         assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("OTHER_VAR"))));
         assert!(result.fingerprinted_envs.is_empty());
     }
