@@ -1,0 +1,28 @@
+[[e2e]]
+name = "nested_run_in_sequence"
+comment = """
+A cached task runs `vt run lint; vt run compile`. Unlike `&&`, `vt` doesn't split `;`, so a shell runs both nested `vt run` calls. The outer run traces the shell, and each inner run traces its own task. The inner runs' spawns must not fail because they already run under the outer run's tracing.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "inner tasks: cache miss" },
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "inner tasks: cache hit" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "compile.txt",
+    "changed compile input",
+  ], comment = "modify compile's input" },
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "lint: cache hit; compile: cache miss, prints the new content" },
+]
