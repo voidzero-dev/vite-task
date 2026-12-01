@@ -33,7 +33,7 @@ use vt_plan::{
     remote_cache::{RemoteCacheAuth, ResolvedRemoteCacheConfig},
 };
 use vt_remote_cache::{
-    Client, Download, Entry, Fetched, RetryHint,
+    Client, Download, Entry, Fetched, HeaderMap, RetryHint,
     auth::{Anonymous, Auth, GithubOidc},
 };
 use vt_str::Str;
@@ -293,7 +293,8 @@ impl RemoteEndpoint {
         remote_config: &ResolvedRemoteCacheConfig,
         retry: RetryConfig,
     ) -> Result<Self, vt_remote_cache::Error> {
-        let client = Client::new(&remote_config.url, build_auth(&remote_config.auth))?;
+        let client =
+            Client::new(&remote_config.url, build_auth(&remote_config.auth), HeaderMap::new())?;
         Ok(Self {
             client,
             store_permits: Semaphore::new(MAX_CONCURRENT_STORES),
