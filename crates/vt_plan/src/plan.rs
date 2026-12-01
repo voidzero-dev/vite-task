@@ -438,10 +438,11 @@ async fn plan_task_as_execution_node(
 /// When a synthetic task (e.g., `vp lint` expanding to `oxlint`) appears inside a
 /// user-defined task's script, the parent task's cache configuration should constrain
 /// the synthetic task's caching behavior.
-pub enum ParentCacheConfig {
+pub enum ParentCacheConfig<'a> {
     /// No parent task (top-level synthetic command like `vp lint` run directly).
-    /// The synthetic task uses its own default cache configuration.
-    None,
+    /// The synthetic task uses its own default cache configuration, plus any
+    /// session-level extra untracked env patterns.
+    None { extra_untracked_env: &'a [Str] },
 
     /// Parent task has caching disabled (`cache: false` or `cache.scripts` not enabled).
     /// The synthetic task should also have caching disabled.
@@ -465,14 +466,14 @@ pub enum ParentCacheConfig {
 /// - If there is no parent (top-level invocation), the synthetic task's own
 ///   [`UserCacheConfig`] is resolved with defaults.
 fn resolve_synthetic_cache_config(
-    parent: ParentCacheConfig,
+    parent: ParentCacheConfig<'_>,
     synthetic_cache_config: UserCacheConfig,
     package_dir: &AbsolutePath,
     workspace_path: &AbsolutePath,
     glob_resolver: &GlobResolver,
 ) -> Result<Option<CacheConfig>, Error> {
     match parent {
-        ParentCacheConfig::None => {
+        ParentCacheConfig::None { extra_untracked_env } => {
             // Top-level: resolve from synthetic's own config
             Ok(ResolvedTaskOptions::resolve(
                 UserTaskOptions {
@@ -483,6 +484,7 @@ fn resolve_synthetic_cache_config(
                 &package_dir.into(),
                 workspace_path,
                 glob_resolver,
+                extra_untracked_env,
             )
             .map_err(Error::ResolveTaskConfig)?
             .cache_config)
@@ -560,7 +562,7 @@ pub fn plan_synthetic_request(
     execution_cache_key: Option<ExecutionCacheKey>,
     cwd: &Arc<AbsolutePath>,
     package_dir: &AbsolutePath,
-    parent_cache_config: ParentCacheConfig,
+    parent_cache_config: ParentCacheConfig<'_>,
     resolved_remote_cache: Option<&ResolvedRemoteCacheConfig>,
     glob_resolver: &GlobResolver,
 ) -> Result<SpawnExecution, Error> {
@@ -1218,5 +1220,30 @@ mod tests {
         .unwrap();
         assert_eq!(result.input_config.positive_globs, globs(&["src/**"]));
         assert_eq!(result.input_config.negative_globs, globs(&["packages/my-pkg/dist/**"]));
+    }
+
+    #[test]
+    fn top_level_synthetic_includes_extra_untracked_env() {
+        let (pkg, ws) = test_paths();
+        let extra = [Str::from("VP_HOME"), Str::from("VP_VERSION")];
+        let result = resolve_synthetic_cache_config(
+            ParentCacheConfig::None { extra_untracked_env: &extra },
+            UserCacheConfig::with_config(EnabledCacheConfig {
+                env: None,
+                untracked_env: Some(vec![Str::from("SYNTHETIC_VAR")]),
+                input: None,
+                output: None,
+                remote: None,
+            }),
+            &pkg,
+            &ws,
+            &GlobResolver::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(result.env_config.untracked_env.contains("VP_HOME"));
+        assert!(result.env_config.untracked_env.contains("VP_VERSION"));
+        assert!(result.env_config.untracked_env.contains("SYNTHETIC_VAR"));
+        assert!(!result.env_config.untracked_env.contains("VP_*"));
     }
 }

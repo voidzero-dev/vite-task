@@ -51,6 +51,7 @@ pub struct TaskLoader<'l> {
     workspace_path: Arc<AbsolutePath>,
     config_loader: &'l dyn UserConfigLoader,
     glob_resolver: Rc<GlobResolver>,
+    extra_untracked_env: Arc<[Str]>,
     /// Set when the workspace root package loads.
     root_settings: OnceCell<RootSettings>,
 }
@@ -61,12 +62,14 @@ impl<'l> TaskLoader<'l> {
         workspace_path: Arc<AbsolutePath>,
         config_loader: &'l dyn UserConfigLoader,
         glob_resolver: Rc<GlobResolver>,
+        extra_untracked_env: Arc<[Str]>,
     ) -> Self {
         Self {
             package_graph,
             workspace_path,
             config_loader,
             glob_resolver,
+            extra_untracked_env,
             root_settings: OnceCell::new(),
         }
     }
@@ -217,6 +220,7 @@ impl Loader for TaskLoader<'_> {
                 &package_dir,
                 &self.workspace_path,
                 &self.glob_resolver,
+                &self.extra_untracked_env,
             )
             .map_err(|error| TaskGraphLoadError::ResolveConfigError {
                 error,
@@ -239,6 +243,7 @@ impl Loader for TaskLoader<'_> {
                 package_json_script,
                 &self.workspace_path,
                 &self.glob_resolver,
+                &self.extra_untracked_env,
             )
             .map_err(|error| TaskGraphLoadError::ResolveConfigError {
                 error,

@@ -614,4 +614,28 @@ mod tests {
         assert!(envs.contains_key(EnvName::from_ref(OsStr::new("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))));
         assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("ACTIONS_UNRELATED"))));
     }
+
+    #[test]
+    fn test_vp_env_not_in_default_untracked_env() {
+        let env_config = create_env_config(&[], DEFAULT_UNTRACKED_ENV);
+
+        let mut envs = create_test_envs(vec![
+            ("VP_HOME", "/tmp/vp-home"),
+            ("VP_VERSION", "1.0.0"),
+            ("VP_REMOTE_CACHE_URL", "https://cache.example/projects/test"),
+            ("VP_REMOTE_CACHE_HEADER_AUTHORIZATION", "Bearer secret"),
+        ]);
+
+        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+
+        assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("VP_HOME"))));
+        assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("VP_VERSION"))));
+        assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("VP_REMOTE_CACHE_URL"))));
+        assert!(
+            !envs.contains_key(EnvName::from_ref(OsStr::new(
+                "VP_REMOTE_CACHE_HEADER_AUTHORIZATION"
+            )))
+        );
+        assert!(result.fingerprinted_envs.is_empty());
+    }
 }
