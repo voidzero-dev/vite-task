@@ -1,8 +1,13 @@
+pub mod remote_cache;
 pub mod user;
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 use hashbrown::hash_map::EntryRef;
+pub use remote_cache::{
+    HeaderName, InvalidHeaderNameError, InvalidHeaderValueError, ResolveGlobalCacheConfigError,
+    ResolvedGlobalRemoteCacheConfig, Secret, validate_header_value,
+};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde::Serialize;
 pub use user::{

@@ -777,7 +777,7 @@ pub async fn plan_query_request(
         context.add_envs(std::iter::once((remote_cache::MODE_ENV, mode.as_str())));
     }
     let resolved_remote_cache =
-        remote_cache::resolve(context.resolved_global_cache().remote_url.as_ref(), context.envs())?;
+        remote_cache::resolve(&context.resolved_global_cache().remote, context.envs())?;
     context.set_resolved_remote_cache(resolved_remote_cache);
 
     // Resolve effective concurrency for this level.
