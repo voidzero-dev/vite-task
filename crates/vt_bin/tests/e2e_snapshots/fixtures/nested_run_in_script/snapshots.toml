@@ -1,0 +1,28 @@
+[[e2e]]
+name = "nested_run_in_script"
+comment = """
+A cached task runs a script that calls `vt run build`, such as a release script. The outer run traces the script, and the inner run traces `build` itself. The inner run's spawn must not fail because it already runs under the outer run's tracing.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "release",
+  ], comment = "inner build: cache miss" },
+  { argv = [
+    "vt",
+    "run",
+    "release",
+  ], comment = "inner build: cache hit" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src.txt",
+    "second build",
+  ], comment = "modify the inner build's input" },
+  { argv = [
+    "vt",
+    "run",
+    "release",
+  ], comment = "inner build: cache miss, prints the new content" },
+]

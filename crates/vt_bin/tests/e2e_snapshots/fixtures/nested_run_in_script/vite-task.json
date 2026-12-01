@@ -1,0 +1,12 @@
+{
+  "tasks": {
+    "build": {
+      "command": "vtt print-file src.txt",
+      "cache": true
+    },
+    "release": {
+      "command": "node release.mjs",
+      "cache": true
+    }
+  }
+}
