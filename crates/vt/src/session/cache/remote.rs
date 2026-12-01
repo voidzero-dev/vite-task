@@ -1184,6 +1184,7 @@ mod tests {
             access: RemoteCacheAccess::ReadWrite,
             url: Arc::from(url),
             auth: RemoteCacheAuth::Anonymous,
+            headers: vt_plan::remote_cache::RemoteCacheHeaders::default(),
         }
     }
 
