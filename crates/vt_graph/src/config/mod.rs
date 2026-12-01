@@ -505,19 +505,8 @@ pub const DEFAULT_UNTRACKED_ENV: &[&str] = &[
     // Temporary directories
     "TMP",
     "TEMP",
-    // Vercel specific
-    "VERCEL",
-    "VERCEL_*",
-    "NEXT_*",
-    "USE_OUTPUT_FOR_EDGE_FUNCTIONS",
-    "NOW_BUILDER",
-    "VC_MICROFRONTENDS_CONFIG_FILE_NAME",
     // GitHub Actions
-    "GITHUB_*",
     "RUNNER_*",
-    // https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-cloud-providers#using-custom-actions
-    // ACTIONS_ID_TOKEN_REQUEST_TOKEN is covered by *_TOKEN below.
-    "ACTIONS_ID_TOKEN_REQUEST_URL",
     // Windows specific
     "APPDATA",
     // Node's compile cache uses LOCALAPPDATA to pick its cache directory
@@ -542,14 +531,8 @@ pub const DEFAULT_UNTRACKED_ENV: &[&str] = &[
     "JB_IDE_*",
     // VSCode specific
     "VSCODE_*",
-    // Docker specific
-    "DOCKER_*",
-    "BUILDKIT_*",
-    "COMPOSE_*",
     // Playwright specific
     "PLAYWRIGHT_*",
-    // Token patterns
-    "*_TOKEN",
 ];
 
 #[cfg(test)]
