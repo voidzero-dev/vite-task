@@ -84,6 +84,7 @@ struct TaskGraphCell<'a> {
     workspace_root: WorkspaceRoot,
     config_loader: &'a dyn UserConfigLoader,
     glob_resolver: Rc<GlobResolver>,
+    extra_untracked_env: Arc<[Str]>,
     graph: tokio::sync::OnceCell<IndexedTaskGraph<'a>>,
 }
 
@@ -95,6 +96,7 @@ impl<'a> TaskGraphCell<'a> {
                     &self.workspace_root,
                     self.config_loader,
                     Rc::clone(&self.glob_resolver),
+                    Arc::clone(&self.extra_untracked_env),
                 )
             })
             .await
@@ -105,6 +107,9 @@ pub struct SessionConfig<'a> {
     pub command_handler: &'a mut (dyn CommandHandler + 'a),
     pub user_config_loader: &'a mut (dyn UserConfigLoader + 'a),
     pub program_name: Str,
+    /// Additional environment variable patterns passed through to cached tasks
+    /// without fingerprinting, on top of the built-in defaults.
+    pub extra_untracked_env: Vec<Str>,
 }
 
 /// The result of a [`CommandHandler::handle_command`] call.
@@ -194,6 +199,9 @@ pub struct Session<'a> {
     /// Shared by task graph loading and every plan, so each cache glob pattern is parsed once.
     glob_resolver: Rc<GlobResolver>,
 
+    /// Session-level untracked env patterns added on top of built-in defaults.
+    extra_untracked_env: Arc<[Str]>,
+
     envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
     cwd: Arc<AbsolutePath>,
 
@@ -275,6 +283,7 @@ impl<'a> Session<'a> {
         prepend_path_env(&mut envs, &workspace_node_modules_bin)?;
 
         let glob_resolver = Rc::new(GlobResolver::default());
+        let extra_untracked_env: Arc<[Str]> = config.extra_untracked_env.into();
 
         // Cache is lazily initialized on first access to avoid SQLite race conditions
         Ok(Self {
@@ -283,9 +292,11 @@ impl<'a> Session<'a> {
                 workspace_root,
                 config_loader: config.user_config_loader,
                 glob_resolver: Rc::clone(&glob_resolver),
+                extra_untracked_env: Arc::clone(&extra_untracked_env),
                 graph: tokio::sync::OnceCell::new(),
             },
             glob_resolver,
+            extra_untracked_env,
             envs: Arc::new(envs),
             cwd,
             plan_request_parser: PlanRequestParser { command_handler: config.command_handler },
@@ -760,6 +771,7 @@ impl<'a> Session<'a> {
             synthetic_plan_request,
             cache_key,
             &self.glob_resolver,
+            &self.extra_untracked_env,
         )?;
 
         // Initialize cache (needed for cache-aware execution)
@@ -1025,4 +1037,179 @@ fn stderr_supports_color() -> bool {
     use std::sync::OnceLock;
     static CACHE: OnceLock<bool> = OnceLock::new();
     *CACHE.get_or_init(|| supports_color::on(supports_color::Stream::Stderr).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use clap::Parser as _;
+    use rustc_hash::FxHashMap;
+    use vt_graph::config::{
+        UserRunConfig, UserTaskConfig, UserTaskDefinition,
+        user::{TopLevelCacheFields, UserTaskOptions},
+    };
+    use vt_plan::{ExecutionItemKind, LeafExecutionKind, plan_request::SyntheticPlanRequest};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct VerbatimCommandHandler;
+
+    #[async_trait::async_trait(?Send)]
+    impl CommandHandler for VerbatimCommandHandler {
+        async fn handle_command(
+            &mut self,
+            _command: &mut ScriptCommand,
+        ) -> anyhow::Result<HandledCommand> {
+            Ok(HandledCommand::Verbatim)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SingleTaskConfigLoader {
+        program: Str,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl UserConfigLoader for SingleTaskConfigLoader {
+        async fn load_user_config_file(
+            &self,
+            _package_path: &AbsolutePath,
+        ) -> anyhow::Result<Option<UserRunConfig>> {
+            let mut tasks = FxHashMap::default();
+            tasks.insert(
+                Str::from("build"),
+                UserTaskDefinition::Object(UserTaskConfig {
+                    command: vt_graph::config::Command::Single(self.program.clone()),
+                    options: UserTaskOptions {
+                        cache_config: Some(UserCacheConfig::default()),
+                        ..UserTaskOptions::default()
+                    },
+                    top_level_cache_fields: TopLevelCacheFields::default(),
+                }),
+            );
+            Ok(Some(UserRunConfig { tasks: Some(tasks), ..UserRunConfig::default() }))
+        }
+    }
+
+    fn env_map(pairs: &[(&str, &str)]) -> FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>> {
+        pairs
+            .iter()
+            .map(|(k, v)| (EnvName::new(Arc::from(OsStr::new(k))), Arc::from(OsStr::new(v))))
+            .collect()
+    }
+
+    async fn plan_single_task(
+        workspace: &Arc<AbsolutePath>,
+        exe_name: &Str,
+        envs: FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
+        extra_untracked_env: Vec<Str>,
+    ) -> ExecutionGraph {
+        let mut handler = VerbatimCommandHandler;
+        let mut loader = SingleTaskConfigLoader { program: exe_name.clone() };
+        let mut session = Session::init_with(
+            envs,
+            Arc::clone(workspace),
+            SessionConfig {
+                command_handler: &mut handler,
+                user_config_loader: &mut loader,
+                program_name: Str::from("vt"),
+                extra_untracked_env,
+            },
+        )
+        .unwrap();
+
+        let run_cmd = RunCommand::parse_from(["run", "build"]);
+        session.plan_from_cli_run(Arc::clone(workspace), run_cmd).await.unwrap()
+    }
+
+    fn first_spawn(graph: &ExecutionGraph) -> &vt_plan::SpawnExecution {
+        match &graph.graph.node_weights().next().unwrap().items[0].kind {
+            ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn)) => spawn,
+            other => panic!("expected leaf spawn, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_extra_untracked_env_controls_cached_task_passthrough() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("package.json"), r#"{"name": "test-pkg"}"#).unwrap();
+        let workspace: Arc<AbsolutePath> =
+            AbsolutePathBuf::new(temp.path().to_path_buf()).unwrap().into();
+
+        let exe = std::env::current_exe().unwrap();
+        let exe_name = Str::from(exe.file_name().unwrap().to_str().unwrap());
+        let path_val = exe.parent().unwrap().to_str().unwrap();
+
+        let base_envs = env_map(&[
+            ("PATH", path_val),
+            ("VP_HOME", "/tmp/vp-home"),
+            ("VP_REMOTE_CACHE_HEADER_AUTHORIZATION", "Bearer secret"),
+            ("CUSTOM_EMBEDDER_VAR", "custom-value"),
+        ]);
+
+        // Without extra_untracked_env, VP_* and CUSTOM_* are stripped from cached tasks.
+        let default_graph =
+            plan_single_task(&workspace, &exe_name, base_envs.clone(), Vec::new()).await;
+        let default_envs = &first_spawn(&default_graph).spawn_command.spawn_envs;
+        assert!(!default_envs.contains_key(EnvName::from_ref(OsStr::new("VP_HOME"))));
+        assert!(
+            !default_envs.contains_key(EnvName::from_ref(OsStr::new(
+                "VP_REMOTE_CACHE_HEADER_AUTHORIZATION"
+            )))
+        );
+        assert!(!default_envs.contains_key(EnvName::from_ref(OsStr::new("CUSTOM_EMBEDDER_VAR"))));
+
+        // With extra_untracked_env, configured patterns pass through without fingerprinting.
+        let extra = vec![Str::from("VP_HOME"), Str::from("CUSTOM_*")];
+        let custom_graph =
+            plan_single_task(&workspace, &exe_name, base_envs.clone(), extra.clone()).await;
+        let custom_spawn = first_spawn(&custom_graph);
+        let custom_envs = &custom_spawn.spawn_command.spawn_envs;
+        assert_eq!(
+            custom_envs.get(EnvName::from_ref(OsStr::new("VP_HOME"))).map(AsRef::as_ref),
+            Some(OsStr::new("/tmp/vp-home"))
+        );
+        assert_eq!(
+            custom_envs
+                .get(EnvName::from_ref(OsStr::new("CUSTOM_EMBEDDER_VAR")))
+                .map(AsRef::as_ref),
+            Some(OsStr::new("custom-value"))
+        );
+        assert!(
+            !custom_envs.contains_key(EnvName::from_ref(OsStr::new(
+                "VP_REMOTE_CACHE_HEADER_AUTHORIZATION"
+            )))
+        );
+        let fingerprints =
+            custom_spawn.cache_metadata.as_ref().unwrap().spawn_fingerprint.env_fingerprints();
+        assert!(fingerprints.fingerprinted_envs.is_empty());
+
+        // Standalone synthetic planning also honors session extra_untracked_env.
+        let synthetic_spawn = vt_plan::plan_synthetic(
+            &workspace,
+            &workspace,
+            SyntheticPlanRequest {
+                program: Arc::from(OsStr::new(exe_name.as_str())),
+                args: Arc::from([]),
+                cache_config: UserCacheConfig::default(),
+                envs: Arc::new(base_envs),
+            },
+            Arc::from([Str::from("synthetic-test")]),
+            &GlobResolver::default(),
+            &extra,
+        )
+        .unwrap();
+        let synthetic_envs = &synthetic_spawn.spawn_command.spawn_envs;
+        assert_eq!(
+            synthetic_envs.get(EnvName::from_ref(OsStr::new("VP_HOME"))).map(AsRef::as_ref),
+            Some(OsStr::new("/tmp/vp-home"))
+        );
+        assert!(
+            !synthetic_envs.contains_key(EnvName::from_ref(OsStr::new(
+                "VP_REMOTE_CACHE_HEADER_AUTHORIZATION"
+            )))
+        );
+    }
 }
