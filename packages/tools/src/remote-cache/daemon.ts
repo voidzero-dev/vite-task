@@ -56,6 +56,8 @@ const expireBeforeDownload = new Set<string>();
 const faults = new Map<FaultRoute, FaultKind[]>();
 /** Per-run permanent faults configured by `POST /configure`. */
 const alwaysFail = new Map<FaultRoute, FaultKind>();
+/** Per-run required headers on cache routes (and forbidden on `/token`). */
+const requiredHeaders = new Map<string, string>();
 
 interface StoreGate {
   holdTarget: number;
@@ -99,12 +101,20 @@ function releaseStoreGateIfReady(): void {
 function resetRunConfig(): void {
   faults.clear();
   alwaysFail.clear();
+  requiredHeaders.clear();
   if (storeGate !== undefined) {
     storeGate.released = true;
     for (const wake of storeGate.waiters.splice(0)) wake();
     storeGate = undefined;
   }
   summaryMode = false;
+}
+
+function hasAllRequiredHeaders(headers: IncomingHttpHeaders): boolean {
+  for (const [name, expected] of requiredHeaders) {
+    if (headers[name] !== expected) return false;
+  }
+  return true;
 }
 
 function summarizeRequests(taken: string[], maxConcurrentStores: number | undefined): string[] {
@@ -164,6 +174,22 @@ const tap = createServer((request, response) => {
   const path = new URL(request.url ?? '/', 'http://localhost').pathname;
   const route = path.startsWith(basePath) ? path.slice(basePath.length) : path;
   const label = `${request.method} ${numbered(route)}`;
+  if (requiredHeaders.size > 0 && !hasAllRequiredHeaders(request.headers)) {
+    // Drain the full request body before replying so the client never sees a
+    // write-side reset before reading the 403 response.
+    request.resume();
+    request.on('end', () => {
+      const body = 'Missing required header';
+      requests.push(`${label} 403`);
+      response.writeHead(403, {
+        'content-type': 'text/plain',
+        'content-length': String(body.length),
+        connection: 'close',
+      });
+      response.end(body);
+    });
+    return;
+  }
   const fault = nextFault(route);
   if (fault !== undefined && fault !== 'truncate') {
     // Drain the full request body before replying or closing so the client
@@ -350,6 +376,9 @@ const control = createServer((request, response) => {
       for (const rule of config.alwaysFail) {
         alwaysFail.set(rule.route, rule.kind);
       }
+      for (const header of config.requiredHeaders) {
+        requiredHeaders.set(header.name, header.value);
+      }
       if (config.holdStores > 0) {
         storeGate = {
           holdTarget: config.holdStores,
@@ -368,6 +397,14 @@ const control = createServer((request, response) => {
   }
   request.resume();
   if (request.method === 'GET' && url.pathname === '/token') {
+    for (const [name, expected] of requiredHeaders) {
+      const actual = request.headers[name];
+      // OIDC token requests always carry `authorization: Bearer <request-token>`,
+      // so only flag `authorization` if the cache's own required value leaked.
+      if (name === 'authorization' ? actual === expected : actual !== undefined) {
+        anomalies.push(`GET /token unexpectedly received cache header '${name}'`);
+      }
+    }
     // The request token stands for the workflow run, as in GitHub Actions.
     const requestToken = /^Bearer (.+)$/.exec(request.headers.authorization ?? '')?.[1];
     const audience = url.searchParams.get('audience');

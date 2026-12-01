@@ -30,10 +30,11 @@ use tracing::Instrument as _;
 use vt_path::AbsolutePath;
 use vt_plan::{
     cache_metadata::ExecutionCacheKey,
-    remote_cache::{RemoteCacheAuth, ResolvedRemoteCacheConfig},
+    remote_cache::{HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig},
 };
 use vt_remote_cache::{
-    Client, Download, Entry, Fetched, HeaderMap, RetryHint,
+    Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
+    RetryHint,
     auth::{Anonymous, Auth, GithubOidc},
 };
 use vt_str::Str;
@@ -258,11 +259,12 @@ fn check_entry(
     }
 }
 
-/// An endpoint and the auth that its requests use. Each has its own client.
+/// An endpoint, its auth, and its custom headers. Each has its own client.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ClientKey {
     url: Arc<str>,
     auth: RemoteCacheAuth,
+    headers: Arc<[(HeaderName, vt_plan::remote_cache::Secret)]>,
 }
 
 /// Per-endpoint client and session resilience state (upload concurrency cap,
@@ -293,8 +295,8 @@ impl RemoteEndpoint {
         remote_config: &ResolvedRemoteCacheConfig,
         retry: RetryConfig,
     ) -> Result<Self, vt_remote_cache::Error> {
-        let client =
-            Client::new(&remote_config.url, build_auth(&remote_config.auth), HeaderMap::new())?;
+        let headers = build_headers(&remote_config.headers)?;
+        let client = Client::new(&remote_config.url, build_auth(&remote_config.auth), headers)?;
         Ok(Self {
             client,
             store_permits: Semaphore::new(MAX_CONCURRENT_STORES),
@@ -409,8 +411,11 @@ impl RemoteClients {
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
     ) -> Result<Arc<RemoteEndpoint>, vt_remote_cache::Error> {
-        let key =
-            ClientKey { url: Arc::clone(&remote_config.url), auth: remote_config.auth.clone() };
+        let key = ClientKey {
+            url: Arc::clone(&remote_config.url),
+            auth: remote_config.auth.clone(),
+            headers: Arc::clone(remote_config.headers.entries_arc()),
+        };
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(endpoint) = clients.get(&key) {
             return Ok(Arc::clone(endpoint));
@@ -501,6 +506,23 @@ impl RemoteClients {
         );
         Ok(async move { endpoint.store(&key, &secondary_key, &value, archive.as_deref()).await })
     }
+}
+
+/// Convert custom headers into a `reqwest` [`HeaderMap`] with every value
+/// marked sensitive. Returns `Err(Error::InvalidHeaderValue)` if a manually
+/// constructed [`vt_plan::remote_cache::Secret`] contains an invalid HTTP
+/// header value.
+fn build_headers(headers: &RemoteCacheHeaders) -> Result<HeaderMap, vt_remote_cache::Error> {
+    let mut map = HeaderMap::with_capacity(headers.entries().len());
+    for (name, value) in headers.entries() {
+        let header_name = HttpHeaderName::from_bytes(name.as_str().as_bytes())
+            .expect("validated HeaderName must be a valid HTTP header name");
+        let mut header_value = HeaderValue::from_str(value.expose())
+            .map_err(|_| vt_remote_cache::Error::InvalidHeaderValue(header_name.clone()))?;
+        header_value.set_sensitive(true);
+        map.insert(header_name, header_value);
+    }
+    Ok(map)
 }
 
 /// The credentials that requests carry for `auth`.
@@ -1846,5 +1868,63 @@ mod tests {
         for error in errors {
             assert!(matches!(error.get(), Some(UploadError::Interrupted)), "{error:?}");
         }
+    }
+
+    #[test]
+    fn blocked_header_names_match_vt_graph() {
+        assert_eq!(
+            vt_graph::config::remote_cache::BLOCKED_HEADER_NAMES,
+            vt_remote_cache::BLOCKED_HEADER_NAMES,
+        );
+    }
+
+    #[test]
+    fn different_headers_use_separate_clients() {
+        use std::collections::BTreeMap;
+
+        use vt_plan::remote_cache::Secret;
+
+        let clients = RemoteClients::with_retry(NO_RETRY);
+        let url = "http://127.0.0.1:1/projects/test";
+        let make = |val: &str| ResolvedRemoteCacheConfig {
+            headers: RemoteCacheHeaders::new(BTreeMap::from([(
+                HeaderName::parse("X-Tenant").unwrap(),
+                Secret::new(Arc::from(val)),
+            )])),
+            ..anonymous(url)
+        };
+
+        let endpoint_a = clients.endpoint(&make("alpha")).unwrap();
+        let endpoint_a_again = clients.endpoint(&make("alpha")).unwrap();
+        let endpoint_b = clients.endpoint(&make("beta")).unwrap();
+        assert!(Arc::ptr_eq(&endpoint_a, &endpoint_a_again));
+        assert!(!Arc::ptr_eq(&endpoint_a, &endpoint_b));
+    }
+
+    #[test]
+    fn build_headers_accepts_empty_and_rejects_unchecked_invalid_secret() {
+        use std::collections::BTreeMap;
+
+        use vt_plan::remote_cache::Secret;
+
+        let empty_headers = RemoteCacheHeaders::new(BTreeMap::from([(
+            HeaderName::parse("X-Empty").unwrap(),
+            Secret::new(Arc::from("")),
+        )]));
+        let built = build_headers(&empty_headers).unwrap();
+        let value = built.get("x-empty").unwrap();
+        assert_eq!(value.as_bytes(), b"");
+        assert!(value.is_sensitive());
+
+        let headers = RemoteCacheHeaders::new(BTreeMap::from([(
+            HeaderName::parse("X-Api-Key").unwrap(),
+            Secret::new(Arc::from("bad\r\nvalue")),
+        )]));
+        let err = build_headers(&headers).unwrap_err();
+        assert!(
+            matches!(err, vt_remote_cache::Error::InvalidHeaderValue(ref h) if h == "x-api-key")
+        );
+        assert_eq!(err.to_string(), "invalid value for remote cache header 'x-api-key'");
+        assert_eq!(err.retry_hint(), vt_remote_cache::RetryHint::Local);
     }
 }
