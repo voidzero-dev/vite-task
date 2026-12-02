@@ -25,10 +25,16 @@ export interface FaultRule {
   kind: FaultKind;
 }
 
+export interface RequiredHeader {
+  name: string;
+  value: string;
+}
+
 /** Per-`run` tap overrides configured before spawning a command and cleared on `/take`. */
 export interface RunConfig {
   faults: FaultRule[];
   alwaysFail: FaultRule[];
+  requiredHeaders: RequiredHeader[];
   holdStores: number;
   releaseAfterFetches: number;
   summary: boolean;

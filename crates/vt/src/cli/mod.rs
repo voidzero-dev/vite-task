@@ -75,8 +75,7 @@ pub struct RunFlags {
     ///
     /// If you don't pass this flag, `VP_REMOTE_CACHE` selects the mode. If neither
     /// is set, the mode is `read` when an endpoint is configured, or `off` otherwise.
-    // Accepted but hidden from help while remote caching is unreleased.
-    #[clap(long, hide = true)]
+    #[clap(long)]
     pub remote_cache: Option<RemoteCacheMode>,
 
     /// Maximum number of tasks to run concurrently. Defaults to 4.

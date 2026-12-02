@@ -1,0 +1,42 @@
+// run build
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "build"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Leaf": {
+                "Spawn": {
+                  "cache_metadata": {
+                    "remote_cache": {
+                      "access": "read",
+                      "url": "https://cache.example/projects/test",
+                      "auth": {
+                        "kind": "github-oidc",
+                        "request_url": "https://token.example/idtoken?api-version=2.0",
+                        "request_token": "<redacted>",
+                        "audience": "https://cache.example/projects/test"
+                      },
+                      "headers": {
+                        "cf-access-client-id": "<redacted>",
+                        "cf-access-client-secret": "<redacted>",
+                        "x-custom": "<redacted>",
+                        "x-empty": "<redacted>",
+                        "x-tenant": "<redacted>"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
