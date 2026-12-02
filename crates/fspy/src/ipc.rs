@@ -1,8 +1,5 @@
 use allocator_api2::alloc::Global;
-use fspy_shared::ipc::{
-    PathAccess,
-    channel::{FrameReader, Receiver},
-};
+use fspy_shared::ipc::{AccessReader, AccessReceiver, PathAccess};
 
 use crate::error::TrackingIncomplete;
 
@@ -35,10 +32,10 @@ pub fn shm_capacity() -> usize {
 
 /// The path accesses a run reported through the IPC channel.
 pub struct ChannelAccesses {
-    frames: FrameReader,
+    reader: AccessReader,
 }
 
-impl TryFrom<Receiver<Global>> for ChannelAccesses {
+impl TryFrom<AccessReceiver<Global>> for ChannelAccesses {
     type Error = TrackingIncomplete;
 
     /// Closes the channel and takes every record it collected.
@@ -53,16 +50,13 @@ impl TryFrom<Receiver<Global>> for ChannelAccesses {
     /// [`TrackingIncomplete`] when a tracked process could not record
     /// something it went on to do. What did arrive is then a subset of
     /// what the run really touched, so none of it is handed back.
-    fn try_from(receiver: Receiver<Global>) -> Result<Self, TrackingIncomplete> {
-        Ok(Self { frames: receiver.close().map_err(|_| TrackingIncomplete)? })
+    fn try_from(receiver: AccessReceiver<Global>) -> Result<Self, TrackingIncomplete> {
+        Ok(Self { reader: receiver.close().map_err(|_| TrackingIncomplete)? })
     }
 }
 
 impl ChannelAccesses {
     pub fn iter_path_accesses(&self) -> impl Iterator<Item = PathAccess<'_>> {
-        self.frames.iter().map(|frame| {
-            wincode::deserialize_exact(frame)
-                .expect("committed frames are complete under the channel protocol")
-        })
+        self.reader.iter()
     }
 }

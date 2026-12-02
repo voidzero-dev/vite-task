@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 allocator-api2 = { workspace = true, features = ["alloc"] }
-wincode = { workspace = true }
 bumpalo = { workspace = true, features = ["allocator-api2", "collections"] }
 derive_more = { workspace = true, features = ["debug"] }
 vt_materialized_artifact = { workspace = true }
@@ -51,6 +50,7 @@ fspy_detours_sys = { workspace = true }
 fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleapi"] }
+wincode = { workspace = true }
 winsafe = { workspace = true, features = ["kernel"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

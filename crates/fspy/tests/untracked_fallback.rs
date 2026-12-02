@@ -14,10 +14,7 @@ use std::{
 
 use allocator_api2::alloc::Global;
 use fspy_seccomp_unotify::payload::SeccompPayload;
-use fspy_shared::ipc::{
-    IpcStr,
-    channel::{Receiver, RecordsLost, channel},
-};
+use fspy_shared::ipc::{AccessCloseError, AccessReceiver, IpcStr, access_channel};
 use fspy_shared_unix::payload::{Payload, encode_payload};
 
 use crate::test_utils::test_bin_path;
@@ -30,8 +27,8 @@ const PRELOAD_CDYLIB: &str = env!("CARGO_CDYLIB_FILE_FSPY_PRELOAD_UNIX");
 /// Clears `command`'s environment and preloads fspy into it with a seccomp
 /// payload whose install always fails. Returns the channel the preload
 /// reports to.
-fn preload_with_failing_seccomp(command: &mut Command) -> Receiver<Global> {
-    let receiver = channel(1 << 30, Global).unwrap();
+fn preload_with_failing_seccomp(command: &mut Command) -> AccessReceiver<Global> {
+    let receiver = access_channel(1 << 30, Global).unwrap();
     {
         let preload_path: &IpcStr = Path::new(PRELOAD_CDYLIB).into();
         let payload = Payload {
@@ -70,7 +67,7 @@ fn static_binary_runs_untracked_when_injection_fails() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let Err(RecordsLost) = receiver.close() else {
+    let Err(AccessCloseError::Reported) = receiver.close() else {
         panic!("the channel did not report the untracked exec");
     };
 }
@@ -98,7 +95,7 @@ fn execvp_fallback_keeps_path_search() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let Err(RecordsLost) = receiver.close() else {
+    let Err(AccessCloseError::Reported) = receiver.close() else {
         panic!("the channel did not report the untracked exec");
     };
 }
