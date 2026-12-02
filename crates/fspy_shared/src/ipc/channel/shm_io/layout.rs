@@ -9,25 +9,34 @@
 
 use core::{num::NonZeroU32, ptr::NonNull, sync::atomic::AtomicU64};
 
-/// The CLOSED gate bit of the claim counter. The receiver sets it when it
-/// seals, and so does a claim the region had no room for, which is how it
-/// reports the loss (rule 1). Nothing else sets it: what a writer cannot
-/// record for its own reasons is not this protocol's to report.
+/// Bit 63 of the claim counter: the receiver has sealed the channel.
 ///
-/// A bit rather than a value to compare against, so it survives the
-/// increment of a writer that arrives late. Counting cannot reach it: that
-/// takes 2^63 claims, and a channel lives for one command. A gate that
-/// somehow read as set would fail the seal, which is the cautious
-/// answer.
-pub const CLOSED: u64 = 1 << 63;
+/// Bits 61..=63 form the three independent close gates: setting any one stops
+/// further claims, and `fetch_or` preserves every gate that was already set so
+/// [`ShmReader::seal`](super::ShmReader::seal) can tell a second seal, a
+/// capacity overflow, and a writer-initiated abort apart. Counting cannot reach
+/// bit 61: that takes 2^61 claims, and a channel lives for one command.
+pub const GATE_SEALED: u64 = 1 << 63;
+
+/// Bit 62 of the claim counter: a claim exceeded the region's slot table,
+/// payload space, or 32-bit descriptor length limit.
+pub const GATE_OVERFLOW: u64 = 1 << 62;
+
+/// Bit 61 of the claim counter: a writer explicitly aborted the channel.
+pub const GATE_ABORTED: u64 = 1 << 61;
+
+/// Mask of every close gate bit in the claim counter. Any bit set rejects new
+/// claims.
+pub const ANY_CLOSED: u64 = GATE_SEALED | GATE_OVERFLOW | GATE_ABORTED;
 
 /// The two counters at the start of the region, as one `repr(C)` struct
 /// that starts zeroed. The descriptor table follows them, and payloads
 /// take the rest of the mapping.
 #[repr(C)]
 pub struct Counters {
-    /// Bit 63 is the CLOSED gate. The low bits count claims that got as
-    /// far as reserving payload space, which is where a slot is taken.
+    /// Bits 61..=63 are the close gates ([`GATE_ABORTED`], [`GATE_OVERFLOW`],
+    /// [`GATE_SEALED`]). The low bits count claims that got as far as reserving
+    /// payload space, which is where a slot is taken.
     pub claims: AtomicU64,
     /// Payload bytes ever reserved, failed claims included.
     pub payload_reserved: AtomicU64,
@@ -82,19 +91,20 @@ const _: () = assert!(size_of::<Counters>() == 2 * size_of::<AtomicU64>());
 // Neither counter guards its add against wrapping, because neither wrap is
 // reachable. The payload counter passes the region only after a claim has
 // failed, and every claim after that is refused before it builds a span.
-// The claim count needs 2^63 increments to reach the gate bit.
+// The claim count needs 2^61 increments to reach the lowest gate bit.
 //
 // # Memory-ordering contract
 //
-// 1. **Claim versus seal.** The seal swaps the gate into the claim counter
-//    and reads the old value in one step, so the boundary and the gate are
-//    one point in that counter's modification order: claims at or before
-//    it are in, every later one fails on the gate. Claims publish no
+// 1. **Claim versus seal.** The seal `fetch_or`s `GATE_SEALED` into the claim
+//    counter and reads the old value in one step, so the boundary and the gate
+//    are one point in that counter's modification order: claims at or before
+//    it are in, every later one fails on `ANY_CLOSED`. Claims publish no
 //    payload data, so `Relaxed` suffices. Completeness rides the same
-//    order: a failed claim sets the gate before performing the operation
-//    whose record it lost, so either the seal sees the bit or the loss
-//    happened past the boundary. A writer that died before setting it
-//    never performed its operation.
+//    order: a failed claim (`GATE_OVERFLOW`) or writer abort (`GATE_ABORTED`)
+//    sets its gate bit before performing the unrecorded operation, so either
+//    the seal sees the bit or the unrecorded operation happened past the
+//    boundary. A writer that died before setting it never performed its
+//    operation.
 // 2. **Writer commit.** `FrameMut::finish` stores the descriptor with
 //    `Release`, so every payload write lands first. The writer that
 //    claimed the slot is the only one that writes it, so a store is

@@ -196,19 +196,19 @@ mod tests {
         assert!(writer.try_write_frame(b"test"));
 
         // Larger than the payload region: the claim fails and sets the
-        // gate, which is what tells the receiver a record was lost.
+        // overflow gate, which is what tells the receiver a record was lost.
         assert!(!writer.try_write_frame(&vec![0u8; 2048]));
         // The refused reservation stays counted: four bytes of "test"
         // plus the 2048 that did not fit.
         assert!(shm.peek_u64(8) == 4 + 2048);
-        // The loss report replaces the count with the gate.
-        assert!(shm.peek_u64(0) == 1 << 63);
+        // The overflow gate is OR'd in, preserving the claim count.
+        assert!(shm.peek_u64(0) == (layout::GATE_OVERFLOW | 1));
 
         // "test" did land, but a lost record means the frames are not all
         // of them, so the seal hands back none of them.
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Closed);
+        assert!(sealed.unwrap_err() == SealError::Capacity);
     }
 
     #[test]
@@ -219,8 +219,8 @@ mod tests {
         assert!(writer.try_write_frame(b"kept"));
 
         // No descriptor can describe a frame this long: the claim is
-        // refused and sets the gate, which shuts out later claims: their
-        // records would ride on a result the receiver must already
+        // refused and sets the overflow gate, which shuts out later claims:
+        // their records would ride on a result the receiver must already
         // reject.
         let oversized = (layout::to_usize(u32::MAX) + 1).try_into().unwrap();
         assert!(matches!(writer.claim_frame(oversized), Err(ClaimError::Capacity)));
@@ -229,7 +229,23 @@ mod tests {
 
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Closed);
+        assert!(sealed.unwrap_err() == SealError::Capacity);
+    }
+
+    #[test]
+    fn abort_fails_seal_with_aborted_and_gates_claims() {
+        let shm = MockedShm::alloc(1024);
+        // SAFETY: see `single_thread_basic`.
+        let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
+        assert!(writer.try_write_frame(b"kept"));
+
+        writer.abort();
+        assert!(writer.is_closed());
+        assert!(writer.claim_frame(5.try_into().unwrap()).unwrap_err() == ClaimError::Closed);
+
+        // SAFETY: see `collect_frames`.
+        let sealed = unsafe { ShmReader::seal(shm, S) };
+        assert!(sealed.unwrap_err() == SealError::Aborted);
     }
 
     #[test]
@@ -332,13 +348,13 @@ mod tests {
             assert!(writer.try_write_frame(b"x"));
         }
         assert!(writer.claim_frame(1.try_into().unwrap()).unwrap_err() == ClaimError::Capacity);
-        // The loss report replaces the count with the gate.
-        assert!(shm.peek_u64(0) == 1 << 63);
+        // The overflow gate is OR'd in, preserving the claim count (15 + 1 refused).
+        assert!(shm.peek_u64(0) == (layout::GATE_OVERFLOW | 16));
 
         // Fifteen frames landed, but the sixteenth was lost.
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Closed);
+        assert!(sealed.unwrap_err() == SealError::Capacity);
     }
 
     #[test]
@@ -391,11 +407,11 @@ mod tests {
         frame.finish();
         assert!(frames.iter().count() == 1);
 
-        // A second seal fails: the first one set the gate, and a re-seal
+        // A second seal fails: the first one set the seal gate, and a re-seal
         // cannot say what was refused since then.
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Closed);
+        assert!(sealed.unwrap_err() == SealError::AlreadySealed);
     }
 
     #[test]
@@ -455,7 +471,7 @@ mod tests {
         assert!(writer.is_closed());
         // SAFETY: see `collect_frames`.
         let sealed = unsafe { ShmReader::seal(shm, S) };
-        assert!(sealed.unwrap_err() == SealError::Closed);
+        assert!(sealed.unwrap_err() == SealError::Capacity);
     }
 
     #[test]
