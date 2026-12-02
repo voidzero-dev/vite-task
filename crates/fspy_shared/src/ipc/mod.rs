@@ -10,17 +10,37 @@ pub use ipc_path::IpcPath;
 pub use vt_ipc_str::IpcStr;
 use wincode::{SchemaRead, SchemaWrite};
 
+/// Structured reason a traced process could not record everything it went on
+/// to do.
+///
+/// Sent through [`AccessSender::report_loss`] before performing the untracked
+/// operation and decoded by the receiver when closing the channel.
+#[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
+#[wincode(tag_encoding = "u8")]
+pub enum TrackingLoss<'a> {
+    /// Installing the Linux seccomp-unotify filter failed before executing a
+    /// binary, so the process proceeded untracked.
+    SeccompInstallFailed {
+        /// Executable path after exec resolution (may be a script's `#!`
+        /// interpreter, or remain relative when `PATH` search is disabled).
+        program: &'a IpcStr,
+        /// Raw OS `errno` returned by filter installation (e.g. `EPERM`).
+        errno: i32,
+    },
+}
+
 /// Channel protocol for fspy file-access tracing.
 pub struct AccessProtocol;
 
 impl channel::ChannelProtocol for AccessProtocol {
+    type Loss<'a> = TrackingLoss<'a>;
     type Record<'a> = PathAccess<'a>;
 }
 
 /// Serializable configuration for creating [`AccessSender`]s.
 pub type AccessChannelConf<'a> = channel::ChannelConf<'a, AccessProtocol>;
 
-/// Sender for [`PathAccess`] records.
+/// Sender for [`PathAccess`] records and [`TrackingLoss`] reports.
 pub type AccessSender = channel::Sender<AccessProtocol>;
 
 /// Receiver for [`PathAccess`] records.
@@ -33,7 +53,7 @@ pub type AccessReader = channel::RecordReader<AccessProtocol>;
 
 /// Error returned when closing an [`AccessReceiver`] fails.
 #[cfg(not(target_os = "none"))]
-pub type AccessCloseError = channel::CloseError;
+pub type AccessCloseError = channel::CloseError<AccessProtocol>;
 
 /// Creates an IPC channel carrying [`PathAccess`] records.
 #[expect(clippy::missing_errors_doc, reason = "non-vt crate: cannot use vt_str/vt_path types")]

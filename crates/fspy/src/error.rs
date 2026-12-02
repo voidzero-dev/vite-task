@@ -46,8 +46,25 @@ pub enum TrackingIncomplete {
     #[error("the tracking channel ran out of capacity")]
     ChannelCapacityExceeded,
 
-    /// A tracked process reported that it could not record an operation it
-    /// went on to perform.
-    #[error("a tracked process could not record an operation")]
-    Reported,
+    /// Installing the Linux seccomp-unotify filter failed before executing a
+    /// binary, so it ran untracked.
+    #[error(
+        "could not install seccomp filter for `{}`: {}",
+        .program.display(),
+        std::io::Error::from_raw_os_error(*.errno)
+    )]
+    SeccompInstallFailed { program: PathBuf, errno: i32 },
+}
+
+impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {
+    fn from(loss: fspy_shared::ipc::TrackingLoss<'_>) -> Self {
+        match loss {
+            fspy_shared::ipc::TrackingLoss::SeccompInstallFailed { program, errno } => {
+                Self::SeccompInstallFailed {
+                    program: PathBuf::from(program.to_cow_os_str().into_owned()),
+                    errno,
+                }
+            }
+        }
+    }
 }
