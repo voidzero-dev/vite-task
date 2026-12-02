@@ -14,10 +14,7 @@ use std::{
 
 use allocator_api2::alloc::Global;
 use fspy_seccomp_unotify::payload::SeccompPayload;
-use fspy_shared::ipc::{
-    IpcStr,
-    channel::{Receiver, RecordsLost, channel},
-};
+use fspy_shared::ipc::{AccessCloseError, AccessReceiver, IpcStr, TrackingLoss, access_channel};
 use fspy_shared_unix::payload::{Payload, encode_payload};
 
 use crate::test_utils::test_bin_path;
@@ -27,11 +24,10 @@ mod test_utils;
 /// The preload cdylib, built as a dependency of this crate.
 const PRELOAD_CDYLIB: &str = env!("CARGO_CDYLIB_FILE_FSPY_PRELOAD_UNIX");
 
-/// Clears `command`'s environment and preloads fspy into it with a seccomp
-/// payload whose install always fails. Returns the channel the preload
-/// reports to.
-fn preload_with_failing_seccomp(command: &mut Command) -> Receiver<Global> {
-    let receiver = channel(1 << 30, Global).unwrap();
+/// Attaches the preload with a seccomp payload whose install always fails,
+/// without clearing existing environment variables.
+fn attach_failing_seccomp_preload(command: &mut Command) -> AccessReceiver<Global> {
+    let receiver = access_channel(1 << 30, Global).unwrap();
     {
         let preload_path: &IpcStr = Path::new(PRELOAD_CDYLIB).into();
         let payload = Payload {
@@ -44,11 +40,18 @@ fn preload_with_failing_seccomp(command: &mut Command) -> Receiver<Global> {
         let bump = bumpalo::Bump::new();
         let encoded = encode_payload(payload, &bump);
         command
-            .env_clear()
             .env("LD_PRELOAD", PRELOAD_CDYLIB)
             .env("FSPY_PAYLOAD", OsStr::from_bytes(encoded.encoded_string.as_ref()));
     }
     receiver
+}
+
+/// Clears `command`'s environment and preloads fspy into it with a seccomp
+/// payload whose install always fails. Returns the channel the preload
+/// reports to.
+fn preload_with_failing_seccomp(command: &mut Command) -> AccessReceiver<Global> {
+    command.env_clear();
+    attach_failing_seccomp_preload(command)
 }
 
 /// A static binary exec'd from a traced process needs the preload's inline
@@ -70,9 +73,12 @@ fn static_binary_runs_untracked_when_injection_fails() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let Err(RecordsLost) = receiver.close() else {
+    let Err(AccessCloseError::Reported(report)) = receiver.close() else {
         panic!("the channel did not report the untracked exec");
     };
+    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode();
+    assert_eq!(program, IpcStr::from_bytes(test_bin_path().as_os_str().as_bytes()));
+    assert_ne!(errno, 0);
 }
 
 /// The untracked fallback must replay the interposed call as it was made,
@@ -98,9 +104,71 @@ fn execvp_fallback_keeps_path_search() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let Err(RecordsLost) = receiver.close() else {
+    let Err(AccessCloseError::Reported(report)) = receiver.close() else {
         panic!("the channel did not report the untracked exec");
     };
+    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode();
+    assert_eq!(program, IpcStr::from_bytes(test_bin_path().as_os_str().as_bytes()));
+    assert_ne!(errno, 0);
+}
+
+/// The `posix_spawn` interposer runs the seccomp install inside a scoped
+/// thread; when that install fails, it must fall back to spawning untracked
+/// and report the resolved program path and errno.
+#[test]
+fn posix_spawn_runs_untracked_when_injection_fails() {
+    let test_bin = test_bin_path();
+    let mut command = Command::from(vt_subprocess_test::command_for_fn!(
+        test_bin.as_os_str().as_bytes().to_vec(),
+        |test_bin_bytes: Vec<u8>| {
+            use std::{ffi::CString, ptr};
+
+            let prog = CString::new(test_bin_bytes).unwrap();
+            let subcommand = CString::new("stat").unwrap();
+            let target_path = CString::new("/hello").unwrap();
+            let mut argv = [
+                prog.as_ptr().cast_mut(),
+                subcommand.as_ptr().cast_mut(),
+                target_path.as_ptr().cast_mut(),
+                ptr::null_mut(),
+            ];
+            let mut envp = [ptr::null_mut()];
+            let mut pid: libc::pid_t = 0;
+            // SAFETY: all pointers are valid NUL-terminated C strings and
+            // NULL-terminated arrays for the duration of `posix_spawn`.
+            let ret = unsafe {
+                libc::posix_spawn(
+                    &raw mut pid,
+                    prog.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    argv.as_mut_ptr(),
+                    envp.as_mut_ptr(),
+                )
+            };
+            assert_eq!(ret, 0, "posix_spawn failed with {ret}");
+
+            let mut status: libc::c_int = 0;
+            // SAFETY: `pid` is the child created above and `status` is writable.
+            let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            assert_eq!(waited, pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        }
+    ));
+    let receiver = attach_failing_seccomp_preload(&mut command);
+    let output = command.output().expect("failed to spawn helper");
+    assert!(
+        output.status.success(),
+        "the posix_spawn fallback did not run: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let Err(AccessCloseError::Reported(report)) = receiver.close() else {
+        panic!("the channel did not report the untracked posix_spawn");
+    };
+    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode();
+    assert_eq!(program, IpcStr::from_bytes(test_bin.as_os_str().as_bytes()));
+    assert_ne!(errno, 0);
 }
 
 /// Only a failed seccomp install takes the untracked path. An exec that

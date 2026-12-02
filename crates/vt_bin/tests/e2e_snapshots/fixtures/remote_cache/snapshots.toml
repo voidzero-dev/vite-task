@@ -544,26 +544,7 @@ steps = [
       "VP_REMOTE_CACHE_URL",
       "cache.example/projects/test",
     ],
-  ], comment = "The failed fetch is the miss reason, and the failed upload is a warning. The task succeeds." },
-  { argv = [
-    "vt",
-    "run",
-    "--last-details",
-  ], comment = "The details include the underlying error." },
-  { argv = [
-    "vt",
-    "run",
-    "build",
-  ], envs = [
-    [
-      "VP_REMOTE_CACHE",
-      "read-write",
-    ],
-    [
-      "VP_REMOTE_CACHE_URL",
-      "cache.example/projects/test",
-    ],
-  ], comment = "The local cache was updated. Hits never upload." },
+  ], comment = "An invalid remote cache URL fails before running tasks." },
 ]
 
 [[e2e]]
@@ -717,14 +698,9 @@ steps = [
   ], envs = [
     [
       "VP_REMOTE_CACHE_URL",
-      "cache.example/projects/test",
+      "ftp://cache.example/projects/test",
     ],
-  ], comment = "The failed fetch is the miss reason. Read failures aren't warnings." },
-  [
-    "vt",
-    "run",
-    "--last-details",
-  ],
+  ], comment = "An unsupported URL scheme fails before running tasks." },
 ]
 
 [[e2e]]

@@ -178,8 +178,16 @@ pub enum Error {
     #[error("Invalid value for VP_REMOTE_CACHE: {0:?}, expected off, read, or read-write")]
     InvalidRemoteCacheModeEnv(Arc<OsStr>),
 
-    #[error("Invalid value for VP_REMOTE_CACHE_URL: {0:?}")]
-    InvalidRemoteCacheUrlEnv(Arc<OsStr>),
+    /// The value isn't shown, since it may contain credentials.
+    #[error("Invalid value for VP_REMOTE_CACHE_URL: not valid UTF-8")]
+    NonUtf8RemoteCacheUrlEnv,
+
+    /// The value isn't shown, since it may contain credentials.
+    #[error("Invalid value for VP_REMOTE_CACHE_URL")]
+    InvalidRemoteCacheUrlEnv {
+        #[source]
+        error: vt_graph::config::remote_cache::InvalidEndpointUrlError,
+    },
 
     #[error("Remote caching requires cache.remote.url or VP_REMOTE_CACHE_URL")]
     MissingRemoteCacheEndpoint,

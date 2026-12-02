@@ -114,9 +114,10 @@ pub enum CacheNotUpdatedReason {
     /// the seccomp filter could not be installed and an exec continued
     /// untracked. The accesses that did arrive are a subset of what the
     /// task touched, so caching from them would bake in inputs and outputs
-    /// that are not all of them.
-    #[cfg_attr(not(fspy), expect(dead_code, reason = "only fspy tracking can be incomplete"))]
-    TrackingIncomplete,
+    /// that are not all of them. Carries the underlying reason for
+    /// user-facing reporting.
+    #[cfg(fspy)]
+    TrackingIncomplete(fspy::TrackingIncomplete),
 }
 
 /// Outcome of the post-run cache update after a spawned process exited with

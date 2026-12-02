@@ -206,11 +206,43 @@ pub fn validate_header_value(raw: &str) -> Result<Secret, InvalidHeaderValueErro
     Ok(Secret::new(Arc::from(raw)))
 }
 
+/// Why a remote cache endpoint URL was rejected.
+///
+/// Messages never include the URL itself, since it may contain credentials.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidEndpointUrlError {
+    #[error(transparent)]
+    Parse(#[from] url::ParseError),
+    #[error("URL scheme must be http or https")]
+    UnsupportedScheme,
+    #[error("URL must include a host")]
+    MissingHost,
+}
+
+/// Validate a remote cache endpoint URL.
+///
+/// Requires a valid `http://` or `https://` URL with a host whose path can hold
+/// route segments (`/fetch`, `/store`, `/blob/...`).
+///
+/// # Errors
+///
+/// Returns [`InvalidEndpointUrlError`] without echoing the URL.
+pub fn validate_endpoint_url(raw: &str) -> Result<Arc<str>, InvalidEndpointUrlError> {
+    let parsed = url::Url::parse(raw)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(InvalidEndpointUrlError::UnsupportedScheme);
+    }
+    if parsed.cannot_be_a_base() || !parsed.has_host() {
+        return Err(InvalidEndpointUrlError::MissingHost);
+    }
+    Ok(Arc::from(raw))
+}
+
 /// Resolved remote cache configuration from the workspace root's `cache.remote`.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedGlobalRemoteCacheConfig {
-    /// Remote cache endpoint from `cache.remote.url`, if configured. Planning
-    /// uses `VP_REMOTE_CACHE_URL` instead when it's set.
+    /// Validated remote cache endpoint from `cache.remote.url`, if configured.
+    /// Planning uses `VP_REMOTE_CACHE_URL` instead when it's set.
     pub url: Option<Arc<str>>,
     /// Custom HTTP headers from `cache.remote.headers`, sorted by canonical
     /// lowercase header name.
@@ -222,11 +254,19 @@ impl ResolvedGlobalRemoteCacheConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ResolveGlobalCacheConfigError`] if any header name or value is
-    /// invalid or duplicated.
+    /// Returns [`ResolveGlobalCacheConfigError`] if the URL is invalid or any
+    /// header name or value is invalid or duplicated.
     pub(crate) fn resolve_from(
         config: &UserRemoteCacheConfig,
     ) -> Result<Self, ResolveGlobalCacheConfigError> {
+        let url = match config.url.as_deref() {
+            None | Some("") => None,
+            Some(raw) => Some(
+                validate_endpoint_url(raw)
+                    .map_err(|error| ResolveGlobalCacheConfigError::InvalidUrl { error })?,
+            ),
+        };
+
         let mut resolved_headers = BTreeMap::<HeaderName, (Str, Secret)>::new();
 
         if let Some(raw_headers) = &config.headers {
@@ -263,7 +303,7 @@ impl ResolvedGlobalRemoteCacheConfig {
         let headers: Arc<[(HeaderName, Secret)]> =
             resolved_headers.into_iter().map(|(header, (_, value))| (header, value)).collect();
 
-        Ok(Self { url: config.url.clone(), headers })
+        Ok(Self { url, headers })
     }
 }
 
@@ -284,6 +324,12 @@ pub fn strip_header_env_prefix_case_insensitive(name: &str) -> Option<&str> {
 /// Errors resolving the workspace root's global `cache` configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveGlobalCacheConfigError {
+    /// The URL isn't shown, since it may contain credentials.
+    #[error("invalid remote cache URL in cache.remote.url")]
+    InvalidUrl {
+        #[source]
+        error: InvalidEndpointUrlError,
+    },
     #[error("invalid remote cache header name '{name}'")]
     InvalidHeaderName {
         name: Str,
@@ -503,5 +549,55 @@ mod tests {
 
         let too_long = "a".repeat(MAX_HEADER_NAME_LEN + 1);
         assert_eq!(HeaderName::parse(&too_long), Err(InvalidHeaderNameError::TooLong));
+    }
+
+    #[test]
+    fn validates_remote_cache_url_and_redacts_errors() {
+        for valid in [
+            "http://127.0.0.1:8080/projects/test",
+            "https://cache.example.com/projects/my-app",
+            "https://cache.example.com",
+        ] {
+            let resolved = resolve_remote(&json!({ "url": valid })).unwrap();
+            assert_eq!(resolved.url.as_deref(), Some(valid));
+        }
+
+        // Empty url counts as unset.
+        let empty = resolve_remote(&json!({ "url": "" })).unwrap();
+        assert!(empty.url.is_none());
+
+        for bad in [
+            "notaurl?token=super-secret",
+            "cache.example/projects/test?token=super-secret",
+            "ftp://user:super-secret@cache.example/projects/test",
+            "https://",
+        ] {
+            let err = resolve_remote(&json!({ "url": bad })).unwrap_err();
+            assert!(
+                matches!(err, ResolveGlobalCacheConfigError::InvalidUrl { .. }),
+                "{bad}: {err:?}"
+            );
+            let combined = vt_str::format!("{err} {err:?}");
+            assert!(!combined.contains("super-secret"), "{combined}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_keys_in_cache_and_remote_config() {
+        let err = serde_json::from_value::<UserGlobalCacheConfig>(json!({
+            "scripts": true,
+            "bogus": 1,
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `bogus`"), "{err}");
+
+        let err = serde_json::from_value::<UserGlobalCacheConfig>(json!({
+            "remote": {
+                "url": "https://cache.example/projects/app",
+                "mode": "read-write",
+            }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `mode`"), "{err}");
     }
 }
