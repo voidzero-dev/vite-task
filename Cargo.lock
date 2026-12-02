@@ -1592,6 +1592,7 @@ dependencies = [
  "vt_subprocess_test",
  "winapi",
  "wincode",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

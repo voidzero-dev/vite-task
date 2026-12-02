@@ -1,0 +1,12 @@
+{
+  "tasks": {
+    "child": {
+      "command": "cmd.exe /c '%SystemRoot%\\SysWOW64\\cmd.exe' /c echo from-32bit-child",
+      "cache": true
+    },
+    "direct": {
+      "command": "C:/Windows/SysWOW64/cmd.exe /c echo from-32bit-direct",
+      "cache": true
+    }
+  }
+}

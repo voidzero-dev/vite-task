@@ -3,7 +3,7 @@ use std::{cell::SyncUnsafeCell, ffi::CStr, mem::MaybeUninit};
 use allocator_api2::alloc::Allocator;
 use fspy_detours_sys::DetourCopyPayloadToProcess;
 use fspy_shared::{
-    ipc::{AccessSender, PathAccess},
+    ipc::{AccessSender, PathAccess, TrackingLoss},
     windows::{PAYLOAD_ID, Payload},
 };
 use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
@@ -34,6 +34,17 @@ impl<'a> Client<'a> {
         // The intercepted call proceeds whether or not the record could be
         // sent; a detours DLL can never panic its host.
         sender.send(&access);
+    }
+
+    /// Marks the run's trace incomplete with a structured loss reason, so the
+    /// receiver treats it as untracked and the runner does not cache it. Call
+    /// it before performing an operation that tracking cannot record (such as
+    /// resuming an untracked cross-architecture child process). It does nothing
+    /// when this client has no channel sender.
+    pub fn report_loss(&self, loss: TrackingLoss<'_>) {
+        if let Some(sender) = &self.ipc_sender {
+            sender.report_loss(&loss);
+        }
     }
 
     pub unsafe fn prepare_child_process(&self, child_handle: HANDLE) -> BOOL {
