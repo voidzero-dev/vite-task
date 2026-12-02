@@ -1,0 +1,43 @@
+[[e2e]]
+name = "child_32bit_subprocess_runs_untracked"
+cfg = "windows"
+comment = """
+On 64-bit Windows, a tracked 64-bit task (`cmd.exe`) spawning a 32-bit x86 subprocess (`SysWOW64\\cmd.exe`) cannot inject the 64-bit preload DLL into the child. Instead of invoking Detours' `rundll32.exe` cross-bitness helper (which pops up a RunDLL error dialog or kills the child), the preload reports `UnsupportedProcessArchitecture` over the tracking channel and lets the 32-bit child run untracked.
+
+The task runs to completion cleanly, reports why automatic tracking could not cache it, and does not replay a partial trace on the next run.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "child",
+  ], comment = "64-bit cmd.exe spawns 32-bit SysWOW64\\cmd.exe; succeeds untracked and is not cached", redact = { '(?i)[A-Z]:\\Windows\\SysWOW64\\cmd\.exe' = '<syswow64>\cmd.exe' } },
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "child",
+  ], comment = "nothing was cached to replay", redact = { '(?i)[A-Z]:\\Windows\\SysWOW64\\cmd\.exe' = '<syswow64>\cmd.exe' } },
+]
+
+[[e2e]]
+name = "direct_32bit_command_runs_untracked"
+cfg = "windows"
+comment = """
+On 64-bit Windows, a task whose root command is itself a 32-bit x86 executable (`SysWOW64\\cmd.exe`) also skips DLL injection, runs untracked, and reports `UnsupportedProcessArchitecture` rather than failing the spawn.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "direct",
+  ], comment = "32-bit SysWOW64\\cmd.exe spawned directly by vt; succeeds untracked and is not cached", redact = { '(?i)[A-Z]:\\Windows\\SysWOW64\\cmd\.exe' = '<syswow64>\cmd.exe' } },
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "direct",
+  ], comment = "nothing was cached to replay", redact = { '(?i)[A-Z]:\\Windows\\SysWOW64\\cmd\.exe' = '<syswow64>\cmd.exe' } },
+]

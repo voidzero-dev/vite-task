@@ -20,11 +20,13 @@ ntapi = { workspace = true }
 smallvec = { workspace = true, features = ["std"] }
 widestring = { workspace = true }
 winapi = { workspace = true, features = [
-  "winerror",
-  "winbase",
-  "namedpipeapi",
+  "errhandlingapi",
   "memoryapi",
+  "namedpipeapi",
+  "processthreadsapi",
   "std",
+  "winbase",
+  "winerror",
 ] }
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",

@@ -53,6 +53,9 @@ winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleap
 wincode = { workspace = true }
 winsafe = { workspace = true, features = ["kernel"] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+winapi = { workspace = true, features = ["synchapi"] }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = { workspace = true }
 
