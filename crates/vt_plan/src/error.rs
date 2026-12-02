@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::{env::JoinPathsError, ffi::OsStr, sync::Arc};
 
-use vt_graph::display::TaskDisplay;
+use vt_graph::{display::TaskDisplay, query::TaskQueryError};
 use vt_path::{AbsolutePath, relative::InvalidPathDataError};
 use vt_str::Str;
 
@@ -188,6 +188,36 @@ pub enum Error {
     #[error("Invalid value for {0}: not valid UTF-8")]
     NonUtf8RemoteCacheAuthEnv(&'static str),
 
+    #[error("Invalid remote cache header env var '{env_name}'")]
+    InvalidRemoteCacheHeaderEnvName {
+        env_name: Str,
+        #[source]
+        error: vt_graph::config::remote_cache::InvalidHeaderNameError,
+    },
+
+    #[error("Duplicate remote cache header '{header}': set by both '{first}' and '{second}'")]
+    DuplicateRemoteCacheHeaderEnv {
+        header: vt_graph::config::remote_cache::HeaderName,
+        first: Str,
+        second: Str,
+    },
+
+    /// The value isn't shown, since it can be a credential.
+    #[error("Invalid value for {env_name} (remote cache header '{header}'): not valid UTF-8")]
+    NonUtf8RemoteCacheHeaderEnv {
+        header: vt_graph::config::remote_cache::HeaderName,
+        env_name: Str,
+    },
+
+    /// The value isn't shown, since it can be a credential.
+    #[error("Invalid value for {env_name} (remote cache header '{header}')")]
+    InvalidRemoteCacheHeaderEnvValue {
+        header: vt_graph::config::remote_cache::HeaderName,
+        env_name: Str,
+        #[source]
+        error: vt_graph::config::remote_cache::InvalidHeaderValueError,
+    },
+
     /// A cycle was detected in the task dependency graph during planning.
     ///
     /// This is caught by `AcyclicGraph::try_from_graph`, which validates that the
@@ -195,4 +225,13 @@ pub enum Error {
     /// as a closed loop (the first and last elements are the same).
     #[error("Cycle dependency detected: {}", _0.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(" -> "))]
     CycleDependencyDetected(Vec<TaskDisplay>),
+}
+
+impl From<TaskQueryError> for Error {
+    fn from(error: TaskQueryError) -> Self {
+        match error {
+            TaskQueryError::PackageQueryResolve(error) => Self::PackageQueryResolve(error),
+            TaskQueryError::TaskGraphLoad(error) => Self::TaskGraphLoad(error),
+        }
+    }
 }

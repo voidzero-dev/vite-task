@@ -41,9 +41,7 @@
                                   }
                                 },
                                 "spawn_command": {
-                                  "spawn_envs": {
-                                    "VP_REMOTE_CACHE": "read"
-                                  }
+                                  "spawn_envs": {}
                                 }
                               }
                             }

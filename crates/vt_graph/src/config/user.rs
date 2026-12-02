@@ -18,6 +18,8 @@ use vec1::Vec1;
 use vt_path::RelativePathBuf;
 use vt_str::Str;
 
+use super::remote_cache::{ResolveGlobalCacheConfigError, ResolvedGlobalRemoteCacheConfig, Secret};
+
 mod top_level_cache_fields;
 
 pub(crate) use top_level_cache_fields::TopLevelCacheFieldsCollector;
@@ -337,8 +339,6 @@ pub struct EnabledCacheConfig {
     ///   `VP_REMOTE_CACHE_URL`.
     /// - Remote access isn't set to `off` with `--remote-cache` or `VP_REMOTE_CACHE`. It
     ///   defaults to `read`, which downloads cached results without uploading new ones.
-    // Parsed but left out of the public types while remote caching is unreleased.
-    #[cfg_attr(all(test, not(clippy)), ts(skip))]
     pub remote: Option<bool>,
 }
 
@@ -473,7 +473,7 @@ pub enum UserGlobalCacheConfig {
 impl<'de> Deserialize<'de> for UserGlobalCacheConfig {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         UntaggedEnumVisitor::new()
-            .expecting("a boolean or an object of cache settings")
+            .expecting("a boolean or an object of global cache settings")
             .bool(|enabled| Ok(Self::Bool(enabled)))
             .map(|map| map.deserialize().map(Self::Detailed))
             .deserialize(deserializer)
@@ -505,8 +505,6 @@ pub struct DetailedGlobalCacheConfig {
     pub tasks: Option<bool>,
 
     /// Remote cache shared by tasks in the workspace.
-    // Parsed but left out of the public types while remote caching is unreleased.
-    #[cfg_attr(all(test, not(clippy)), ts(skip))]
     pub remote: Option<UserRemoteCacheConfig>,
 }
 
@@ -515,48 +513,89 @@ pub struct DetailedGlobalCacheConfig {
 pub struct ResolvedGlobalCacheConfig {
     pub scripts: bool,
     pub tasks: bool,
-    /// Remote cache endpoint from `cache.remote.url`, if configured. Planning
-    /// uses `VP_REMOTE_CACHE_URL` instead when it's set.
-    pub remote_url: Option<Arc<str>>,
+    /// Remote cache configuration from `cache.remote`.
+    pub remote: ResolvedGlobalRemoteCacheConfig,
+}
+
+impl Default for ResolvedGlobalCacheConfig {
+    fn default() -> Self {
+        Self { scripts: false, tasks: true, remote: ResolvedGlobalRemoteCacheConfig::default() }
+    }
 }
 
 impl ResolvedGlobalCacheConfig {
     /// Resolve from an optional user config, using defaults when `None`.
     ///
     /// Default: `{ scripts: false, tasks: true }`
-    #[must_use]
-    pub fn resolve_from(config: Option<&UserGlobalCacheConfig>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResolveGlobalCacheConfigError`] if global cache settings are invalid.
+    pub fn resolve_from(
+        config: Option<&UserGlobalCacheConfig>,
+    ) -> Result<Self, ResolveGlobalCacheConfigError> {
         match config {
-            None => Self { scripts: false, tasks: true, remote_url: None },
-            Some(UserGlobalCacheConfig::Bool(true)) => {
-                Self { scripts: true, tasks: true, remote_url: None }
-            }
-            Some(UserGlobalCacheConfig::Bool(false)) => {
-                Self { scripts: false, tasks: false, remote_url: None }
-            }
+            None => Ok(Self::default()),
+            Some(UserGlobalCacheConfig::Bool(true)) => Ok(Self {
+                scripts: true,
+                tasks: true,
+                remote: ResolvedGlobalRemoteCacheConfig::default(),
+            }),
+            Some(UserGlobalCacheConfig::Bool(false)) => Ok(Self {
+                scripts: false,
+                tasks: false,
+                remote: ResolvedGlobalRemoteCacheConfig::default(),
+            }),
             Some(UserGlobalCacheConfig::Detailed(DetailedGlobalCacheConfig {
                 scripts,
                 tasks,
                 remote,
-            })) => Self {
+            })) => Ok(Self {
                 scripts: scripts.unwrap_or(false),
                 tasks: tasks.unwrap_or(true),
-                remote_url: remote.as_ref().map(|remote| Arc::clone(&remote.url)),
-            },
+                remote: match remote {
+                    Some(remote) => ResolvedGlobalRemoteCacheConfig::resolve_from(remote)?,
+                    None => ResolvedGlobalRemoteCacheConfig::default(),
+                },
+            }),
         }
     }
 }
 
 /// Remote cache settings in the workspace root's `cache` config.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+// TS derive macro generates code using std types that clippy disallows; skip derive during linting
+#[cfg_attr(all(test, not(clippy)), derive(TS), ts(optional_fields, rename = "RemoteCacheConfig"))]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct UserRemoteCacheConfig {
-    /// HTTP or HTTPS namespace endpoint. Overridden by `VP_REMOTE_CACHE_URL`.
+    /// Optional HTTP or HTTPS namespace endpoint. Overridden by
+    /// `VP_REMOTE_CACHE_URL`; can be omitted when the endpoint is supplied via
+    /// `VP_REMOTE_CACHE_URL` (for example, when configuring only `headers`).
     ///
     /// In a GitHub Actions job with `permissions: id-token: write`, uploads
     /// authenticate with a GitHub Actions OIDC token whose audience is the
     /// endpoint without a trailing slash.
-    pub url: Arc<str>,
+    pub url: Option<Arc<str>>,
+
+    /// Custom HTTP headers sent on every remote cache request (`fetch`,
+    /// `download`, and `store`) to whichever remote cache endpoint is active
+    /// (including values configured in `vite.config.*` when the endpoint is
+    /// overridden via `VP_REMOTE_CACHE_URL`), never on GitHub Actions OIDC
+    /// token requests.
+    ///
+    /// Empty string values are preserved as valid HTTP header values (to omit a
+    /// header when an env var is unset in `vite.config.*`, omit the key or set
+    /// it to `undefined`).
+    /// Overridden per header by `VP_REMOTE_CACHE_HEADER_<NAME>` env vars
+    /// (because `_` maps to `-` in env var suffixes, configured headers
+    /// containing literal `_` cannot be overridden via env).
+    /// Setting an `Authorization` header suppresses automatic GitHub Actions
+    /// OIDC.
+    #[cfg_attr(
+        all(test, not(clippy)),
+        ts(optional, type = "{ [key in string]: string | undefined }")
+    )]
+    pub headers: Option<FxHashMap<Str, Secret>>,
 }
 
 /// User configuration structure for `run` field in `vite.config.*`
@@ -1133,7 +1172,7 @@ mod tests {
     fn test_global_cache_bool_true() {
         let config: UserGlobalCacheConfig = serde_json::from_value(json!(true)).unwrap();
         assert_eq!(config, UserGlobalCacheConfig::Bool(true));
-        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config));
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
         assert!(resolved.scripts);
         assert!(resolved.tasks);
     }
@@ -1142,7 +1181,7 @@ mod tests {
     fn test_global_cache_bool_false() {
         let config: UserGlobalCacheConfig = serde_json::from_value(json!(false)).unwrap();
         assert_eq!(config, UserGlobalCacheConfig::Bool(false));
-        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config));
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
         assert!(!resolved.scripts);
         assert!(!resolved.tasks);
     }
@@ -1151,7 +1190,7 @@ mod tests {
     fn test_global_cache_detailed_scripts_only() {
         let config: UserGlobalCacheConfig =
             serde_json::from_value(json!({ "scripts": true })).unwrap();
-        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config));
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
         assert!(resolved.scripts);
         assert!(resolved.tasks); // defaults to true
     }
@@ -1160,7 +1199,7 @@ mod tests {
     fn test_global_cache_detailed_tasks_false() {
         let config: UserGlobalCacheConfig =
             serde_json::from_value(json!({ "tasks": false })).unwrap();
-        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config));
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
         assert!(!resolved.scripts); // defaults to false
         assert!(!resolved.tasks);
     }
@@ -1169,7 +1208,7 @@ mod tests {
     fn test_global_cache_detailed_both() {
         let config: UserGlobalCacheConfig =
             serde_json::from_value(json!({ "scripts": true, "tasks": false })).unwrap();
-        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config));
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
         assert!(resolved.scripts);
         assert!(!resolved.tasks);
     }
@@ -1181,10 +1220,10 @@ mod tests {
             "remote": { "url": "https://cache.example/projects/test" },
         }))
         .unwrap();
-        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config));
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
         assert!(resolved.scripts);
         assert!(resolved.tasks);
-        assert_eq!(resolved.remote_url.as_deref(), Some("https://cache.example/projects/test"));
+        assert_eq!(resolved.remote.url.as_deref(), Some("https://cache.example/projects/test"));
 
         assert!(
             serde_json::from_value::<UserGlobalCacheConfig>(json!({ "remote": { "foo": 42 } }))
@@ -1195,9 +1234,20 @@ mod tests {
 
     #[test]
     fn test_global_cache_none_defaults() {
-        let resolved = ResolvedGlobalCacheConfig::resolve_from(None);
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(None).unwrap();
         assert!(!resolved.scripts); // defaults to false
         assert!(resolved.tasks); // defaults to true
+    }
+
+    #[test]
+    fn test_global_cache_empty_remote_resolves_to_default() {
+        // In JS/TS configs, `{ remote: { url: process.env.CACHE_URL } }` serializes
+        // as `{ remote: {} }` when the env var is undefined locally.
+        let config: UserGlobalCacheConfig =
+            serde_json::from_value(json!({ "remote": {} })).unwrap();
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
+        assert!(resolved.remote.url.is_none());
+        assert!(resolved.remote.headers.is_empty());
     }
 
     #[test]
@@ -1294,11 +1344,27 @@ mod tests {
 
     #[test]
     fn test_invalid_global_cache_error_names_the_problem() {
-        let error = serde_json::from_value::<UserRunConfig>(json!({ "cache": { "script": true } }))
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "unknown field `script`, expected one of `scripts`, `tasks`, `remote`"
-        );
+        let cases = [
+            (
+                json!({ "cache": { "script": true } }),
+                "unknown field `script`, expected one of `scripts`, `tasks`, `remote`",
+            ),
+            (
+                json!({ "cache": "yes" }),
+                "invalid type: string \"yes\", expected a boolean or an object of global cache settings",
+            ),
+            (
+                json!({ "cache": { "remote": { "foo": 42 } } }),
+                "unknown field `foo`, expected `url` or `headers`",
+            ),
+            (
+                json!({ "cache": { "remote": { "headers": { "X-Api-Key": 123 } } } }),
+                "invalid type: integer `123`, expected a string",
+            ),
+        ];
+        for (config_json, expected) in cases {
+            let error = serde_json::from_value::<UserRunConfig>(config_json).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }

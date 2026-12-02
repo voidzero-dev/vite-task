@@ -24,9 +24,7 @@
                     "remote_cache": null
                   },
                   "spawn_command": {
-                    "spawn_envs": {
-                      "VP_REMOTE_CACHE": "read-write"
-                    }
+                    "spawn_envs": {}
                   }
                 }
               }

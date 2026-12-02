@@ -3,7 +3,7 @@
 use std::{
     fmt,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -164,6 +164,7 @@ impl TokenRequest {
     }
 
     async fn send(&self, http: &reqwest::Client) -> Result<Token, TokenError> {
+        let start = Instant::now();
         let network_error = |err: reqwest::Error| TokenError::Network(err.without_url());
         let response = http
             .get(self.url.clone())
@@ -174,6 +175,12 @@ impl TokenRequest {
             .await
             .map_err(network_error)?;
         let status = response.status();
+        // Neither the request URL nor the tokens are logged.
+        tracing::debug!(
+            status = status.as_u16(),
+            elapsed = ?start.elapsed(),
+            "GitHub Actions OIDC token responded"
+        );
         if status != StatusCode::OK {
             return Err(TokenError::Status(status));
         }
@@ -252,7 +259,9 @@ mod tests {
                 vt_str::format!("http://{}/token?api-version=2.0", token.local_addr().unwrap());
             let auth = Arc::new(GithubOidc::new(&request_url, "request-token", AUDIENCE));
             let endpoint = vt_str::format!("http://{}/projects/test", cache.local_addr().unwrap());
-            let client = Client::new(&endpoint, Arc::clone(&auth) as Arc<dyn Auth>).unwrap();
+            let client =
+                Client::new(&endpoint, Arc::clone(&auth) as Arc<dyn Auth>, HeaderMap::new())
+                    .unwrap();
             Self { token: Arc::new(token), cache: Arc::new(cache), auth, client }
         }
 
@@ -446,7 +455,7 @@ mod tests {
         // Nothing can listen on port 0.
         let auth = GithubOidc::new("http://127.0.0.1:0/token", "request-token", AUDIENCE);
         let endpoint = vt_str::format!("http://{}/projects/test", cache.local_addr().unwrap());
-        let client = Client::new(&endpoint, Arc::new(auth)).unwrap();
+        let client = Client::new(&endpoint, Arc::new(auth), HeaderMap::new()).unwrap();
 
         let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
         let messages = messages(&error);
@@ -477,7 +486,7 @@ mod tests {
             let cache = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
             let auth = GithubOidc::new(request_url, request_token, AUDIENCE);
             let endpoint = vt_str::format!("http://{}/projects/test", cache.local_addr().unwrap());
-            let client = Client::new(&endpoint, Arc::new(auth)).unwrap();
+            let client = Client::new(&endpoint, Arc::new(auth), HeaderMap::new()).unwrap();
 
             let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
             assert_eq!(messages(&error)[..2], ["failed to authenticate", message]);

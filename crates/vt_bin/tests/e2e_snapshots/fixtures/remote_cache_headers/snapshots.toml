@@ -1,0 +1,119 @@
+# Cases that use the remote cache backend are ignored because it runs on
+# Node.js, and skipped on musl because workerd's prebuilt binaries require glibc.
+[[e2e]]
+name = "cloudflare_access_with_oidc"
+cfg = 'not(target_env = "musl")'
+ignore = true
+comment = """
+Custom headers configured via `cache.remote.headers` and `VP_REMOTE_CACHE_HEADER_*` are sent on `/fetch`, `/store`, and `/blob/*`, compose with GitHub Actions OIDC on `/store`, and are never sent to the OIDC `/token` endpoint (which `remote-cache-server stop` enforces).
+"""
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--require-header",
+    "CF-Access-Client-Id=test-id",
+    "--require-header",
+    "CF-Access-Client-Secret=test-secret",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "Configured headers reach `/fetch` and `/store`, compose with GitHub OIDC on `/store`, and never leak onto `/token`." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--require-header",
+    "CF-Access-Client-Id=env-override-id",
+    "--require-header",
+    "CF-Access-Client-Secret=env-override-secret",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE_HEADER_CF_ACCESS_CLIENT_ID",
+      "env-override-id",
+    ],
+    [
+      "VP_REMOTE_CACHE_HEADER_CF_ACCESS_CLIENT_SECRET",
+      "env-override-secret",
+    ],
+  ], comment = "`VP_REMOTE_CACHE_HEADER_*` overrides configured headers and reaches both `/fetch` and `/blob/1`." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "explicit_authorization_suppresses_oidc"
+cfg = 'not(target_env = "musl")'
+ignore = true
+comment = """
+Setting `VP_REMOTE_CACHE_HEADER_AUTHORIZATION` suppresses automatic GitHub Actions OIDC authentication even when `--github-actions` sets the OIDC env vars.
+"""
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--require-header",
+    "CF-Access-Client-Id=test-id",
+    "--require-header",
+    "CF-Access-Client-Secret=test-secret",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "VP_REMOTE_CACHE_HEADER_AUTHORIZATION",
+      "Bearer not-a-github-oidc-jwt",
+    ],
+  ], comment = "Because OIDC is suppressed, `POST /store` carries the explicit `Authorization` header instead of a GitHub OIDC token and fails with 401." },
+  [
+    "vt",
+    "run",
+    "--last-details",
+  ],
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
