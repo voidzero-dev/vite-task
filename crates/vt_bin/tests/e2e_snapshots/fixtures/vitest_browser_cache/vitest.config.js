@@ -6,6 +6,14 @@ class NoTestSummaryReporter extends DefaultReporter {
   reportTestSummary() {}
 }
 
+// Playwright does not ship a Windows ARM64 Chromium build (it downloads x64
+// `chrome-headless-shell-win64`), which a native ARM64 preload DLL cannot
+// inject into. Use pre-installed native ARM64 Microsoft Edge instead.
+const playwrightOptions =
+  process.platform === 'win32' && process.arch === 'arm64'
+    ? { launchOptions: { channel: 'msedge' } }
+    : undefined;
+
 export default defineConfig({
   plugins: [
     {
@@ -31,7 +39,7 @@ export default defineConfig({
     browser: {
       enabled: true,
       headless: true,
-      provider: playwright(),
+      provider: playwright(playwrightOptions),
       instances: [{ browser: 'chromium' }],
     },
   },
