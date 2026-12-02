@@ -1,8 +1,13 @@
+pub mod remote_cache;
 pub mod user;
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 use hashbrown::hash_map::EntryRef;
+pub use remote_cache::{
+    HeaderName, InvalidHeaderNameError, InvalidHeaderValueError, ResolveGlobalCacheConfigError,
+    ResolvedGlobalRemoteCacheConfig, Secret, validate_header_value,
+};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde::Serialize;
 pub use user::{
@@ -59,6 +64,7 @@ impl ResolvedTaskOptions {
         dir: &Arc<AbsolutePath>,
         workspace_root: &AbsolutePath,
         glob_resolver: &GlobResolver,
+        extra_untracked_env: &[Str],
     ) -> Result<Self, ResolveTaskConfigError> {
         let cwd: Arc<AbsolutePath> = match user_options.cwd_relative_to_package {
             Some(ref cwd) if !cwd.as_str().is_empty() => dir.join(cwd).into(),
@@ -70,6 +76,7 @@ impl ResolvedTaskOptions {
                 let mut untracked_env: FxHashSet<Str> =
                     enabled_cache_config.untracked_env.unwrap_or_default().into_iter().collect();
                 untracked_env.extend(DEFAULT_UNTRACKED_ENV.iter().copied().map(Str::from));
+                untracked_env.extend(extra_untracked_env.iter().cloned());
 
                 let input_config = ResolvedGlobConfig::from_user_config(
                     enabled_cache_config.input.as_ref(),
@@ -411,6 +418,7 @@ impl ResolvedTaskConfig {
         package_json_script: &str,
         workspace_root: &AbsolutePath,
         glob_resolver: &GlobResolver,
+        extra_untracked_env: &[Str],
     ) -> Result<Self, ResolveTaskConfigError> {
         Ok(Self {
             commands: vec![package_json_script.into()].into(),
@@ -419,6 +427,7 @@ impl ResolvedTaskConfig {
                 package_dir,
                 workspace_root,
                 glob_resolver,
+                extra_untracked_env,
             )?,
         })
     }
@@ -433,6 +442,7 @@ impl ResolvedTaskConfig {
         package_dir: &Arc<AbsolutePath>,
         workspace_root: &AbsolutePath,
         glob_resolver: &GlobResolver,
+        extra_untracked_env: &[Str],
     ) -> Result<Self, ResolveTaskConfigError> {
         let UserTaskConfig { command, options, top_level_cache_fields: _ } = user_config;
         let commands = match command {
@@ -446,6 +456,7 @@ impl ResolvedTaskConfig {
                 package_dir,
                 workspace_root,
                 glob_resolver,
+                extra_untracked_env,
             )?,
         })
     }
@@ -494,19 +505,8 @@ pub const DEFAULT_UNTRACKED_ENV: &[&str] = &[
     // Temporary directories
     "TMP",
     "TEMP",
-    // Vercel specific
-    "VERCEL",
-    "VERCEL_*",
-    "NEXT_*",
-    "USE_OUTPUT_FOR_EDGE_FUNCTIONS",
-    "NOW_BUILDER",
-    "VC_MICROFRONTENDS_CONFIG_FILE_NAME",
     // GitHub Actions
-    "GITHUB_*",
     "RUNNER_*",
-    // https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-cloud-providers#using-custom-actions
-    // ACTIONS_ID_TOKEN_REQUEST_TOKEN is covered by *_TOKEN below.
-    "ACTIONS_ID_TOKEN_REQUEST_URL",
     // Windows specific
     "APPDATA",
     // Node's compile cache uses LOCALAPPDATA to pick its cache directory
@@ -531,16 +531,8 @@ pub const DEFAULT_UNTRACKED_ENV: &[&str] = &[
     "JB_IDE_*",
     // VSCode specific
     "VSCODE_*",
-    // Docker specific
-    "DOCKER_*",
-    "BUILDKIT_*",
-    "COMPOSE_*",
     // Playwright specific
     "PLAYWRIGHT_*",
-    // Vite+ internal (not fingerprinted — internal state, not build-affecting)
-    "VP_*",
-    // Token patterns
-    "*_TOKEN",
 ];
 
 #[cfg(test)]
@@ -808,5 +800,30 @@ mod tests {
         assert!(config.positive_globs.contains("configs/**"));
         assert_eq!(config.negative_globs.len(), 1);
         assert!(config.negative_globs.contains("dist/**"));
+    }
+
+    #[test]
+    fn test_resolved_task_options_includes_extra_untracked_env() {
+        let (pkg, ws) = test_paths();
+        let pkg_arc: Arc<AbsolutePath> = pkg.into();
+        let extra = [Str::from("VP_HOME"), Str::from("EMBEDDER_*")];
+        let options = UserTaskOptions {
+            cache_config: Some(UserCacheConfig::with_config(EnabledCacheConfig {
+                untracked_env: Some(vec![Str::from("USER_UNTRACKED")]),
+                ..EnabledCacheConfig::default()
+            })),
+            ..UserTaskOptions::default()
+        };
+
+        let resolved =
+            ResolvedTaskOptions::resolve(options, &pkg_arc, &ws, &GlobResolver::default(), &extra)
+                .unwrap();
+        let untracked = &resolved.cache_config.unwrap().env_config.untracked_env;
+
+        assert!(untracked.contains("PATH"));
+        assert!(untracked.contains("USER_UNTRACKED"));
+        assert!(untracked.contains("VP_HOME"));
+        assert!(untracked.contains("EMBEDDER_*"));
+        assert!(!untracked.contains("VP_*"));
     }
 }

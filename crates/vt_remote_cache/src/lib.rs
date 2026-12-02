@@ -12,9 +12,13 @@ use std::{
 
 use bytes::Bytes;
 use reqwest::{
-    Response, StatusCode,
-    header::{CONTENT_TYPE, HeaderMap, RETRY_AFTER},
+    Response,
+    header::{CONTENT_TYPE, RETRY_AFTER},
     multipart::{Form, Part},
+};
+pub use reqwest::{
+    StatusCode,
+    header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use url::{ParseError, Url};
@@ -22,6 +26,26 @@ use vt_path::AbsolutePath;
 use vt_str::Str;
 
 use crate::auth::{Auth, AuthError, Operation};
+
+/// Headers reserved for HTTP framing, routing, transport, or body encoding
+/// that cannot be configured on a [`Client`].
+pub const BLOCKED_HEADER_NAMES: &[&str] = &[
+    "host",
+    "content-length",
+    "content-type",
+    "content-encoding",
+    "accept-encoding",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "range",
+    "proxy-authorization",
+];
 
 /// Time allowed to establish a connection, including the TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,6 +72,13 @@ pub enum Error {
     /// source is the parse error if it isn't a URL at all.
     #[error("invalid endpoint")]
     InvalidEndpoint(#[source] Option<ParseError>),
+    /// A custom header is reserved for HTTP framing, routing, or transport.
+    #[error("header '{0}' cannot be configured on the remote cache client")]
+    InvalidHeader(HeaderName),
+    /// A custom header value is not a valid HTTP header value. The value
+    /// itself is omitted to avoid leaking credentials.
+    #[error("invalid value for remote cache header '{0}'")]
+    InvalidHeaderValue(HeaderName),
     /// The HTTP client couldn't be created, for example because no root
     /// certificates could be loaded.
     #[error("failed to create the HTTP client")]
@@ -125,9 +156,12 @@ impl Error {
                 _ => RetryHint::Permanent,
             },
             Self::MalformedResponse(_) => RetryHint::Permanent,
-            Self::InvalidEndpoint(_) | Self::HttpClient(_) | Self::ReadBlob(_) | Self::Auth(_) => {
-                RetryHint::Local
-            }
+            Self::InvalidEndpoint(_)
+            | Self::InvalidHeader(_)
+            | Self::InvalidHeaderValue(_)
+            | Self::HttpClient(_)
+            | Self::ReadBlob(_)
+            | Self::Auth(_) => RetryHint::Local,
         }
     }
 }
@@ -215,6 +249,10 @@ pub enum Fetched {
 pub struct Client {
     http: reqwest::Client,
     auth: Arc<dyn Auth>,
+    /// Custom headers sent on every remote cache request, with every value
+    /// marked sensitive. Kept off `http`'s `default_headers` so `auth` token
+    /// requests (such as GitHub Actions OIDC) never send them.
+    headers: HeaderMap,
     fetch_url: Url,
     store_url: Url,
     /// `{endpoint}/blob`, to which each download appends a blob ID.
@@ -224,17 +262,37 @@ pub struct Client {
 impl Client {
     /// Create a client for `endpoint`, a base URL that may include a
     /// namespace path, such as `https://cache.example.com/projects/my-project`.
-    /// Each request carries the headers that `auth` supplies for it.
+    /// Each cache request carries `headers` along with any headers that `auth`
+    /// supplies for it. `headers` are never sent on requests `auth` makes with
+    /// the client's HTTP client (such as GitHub Actions OIDC token requests).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidEndpoint`] if `endpoint` isn't a usable URL, or
-    /// [`Error::HttpClient`] if the HTTP client can't be created.
-    pub fn new(endpoint: &str, auth: Arc<dyn Auth>) -> Result<Self, Error> {
+    /// Returns [`Error::InvalidEndpoint`] if `endpoint` isn't a usable URL,
+    /// [`Error::InvalidHeader`] if `headers` contains a reserved HTTP
+    /// framing/transport header, or [`Error::HttpClient`] if the HTTP client
+    /// can't be created.
+    pub fn new(endpoint: &str, auth: Arc<dyn Auth>, headers: HeaderMap) -> Result<Self, Error> {
         let endpoint = parse_endpoint(endpoint)?;
         let fetch_url = route_url(&endpoint, "fetch")?;
         let store_url = route_url(&endpoint, "store")?;
         let blob_url = route_url(&endpoint, "blob")?;
+
+        let mut sanitized_headers = HeaderMap::with_capacity(headers.len());
+        let mut current_name: Option<HeaderName> = None;
+        for (name, mut value) in headers {
+            if let Some(name) = name {
+                if BLOCKED_HEADER_NAMES.contains(&name.as_str()) {
+                    return Err(Error::InvalidHeader(name));
+                }
+                current_name = Some(name);
+            }
+            value.set_sensitive(true);
+            if let Some(name) = current_name.clone() {
+                sanitized_headers.append(name, value);
+            }
+        }
+
         // reqwest configures TLS with the process's default crypto provider.
         // Installing fails if one is already installed; vite-plus installs
         // ring too.
@@ -253,11 +311,22 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(Error::HttpClient)?;
-        Ok(Self { http, auth, fetch_url, store_url, blob_url })
+        Ok(Self { http, auth, headers: sanitized_headers, fetch_url, store_url, blob_url })
     }
 
-    async fn auth_headers(&self, operation: Operation) -> Result<HeaderMap, Error> {
-        self.auth.headers(operation, &self.http).await.map_err(Error::Auth)
+    async fn request_headers(&self, operation: Operation) -> Result<HeaderMap, Error> {
+        let mut headers = self.headers.clone();
+        let auth_headers = self.auth.headers(operation, &self.http).await.map_err(Error::Auth)?;
+        let mut current_name: Option<HeaderName> = None;
+        for (name, value) in auth_headers {
+            if let Some(name) = name {
+                headers.insert(name.clone(), value);
+                current_name = Some(name);
+            } else if let Some(name) = current_name.clone() {
+                headers.append(name, value);
+            }
+        }
+        Ok(headers)
     }
 
     /// Fetch the entries stored under `key` with `POST {endpoint}/fetch`,
@@ -272,7 +341,7 @@ impl Client {
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn fetch(&self, key: &[u8], secondary_key: &[u8]) -> Result<Option<Fetched>, Error> {
         let start = Instant::now();
-        let headers = self.auth_headers(Operation::Fetch).await?;
+        let headers = self.request_headers(Operation::Fetch).await?;
         let body = encode_cbor(&FetchRequest { key, secondary_key });
         let response = self
             .http
@@ -313,7 +382,7 @@ impl Client {
         let start = Instant::now();
         let mut url = self.blob_url.clone();
         url.path_segments_mut().map_err(|()| Error::InvalidEndpoint(None))?.push(blob_id);
-        let headers = self.auth_headers(Operation::Download).await?;
+        let headers = self.request_headers(Operation::Download).await?;
         let response = self.http.get(url).headers(headers).send().await.map_err(network_error)?;
         log_response(&response, start);
         Ok(Download { response: check_status(response).await? })
@@ -337,7 +406,7 @@ impl Client {
         blob: Option<&AbsolutePath>,
     ) -> Result<(), Error> {
         let start = Instant::now();
-        let headers = self.auth_headers(Operation::Store).await?;
+        let headers = self.request_headers(Operation::Store).await?;
         let auth = start.elapsed();
         let metadata = encode_cbor(&StoreMetadata { key, secondary_key, value });
         let mut form = Form::new().part("metadata", metadata_part(metadata));
@@ -489,7 +558,7 @@ mod tests {
     fn rejects_endpoints_that_are_not_http_urls() {
         for endpoint in ["cache.example/projects/test", "ftp://cache.example", "mailto:a@b.example"]
         {
-            let client = Client::new(endpoint, Arc::new(Anonymous));
+            let client = Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new());
             assert!(matches!(client, Err(Error::InvalidEndpoint(_))), "{endpoint}");
         }
     }
@@ -622,8 +691,17 @@ mod tests {
     }
 
     fn client_with_auth(listener: &TcpListener, auth: Arc<dyn Auth>) -> Client {
+        client_with_auth_and_headers(listener, auth, HeaderMap::new())
+    }
+
+    fn client_with_auth_and_headers(
+        listener: &TcpListener,
+        auth: Arc<dyn Auth>,
+        headers: HeaderMap,
+    ) -> Client {
         let port = listener.local_addr().unwrap().port();
-        Client::new(&vt_str::format!("http://127.0.0.1:{port}/projects/test"), auth).unwrap()
+        Client::new(&vt_str::format!("http://127.0.0.1:{port}/projects/test"), auth, headers)
+            .unwrap()
     }
 
     /// The `metadata` part of a store request for key `k`, secondary key `s`,
@@ -927,6 +1005,7 @@ mod tests {
         let client = Client::new(
             &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
             Arc::new(Anonymous),
+            HeaderMap::new(),
         )
         .unwrap();
         let server = std::thread::spawn(move || read_client_hello(&listener));
@@ -943,7 +1022,7 @@ mod tests {
     #[tokio::test]
     async fn network_errors_leave_out_the_url() {
         let endpoint = "http://user:password@127.0.0.1:0/projects/test?token=secret";
-        let client = Client::new(endpoint, Arc::new(Anonymous)).unwrap();
+        let client = Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new()).unwrap();
 
         let error = client.fetch(b"k", b"s").await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
@@ -953,5 +1032,151 @@ mod tests {
         for text in messages.chain([vt_str::format!("{error:?}")]) {
             assert!(!text.contains("password") && !text.contains("secret"), "{text}");
         }
+    }
+
+    #[test]
+    fn rejects_blocked_custom_headers_as_local_error() {
+        for blocked in BLOCKED_HEADER_NAMES {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_bytes(blocked.as_bytes()).unwrap(),
+                HeaderValue::from_static("value"),
+            );
+            let error =
+                Client::new("http://127.0.0.1:1/projects/test", Arc::new(Anonymous), headers)
+                    .unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidHeader(name) if name.as_str() == *blocked),
+                "{blocked}: {error:?}"
+            );
+            assert_eq!(error.retry_hint(), RetryHint::Local);
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_headers_arrive_on_all_operations_and_are_redacted_in_debug() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("cf-access-client-id"),
+            HeaderValue::from_static("client-id-value"),
+        );
+        headers.insert(
+            HeaderName::from_static("cf-access-client-secret"),
+            HeaderValue::from_static("super-secret-value"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_with_auth_and_headers(&listener, Arc::new(Anonymous), headers);
+
+        let debug = vt_str::format!("{client:?}");
+        assert!(
+            !debug.contains("client-id-value") && !debug.contains("super-secret-value"),
+            "{debug}"
+        );
+
+        let server = std::thread::spawn(move || {
+            [
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b""),
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b""),
+                serve_once(&listener, "HTTP/1.1 200 OK", b""),
+            ]
+        });
+
+        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        client.download("7").await.unwrap_err();
+        client.store(b"k", b"s", b"v", None).await.unwrap();
+
+        for request in server.join().unwrap() {
+            assert!(contains(&request, b"cf-access-client-id: client-id-value\r\n"));
+            assert!(contains(&request, b"cf-access-client-secret: super-secret-value\r\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_headers_are_not_sent_on_github_oidc_token_requests() {
+        use std::time::SystemTime;
+
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        use crate::auth::GithubOidc;
+
+        let token_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let request_url = vt_str::format!(
+            "http://{}/token?api-version=2.0",
+            token_listener.local_addr().unwrap()
+        );
+        let endpoint =
+            vt_str::format!("http://{}/projects/test", cache_listener.local_addr().unwrap());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("cf-access-client-id"),
+            HeaderValue::from_static("cf-id"),
+        );
+        headers.insert(
+            HeaderName::from_static("cf-access-client-secret"),
+            HeaderValue::from_static("cf-secret"),
+        );
+
+        let auth = Arc::new(GithubOidc::new(&request_url, "request-token", &endpoint));
+        let client = Client::new(&endpoint, auth, headers).unwrap();
+
+        let exp = (SystemTime::now() + Duration::from_secs(300))
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let payload = URL_SAFE_NO_PAD.encode(vt_str::format!("{{\"exp\":{exp}}}").as_bytes());
+        let jwt = vt_str::format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig");
+        let token_body = vt_str::format!("{{\"count\":1,\"value\":\"{jwt}\"}}").as_bytes().to_vec();
+
+        let token_server =
+            std::thread::spawn(move || serve_once(&token_listener, "HTTP/1.1 200 OK", &token_body));
+        let cache_server =
+            std::thread::spawn(move || serve_once(&cache_listener, "HTTP/1.1 200 OK", b""));
+
+        client.store(b"k", b"s", b"v", None).await.unwrap();
+
+        let token_request = token_server.join().unwrap();
+        assert!(!contains(&token_request, b"cf-access-client-id"));
+        assert!(!contains(&token_request, b"cf-access-client-secret"));
+        assert!(contains(&token_request, b"authorization: Bearer request-token\r\n"));
+
+        let store_request = cache_server.join().unwrap();
+        assert!(contains(&store_request, b"cf-access-client-id: cf-id\r\n"));
+        assert!(contains(&store_request, b"cf-access-client-secret: cf-secret\r\n"));
+        let expected_auth = vt_str::format!("authorization: Bearer {jwt}\r\n");
+        assert!(contains(&store_request, expected_auth.as_bytes()));
+    }
+
+    #[derive(Debug)]
+    struct MultiValueAuth;
+
+    impl Auth for MultiValueAuth {
+        fn headers<'a>(&'a self, _: Operation, _: &'a reqwest::Client) -> AuthHeaders<'a> {
+            let mut headers = HeaderMap::new();
+            headers.append(HeaderName::from_static("x-auth"), HeaderValue::from_static("first"));
+            headers.append(HeaderName::from_static("x-auth"), HeaderValue::from_static("second"));
+            Box::pin(std::future::ready(Ok(headers)))
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_headers_replace_same_named_custom_headers_and_preserve_multi_values() {
+        let mut custom = HeaderMap::new();
+        custom.insert(HeaderName::from_static("x-auth"), HeaderValue::from_static("custom-old"));
+        custom.insert(HeaderName::from_static("x-keep"), HeaderValue::from_static("kept"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_with_auth_and_headers(&listener, Arc::new(MultiValueAuth), custom);
+        let server =
+            std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 404 Not Found", b""));
+
+        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        let request = server.join().unwrap();
+        assert!(contains(&request, b"x-keep: kept\r\n"));
+        assert!(!contains(&request, b"custom-old"));
+        assert!(contains(&request, b"x-auth: first\r\n"));
+        assert!(contains(&request, b"x-auth: second\r\n"));
     }
 }

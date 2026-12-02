@@ -1,0 +1,6 @@
+{
+  "name": "@test/remote-cache-headers",
+  "scripts": {
+    "nested-override": "VP_REMOTE_CACHE_HEADER_X_EXTRA=nested vt run build && vt run build"
+  }
+}

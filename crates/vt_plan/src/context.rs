@@ -64,7 +64,7 @@ pub struct PlanContext<'a, 'l> {
     /// Remote cache access for the commands planned at this `vp run` level.
     ///
     /// `plan_query_request` resolves it at the start of each level from
-    /// `cache.remote.url` and the envs visible at that level, after writing the
+    /// `cache.remote` and the envs visible at that level, after writing the
     /// level's `--remote-cache` flag to `VP_REMOTE_CACHE`. Those envs include the
     /// process env, outer levels' flags, and prefixes on the command that
     /// started the level, like `VP_REMOTE_CACHE=off vp run build`. Prefixes on

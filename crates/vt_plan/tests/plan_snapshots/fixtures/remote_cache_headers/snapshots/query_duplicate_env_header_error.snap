@@ -1,0 +1,1 @@
+Duplicate remote cache header 'x-foo': set by both 'VP_REMOTE_CACHE_HEADER_X-FOO' and 'VP_REMOTE_CACHE_HEADER_X_FOO'
