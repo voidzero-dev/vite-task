@@ -1,0 +1,18 @@
+{
+  "cache": {
+    "scripts": true,
+    "remote": {
+      "url": "https://cache.example/projects/test",
+      "headers": {
+        "X-Tenant": "acme",
+        "CF-Access-Client-Id": "id-secret",
+        "X-Empty": ""
+      }
+    }
+  },
+  "tasks": {
+    "build": {
+      "command": "vtt print-file package.json"
+    }
+  }
+}
