@@ -255,6 +255,7 @@ pub fn plan_synthetic(
     synthetic_plan_request: SyntheticPlanRequest,
     cache_key: Arc<[Str]>,
     glob_resolver: &GlobResolver,
+    extra_untracked_env: &[Str],
 ) -> Result<SpawnExecution, Error> {
     let execution_cache_key = cache_metadata::ExecutionCacheKey::ExecAPI(cache_key);
     plan_synthetic_request(
@@ -264,7 +265,7 @@ pub fn plan_synthetic(
         Some(execution_cache_key),
         cwd,
         cwd,
-        ParentCacheConfig::None,
+        ParentCacheConfig::None { extra_untracked_env },
         None,
         glob_resolver,
     )

@@ -1,0 +1,38 @@
+[fields]
+key = true
+
+[fields.cache_metadata]
+remote_cache = true
+
+[[plan]]
+name = "config_headers_redacted"
+args = ["run", "build"]
+
+[[plan]]
+name = "env_headers_compose_with_oidc"
+args = ["run", "build"]
+env = { "VP_REMOTE_CACHE_HEADER_CF_ACCESS_CLIENT_SECRET" = "cf-secret", "VP_REMOTE_CACHE_HEADER_X_CUSTOM" = "custom-secret", "ACTIONS_ID_TOKEN_REQUEST_URL" = "https://token.example/idtoken?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN" = "request-token" }
+
+[[plan]]
+name = "authorization_env_suppresses_oidc"
+args = ["run", "build"]
+env = { "VP_REMOTE_CACHE_HEADER_AUTHORIZATION" = "Bearer static-secret", "ACTIONS_ID_TOKEN_REQUEST_URL" = "https://token.example/idtoken?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN" = "request-token" }
+
+[[plan]]
+name = "empty_authorization_env_suppresses_oidc"
+args = ["run", "build"]
+env = { "VP_REMOTE_CACHE_HEADER_AUTHORIZATION" = "", "ACTIONS_ID_TOKEN_REQUEST_URL" = "https://token.example/idtoken?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN" = "request-token" }
+
+[[plan]]
+name = "nested_prefix_override_isolated"
+args = ["run", "nested-override"]
+
+[[plan]]
+name = "duplicate_env_header_error"
+args = ["run", "build"]
+env = { "VP_REMOTE_CACHE_HEADER_X_FOO" = "one", "VP_REMOTE_CACHE_HEADER_X-FOO" = "two" }
+
+[[plan]]
+name = "invalid_env_header_value_error"
+args = ["run", "build"]
+env = { "VP_REMOTE_CACHE_HEADER_X_FOO" = " leading-secret" }
