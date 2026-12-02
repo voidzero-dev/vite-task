@@ -301,7 +301,9 @@ impl<P: ChannelProtocol> Sender<P> {
     /// Must be called before performing the unrecorded operation. The receiver's
     /// close then fails with [`CloseError::Reported`].
     pub fn report_loss(&self) {
-        self.writer.abort();
+        if let Ok(frame) = self.writer.claim_abort(0) {
+            frame.finish();
+        }
     }
 
     /// Serializes one record into a committed frame.
@@ -506,7 +508,7 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
         match sealed {
             Ok(inner) => Ok(RecordReader { inner, _protocol: PhantomData }),
             Err(SealError::Capacity) => Err(CloseError::Capacity),
-            Err(SealError::Aborted) => Err(CloseError::Reported),
+            Err(SealError::Aborted(_)) => Err(CloseError::Reported),
             Err(SealError::AlreadySealed) => {
                 panic!("the unique receiver cannot have already sealed the channel")
             }
@@ -560,7 +562,7 @@ mod tests {
     /// `Receiver::close`.
     #[test]
     fn a_capacity_too_small_for_the_table_fails_the_channel() {
-        // The counters alone need sixteen bytes, and the table needs eight
+        // The counters alone need twenty-four bytes, and the table needs eight
         // per slot on top.
         let Err(error) = channel::<U16Protocol, _>(8, Global) else {
             panic!("a region too small for the protocol made a channel");
@@ -639,9 +641,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn capacity_exhaustion_returns_capacity_close_error() {
-        // Descriptor table (512 MiB) + 16-byte counters + 4 bytes of payload
+        // Descriptor table (512 MiB) + 24-byte counters + 4 bytes of payload
         // room: fits two u16 records (4 bytes) and overflows on the third.
-        let receiver = channel::<U16Protocol, _>(SLOTS * 8 + 20, Global).unwrap();
+        let receiver = channel::<U16Protocol, _>(SLOTS * 8 + 28, Global).unwrap();
         let sender = receiver.conf().sender(Global).unwrap();
         sender.send(&1);
         sender.send(&2);

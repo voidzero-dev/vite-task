@@ -16,10 +16,11 @@ Any zero-initialized shared memory works. In practice it is a sparse file mapped
 | counters | descriptor table (one slot per frame) | payloads (the rest, grow up) |
 ```
 
-Two `AtomicU64` counters sit at the front, followed by one 8-byte descriptor slot per frame.
+Three `AtomicU64` words sit at the front, followed by one 8-byte descriptor slot per frame.
 
-- The **claim counter** counts frames ever claimed in bits 0..=60. Bits 61..=63 are three independent close gates: the receiver sets bit 63 (`GATE_SEALED`) when it seals, a claim that overflows capacity sets bit 62 (`GATE_OVERFLOW`), and a writer that explicitly aborts sets bit 61 (`GATE_ABORTED`). Setting any gate stops further claims and lets sealing distinguish a second seal, a capacity overflow, and a writer abort.
-- The **payload counter** counts payload bytes ever reserved.
+- The **claim counter** counts frames ever claimed in bits 0..=60. Bits 61..=63 are three independent close gates: the receiver sets bit 63 (`GATE_SEALED`) when it seals, a claim that overflows capacity sets bit 62 (`GATE_OVERFLOW`), and a writer that commits an abort payload sets bit 61 (`GATE_ABORTED`). Setting any gate stops further claims and lets sealing distinguish a second seal, a capacity overflow, and a writer abort.
+- The **payload counter** counts payload bytes ever reserved (for both normal frames and abort payloads).
+- The **abort slot** stores the descriptor of the first committed abort payload (or a dedicated sentinel for a 0-byte abort). A writer claims an abort payload with `claim_abort`, writes its opaque bytes, publishes the descriptor via CAS, and sets `GATE_ABORTED` with `Release`; `seal` reads `GATE_ABORTED` with `Acquire` and returns the committed bytes in `O(1)` time without scanning the descriptor table.
 
 The mapping's size and the number of slots are the whole geometry, and every process attaching to a region passes the slot count it was created with. Payloads take what the table leaves. Attaching checks one bound: the counters and the table fit, and what remains is small enough for the descriptors' 32-bit offsets. Splitting 4 GiB at one slot per 64 bytes, say, gives ~67 million slots and ~3.5 GiB of payload room, which is tens of millions of records of a few hundred bytes; payload space runs out first.
 
@@ -50,9 +51,15 @@ Because every gate bit closes the channel, the first lost record or writer abort
 
 A single frame holds at most `u32::MAX` bytes, since a descriptor cannot describe more. Such a claim is refused and reported the same way.
 
+## Aborting with a payload
+
+A writer that is about to perform an operation it cannot record calls `claim_abort(len)` to reserve an opaque payload span from the same payload bump allocator (zero-length aborts need no payload bytes and use a dedicated sentinel). Filling the span is exclusively owned; dropping `AbortFrameMut` before `finish()` leaves the channel open and complete, matching the publish-before-act rule.
+
+`AbortFrameMut::finish` commits the descriptor into `abort_slot` with `compare_exchange(0, desc, Release, Acquire)` so the first writer wins, and then sets `GATE_ABORTED` with `fetch_or(..., Release)` (even on CAS failure, so a concurrent loser cannot return before `GATE_ABORTED` is visible). If a writer dies between winning `abort_slot` and setting `GATE_ABORTED`, sealing still succeeds unless another writer later aborts, in which case sealing reports `SealError::Aborted` with the first writer's committed payload. If the region cannot fit the abort payload, `claim_abort` sets `GATE_OVERFLOW` instead so the loss is never silent.
+
 ## Sealing and reading
 
-Sealing ORs `GATE_SEALED` into the claim counter (`fetch_or`) and reads the old value. That one operation draws the boundary and shuts the gate without clobbering any other gate bit: claims at or before it are in, every later one fails. If any gate bit was already set, sealing fails with the matching `SealError`, checked in order when multiple gates are set: `AlreadySealed` if `GATE_SEALED` was set, `Aborted` if `GATE_ABORTED` was set, or `Capacity` if `GATE_OVERFLOW` was set.
+Sealing ORs `GATE_SEALED` into the claim counter (`fetch_or(..., Acquire)`) and reads the old value. That one operation draws the boundary and shuts the gate without clobbering any other gate bit: claims at or before it are in, every later one fails. If any gate bit was already set, sealing fails with the matching `SealError`, checked in order when multiple gates are set: `AlreadySealed` if `GATE_SEALED` was set, `Aborted(AbortFrame)` if `GATE_ABORTED` was set (borrowing the committed abort payload straight from the mapping in `O(1)` time), or `Capacity` if `GATE_OVERFLOW` was set.
 
 No slot is touched, so sealing a channel holding ten million frames costs what sealing an empty one costs.
 
@@ -63,6 +70,7 @@ No slot is touched, so sealing a channel holding ten million frames costs what s
 - Finding frames never reads payload bytes, and every slot sits at a fixed place, so a half-written payload cannot be mistaken for metadata.
 - The receiver reaches a payload only through its committed descriptor. The writer commits with `Release` and the receiver loads with `Acquire`, so a descriptor the receiver sees brings its payload bytes along.
 - One writer owns each slot and writes it once. A slot goes from zero to committed and stops.
+- Abort payloads follow the same single-assignment invariant (rule 4 in `layout.rs`): every aborting writer reserves a disjoint payload span, the first writer publishes `abort_slot` with `Release` and sets `GATE_ABORTED` with `Release`, and any concurrent loser synchronizes with the winner via the CAS failure `Acquire` before setting `GATE_ABORTED` with `Release`. `ShmReader::seal` loads the prior gate bits with `Acquire`, so whenever it sees `GATE_ABORTED`, `abort_slot` is guaranteed committed and the winning writer's payload bytes are visible and immutable.
 - Close gates are set monotonically with `fetch_or`, so setting one gate never erases another or drops the claim count.
 - No counter has to be exact. Both counters only climb, refused claims leave their increments behind, and the receiver clamps its snapshot to the table length, so a scribbled counter costs it a walk over empty slots.
 - The receiver builds its borrows from a committed descriptor without re-checking it. That trusts the other processes to follow the protocol; one that scribbles random memory is outside the model. It is also why the receiver reads frames straight out of shared memory, with no copies and no checksums.

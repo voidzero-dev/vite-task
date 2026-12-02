@@ -15,6 +15,7 @@
 use std::{
     fmt,
     iter::FusedIterator,
+    ops::Deref,
     ptr::NonNull,
     slice,
     sync::atomic::{AtomicU64, Ordering},
@@ -22,12 +23,63 @@ use std::{
 
 use super::{
     AsRawSlice,
-    layout::{GATE_ABORTED, GATE_OVERFLOW, GATE_SEALED, MappedLayout, SlotState, to_usize},
+    layout::{
+        AbortSlotState, GATE_ABORTED, GATE_OVERFLOW, GATE_SEALED, MappedLayout, SlotState, to_usize,
+    },
 };
 
+/// Opaque abort payload committed by the first writer that aborted the channel.
+///
+/// Owns the mapping `M` so the committed bytes can be read in place without
+/// copying; dropping it releases the mapping.
+pub struct AbortFrame<M> {
+    ptr: NonNull<u8>,
+    len: usize,
+    /// Owns the region `ptr` points into. Declared last so fields drop in order.
+    _mem: M,
+}
+
+// SAFETY: `ptr` points into the independently owned mapping `_mem` at an
+// immutable committed abort span (or is dangling with `len == 0`), so moving
+// or sharing `AbortFrame` across threads is sound whenever `M` is.
+unsafe impl<M: Send> Send for AbortFrame<M> {}
+// SAFETY: see the `Send` impl.
+unsafe impl<M: Sync> Sync for AbortFrame<M> {}
+
+impl<M> AbortFrame<M> {
+    /// Returns the committed abort payload bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        // SAFETY: either `len == 0` with a dangling aligned `NonNull`, or
+        // `(ptr, len)` is the immutable committed span inside `_mem`, which
+        // stays alive for `&self`.
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr().cast_const(), self.len) }
+    }
+}
+
+impl<M> Deref for AbortFrame<M> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_bytes()
+    }
+}
+
+impl<M> AsRef<[u8]> for AbortFrame<M> {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl<M> fmt::Debug for AbortFrame<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AbortFrame").field("len", &self.len).finish_non_exhaustive()
+    }
+}
+
 /// Why a channel could not be sealed.
-#[derive(thiserror::Error, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SealError {
+#[derive(thiserror::Error)]
+pub enum SealError<M> {
     /// The mapping cannot hold the protocol at all (see
     /// [`MappedLayout::new`]).
     #[error("the shared-memory region cannot host the channel")]
@@ -40,9 +92,22 @@ pub enum SealError {
     /// 32-bit descriptor length limit.
     #[error("the shared-memory channel ran out of capacity")]
     Capacity,
-    /// A writer explicitly aborted the channel via [`ShmWriter::abort`](super::ShmWriter::abort).
+    /// A writer explicitly aborted the channel via
+    /// [`AbortFrameMut::finish`](super::writer::AbortFrameMut::finish),
+    /// carrying the committed opaque payload bytes.
     #[error("a writer aborted the shared-memory channel")]
-    Aborted,
+    Aborted(AbortFrame<M>),
+}
+
+impl<M> fmt::Debug for SealError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedRegion => f.write_str("UnsupportedRegion"),
+            Self::AlreadySealed => f.write_str("AlreadySealed"),
+            Self::Capacity => f.write_str("Capacity"),
+            Self::Aborted(frame) => f.debug_tuple("Aborted").field(frame).finish(),
+        }
+    }
 }
 
 /// A reader over the committed frames of a sealed channel, serving them
@@ -96,7 +161,7 @@ impl<M: AsRawSlice> ShmReader<M> {
     /// was already closed before this call. When multiple close gates are set,
     /// they are reported in precedence order: [`SealError::AlreadySealed`],
     /// then [`SealError::Aborted`], then [`SealError::Capacity`].
-    pub unsafe fn seal(mem: M, slots: usize) -> Result<Self, SealError> {
+    pub unsafe fn seal(mem: M, slots: usize) -> Result<Self, SealError<M>> {
         // SAFETY: forwarded from this function's contract, which keeps the
         // region valid for as long as the reader lives, and so for every
         // use of the pointers, which are stored in the reader and dropped
@@ -105,16 +170,33 @@ impl<M: AsRawSlice> ShmReader<M> {
             return Err(SealError::UnsupportedRegion);
         };
 
-        // Draw the boundary and shut the seal gate in one step (rule 1): this
-        // returns the prior gate bits and claim count at the instant no later
-        // claim can succeed. Using `fetch_or` preserves any gate bits already
-        // set by earlier seals, aborts, or capacity overflows.
-        let prev = mapped.claims().fetch_or(GATE_SEALED, Ordering::Relaxed);
+        // Draw the boundary and shut the seal gate in one step (rules 1 & 4):
+        // `Acquire` synchronizes-with `AbortFrameMut::finish`'s `Release` so
+        // seeing `GATE_ABORTED` guarantees `abort_slot` and its payload bytes
+        // are visible.
+        let prev = mapped.claims().fetch_or(GATE_SEALED, Ordering::Acquire);
         if prev & GATE_SEALED != 0 {
             return Err(SealError::AlreadySealed);
         }
         if prev & GATE_ABORTED != 0 {
-            return Err(SealError::Aborted);
+            let slot_value = mapped.abort_slot().load(Ordering::Acquire);
+            let frame = match AbortSlotState::decode(slot_value) {
+                AbortSlotState::CommittedEmpty => {
+                    AbortFrame { ptr: NonNull::dangling(), len: 0, _mem: mem }
+                }
+                AbortSlotState::Committed { offset, len } => AbortFrame {
+                    // SAFETY: the committed abort descriptor names the span
+                    // its writer reserved inside the payload area, and nothing
+                    // mutates a committed abort span again.
+                    ptr: unsafe { mapped.payload_start.add(to_usize(offset)) },
+                    len: to_usize(len.get()),
+                    _mem: mem,
+                },
+                AbortSlotState::Empty => {
+                    unreachable!("GATE_ABORTED is only set after abort_slot is committed")
+                }
+            };
+            return Err(SealError::Aborted(frame));
         }
         if prev & GATE_OVERFLOW != 0 {
             return Err(SealError::Capacity);
