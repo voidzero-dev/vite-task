@@ -11,7 +11,7 @@ use vt_workspace::{DependencyType, PackageNodeIndex, package_graph::IndexedPacka
 use crate::{
     SpecifierLookupError, TaskGraphLoadError, TaskId, TaskNode, TaskSource, TaskSpecifier,
     config::{
-        GlobResolver, ResolvedGlobalCacheConfig, ResolvedTaskConfig, UserTaskConfig,
+        GlobResolver, ResolvedGlobalCacheConfig, ResolvedTaskConfig, UserRunConfig, UserTaskConfig,
         UserTaskDefinition,
         user::{
             TopLevelCacheFields, TopLevelCacheFieldsCollector, UserDependencyType,
@@ -40,10 +40,7 @@ pub struct RootSettings {
 
 impl Default for RootSettings {
     fn default() -> Self {
-        Self {
-            global_cache: ResolvedGlobalCacheConfig::resolve_from(None),
-            pre_post_scripts_enabled: true,
-        }
+        Self { global_cache: ResolvedGlobalCacheConfig::default(), pre_post_scripts_enabled: true }
     }
 }
 
@@ -54,6 +51,7 @@ pub struct TaskLoader<'l> {
     workspace_path: Arc<AbsolutePath>,
     config_loader: &'l dyn UserConfigLoader,
     glob_resolver: Rc<GlobResolver>,
+    extra_untracked_env: Arc<[Str]>,
     /// Set when the workspace root package loads.
     root_settings: OnceCell<RootSettings>,
 }
@@ -64,12 +62,14 @@ impl<'l> TaskLoader<'l> {
         workspace_path: Arc<AbsolutePath>,
         config_loader: &'l dyn UserConfigLoader,
         glob_resolver: Rc<GlobResolver>,
+        extra_untracked_env: Arc<[Str]>,
     ) -> Self {
         Self {
             package_graph,
             workspace_path,
             config_loader,
             glob_resolver,
+            extra_untracked_env,
             root_settings: OnceCell::new(),
         }
     }
@@ -77,6 +77,38 @@ impl<'l> TaskLoader<'l> {
     /// The root settings, or the defaults if the root package hasn't loaded or doesn't exist.
     pub fn root_settings(&self) -> RootSettings {
         self.root_settings.get().cloned().unwrap_or_default()
+    }
+
+    /// Applies workspace-root-only settings or rejects them when found in a non-root package.
+    fn apply_root_settings(
+        &self,
+        is_workspace_root: bool,
+        package_dir: &Arc<AbsolutePath>,
+        user_config: &UserRunConfig,
+    ) -> Result<(), TaskGraphLoadError> {
+        if is_workspace_root {
+            let global_cache = ResolvedGlobalCacheConfig::resolve_from(user_config.cache.as_ref())
+                .map_err(|error| TaskGraphLoadError::ResolveGlobalCacheError {
+                    package_path: Arc::clone(package_dir),
+                    error,
+                })?;
+            self.root_settings.get_or_init(|| RootSettings {
+                global_cache,
+                pre_post_scripts_enabled: user_config.enable_pre_post_scripts.unwrap_or(true),
+            });
+        } else {
+            if user_config.cache.is_some() {
+                return Err(TaskGraphLoadError::CacheInNonRootPackage {
+                    package_path: Arc::clone(package_dir),
+                });
+            }
+            if user_config.enable_pre_post_scripts.is_some() {
+                return Err(TaskGraphLoadError::PrePostScriptsInNonRootPackage {
+                    package_path: Arc::clone(package_dir),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// The package a task specifier from `dependsOn` refers to.
@@ -148,23 +180,7 @@ impl Loader for TaskLoader<'_> {
             })?
             .unwrap_or_default();
 
-        if is_workspace_root {
-            self.root_settings.get_or_init(|| RootSettings {
-                global_cache: ResolvedGlobalCacheConfig::resolve_from(user_config.cache.as_ref()),
-                pre_post_scripts_enabled: user_config.enable_pre_post_scripts.unwrap_or(true),
-            });
-        } else {
-            if user_config.cache.is_some() {
-                return Err(TaskGraphLoadError::CacheInNonRootPackage {
-                    package_path: Arc::clone(&package_dir),
-                });
-            }
-            if user_config.enable_pre_post_scripts.is_some() {
-                return Err(TaskGraphLoadError::PrePostScriptsInNonRootPackage {
-                    package_path: Arc::clone(&package_dir),
-                });
-            }
-        }
+        self.apply_root_settings(is_workspace_root, &package_dir, &user_config)?;
 
         // Collect package.json scripts into a mutable map for draining lookup.
         let mut package_json_scripts: FxHashMap<&str, &str> = package
@@ -204,6 +220,7 @@ impl Loader for TaskLoader<'_> {
                 &package_dir,
                 &self.workspace_path,
                 &self.glob_resolver,
+                &self.extra_untracked_env,
             )
             .map_err(|error| TaskGraphLoadError::ResolveConfigError {
                 error,
@@ -226,6 +243,7 @@ impl Loader for TaskLoader<'_> {
                 package_json_script,
                 &self.workspace_path,
                 &self.glob_resolver,
+                &self.extra_untracked_env,
             )
             .map_err(|error| TaskGraphLoadError::ResolveConfigError {
                 error,

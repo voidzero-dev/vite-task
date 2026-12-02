@@ -1,0 +1,19 @@
+{
+  "cache": {
+    "remote": {
+      "headers": {
+        "CF-Access-Client-Id": "test-id",
+        "CF-Access-Client-Secret": "test-secret"
+      }
+    }
+  },
+  "tasks": {
+    "build": {
+      "command": "vtt write-file dist/output.txt built",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/**"]
+      }
+    }
+  }
+}

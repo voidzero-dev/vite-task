@@ -233,7 +233,7 @@ fn run_case_inner(
         let task_graph_markdown = match task_graph_markdown {
             Ok(task_graph_markdown) => task_graph_markdown,
             Err(err) => {
-                let err_formatted = vt_str::format!("{err:#}");
+                let err_formatted = vt_str::format!("{:#}", anyhow::Error::new(err));
                 let err_str = err_formatted.as_str().cow_replace(workspace_root_str, "<workspace>");
                 let err_str =
                     if cfg!(windows) { err_str.as_ref().cow_replace('\\', "/") } else { err_str };

@@ -15,12 +15,13 @@ import {
   type FaultKind,
   type FaultRoute,
   type FaultRule,
+  type RequiredHeader,
   type RunConfig,
   type ServerInfo,
 } from './state.ts';
 
 const usage =
-  'Usage: remote-cache-server start [--entries-per-key N] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
+  'Usage: remote-cache-server start [--entries-per-key N] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
 const directory = resolve(stateDirectory);
 
 function fail(message: string): never {
@@ -130,6 +131,13 @@ function parseFaultSpec(spec: string | undefined): FaultRule {
   return { route: route as FaultRoute, kind: kind as FaultKind };
 }
 
+function parseRequiredHeader(spec: string | undefined): RequiredHeader {
+  if (spec === undefined) fail(usage);
+  const sep = spec.indexOf('=');
+  if (sep <= 0) fail(`invalid header spec '${spec}', expected NAME=VALUE`);
+  return { name: spec.slice(0, sep).toLowerCase(), value: spec.slice(sep + 1) };
+}
+
 function parsePositiveInt(value: string | undefined): number {
   if (value === undefined || !/^[1-9]\d*$/.test(value)) fail(usage);
   return Number(value);
@@ -139,6 +147,7 @@ async function run(argv: string[]): Promise<void> {
   let githubActions = false;
   const faults: FaultRule[] = [];
   const alwaysFail: FaultRule[] = [];
+  const requiredHeaders: RequiredHeader[] = [];
   let holdStores = 0;
   let releaseAfterFetches = 0;
   let summary = false;
@@ -153,6 +162,9 @@ async function run(argv: string[]): Promise<void> {
       index += 2;
     } else if (arg === '--always-fail') {
       alwaysFail.push(parseFaultSpec(argv[index + 1]));
+      index += 2;
+    } else if (arg === '--require-header') {
+      requiredHeaders.push(parseRequiredHeader(argv[index + 1]));
       index += 2;
     } else if (arg === '--hold-stores') {
       holdStores = parsePositiveInt(argv[index + 1]);
@@ -173,9 +185,21 @@ async function run(argv: string[]): Promise<void> {
     fail('--release-after-fetches requires --hold-stores');
   }
   const info = readInfo();
-  const hasRunConfig = faults.length > 0 || alwaysFail.length > 0 || holdStores > 0 || summary;
+  const hasRunConfig =
+    faults.length > 0 ||
+    alwaysFail.length > 0 ||
+    requiredHeaders.length > 0 ||
+    holdStores > 0 ||
+    summary;
   if (hasRunConfig) {
-    const config: RunConfig = { faults, alwaysFail, holdStores, releaseAfterFetches, summary };
+    const config: RunConfig = {
+      faults,
+      alwaysFail,
+      requiredHeaders,
+      holdStores,
+      releaseAfterFetches,
+      summary,
+    };
     await control(info, '/configure', 'unknown request', config);
   }
   const env: NodeJS.ProcessEnv = { ...process.env, VP_REMOTE_CACHE_URL: info.url };
