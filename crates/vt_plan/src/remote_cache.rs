@@ -9,7 +9,7 @@ use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use vt_casefold::EnvName;
 use vt_graph::config::remote_cache::{
     HEADER_ENV_PREFIX, InvalidHeaderNameError, ResolvedGlobalRemoteCacheConfig,
-    strip_header_env_prefix_case_insensitive, validate_header_value,
+    strip_header_env_prefix_case_insensitive, validate_endpoint_url, validate_header_value,
 };
 pub use vt_graph::config::remote_cache::{HeaderName, Secret};
 use vt_str::Str;
@@ -105,7 +105,7 @@ impl Serialize for RemoteCacheHeaders {
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedRemoteCacheConfig {
     pub access: RemoteCacheAccess,
-    /// Endpoint as configured. It is validated when the remote cache is used.
+    /// Validated HTTP or HTTPS endpoint URL.
     pub url: Arc<str>,
     pub auth: RemoteCacheAuth,
     /// Custom HTTP headers sent on every remote cache request.
@@ -175,20 +175,29 @@ pub(crate) fn resolve(
             _ => return Err(Error::InvalidRemoteCacheModeEnv(Arc::clone(value))),
         }),
     };
+    if mode == Some(RemoteCacheMode::Off) {
+        return Ok(None);
+    }
+
     let url = match env_value(envs, URL_ENV) {
-        Some(value) => Some(Arc::<str>::from(
-            value.to_str().ok_or_else(|| Error::InvalidRemoteCacheUrlEnv(Arc::clone(value)))?,
-        )),
+        Some(value) => {
+            let raw = value.to_str().ok_or(Error::NonUtf8RemoteCacheUrlEnv)?;
+            Some(
+                validate_endpoint_url(raw)
+                    .map_err(|error| Error::InvalidRemoteCacheUrlEnv { error })?,
+            )
+        }
         None => configured.url.as_ref().filter(|url| !url.is_empty()).cloned(),
     };
 
     let (access, url) = match (mode, url) {
-        (Some(RemoteCacheMode::Off), _) | (None, None) => return Ok(None),
+        (None, None) => return Ok(None),
         (Some(RemoteCacheMode::Read) | None, Some(url)) => (RemoteCacheAccess::Read, url),
         (Some(RemoteCacheMode::ReadWrite), Some(url)) => (RemoteCacheAccess::ReadWrite, url),
         (Some(RemoteCacheMode::Read | RemoteCacheMode::ReadWrite), None) => {
             return Err(Error::MissingRemoteCacheEndpoint);
         }
+        (Some(RemoteCacheMode::Off), _) => unreachable!("handled above"),
     };
 
     let headers = resolve_headers(configured, envs)?;
@@ -638,5 +647,43 @@ mod tests {
             err.to_string(),
             "Duplicate remote cache header 'x-foo': set by both 'VP_REMOTE_CACHE_HEADER_X-FOO' and 'VP_REMOTE_CACHE_HEADER_X_FOO'"
         );
+    }
+
+    #[test]
+    fn rejects_invalid_url_env_without_leaking_credentials_unless_off() {
+        for bad in [
+            "notaurl?token=super-secret",
+            "cache.example/projects/test",
+            "ftp://user:super-secret@cache.example/projects/test",
+            "https://",
+        ] {
+            let err = resolve(
+                &ResolvedGlobalRemoteCacheConfig::default(),
+                &envs([("VP_REMOTE_CACHE_URL", OsStr::new(bad))]),
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::InvalidRemoteCacheUrlEnv { .. }), "{bad}: {err:?}");
+            let combined = vt_str::format!("{err} {err:?}");
+            assert!(!combined.contains("super-secret"), "{combined}");
+        }
+
+        let bad_utf8 = non_utf8_secret();
+        let err = resolve(
+            &ResolvedGlobalRemoteCacheConfig::default(),
+            &envs([("VP_REMOTE_CACHE_URL", bad_utf8.as_os_str())]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::NonUtf8RemoteCacheUrlEnv), "{err:?}");
+
+        // Explicit `off` disables remote caching even if VP_REMOTE_CACHE_URL is invalid.
+        let off = resolve(
+            &ResolvedGlobalRemoteCacheConfig::default(),
+            &envs([
+                ("VP_REMOTE_CACHE", OsStr::new("off")),
+                ("VP_REMOTE_CACHE_URL", OsStr::new("notaurl")),
+            ]),
+        )
+        .unwrap();
+        assert!(off.is_none());
     }
 }
