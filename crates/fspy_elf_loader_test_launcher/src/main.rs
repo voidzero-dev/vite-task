@@ -58,7 +58,7 @@ mod freestanding {
     unsafe fn test_handle(call: &Syscall) -> Result<SyscallAction> {
         let check_rewritten_path = |path_ptr: usize| -> Result<SyscallAction> {
             // SAFETY: `path_ptr` is the trapped syscall's path argument.
-            let Ok(cstr) = (unsafe { fspy_elf_loader::user_cstr(path_ptr) }) else {
+            let Ok(cstr) = (unsafe { fspy_elf_loader::user_path(path_ptr) }) else {
                 return Err(Error::NOENT);
             };
             let path = cstr.count().as_units();
@@ -107,13 +107,13 @@ mod freestanding {
                 }
                 if call.args[1] == INTERCEPTOR_VALIDATE_EXEC_ARGV {
                     // SAFETY: `call.args[0]` is the trapped `execve` pathname pointer.
-                    let cstr = unsafe { fspy_elf_loader::user_cstr(call.args[0]) }?;
+                    let cstr = unsafe { fspy_elf_loader::user_path(call.args[0]) }?;
                     let fd = openat(CWD, cstr, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
                     fspy_elf_loader::validate_exec(fd.as_fd())?;
                     return Err(Error::NOENT);
                 }
                 // SAFETY: `call.args[0]` is the trapped `execve` pathname pointer.
-                if let Ok(cstr) = unsafe { fspy_elf_loader::user_cstr(call.args[0]) }
+                if let Ok(cstr) = unsafe { fspy_elf_loader::user_path(call.args[0]) }
                     && cstr.count().as_units() == SIGSYS_IGNORED_PROBE_PATH
                 {
                     return Err(if call.sigsys_ignored() { Error::LOOP } else { Error::NOENT });
