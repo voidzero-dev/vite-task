@@ -202,3 +202,309 @@ async fn rename_destination_bare_name_in_source_folder() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Returns the path to the 32-bit `cmd.exe` under `SysWOW64`.
+fn syswow64_cmd_exe() -> std::path::PathBuf {
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    std::path::PathBuf::from(system_root).join("SysWOW64").join("cmd.exe")
+}
+
+/// Asserts that `program` ends with `\SysWOW64\cmd.exe` (case-insensitively).
+fn assert_is_syswow64_cmd(program: &Path) {
+    let text = program.to_string_lossy();
+    let suffix = r"\syswow64\cmd.exe";
+    let matches = text
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| text.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix));
+    assert!(matches, "unexpected program path: {}", program.display());
+}
+
+#[test(tokio::test)]
+async fn spawn_32bit_child_via_create_process_w_reports_loss() -> anyhow::Result<()> {
+    let cmd32 = syswow64_cmd_exe();
+    assert!(cmd32.is_file(), "expected 32-bit cmd.exe at {}", cmd32.display());
+    let cmd32_str = cmd32.to_str().unwrap().to_owned();
+
+    let cmd = test_utils::command_for_fn!(cmd32_str, |cmd32_str: String| {
+        let output = std::process::Command::new(&cmd32_str)
+            .args(["/c", "echo from-32bit-w"])
+            .output()
+            .expect("failed to spawn 32-bit cmd.exe via CreateProcessW");
+        assert!(
+            output.status.success(),
+            "32-bit cmd.exe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("from-32bit-w"), "unexpected stdout: {stdout:?}");
+    });
+
+    let termination = fspy::Command::from(cmd)
+        .spawn(tokio_util::sync::CancellationToken::new())
+        .await?
+        .wait_handle
+        .await?;
+    assert!(termination.status.success());
+
+    let Err(fspy::TrackingIncomplete::UnsupportedProcessArchitecture { program, machine }) =
+        termination.path_accesses
+    else {
+        panic!("expected UnsupportedProcessArchitecture tracking loss");
+    };
+    assert_eq!(machine, 0x014c);
+    let program = program.expect("expected 32-bit child executable path");
+    assert_is_syswow64_cmd(&program);
+
+    Ok(())
+}
+
+#[test(tokio::test)]
+async fn spawn_32bit_child_via_create_process_a_reports_loss() -> anyhow::Result<()> {
+    let cmd32 = syswow64_cmd_exe();
+    assert!(cmd32.is_file(), "expected 32-bit cmd.exe at {}", cmd32.display());
+    let cmd32_str = cmd32.to_str().unwrap().to_owned();
+
+    let cmd = test_utils::command_for_fn!(cmd32_str, |cmd32_str: String| {
+        use std::ffi::CString;
+
+        use winapi::um::{
+            handleapi::CloseHandle,
+            processthreadsapi::{
+                CreateProcessA, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOA,
+            },
+            synchapi::WaitForSingleObject,
+            winbase::{INFINITE, WAIT_OBJECT_0},
+        };
+
+        let app = CString::new(cmd32_str).unwrap();
+        let mut cmdline = CString::new("cmd.exe /c exit 0").unwrap().into_bytes_with_nul();
+        // SAFETY: zeroing STARTUPINFOA and PROCESS_INFORMATION is valid for Win32.
+        let mut si: STARTUPINFOA = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOA>().try_into().unwrap();
+        // SAFETY: zeroing PROCESS_INFORMATION is valid for Win32.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        // SAFETY: all pointers are valid NUL-terminated strings or writable structs.
+        let ok = unsafe {
+            CreateProcessA(
+                app.as_ptr(),
+                cmdline.as_mut_ptr().cast(),
+                null_mut(),
+                null_mut(),
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                &raw mut si,
+                &raw mut pi,
+            )
+        };
+        assert_ne!(ok, 0, "CreateProcessA failed: {}", std::io::Error::last_os_error());
+
+        // SAFETY: `pi.hProcess` and `pi.hThread` are valid handles from `CreateProcessA`.
+        unsafe {
+            assert_eq!(WaitForSingleObject(pi.hProcess, INFINITE), WAIT_OBJECT_0);
+            let mut exit_code = u32::MAX;
+            assert_ne!(GetExitCodeProcess(pi.hProcess, &raw mut exit_code), 0);
+            assert_eq!(exit_code, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+    });
+
+    let termination = fspy::Command::from(cmd)
+        .spawn(tokio_util::sync::CancellationToken::new())
+        .await?
+        .wait_handle
+        .await?;
+    assert!(termination.status.success());
+
+    let Err(fspy::TrackingIncomplete::UnsupportedProcessArchitecture { program, machine }) =
+        termination.path_accesses
+    else {
+        panic!("expected UnsupportedProcessArchitecture tracking loss");
+    };
+    assert_eq!(machine, 0x014c);
+    let program = program.expect("expected 32-bit child executable path");
+    assert_is_syswow64_cmd(&program);
+
+    Ok(())
+}
+
+#[test(tokio::test)]
+async fn spawn_32bit_root_process_directly_reports_loss() -> anyhow::Result<()> {
+    let cmd32 = syswow64_cmd_exe();
+    assert!(cmd32.is_file(), "expected 32-bit cmd.exe at {}", cmd32.display());
+
+    let mut cmd = fspy::Command::new(cmd32);
+    cmd.args(["/c", "exit 0"]);
+    let termination =
+        cmd.spawn(tokio_util::sync::CancellationToken::new()).await?.wait_handle.await?;
+    assert!(termination.status.success());
+
+    let Err(fspy::TrackingIncomplete::UnsupportedProcessArchitecture { program, machine }) =
+        termination.path_accesses
+    else {
+        panic!("expected UnsupportedProcessArchitecture tracking loss");
+    };
+    assert_eq!(machine, 0x014c);
+    let program = program.expect("expected 32-bit root executable path");
+    assert_is_syswow64_cmd(&program);
+
+    Ok(())
+}
+
+#[test(tokio::test)]
+async fn create_process_w_suspended_same_arch_stays_suspended_and_tracks() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::tempdir()?;
+    let tmp_path = tmp_dir.path().canonicalize()?;
+    let target_file = tmp_path.join("read_by_suspended_child.txt");
+    std::fs::write(&target_file, b"hello")?;
+
+    let target_str = target_file.to_str().unwrap().to_owned();
+    let grandchild = test_utils::command_for_fn!(target_str, |path: String| {
+        let contents = std::fs::read(&path).expect("child failed to read target file");
+        assert_eq!(contents, b"hello");
+    });
+    let app_str = grandchild.program.to_str().unwrap().to_owned();
+    let cmdline_str = format!(
+        "\"{app_str}\" {} {}",
+        grandchild.args[0].to_str().unwrap(),
+        grandchild.args[1].to_str().unwrap()
+    );
+
+    let child_args = (app_str, cmdline_str);
+
+    let accesses = track_fn!(child_args, |(app_str, cmdline_str): (String, String)| {
+        use winapi::um::{
+            handleapi::CloseHandle,
+            processthreadsapi::{
+                CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+            },
+            synchapi::WaitForSingleObject,
+            winbase::{CREATE_SUSPENDED, INFINITE, WAIT_OBJECT_0},
+        };
+
+        let app = OsStr::new(&app_str).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let mut cmdline =
+            OsStr::new(&cmdline_str).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        // SAFETY: zeroing STARTUPINFOW and PROCESS_INFORMATION is valid for Win32.
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>().try_into().unwrap();
+        // SAFETY: zeroing PROCESS_INFORMATION is valid for Win32.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        // SAFETY: all pointers are valid NUL-terminated UTF-16 strings or writable structs.
+        let ok = unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                cmdline.as_mut_ptr(),
+                null_mut(),
+                null_mut(),
+                0,
+                CREATE_SUSPENDED,
+                null_mut(),
+                null_mut(),
+                &raw mut si,
+                &raw mut pi,
+            )
+        };
+        assert_ne!(ok, 0, "CreateProcessW failed: {}", std::io::Error::last_os_error());
+
+        // SAFETY: `pi.hProcess` and `pi.hThread` are valid handles from `CreateProcessW`.
+        unsafe {
+            // Previous suspend count must be 1: the detour must not resume a
+            // child when the caller passed `CREATE_SUSPENDED`.
+            assert_eq!(ResumeThread(pi.hThread), 1, "expected child to remain suspended");
+            assert_eq!(WaitForSingleObject(pi.hProcess, INFINITE), WAIT_OBJECT_0);
+            let mut exit_code = u32::MAX;
+            assert_ne!(GetExitCodeProcess(pi.hProcess, &raw mut exit_code), 0);
+            assert_eq!(exit_code, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+    })
+    .await?;
+
+    assert_contains(&accesses, &target_file, PathAccess::Read);
+
+    Ok(())
+}
+
+#[test(tokio::test)]
+async fn create_process_w_suspended_32bit_child_stays_suspended_and_reports_loss()
+-> anyhow::Result<()> {
+    let cmd32 = syswow64_cmd_exe();
+    assert!(cmd32.is_file(), "expected 32-bit cmd.exe at {}", cmd32.display());
+    let cmd32_str = cmd32.to_str().unwrap().to_owned();
+
+    let cmd = test_utils::command_for_fn!(cmd32_str, |cmd32_str: String| {
+        use winapi::um::{
+            handleapi::CloseHandle,
+            processthreadsapi::{
+                CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+            },
+            synchapi::WaitForSingleObject,
+            winbase::{CREATE_SUSPENDED, INFINITE, WAIT_OBJECT_0},
+        };
+
+        let app = OsStr::new(&cmd32_str).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let mut cmdline =
+            OsStr::new("cmd.exe /c exit 0").encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        // SAFETY: zeroing STARTUPINFOW and PROCESS_INFORMATION is valid for Win32.
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>().try_into().unwrap();
+        // SAFETY: zeroing PROCESS_INFORMATION is valid for Win32.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        // SAFETY: all pointers are valid NUL-terminated UTF-16 strings or writable structs.
+        let ok = unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                cmdline.as_mut_ptr(),
+                null_mut(),
+                null_mut(),
+                0,
+                CREATE_SUSPENDED,
+                null_mut(),
+                null_mut(),
+                &raw mut si,
+                &raw mut pi,
+            )
+        };
+        assert_ne!(ok, 0, "CreateProcessW failed: {}", std::io::Error::last_os_error());
+
+        // SAFETY: `pi.hProcess` and `pi.hThread` are valid handles from `CreateProcessW`.
+        unsafe {
+            // Previous suspend count must be 1: the cross-architecture fallback
+            // must also preserve the caller's `CREATE_SUSPENDED` flag.
+            assert_eq!(ResumeThread(pi.hThread), 1, "expected 32-bit child to remain suspended");
+            assert_eq!(WaitForSingleObject(pi.hProcess, INFINITE), WAIT_OBJECT_0);
+            let mut exit_code = u32::MAX;
+            assert_ne!(GetExitCodeProcess(pi.hProcess, &raw mut exit_code), 0);
+            assert_eq!(exit_code, 0);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+    });
+
+    let termination = fspy::Command::from(cmd)
+        .spawn(tokio_util::sync::CancellationToken::new())
+        .await?
+        .wait_handle
+        .await?;
+    assert!(termination.status.success());
+
+    let Err(fspy::TrackingIncomplete::UnsupportedProcessArchitecture { program, machine }) =
+        termination.path_accesses
+    else {
+        panic!("expected UnsupportedProcessArchitecture tracking loss");
+    };
+    assert_eq!(machine, 0x014c);
+    let program = program.expect("expected 32-bit child executable path");
+    assert_is_syswow64_cmd(&program);
+
+    Ok(())
+}

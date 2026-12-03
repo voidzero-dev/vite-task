@@ -106,4 +106,50 @@ mod tests {
         );
         assert!(incomplete.to_string().contains("could not install seccomp filter"));
     }
+
+    #[test]
+    fn channel_accesses_decodes_unsupported_process_architecture() {
+        let receiver = access_channel(1 << 30, Global).unwrap();
+        let sender = receiver.sender().unwrap();
+
+        #[cfg(unix)]
+        let raw = b"/windows/syswow64/cmd.exe";
+        #[cfg(unix)]
+        let program = IpcStr::from_bytes(raw);
+        #[cfg(windows)]
+        let raw: Vec<u16> = r"C:\Windows\SysWOW64\cmd.exe".encode_utf16().collect();
+        #[cfg(windows)]
+        let program = IpcStr::from_wide(&raw);
+
+        sender.report_loss(&TrackingLoss::UnsupportedProcessArchitecture {
+            program: Some(program),
+            machine: 0x014c,
+        });
+        drop(sender);
+
+        let Err(incomplete) = ChannelAccesses::try_from(receiver) else {
+            panic!("expected TrackingIncomplete");
+        };
+        let expected_path = PathBuf::from(program.to_cow_os_str().into_owned());
+        assert_eq!(
+            incomplete,
+            TrackingIncomplete::UnsupportedProcessArchitecture {
+                program: Some(expected_path),
+                machine: 0x014c,
+            }
+        );
+        assert!(incomplete.to_string().contains("cannot track 32-bit x86 process"));
+
+        let receiver_no_path = access_channel(1 << 30, Global).unwrap();
+        let sender_no_path = receiver_no_path.sender().unwrap();
+        sender_no_path.report_loss(&TrackingLoss::UnsupportedProcessArchitecture {
+            program: None,
+            machine: 0x014c,
+        });
+        drop(sender_no_path);
+        let Err(incomplete_no_path) = ChannelAccesses::try_from(receiver_no_path) else {
+            panic!("expected TrackingIncomplete");
+        };
+        assert_eq!(incomplete_no_path.to_string(), "cannot track 32-bit x86 process");
+    }
 }

@@ -1,17 +1,19 @@
 use std::{
-    ffi::{CStr, c_char},
+    ffi::{CStr, OsString, c_char},
     io,
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, BorrowedHandle},
     },
+    path::PathBuf,
     sync::Arc,
 };
 
+use allocator_api2::alloc::Global;
 use fspy_detours_sys::{DetourCopyPayloadToProcess, DetourUpdateProcessWithDll};
 use fspy_shared::{
-    ipc::{PathAccess, access_channel},
-    windows::{PAYLOAD_ID, Payload},
+    ipc::{AccessReceiver, PathAccess, access_channel},
+    windows::{PAYLOAD_ID, Payload, query_process_image_name, unsupported_process_machine},
 };
 use futures_util::FutureExt;
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};
@@ -24,8 +26,16 @@ use winapi::{
 use winsafe::co::{CP, WC};
 
 use crate::{
-    ChildTermination, TrackedChild, command::Command, error::SpawnError, ipc::ChannelAccesses,
+    ChildTermination, TrackedChild,
+    command::Command,
+    error::{SpawnError, TrackingIncomplete},
+    ipc::ChannelAccesses,
 };
+
+enum TrackingState {
+    Channel(AccessReceiver<Global>),
+    Lost(TrackingIncomplete),
+}
 
 const INTERPOSE_CDYLIB: Artifact =
     artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_WINDOWS");
@@ -89,16 +99,6 @@ impl SpyImpl {
         let ansi_dll_path_with_nul = &self.ansi_dll_path_with_nul;
         command.env("FSPY", "1");
 
-        let receiver = access_channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
-            .map_err(SpawnError::ChannelCreation)?;
-
-        let payload = Payload {
-            channel_conf: receiver.conf(),
-            ansi_dll_path_with_nul: ansi_dll_path_with_nul.to_bytes(),
-        };
-        let payload_bytes = wincode::serialize(&payload).unwrap();
-        let payload_len = payload_bytes.len().try_into().unwrap();
-
         let mut command = command.into_tokio_command();
         command.creation_flags(CREATE_SUSPENDED);
         let mut child = command.spawn().map_err(SpawnError::OsSpawn)?;
@@ -110,27 +110,57 @@ impl SpyImpl {
             let process = unsafe { BorrowedHandle::borrow_raw(child.raw_handle().unwrap()) };
             let process_handle = process.try_clone_to_owned().map_err(SpawnError::OsSpawn)?;
             let raw_process = process_handle.as_raw_handle().cast::<winapi::ctypes::c_void>();
-            let mut dll_paths = ansi_dll_path_with_nul.as_ptr().cast::<c_char>();
-            // SAFETY: raw_process is a valid handle to the suspended child process,
-            // dll_paths points to a valid null-terminated ANSI string.
-            let success = unsafe { DetourUpdateProcessWithDll(raw_process, &raw mut dll_paths, 1) };
-            if success != TRUE {
-                return Err(SpawnError::Injection(io::Error::last_os_error()));
-            }
 
-            // SAFETY: raw_process is valid, PAYLOAD_ID is a static GUID,
-            // payload_bytes is a valid buffer with the correct length.
-            let success = unsafe {
-                DetourCopyPayloadToProcess(
-                    raw_process,
-                    &PAYLOAD_ID,
-                    payload_bytes.as_ptr().cast(),
-                    payload_len,
-                )
-            };
-            if success != TRUE {
-                return Err(SpawnError::Injection(io::Error::last_os_error()));
-            }
+            // Skip DLL injection when the spawned process uses a different
+            // architecture (e.g. a 32-bit x86 binary on 64-bit Windows):
+            // resume it untracked and mark tracking incomplete instead of
+            // failing the spawn.
+            // SAFETY: `raw_process` is a valid handle to the suspended child process.
+            let tracking =
+                if let Some(machine) = unsafe { unsupported_process_machine(raw_process) } {
+                    // SAFETY: `raw_process` is a valid handle to the suspended child process.
+                    let program = unsafe { query_process_image_name(raw_process, Global) }
+                        .map(|wide| PathBuf::from(OsString::from_wide(&wide)));
+                    TrackingState::Lost(TrackingIncomplete::UnsupportedProcessArchitecture {
+                        program,
+                        machine,
+                    })
+                } else {
+                    let receiver = access_channel(crate::ipc::shm_capacity(), Global)
+                        .map_err(SpawnError::ChannelCreation)?;
+
+                    let payload = Payload {
+                        channel_conf: receiver.conf(),
+                        ansi_dll_path_with_nul: ansi_dll_path_with_nul.to_bytes(),
+                    };
+                    let payload_bytes = wincode::serialize(&payload).unwrap();
+                    let payload_len = payload_bytes.len().try_into().unwrap();
+
+                    let mut dll_paths = ansi_dll_path_with_nul.as_ptr().cast::<c_char>();
+                    // SAFETY: raw_process is a valid handle to the suspended child process,
+                    // dll_paths points to a valid null-terminated ANSI string.
+                    let success =
+                        unsafe { DetourUpdateProcessWithDll(raw_process, &raw mut dll_paths, 1) };
+                    if success != TRUE {
+                        return Err(SpawnError::Injection(io::Error::last_os_error()));
+                    }
+
+                    // SAFETY: raw_process is valid, PAYLOAD_ID is a static GUID,
+                    // payload_bytes is a valid buffer with the correct length.
+                    let success = unsafe {
+                        DetourCopyPayloadToProcess(
+                            raw_process,
+                            &PAYLOAD_ID,
+                            payload_bytes.as_ptr().cast(),
+                            payload_len,
+                        )
+                    };
+                    if success != TRUE {
+                        return Err(SpawnError::Injection(io::Error::last_os_error()));
+                    }
+
+                    TrackingState::Channel(receiver)
+                };
 
             // Resume using the process handle, without the nightly main-thread handle API.
             // SAFETY: raw_process is a valid child process handle with PROCESS_SUSPEND_RESUME access.
@@ -144,10 +174,10 @@ impl SpyImpl {
                 )));
             }
 
-            Ok(process_handle)
+            Ok((process_handle, tracking))
         })();
 
-        let process_handle = preparation.inspect_err(|_| {
+        let (process_handle, tracking) = preparation.inspect_err(|_| {
             // Do not leave a suspended process behind if tracking initialization fails.
             let _ = child.start_kill();
         })?;
@@ -169,8 +199,11 @@ impl SpyImpl {
                 };
                 // Close the ipc channel after the child has exited.
                 // We are not interested in path accesses from descendants after the main child has exited.
-                let path_accesses = ChannelAccesses::try_from(receiver)
-                    .map(|ipc_accesses| PathAccessIterable { ipc_accesses });
+                let path_accesses = match tracking {
+                    TrackingState::Channel(receiver) => ChannelAccesses::try_from(receiver)
+                        .map(|ipc_accesses| PathAccessIterable { ipc_accesses }),
+                    TrackingState::Lost(loss) => Err(loss),
+                };
 
                 io::Result::Ok(ChildTermination { status, path_accesses })
             })
