@@ -599,19 +599,80 @@ mod tests {
     }
 
     #[test]
-    fn test_github_actions_oidc_env_untracked() {
+    fn test_pruned_defaults_filtered_out() {
         let env_config = create_env_config(&[], DEFAULT_UNTRACKED_ENV);
 
         let mut envs = create_test_envs(vec![
+            ("VERCEL", "1"),
+            ("VERCEL_ENV", "production"),
+            ("NEXT_PUBLIC_API_URL", "https://api.example"),
+            ("USE_OUTPUT_FOR_EDGE_FUNCTIONS", "1"),
+            ("NOW_BUILDER", "1"),
+            ("VC_MICROFRONTENDS_CONFIG_FILE_NAME", "microfrontends.json"),
+            ("GITHUB_TOKEN", "ghs_secret"),
+            ("GITHUB_ACTIONS", "true"),
             ("ACTIONS_ID_TOKEN_REQUEST_URL", "https://example.com/id-token"),
             ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-token"),
-            ("ACTIONS_UNRELATED", "should-be-filtered"),
+            ("DOCKER_HOST", "unix:///var/run/docker.sock"),
+            ("BUILDKIT_PROGRESS", "plain"),
+            ("COMPOSE_PROJECT_NAME", "app"),
+            ("NPM_TOKEN", "npm_secret"),
+            ("VP_REMOTE_CACHE_HEADER_X_TOKEN", "cache-secret"),
+            ("RUNNER_OS", "Linux"),
+            ("CI", "true"),
         ]);
 
-        let _result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
 
-        assert!(envs.contains_key(EnvName::from_ref(OsStr::new("ACTIONS_ID_TOKEN_REQUEST_URL"))));
-        assert!(envs.contains_key(EnvName::from_ref(OsStr::new("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))));
-        assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("ACTIONS_UNRELATED"))));
+        for excluded in [
+            "VERCEL",
+            "VERCEL_ENV",
+            "NEXT_PUBLIC_API_URL",
+            "USE_OUTPUT_FOR_EDGE_FUNCTIONS",
+            "NOW_BUILDER",
+            "VC_MICROFRONTENDS_CONFIG_FILE_NAME",
+            "GITHUB_TOKEN",
+            "GITHUB_ACTIONS",
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            "DOCKER_HOST",
+            "BUILDKIT_PROGRESS",
+            "COMPOSE_PROJECT_NAME",
+            "NPM_TOKEN",
+            "VP_REMOTE_CACHE_HEADER_X_TOKEN",
+        ] {
+            assert!(
+                !envs.contains_key(EnvName::from_ref(OsStr::new(excluded))),
+                "{excluded} should not be passed through by DEFAULT_UNTRACKED_ENV"
+            );
+        }
+
+        assert!(envs.contains_key(EnvName::from_ref(OsStr::new("RUNNER_OS"))));
+        assert!(envs.contains_key(EnvName::from_ref(OsStr::new("CI"))));
+        assert!(result.fingerprinted_envs.is_empty());
+    }
+
+    #[test]
+    fn test_vp_env_not_in_default_untracked_env() {
+        let env_config = create_env_config(&[], DEFAULT_UNTRACKED_ENV);
+
+        let mut envs = create_test_envs(vec![
+            ("VP_HOME", "/tmp/vp-home"),
+            ("VP_VERSION", "1.0.0"),
+            ("VP_REMOTE_CACHE_URL", "https://cache.example/projects/test"),
+            ("VP_REMOTE_CACHE_HEADER_AUTHORIZATION", "Bearer secret"),
+        ]);
+
+        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+
+        assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("VP_HOME"))));
+        assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("VP_VERSION"))));
+        assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("VP_REMOTE_CACHE_URL"))));
+        assert!(
+            !envs.contains_key(EnvName::from_ref(OsStr::new(
+                "VP_REMOTE_CACHE_HEADER_AUTHORIZATION"
+            )))
+        );
+        assert!(result.fingerprinted_envs.is_empty());
     }
 }

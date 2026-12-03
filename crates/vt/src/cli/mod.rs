@@ -71,12 +71,15 @@ pub struct RunFlags {
     #[clap(long, conflicts_with = "cache")]
     pub no_cache: bool,
 
-    /// How the remote cache is accessed.
+    /// How the remote cache is accessed (`VP_REMOTE_CACHE`).
     ///
-    /// If you don't pass this flag, `VP_REMOTE_CACHE` selects the mode. If neither
-    /// is set, the mode is `read` when an endpoint is configured, or `off` otherwise.
-    // Accepted but hidden from help while remote caching is unreleased.
-    #[clap(long, hide = true)]
+    /// Overrides `VP_REMOTE_CACHE`. When neither is set, defaults to `read` when
+    /// an endpoint is configured (`cache.remote.url` or `VP_REMOTE_CACHE_URL`),
+    /// or `off` otherwise.
+    ///
+    /// Custom request headers can be configured via `cache.remote.headers` or
+    /// `VP_REMOTE_CACHE_HEADER_<NAME>` environment variables (`_` maps to `-`).
+    #[clap(long)]
     pub remote_cache: Option<RemoteCacheMode>,
 
     /// Maximum number of tasks to run concurrently. Defaults to 4.
@@ -119,7 +122,10 @@ impl RunFlags {
 ///
 /// See <https://github.com/voidzero-dev/vite-task/issues/285>.
 #[derive(Debug, clap::Parser)]
-#[command(trailing_var_arg = true)]
+#[command(
+    trailing_var_arg = true,
+    after_long_help = "Environment Variables:\n  VP_REMOTE_CACHE                Remote cache mode: off, read, or read-write\n  VP_REMOTE_CACHE_URL            Remote cache endpoint URL (overrides cache.remote.url)\n  VP_REMOTE_CACHE_HEADER_<NAME>  Extra HTTP header for remote cache requests (_ maps to -)"
+)]
 pub struct RunCommand {
     #[clap(flatten)]
     pub(crate) flags: RunFlags,
@@ -381,5 +387,21 @@ impl ResolvedRunCommand {
             },
             is_cwd_only,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::RunCommand;
+
+    #[test]
+    fn run_help_documents_remote_cache_flag_and_env_vars() {
+        let help = RunCommand::command().render_long_help().to_string();
+        assert!(help.contains("--remote-cache"), "{help}");
+        assert!(help.contains("VP_REMOTE_CACHE"), "{help}");
+        assert!(help.contains("VP_REMOTE_CACHE_URL"), "{help}");
+        assert!(help.contains("VP_REMOTE_CACHE_HEADER_<NAME>"), "{help}");
     }
 }

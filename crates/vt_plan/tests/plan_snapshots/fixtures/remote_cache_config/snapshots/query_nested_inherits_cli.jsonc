@@ -35,9 +35,7 @@
                                   "remote_cache": null
                                 },
                                 "spawn_command": {
-                                  "spawn_envs": {
-                                    "VP_REMOTE_CACHE": "off"
-                                  }
+                                  "spawn_envs": {}
                                 }
                               }
                             }

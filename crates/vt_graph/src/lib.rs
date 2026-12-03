@@ -93,6 +93,13 @@ pub enum TaskGraphLoadError {
         error: Box<SpecifierLookupError>,
     },
 
+    #[error("Failed to resolve global cache config in {package_path}")]
+    ResolveGlobalCacheError {
+        package_path: Arc<AbsolutePath>,
+        #[source]
+        error: crate::config::ResolveGlobalCacheConfigError,
+    },
+
     #[error("`cache` can only be set in the workspace root config, but found in {package_path}")]
     CacheInNonRootPackage { package_path: Arc<AbsolutePath> },
 
@@ -167,6 +174,7 @@ impl<'l> IndexedTaskGraph<'l> {
         workspace_root: &WorkspaceRoot,
         config_loader: &'l dyn UserConfigLoader,
         glob_resolver: Rc<GlobResolver>,
+        extra_untracked_env: Arc<[Str]>,
     ) -> Result<Self, TaskGraphLoadError> {
         let package_graph =
             IndexedPackageGraph::index(vt_workspace::load_package_graph(workspace_root)?);
@@ -182,6 +190,7 @@ impl<'l> IndexedTaskGraph<'l> {
                 Arc::clone(&workspace_root.path),
                 config_loader,
                 glob_resolver,
+                extra_untracked_env,
             ),
             package_indices,
         );

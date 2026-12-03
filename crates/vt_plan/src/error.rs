@@ -178,8 +178,16 @@ pub enum Error {
     #[error("Invalid value for VP_REMOTE_CACHE: {0:?}, expected off, read, or read-write")]
     InvalidRemoteCacheModeEnv(Arc<OsStr>),
 
-    #[error("Invalid value for VP_REMOTE_CACHE_URL: {0:?}")]
-    InvalidRemoteCacheUrlEnv(Arc<OsStr>),
+    /// The value isn't shown, since it may contain credentials.
+    #[error("Invalid value for VP_REMOTE_CACHE_URL: not valid UTF-8")]
+    NonUtf8RemoteCacheUrlEnv,
+
+    /// The value isn't shown, since it may contain credentials.
+    #[error("Invalid value for VP_REMOTE_CACHE_URL")]
+    InvalidRemoteCacheUrlEnv {
+        #[source]
+        error: vt_graph::config::remote_cache::InvalidEndpointUrlError,
+    },
 
     #[error("Remote caching requires cache.remote.url or VP_REMOTE_CACHE_URL")]
     MissingRemoteCacheEndpoint,
@@ -187,6 +195,36 @@ pub enum Error {
     /// The value isn't shown, since it can be a credential.
     #[error("Invalid value for {0}: not valid UTF-8")]
     NonUtf8RemoteCacheAuthEnv(&'static str),
+
+    #[error("Invalid remote cache header env var '{env_name}'")]
+    InvalidRemoteCacheHeaderEnvName {
+        env_name: Str,
+        #[source]
+        error: vt_graph::config::remote_cache::InvalidHeaderNameError,
+    },
+
+    #[error("Duplicate remote cache header '{header}': set by both '{first}' and '{second}'")]
+    DuplicateRemoteCacheHeaderEnv {
+        header: vt_graph::config::remote_cache::HeaderName,
+        first: Str,
+        second: Str,
+    },
+
+    /// The value isn't shown, since it can be a credential.
+    #[error("Invalid value for {env_name} (remote cache header '{header}'): not valid UTF-8")]
+    NonUtf8RemoteCacheHeaderEnv {
+        header: vt_graph::config::remote_cache::HeaderName,
+        env_name: Str,
+    },
+
+    /// The value isn't shown, since it can be a credential.
+    #[error("Invalid value for {env_name} (remote cache header '{header}')")]
+    InvalidRemoteCacheHeaderEnvValue {
+        header: vt_graph::config::remote_cache::HeaderName,
+        env_name: Str,
+        #[source]
+        error: vt_graph::config::remote_cache::InvalidHeaderValueError,
+    },
 
     /// A cycle was detected in the task dependency graph during planning.
     ///

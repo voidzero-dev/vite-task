@@ -5128,6 +5128,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "cow-utils",
  "elsa",
  "hashbrown 0.16.1",
  "petgraph",
@@ -5140,6 +5141,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ts-rs",
+ "url",
  "vec1",
  "vt_path",
  "vt_str",

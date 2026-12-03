@@ -1,0 +1,96 @@
+// run nested-override
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "nested-override"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Expanded": {
+                "graph": [
+                  {
+                    "key": [
+                      "<workspace>/",
+                      "build"
+                    ],
+                    "node": {
+                      "items": [
+                        {
+                          "kind": {
+                            "Leaf": {
+                              "Spawn": {
+                                "cache_metadata": {
+                                  "remote_cache": {
+                                    "access": "read",
+                                    "url": "https://cache.example/projects/test",
+                                    "auth": {
+                                      "kind": "anonymous"
+                                    },
+                                    "headers": {
+                                      "cf-access-client-id": "<redacted>",
+                                      "x-empty": "<redacted>",
+                                      "x-extra": "<redacted>",
+                                      "x-tenant": "<redacted>"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": {
+              "Expanded": {
+                "graph": [
+                  {
+                    "key": [
+                      "<workspace>/",
+                      "build"
+                    ],
+                    "node": {
+                      "items": [
+                        {
+                          "kind": {
+                            "Leaf": {
+                              "Spawn": {
+                                "cache_metadata": {
+                                  "remote_cache": {
+                                    "access": "read",
+                                    "url": "https://cache.example/projects/test",
+                                    "auth": {
+                                      "kind": "anonymous"
+                                    },
+                                    "headers": {
+                                      "cf-access-client-id": "<redacted>",
+                                      "x-empty": "<redacted>",
+                                      "x-tenant": "<redacted>"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

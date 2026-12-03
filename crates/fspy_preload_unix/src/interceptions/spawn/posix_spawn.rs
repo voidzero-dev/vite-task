@@ -1,5 +1,6 @@
-use std::thread;
+use std::{ffi::CStr, thread};
 
+use fspy_shared::ipc::{IpcStr, TrackingLoss};
 use fspy_shared_unix::exec::ExecResolveConfig;
 use libc::{c_char, c_int};
 
@@ -55,6 +56,7 @@ unsafe fn handle_posix_spawn(
         Ok(handled) => handled,
         Err(errno) => return errno as _,
     };
+    let resolved_prog = raw_command.prog;
     let call_original = move || {
         // SAFETY: the caller's pointers are forwarded unchanged, and raw_command's
         // strings and arrays live in `arena`, which outlives the call
@@ -83,11 +85,14 @@ unsafe fn handle_posix_spawn(
         .join()
         .unwrap()
     })
-    .unwrap_or_else(|_| {
+    .unwrap_or_else(|errno| {
         // The seccomp filter cannot be installed, so the spawn never
         // happened. Mark the run's trace incomplete so it is not cached,
         // then spawn untracked with the caller's own arguments.
-        client.report_loss();
+        // SAFETY: `resolved_prog` is a valid NUL-terminated C string living in
+        // `arena` for the duration of this call.
+        let program = IpcStr::from_bytes(unsafe { CStr::from_ptr(resolved_prog) }.to_bytes());
+        client.report_loss(TrackingLoss::SeccompInstallFailed { program, errno: errno as i32 });
         // SAFETY: all arguments are the interposed posix_spawn(p) function's
         // own valid arguments.
         unsafe { original(pid, file, file_actions, attrp, argv, envp) }
