@@ -1,0 +1,29 @@
+// run a#where-uncached
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/packages/a",
+        "where-uncached"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Leaf": {
+                "Spawn": {
+                  "spawn_command": {
+                    "spawn_envs": {
+                      "PWD": "<workspace>/packages/a"
+                    },
+                    "cwd": "<workspace>/packages/a"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

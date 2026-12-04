@@ -1,0 +1,29 @@
+// run a#where-cd
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/packages/a",
+        "where-cd"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Leaf": {
+                "Spawn": {
+                  "spawn_command": {
+                    "spawn_envs": {
+                      "PWD": "<workspace>/packages/a/sub"
+                    },
+                    "cwd": "<workspace>/packages/a/sub"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

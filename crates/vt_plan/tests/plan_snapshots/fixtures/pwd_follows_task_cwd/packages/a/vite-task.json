@@ -1,0 +1,21 @@
+{
+  "tasks": {
+    "where": {
+      "command": "vtt print-env PWD"
+    },
+    "where-sub": {
+      "command": "vtt print-env PWD",
+      "cwd": "sub"
+    },
+    "where-cd": {
+      "command": "cd sub && vtt print-env PWD"
+    },
+    "where-uncached": {
+      "command": "vtt print-env PWD",
+      "cache": false
+    },
+    "where-prefix": {
+      "command": "PWD=/custom vtt print-env PWD"
+    }
+  }
+}
