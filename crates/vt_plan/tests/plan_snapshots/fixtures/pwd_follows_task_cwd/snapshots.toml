@@ -1,0 +1,41 @@
+# Tests that a spawned task sees `PWD` set to the directory it runs in, not
+# the directory `vt run` was called from (as after a shell `cd`).
+
+[fields]
+key = true
+
+[fields.spawn_command]
+cwd = true
+
+[fields.spawn_command.spawn_envs]
+PWD = true
+
+[[plan]]
+name = "package_task_from_workspace_root"
+args = ["run", "a#where"]
+env = { PWD = "/caller" }
+
+[[plan]]
+name = "task_cwd_option"
+args = ["run", "where-sub"]
+cwd = "packages/a"
+env = { PWD = "/caller" }
+
+[[plan]]
+name = "cd_before_command"
+args = ["run", "a#where-cd"]
+env = { PWD = "/caller" }
+
+[[plan]]
+name = "uncached_task"
+args = ["run", "a#where-uncached"]
+env = { PWD = "/caller" }
+
+[[plan]]
+name = "prefix_assignment_wins"
+args = ["run", "a#where-prefix"]
+env = { PWD = "/caller" }
+
+[[plan]]
+name = "pwd_not_added_when_caller_has_none"
+args = ["run", "a#where"]

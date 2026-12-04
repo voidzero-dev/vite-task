@@ -634,6 +634,18 @@ fn plan_spawn_execution(
     let mut spawn_envs = (**envs).clone();
     let cwd = Arc::clone(&resolved_task_options.cwd);
 
+    // Keep `PWD` in line with the directory the task runs in, as a shell
+    // `cd` would. Otherwise a task run from another directory (`-r`,
+    // `pkg#task`, the `cwd` option, or a `cd` in its command) inherits the
+    // caller's `PWD`, and tools that check it against the real working
+    // directory complain. Only an inherited `PWD` is replaced, so none is
+    // added where the caller had none. Set before `EnvFingerprints::resolve`
+    // so a task that lists `PWD` in `env` fingerprints the value it sees. A
+    // prefix assignment (`PWD=… command`) still wins: those are applied last.
+    if let Some(pwd) = spawn_envs.get_mut(EnvName::from_ref(OsStr::new("PWD"))) {
+        *pwd = Arc::from(cwd.as_path().as_os_str());
+    }
+
     let mut resolved_cache_metadata = None;
     if let Some(cache_config) = &resolved_task_options.cache_config {
         // Resolve envs according cache configs
