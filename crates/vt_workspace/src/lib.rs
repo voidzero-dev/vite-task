@@ -4,7 +4,7 @@ pub mod package_filter;
 pub mod package_graph;
 mod package_manager;
 
-use std::{collections::hash_map::Entry, fs, io, sync::Arc};
+use std::{borrow::Cow, collections::hash_map::Entry, fs, io, sync::Arc};
 
 use petgraph::graph::{DefaultIx, DiGraph, EdgeIndex, IndexType, NodeIndex};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -22,7 +22,8 @@ pub use crate::{
     error::Error,
     package::{DependencyType, PackageJson},
     package_manager::{
-        FileWithPath, WorkspaceFile, WorkspaceRoot, find_package_root, find_workspace_root,
+        FileWithPath, PnpmWorkspaceFile, WorkspaceFile, WorkspaceRoot, find_package_root,
+        find_workspace_root,
     },
 };
 
@@ -36,14 +37,45 @@ pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
-/// The workspace configuration for pnpm.
+/// The settings that Vite Task reads from `pnpm-workspace.yaml`.
+///
+/// <https://pnpm.io/pnpm-workspace_yaml>
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PnpmWorkspace {
     /// The packages to include in the workspace.
-    ///
-    /// <https://pnpm.io/pnpm-workspace_yaml>
     #[serde(default)]
     packages: Vec<Str>,
+    /// The raw `pmOnFail` setting. A value that is not a string reads as `None`
+    /// so that it cannot break workspace member lookup.
+    #[serde(default, deserialize_with = "string_or_none")]
+    pm_on_fail: Option<Str>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts `pnpm-workspace.yaml` parses on the current test thread.
+    static PNPM_WORKSPACE_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl PnpmWorkspace {
+    fn parse(file_with_path: &FileWithPath) -> Result<Self, Error> {
+        #[cfg(test)]
+        PNPM_WORKSPACE_PARSE_COUNT.with(|count| count.set(count.get() + 1));
+
+        serde_norway::from_slice(strip_bom(file_with_path.content())).map_err(|e| {
+            Error::SerdeYaml { file_path: Arc::clone(file_with_path.path()), serde_yaml_error: e }
+        })
+    }
+}
+
+fn string_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Str>, D::Error> {
+    Ok(match serde_norway::Value::deserialize(deserializer)? {
+        serde_norway::Value::String(value) => Some(value.into()),
+        _ => None,
+    })
 }
 
 /// The `workspaces` field in package.json can be either an array of glob patterns
@@ -84,19 +116,12 @@ struct NpmWorkspace {
 }
 
 #[derive(Debug)]
-struct WorkspaceMemberGlobs {
-    workspaces: Vec<Str>,
+struct WorkspaceMemberGlobs<'a> {
+    workspaces: Cow<'a, [Str]>,
 }
-impl WorkspaceMemberGlobs {
-    fn from_pnpm_workspace_yaml(file_with_path: &FileWithPath) -> Result<Self, Error> {
-        let workspace: PnpmWorkspace =
-            serde_norway::from_slice(strip_bom(file_with_path.content())).map_err(|e| {
-                Error::SerdeYaml {
-                    file_path: Arc::clone(file_with_path.path()),
-                    serde_yaml_error: e,
-                }
-            })?;
-        Ok(Self { workspaces: workspace.packages })
+impl<'a> WorkspaceMemberGlobs<'a> {
+    fn from_pnpm_workspace_yaml(file: &'a PnpmWorkspaceFile) -> Result<Self, Error> {
+        Ok(Self { workspaces: Cow::Borrowed(&file.parsed()?.packages) })
     }
 
     fn from_npm_workspace_json(file_with_path: &FileWithPath) -> Result<Self, Error> {
@@ -105,7 +130,7 @@ impl WorkspaceMemberGlobs {
             file_path: Arc::clone(file_with_path.path()),
             serde_json_error: e,
         })?;
-        Ok(Self { workspaces: workspace.workspaces.into_packages() })
+        Ok(Self { workspaces: Cow::Owned(workspace.workspaces.into_packages()) })
     }
 
     /// Converts each member glob into a glob of `package.json` files, paired with whether it is negated.
@@ -317,8 +342,8 @@ pub fn load_package_graph(
 ) -> Result<DiGraph<PackageInfo, DependencyType, PackageIx>, Error> {
     let mut graph_builder = PackageGraphBuilder::default();
     let member_globs = match &workspace_root.workspace_file {
-        WorkspaceFile::PnpmWorkspaceYaml(file_with_path) => {
-            WorkspaceMemberGlobs::from_pnpm_workspace_yaml(file_with_path)?
+        WorkspaceFile::PnpmWorkspaceYaml(file) => {
+            WorkspaceMemberGlobs::from_pnpm_workspace_yaml(file)?
         }
         WorkspaceFile::NpmWorkspaceJson(file_with_path) => {
             WorkspaceMemberGlobs::from_npm_workspace_json(file_with_path)?

@@ -1,8 +1,11 @@
-use std::{fs, sync::Arc};
+use std::{
+    fs,
+    sync::{Arc, OnceLock},
+};
 
 use vt_path::{AbsolutePath, RelativePathBuf};
 
-use crate::{Error, WorkspaceMemberGlobs};
+use crate::{Error, PnpmWorkspace, WorkspaceMemberGlobs};
 
 /// The contents of a file bundled with its absolute path for error context.
 ///
@@ -50,6 +53,58 @@ impl FileWithPath {
     #[must_use]
     pub const fn path(&self) -> &Arc<AbsolutePath> {
         &self.path
+    }
+}
+
+/// The contents of a `pnpm-workspace.yaml` file and its parsed settings.
+///
+/// The YAML is parsed on first use, and the result stays with these file
+/// contents. Workspace member lookup, package graph loading, and settings such
+/// as [`pm_on_fail`](Self::pm_on_fail) share one parse. Each
+/// [`find_workspace_root`] call reads the file again, so it sees later edits.
+#[derive(Debug)]
+pub struct PnpmWorkspaceFile {
+    file: FileWithPath,
+    parsed: OnceLock<PnpmWorkspace>,
+}
+
+impl From<FileWithPath> for PnpmWorkspaceFile {
+    fn from(file: FileWithPath) -> Self {
+        Self { file, parsed: OnceLock::new() }
+    }
+}
+
+impl PnpmWorkspaceFile {
+    /// Get the file contents as a byte slice.
+    #[must_use]
+    pub fn content(&self) -> &[u8] {
+        self.file.content()
+    }
+
+    /// Get the file path.
+    #[must_use]
+    pub const fn path(&self) -> &Arc<AbsolutePath> {
+        self.file.path()
+    }
+
+    /// Get the raw `pmOnFail` setting, without validation of the value.
+    ///
+    /// Returns `None` if the setting is missing or is not a string.
+    ///
+    /// # Errors
+    /// Returns an error if the file is not valid `pnpm-workspace.yaml`.
+    pub fn pm_on_fail(&self) -> Result<Option<&str>, Error> {
+        Ok(self.parsed()?.pm_on_fail.as_deref())
+    }
+
+    /// Parse the file on first use. A failed parse is not kept, so each call
+    /// after a failure returns a new error.
+    pub(crate) fn parsed(&self) -> Result<&PnpmWorkspace, Error> {
+        if let Some(parsed) = self.parsed.get() {
+            return Ok(parsed);
+        }
+        let parsed = PnpmWorkspace::parse(&self.file)?;
+        Ok(self.parsed.get_or_init(|| parsed))
     }
 }
 
@@ -101,7 +156,7 @@ pub fn find_package_root(original_cwd: &AbsolutePath) -> Result<PackageRoot<'_>,
 #[derive(Debug)]
 pub enum WorkspaceFile {
     /// The pnpm-workspace.yaml file of a pnpm workspace.
-    PnpmWorkspaceYaml(FileWithPath),
+    PnpmWorkspaceYaml(PnpmWorkspaceFile),
     /// The package.json file of a yarn/npm workspace.
     NpmWorkspaceJson(FileWithPath),
     /// The package.json file of a non-workspace package.
@@ -144,11 +199,12 @@ pub fn find_workspace_root(
     loop {
         // Check for pnpm-workspace.yaml for pnpm workspace
         let pnpm_workspace_path: Arc<AbsolutePath> = cwd.join("pnpm-workspace.yaml").into();
-        let pnpm_workspace = FileWithPath::open_if_exists(pnpm_workspace_path)?;
+        let pnpm_workspace =
+            FileWithPath::open_if_exists(pnpm_workspace_path)?.map(PnpmWorkspaceFile::from);
         let is_pnpm_workspace = pnpm_workspace.is_some();
-        if let Some(file_with_path) = pnpm_workspace
+        if let Some(file) = pnpm_workspace
             && includes_package(cwd, nearest_package, || {
-                WorkspaceMemberGlobs::from_pnpm_workspace_yaml(&file_with_path)
+                WorkspaceMemberGlobs::from_pnpm_workspace_yaml(&file)
             })?
         {
             let relative_cwd =
@@ -156,7 +212,8 @@ pub fn find_workspace_root(
             return Ok((
                 WorkspaceRoot {
                     path: Arc::from(cwd),
-                    workspace_file: WorkspaceFile::PnpmWorkspaceYaml(file_with_path),
+                    // Keeps the parse result from member lookup for later reads.
+                    workspace_file: WorkspaceFile::PnpmWorkspaceYaml(file),
                 },
                 relative_cwd,
             ));
@@ -212,10 +269,10 @@ pub fn find_workspace_root(
 /// Checks whether the workspace at `workspace_root` includes the nearest package found below it.
 ///
 /// Without a package below it, `original_cwd` belongs to the workspace root package itself.
-fn includes_package(
+fn includes_package<'a>(
     workspace_root: &AbsolutePath,
     nearest_package: Option<&AbsolutePath>,
-    member_globs: impl FnOnce() -> Result<WorkspaceMemberGlobs, Error>,
+    member_globs: impl FnOnce() -> Result<WorkspaceMemberGlobs<'a>, Error>,
 ) -> Result<bool, Error> {
     let Some(nearest_package) = nearest_package else {
         return Ok(true);
@@ -301,5 +358,154 @@ mod tests {
         let temp_dir_path = AbsolutePath::new(temp_dir.path()).unwrap();
         let path: Arc<AbsolutePath> = temp_dir_path.join("missing.yaml").into();
         assert!(FileWithPath::open_if_exists(path).unwrap().is_none());
+    }
+
+    fn pnpm_workspace_parse_count() -> usize {
+        crate::PNPM_WORKSPACE_PARSE_COUNT.with(std::cell::Cell::get)
+    }
+
+    fn pnpm_workspace_file(root: &WorkspaceRoot) -> &PnpmWorkspaceFile {
+        let WorkspaceFile::PnpmWorkspaceYaml(file) = &root.workspace_file else {
+            panic!("expected a pnpm workspace, got {:?}", root.workspace_file);
+        };
+        file
+    }
+
+    /// Creates a pnpm workspace with the members `packages/a` and `packages/excluded`.
+    fn create_pnpm_workspace(yaml: &[u8]) -> TempDir {
+        let temp_dir = TempDir::new().unwrap();
+        let root = AbsolutePath::new(temp_dir.path()).unwrap();
+        fs::write(root.join("pnpm-workspace.yaml"), yaml).unwrap();
+        fs::write(root.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        for name in ["a", "excluded"] {
+            let dir = root.join("packages").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("package.json"), vt_str::format!(r#"{{"name":"{name}"}}"#).as_str())
+                .unwrap();
+        }
+        temp_dir
+    }
+
+    #[test]
+    fn root_lookup_parses_pnpm_workspace_yaml_on_first_read() {
+        let temp_dir = create_pnpm_workspace(b"packages:\n  - packages/*\npmOnFail: error\n");
+        let root_path = AbsolutePath::new(temp_dir.path()).unwrap();
+
+        let before = pnpm_workspace_parse_count();
+        let (root, cwd) = find_workspace_root(root_path).unwrap();
+        assert_eq!(cwd.as_str(), "");
+        assert_eq!(pnpm_workspace_parse_count() - before, 0);
+
+        let file = pnpm_workspace_file(&root);
+        assert_eq!(file.pm_on_fail().unwrap(), Some("error"));
+        assert_eq!(crate::load_package_graph(&root).unwrap().node_count(), 3);
+        assert_eq!(pnpm_workspace_parse_count() - before, 1);
+    }
+
+    #[test]
+    fn root_lookup_reports_invalid_pnpm_workspace_yaml_on_first_read() {
+        let temp_dir = create_pnpm_workspace(b"packages: [\n");
+        let root_path = AbsolutePath::new(temp_dir.path()).unwrap();
+
+        let (root, _) = find_workspace_root(root_path).unwrap();
+        let file = pnpm_workspace_file(&root);
+        for error in [file.pm_on_fail().unwrap_err(), crate::load_package_graph(&root).unwrap_err()]
+        {
+            let Error::SerdeYaml { file_path, .. } = error else {
+                panic!("expected a YAML error, got {error:?}");
+            };
+            assert_eq!(&*file_path, &*root_path.join("pnpm-workspace.yaml"));
+        }
+    }
+
+    #[test]
+    fn member_lookup_shares_one_parse_with_settings_and_package_graph() {
+        let temp_dir = create_pnpm_workspace(b"packages:\n  - packages/*\npmOnFail: error\n");
+        let member = AbsolutePath::new(temp_dir.path()).unwrap().join("packages/a");
+
+        let before = pnpm_workspace_parse_count();
+        let (root, cwd) = find_workspace_root(&member).unwrap();
+        assert_eq!(cwd.as_str(), "packages/a");
+        assert_eq!(pnpm_workspace_parse_count() - before, 1);
+
+        let file = pnpm_workspace_file(&root);
+        let first = file.pm_on_fail().unwrap().unwrap();
+        assert_eq!(first, "error");
+        assert_eq!(crate::load_package_graph(&root).unwrap().node_count(), 3);
+        let second = file.pm_on_fail().unwrap().unwrap();
+        assert!(std::ptr::eq(first, second), "both reads must use the same parse result");
+        assert_eq!(pnpm_workspace_parse_count() - before, 1);
+    }
+
+    #[test]
+    fn pm_on_fail_returns_raw_strings_and_ignores_other_values() {
+        for (setting, expected) in [
+            ("", None),
+            ("pmOnFail:", None),
+            ("pmOnFail: warn", Some("warn")),
+            ("pmOnFail: not-a-policy", Some("not-a-policy")),
+            ("pmOnFail: 1", None),
+            ("pmOnFail: true", None),
+            ("pmOnFail: [error]", None),
+            ("pmOnFail: { policy: error }", None),
+            ("pmOnFail: !custom error", None),
+        ] {
+            let yaml = vt_str::format!("packages:\n  - packages/*\n{setting}\n");
+            let temp_dir = create_pnpm_workspace(yaml.as_bytes());
+            let member = AbsolutePath::new(temp_dir.path()).unwrap().join("packages/a");
+
+            let (root, cwd) = find_workspace_root(&member).unwrap();
+            assert_eq!(cwd.as_str(), "packages/a", "{setting}");
+            assert_eq!(pnpm_workspace_file(&root).pm_on_fail().unwrap(), expected, "{setting}");
+        }
+    }
+
+    #[test]
+    fn member_lookup_reads_pnpm_workspace_yaml_with_bom() {
+        let temp_dir =
+            create_pnpm_workspace(b"\xEF\xBB\xBFpackages:\n  - packages/*\npmOnFail: warn\n");
+        let member = AbsolutePath::new(temp_dir.path()).unwrap().join("packages/a");
+
+        let (root, cwd) = find_workspace_root(&member).unwrap();
+        assert_eq!(cwd.as_str(), "packages/a");
+        assert_eq!(pnpm_workspace_file(&root).pm_on_fail().unwrap(), Some("warn"));
+    }
+
+    #[test]
+    fn excluded_member_does_not_use_pnpm_workspace() {
+        let temp_dir = create_pnpm_workspace(
+            b"packages:\n  - packages/*\n  - '!packages/excluded'\npmOnFail: error\n",
+        );
+        let root_path = AbsolutePath::new(temp_dir.path()).unwrap();
+
+        let excluded = root_path.join("packages/excluded");
+        let (root, cwd) = find_workspace_root(&excluded).unwrap();
+        assert!(matches!(root.workspace_file, WorkspaceFile::NonWorkspacePackage(_)));
+        assert_eq!(&*root.path, &*excluded);
+        assert_eq!(cwd.as_str(), "");
+
+        let (root, _) = find_workspace_root(&root_path.join("packages/a")).unwrap();
+        assert_eq!(pnpm_workspace_file(&root).pm_on_fail().unwrap(), Some("error"));
+        let graph = crate::load_package_graph(&root).unwrap();
+        let names = graph.node_weights().map(|node| node.package_json.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["a", "root"]);
+    }
+
+    #[test]
+    fn new_lookup_reads_updated_pnpm_workspace_yaml() {
+        let temp_dir = create_pnpm_workspace(b"packages:\n  - packages/*\npmOnFail: error\n");
+        let root_path = AbsolutePath::new(temp_dir.path()).unwrap();
+
+        let (old_root, _) = find_workspace_root(root_path).unwrap();
+        assert_eq!(pnpm_workspace_file(&old_root).pm_on_fail().unwrap(), Some("error"));
+
+        fs::write(
+            root_path.join("pnpm-workspace.yaml"),
+            b"packages:\n  - packages/*\npmOnFail: ignore\n",
+        )
+        .unwrap();
+        let (new_root, _) = find_workspace_root(root_path).unwrap();
+        assert_eq!(pnpm_workspace_file(&new_root).pm_on_fail().unwrap(), Some("ignore"));
+        assert_eq!(pnpm_workspace_file(&old_root).pm_on_fail().unwrap(), Some("error"));
     }
 }
