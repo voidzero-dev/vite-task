@@ -4,7 +4,7 @@ pub mod package_filter;
 pub mod package_graph;
 mod package_manager;
 
-use std::{borrow::Cow, collections::hash_map::Entry, fs, io, sync::Arc};
+use std::{collections::hash_map::Entry, fs, io, sync::Arc};
 
 use petgraph::graph::{DefaultIx, DiGraph, EdgeIndex, IndexType, NodeIndex};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -50,23 +50,6 @@ struct PnpmWorkspace {
     /// so that it cannot break workspace member lookup.
     #[serde(default, deserialize_with = "string_or_none")]
     pm_on_fail: Option<Str>,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Counts `pnpm-workspace.yaml` parses on the current test thread.
-    static PNPM_WORKSPACE_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-impl PnpmWorkspace {
-    fn parse(file_with_path: &FileWithPath) -> Result<Self, Error> {
-        #[cfg(test)]
-        PNPM_WORKSPACE_PARSE_COUNT.with(|count| count.set(count.get() + 1));
-
-        serde_norway::from_slice(strip_bom(file_with_path.content())).map_err(|e| {
-            Error::SerdeYaml { file_path: Arc::clone(file_with_path.path()), serde_yaml_error: e }
-        })
-    }
 }
 
 fn string_or_none<'de, D: serde::Deserializer<'de>>(
@@ -116,12 +99,12 @@ struct NpmWorkspace {
 }
 
 #[derive(Debug)]
-struct WorkspaceMemberGlobs<'a> {
-    workspaces: Cow<'a, [Str]>,
+struct WorkspaceMemberGlobs {
+    workspaces: Vec<Str>,
 }
-impl<'a> WorkspaceMemberGlobs<'a> {
-    fn from_pnpm_workspace_yaml(file: &'a PnpmWorkspaceFile) -> Result<Self, Error> {
-        Ok(Self { workspaces: Cow::Borrowed(&file.parsed()?.packages) })
+impl WorkspaceMemberGlobs {
+    fn from_pnpm_workspace_yaml(file: &PnpmWorkspaceFile) -> Result<Self, Error> {
+        Ok(Self { workspaces: file.parsed()?.packages.clone() })
     }
 
     fn from_npm_workspace_json(file_with_path: &FileWithPath) -> Result<Self, Error> {
@@ -130,7 +113,7 @@ impl<'a> WorkspaceMemberGlobs<'a> {
             file_path: Arc::clone(file_with_path.path()),
             serde_json_error: e,
         })?;
-        Ok(Self { workspaces: Cow::Owned(workspace.workspaces.into_packages()) })
+        Ok(Self { workspaces: workspace.workspaces.into_packages() })
     }
 
     /// Converts each member glob into a glob of `package.json` files, paired with whether it is negated.

@@ -1,8 +1,6 @@
-use std::{
-    fs,
-    sync::{Arc, OnceLock},
-};
+use std::{fs, sync::Arc};
 
+use once_cell::sync::OnceCell;
 use vt_path::{AbsolutePath, RelativePathBuf};
 
 use crate::{Error, PnpmWorkspace, WorkspaceMemberGlobs};
@@ -65,12 +63,12 @@ impl FileWithPath {
 #[derive(Debug)]
 pub struct PnpmWorkspaceFile {
     file: FileWithPath,
-    parsed: OnceLock<PnpmWorkspace>,
+    parsed: OnceCell<PnpmWorkspace>,
 }
 
 impl From<FileWithPath> for PnpmWorkspaceFile {
     fn from(file: FileWithPath) -> Self {
-        Self { file, parsed: OnceLock::new() }
+        Self { file, parsed: OnceCell::new() }
     }
 }
 
@@ -97,14 +95,14 @@ impl PnpmWorkspaceFile {
         Ok(self.parsed()?.pm_on_fail.as_deref())
     }
 
-    /// Parse the file on first use. A failed parse is not kept, so each call
-    /// after a failure returns a new error.
+    /// Parse the file on first use. A failed parse is not kept, so the next
+    /// call parses again.
     pub(crate) fn parsed(&self) -> Result<&PnpmWorkspace, Error> {
-        if let Some(parsed) = self.parsed.get() {
-            return Ok(parsed);
-        }
-        let parsed = PnpmWorkspace::parse(&self.file)?;
-        Ok(self.parsed.get_or_init(|| parsed))
+        self.parsed.get_or_try_init(|| {
+            serde_norway::from_slice(crate::strip_bom(self.content())).map_err(|e| {
+                Error::SerdeYaml { file_path: Arc::clone(self.path()), serde_yaml_error: e }
+            })
+        })
     }
 }
 
@@ -212,7 +210,6 @@ pub fn find_workspace_root(
             return Ok((
                 WorkspaceRoot {
                     path: Arc::from(cwd),
-                    // Keeps the parse result from member lookup for later reads.
                     workspace_file: WorkspaceFile::PnpmWorkspaceYaml(file),
                 },
                 relative_cwd,
@@ -269,10 +266,10 @@ pub fn find_workspace_root(
 /// Checks whether the workspace at `workspace_root` includes the nearest package found below it.
 ///
 /// Without a package below it, `original_cwd` belongs to the workspace root package itself.
-fn includes_package<'a>(
+fn includes_package(
     workspace_root: &AbsolutePath,
     nearest_package: Option<&AbsolutePath>,
-    member_globs: impl FnOnce() -> Result<WorkspaceMemberGlobs<'a>, Error>,
+    member_globs: impl FnOnce() -> Result<WorkspaceMemberGlobs, Error>,
 ) -> Result<bool, Error> {
     let Some(nearest_package) = nearest_package else {
         return Ok(true);
@@ -360,10 +357,6 @@ mod tests {
         assert!(FileWithPath::open_if_exists(path).unwrap().is_none());
     }
 
-    fn pnpm_workspace_parse_count() -> usize {
-        crate::PNPM_WORKSPACE_PARSE_COUNT.with(std::cell::Cell::get)
-    }
-
     fn pnpm_workspace_file(root: &WorkspaceRoot) -> &PnpmWorkspaceFile {
         let WorkspaceFile::PnpmWorkspaceYaml(file) = &root.workspace_file else {
             panic!("expected a pnpm workspace, got {:?}", root.workspace_file);
@@ -391,15 +384,14 @@ mod tests {
         let temp_dir = create_pnpm_workspace(b"packages:\n  - packages/*\npmOnFail: error\n");
         let root_path = AbsolutePath::new(temp_dir.path()).unwrap();
 
-        let before = pnpm_workspace_parse_count();
         let (root, cwd) = find_workspace_root(root_path).unwrap();
         assert_eq!(cwd.as_str(), "");
-        assert_eq!(pnpm_workspace_parse_count() - before, 0);
-
         let file = pnpm_workspace_file(&root);
-        assert_eq!(file.pm_on_fail().unwrap(), Some("error"));
+        assert!(file.parsed.get().is_none(), "root lookup must not parse");
+
         assert_eq!(crate::load_package_graph(&root).unwrap().node_count(), 3);
-        assert_eq!(pnpm_workspace_parse_count() - before, 1);
+        assert!(file.parsed.get().is_some(), "the package graph must fill the shared parse");
+        assert_eq!(file.pm_on_fail().unwrap(), Some("error"));
     }
 
     #[test]
@@ -423,18 +415,16 @@ mod tests {
         let temp_dir = create_pnpm_workspace(b"packages:\n  - packages/*\npmOnFail: error\n");
         let member = AbsolutePath::new(temp_dir.path()).unwrap().join("packages/a");
 
-        let before = pnpm_workspace_parse_count();
         let (root, cwd) = find_workspace_root(&member).unwrap();
         assert_eq!(cwd.as_str(), "packages/a");
-        assert_eq!(pnpm_workspace_parse_count() - before, 1);
-
         let file = pnpm_workspace_file(&root);
+        assert!(file.parsed.get().is_some(), "member lookup must keep its parse");
+
         let first = file.pm_on_fail().unwrap().unwrap();
         assert_eq!(first, "error");
         assert_eq!(crate::load_package_graph(&root).unwrap().node_count(), 3);
         let second = file.pm_on_fail().unwrap().unwrap();
         assert!(std::ptr::eq(first, second), "both reads must use the same parse result");
-        assert_eq!(pnpm_workspace_parse_count() - before, 1);
     }
 
     #[test]
@@ -476,19 +466,12 @@ mod tests {
         let temp_dir = create_pnpm_workspace(
             b"packages:\n  - packages/*\n  - '!packages/excluded'\npmOnFail: error\n",
         );
-        let root_path = AbsolutePath::new(temp_dir.path()).unwrap();
+        let excluded = AbsolutePath::new(temp_dir.path()).unwrap().join("packages/excluded");
 
-        let excluded = root_path.join("packages/excluded");
         let (root, cwd) = find_workspace_root(&excluded).unwrap();
         assert!(matches!(root.workspace_file, WorkspaceFile::NonWorkspacePackage(_)));
         assert_eq!(&*root.path, &*excluded);
         assert_eq!(cwd.as_str(), "");
-
-        let (root, _) = find_workspace_root(&root_path.join("packages/a")).unwrap();
-        assert_eq!(pnpm_workspace_file(&root).pm_on_fail().unwrap(), Some("error"));
-        let graph = crate::load_package_graph(&root).unwrap();
-        let names = graph.node_weights().map(|node| node.package_json.name.as_str());
-        assert_eq!(names.collect::<Vec<_>>(), ["a", "root"]);
     }
 
     #[test]

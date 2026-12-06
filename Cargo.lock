@@ -5443,6 +5443,7 @@ name = "vt_workspace"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "once_cell",
  "petgraph",
  "rustc-hash",
  "serde",
