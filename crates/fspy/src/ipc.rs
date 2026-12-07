@@ -47,7 +47,7 @@ impl TryFrom<AccessReceiver<Global>> for ChannelAccesses {
     ///
     /// # Errors
     ///
-    /// [`UntrackedReason::Incomplete`] when a tracked process could not record
+    /// [`TrackingIncomplete`] when a tracked process could not record
     /// something it went on to do. What did arrive is then a subset of
     /// what the run really touched, so none of it is handed back.
     fn try_from(receiver: AccessReceiver<Global>) -> Result<Self, TrackingIncomplete> {
