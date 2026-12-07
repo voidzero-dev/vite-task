@@ -12,7 +12,7 @@ use std::{ffi::OsStr, fmt::Debug, os::unix::ffi::OsStrExt as _, path::Path};
 
 use allocator_api2::alloc::Allocator;
 use convert::{ToAbsolutePath, ToAccessMode};
-use fspy_shared::ipc::{AccessMode, channel::Sender};
+use fspy_shared::ipc::{AccessMode, AccessSender, TrackingLoss};
 use fspy_shared_unix::{
     exec::ExecResolveConfig,
     payload::{EncodedPayload, decode_payload_from_env},
@@ -22,7 +22,7 @@ use raw_exec::RawExec;
 
 pub struct Client<'a> {
     encoded_payload: EncodedPayload<'a>,
-    ipc_sender: Option<Sender>,
+    ipc_sender: Option<AccessSender>,
 }
 
 // Seals the view-only design: the client holds views of leaked memory and
@@ -62,10 +62,10 @@ impl<'a> Client<'a> {
     ) -> Self {
         let encoded_payload = decode_payload_from_env(envs, allocator.clone()).unwrap();
 
-        // `None` when the channel is already over, which happens when this
-        // process starts after the root target exited. Nothing is said
-        // about it: a preload library writing to the traced process's
-        // stderr corrupts whatever that process is printing.
+        // `None` when the channel is already closed — because the root target
+        // exited, the channel overflowed, or an earlier process aborted
+        // tracking. Nothing is said about it: a preload library writing to the
+        // traced process's stderr corrupts whatever that process is printing.
         let ipc_sender = encoded_payload.payload.ipc_channel_conf.sender(allocator);
 
         Self { encoded_payload, ipc_sender }
@@ -87,14 +87,14 @@ impl<'a> Client<'a> {
         ipc_sender.send(&mode.with_path(path.into()));
     }
 
-    /// Marks the run's trace incomplete, so the receiver treats it as
-    /// untracked and the runner does not cache it. Call it before the
-    /// process does something that tracking cannot record, such as an exec
-    /// that continues untracked because [`PreExec::run`] failed. It does
-    /// nothing when this client has no channel sender.
-    pub fn report_loss(&self) {
+    /// Marks the run's trace incomplete with a structured loss reason, so the
+    /// receiver treats it as untracked and the runner does not cache it. Call
+    /// it before the process does something that tracking cannot record, such
+    /// as an exec that continues untracked because [`PreExec::run`] failed. It
+    /// does nothing when this client has no channel sender.
+    pub fn report_loss(&self, loss: TrackingLoss<'_>) {
         if let Some(ipc_sender) = &self.ipc_sender {
-            ipc_sender.report_loss();
+            ipc_sender.report_loss(&loss);
         }
     }
 

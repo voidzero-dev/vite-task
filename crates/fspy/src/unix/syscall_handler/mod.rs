@@ -17,7 +17,7 @@ use fspy_seccomp_unotify::{
     impl_handler,
     supervisor::handler::arg::{CStrPtr, Caller, Fd},
 };
-use fspy_shared::ipc::{AccessMode, PathAccess, channel::Sender};
+use fspy_shared::ipc::{AccessMode, AccessSender, PathAccess};
 
 const PATH_MAX: usize = libc::PATH_MAX as usize;
 
@@ -27,12 +27,12 @@ const PATH_MAX: usize = libc::PATH_MAX as usize;
 /// every record is published before the access it describes, as the channel
 /// requires of its senders.
 pub struct SyscallHandler {
-    ipc_sender: Arc<Sender>,
+    ipc_sender: Arc<AccessSender>,
     path_read_buf: [u8; PATH_MAX],
 }
 
 impl SyscallHandler {
-    pub const fn new(ipc_sender: Arc<Sender>) -> Self {
+    pub const fn new(ipc_sender: Arc<AccessSender>) -> Self {
         Self { ipc_sender, path_read_buf: [0; PATH_MAX] }
     }
 

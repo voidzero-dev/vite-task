@@ -35,13 +35,36 @@ pub enum SpawnError {
 /// so the accesses collected for the run are a subset of what it really
 /// touched.
 ///
-/// The tracking channel can be full, or a process can continue untracked
-/// because the seccomp filter could not be installed.
-///
 /// The run itself is unaffected: recording must never stop the program
 /// doing the work. What cannot be done is anything that needs every
 /// access, caching above all, which has to treat the run as untracked
 /// rather than as having touched only the paths that fit.
-#[derive(thiserror::Error, Clone, Copy, PartialEq, Eq, Debug)]
-#[error("automatic file tracking could not record every file access")]
-pub struct TrackingIncomplete;
+#[derive(thiserror::Error, Clone, PartialEq, Eq, Debug)]
+pub enum TrackingIncomplete {
+    /// The shared-memory tracking channel ran out of capacity (buffer space,
+    /// descriptor slots, or the single-record length limit).
+    #[error("the tracking channel ran out of capacity")]
+    ChannelCapacityExceeded,
+
+    /// Installing the Linux seccomp-unotify filter failed before executing a
+    /// binary, so it ran untracked.
+    #[error(
+        "could not install seccomp filter for `{}`: {}",
+        .program.display(),
+        std::io::Error::from_raw_os_error(*.errno)
+    )]
+    SeccompInstallFailed { program: PathBuf, errno: i32 },
+}
+
+impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {
+    fn from(loss: fspy_shared::ipc::TrackingLoss<'_>) -> Self {
+        match loss {
+            fspy_shared::ipc::TrackingLoss::SeccompInstallFailed { program, errno } => {
+                Self::SeccompInstallFailed {
+                    program: PathBuf::from(program.to_cow_os_str().into_owned()),
+                    errno,
+                }
+            }
+        }
+    }
+}

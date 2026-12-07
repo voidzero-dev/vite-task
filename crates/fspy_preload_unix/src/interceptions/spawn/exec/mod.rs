@@ -1,6 +1,10 @@
-use std::{ffi::VaList, ptr::null};
+use std::{
+    ffi::{CStr, VaList},
+    ptr::null,
+};
 
 use allocator_api2::{alloc::Allocator, vec::Vec};
+use fspy_shared::ipc::{IpcStr, TrackingLoss};
 use fspy_shared_unix::exec::ExecResolveConfig;
 use libc::{c_char, c_int};
 
@@ -77,14 +81,17 @@ fn handle_exec(
         }
     };
     if let Some(pre_exec) = pre_exec
-        && pre_exec.run().is_err()
+        && let Err(errno) = pre_exec.run()
     {
         // The seccomp filter cannot be installed, for example in a sandbox
         // that denies the `seccomp` syscall. Mark the run's trace incomplete
         // so it is not cached, then run the interposed call untracked. Its
         // envp still carries LD_PRELOAD/FSPY_PAYLOAD, so each generation
         // tries tracking again on its own.
-        client.report_loss();
+        // SAFETY: `raw_command.prog` is a valid NUL-terminated C string living
+        // in `allocator` for the duration of this call.
+        let program = IpcStr::from_bytes(unsafe { CStr::from_ptr(raw_command.prog) }.to_bytes());
+        client.report_loss(TrackingLoss::SeccompInstallFailed { program, errno: errno as i32 });
         return untracked();
     }
     // SAFETY: raw_command's strings and arrays live in `allocator`, which outlives the call
