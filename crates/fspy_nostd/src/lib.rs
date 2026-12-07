@@ -43,7 +43,8 @@ pub use fd::{BorrowedFd, CWD, OwnedFd, RawFd};
 pub use panic::handle as __panic_handler;
 #[cfg(windows)]
 pub use windows::{
-    BorrowedHandle, OwnedHandle, RawHandle, SecurityAttributes, bool_result, get_module_handle,
+    BorrowedHandle, OwnedHandle, RawHandle, SecurityAttributes, bool_result, current_process,
+    get_module_handle, query_process_image_name,
 };
 #[cfg(windows)]
 #[doc(hidden)]

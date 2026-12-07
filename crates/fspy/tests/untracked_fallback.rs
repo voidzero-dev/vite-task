@@ -76,7 +76,9 @@ fn static_binary_runs_untracked_when_injection_fails() {
     let Err(AccessCloseError::Reported(report)) = receiver.close() else {
         panic!("the channel did not report the untracked exec");
     };
-    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode();
+    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode() else {
+        panic!("unexpected tracking loss variant");
+    };
     assert_eq!(program, IpcStr::from_bytes(test_bin_path().as_os_str().as_bytes()));
     assert_ne!(errno, 0);
 }
@@ -107,7 +109,9 @@ fn execvp_fallback_keeps_path_search() {
     let Err(AccessCloseError::Reported(report)) = receiver.close() else {
         panic!("the channel did not report the untracked exec");
     };
-    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode();
+    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode() else {
+        panic!("unexpected tracking loss variant");
+    };
     assert_eq!(program, IpcStr::from_bytes(test_bin_path().as_os_str().as_bytes()));
     assert_ne!(errno, 0);
 }
@@ -166,7 +170,9 @@ fn posix_spawn_runs_untracked_when_injection_fails() {
     let Err(AccessCloseError::Reported(report)) = receiver.close() else {
         panic!("the channel did not report the untracked posix_spawn");
     };
-    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode();
+    let TrackingLoss::SeccompInstallFailed { program, errno } = report.decode() else {
+        panic!("unexpected tracking loss variant");
+    };
     assert_eq!(program, IpcStr::from_bytes(test_bin.as_os_str().as_bytes()));
     assert_ne!(errno, 0);
 }

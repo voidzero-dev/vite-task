@@ -1980,4 +1980,37 @@ mod tests {
             "{summary}"
         );
     }
+
+    #[cfg(fspy)]
+    #[test]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "fspy::TrackingIncomplete::UnsupportedProcessArchitecture takes std::path::PathBuf"
+    )]
+    fn full_summary_formats_unsupported_architecture_tracking_incomplete_reason() {
+        let reason = CacheNotUpdatedReason::TrackingIncomplete(
+            fspy::TrackingIncomplete::UnsupportedProcessArchitecture {
+                program: Some(std::path::PathBuf::from(r"C:\Windows\SysWOW64\cmd.exe")),
+                machine: 0x014c,
+            },
+        );
+        let summary = full_summary(vec![TaskSummary {
+            package_name: Str::from("pkg"),
+            task_name: Str::from("build"),
+            command: Str::from("gpg"),
+            cwd: Str::default(),
+            result: TaskResult::Spawned {
+                cache_status: SpawnedCacheStatus::Miss(SavedCacheMissReason::NotFound),
+                outcome: SpawnOutcome::Success(SavedCacheOutcome::NotUpdated(
+                    SavedCacheNotUpdatedReason::from_reason(&reason),
+                )),
+            },
+        }]);
+        assert!(
+            summary.as_str().contains(
+                r"→ Not cached: automatic file tracking couldn't record everything this task did: cannot track 32-bit x86 process `C:\Windows\SysWOW64\cmd.exe`. Configure `input` and `output` manually to enable caching."
+            ),
+            "{summary}"
+        );
+    }
 }

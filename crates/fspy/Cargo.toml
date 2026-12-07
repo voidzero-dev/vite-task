@@ -47,11 +47,16 @@ fspy_preload_unix = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 fspy_detours_sys = { workspace = true }
+fspy_nostd = { workspace = true }
+fspy_nostd_alloc = { workspace = true }
 fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleapi"] }
 wincode = { workspace = true }
 winsafe = { workspace = true, features = ["kernel"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+winapi = { workspace = true, features = ["synchapi"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = { workspace = true }

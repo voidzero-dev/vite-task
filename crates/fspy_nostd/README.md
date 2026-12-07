@@ -71,3 +71,4 @@ return their error directly, so that method deliberately does not exist there.
 - `fs`: filesystem operations with caller-owned paths and buffers.
 - `param`: page-size access.
 - `get_module_handle`: allocation-free lookup of an already-loaded Windows module.
+- `query_process_image_name`: allocation-free query of a Windows process executable image path into caller-owned storage.

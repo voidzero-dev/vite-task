@@ -19,6 +19,8 @@ On musl targets, only `seccomp_unotify`-based tracking is used (no preload libra
 
 It uses [Detours](https://github.com/microsoft/Detours) to intercept file system calls. The implementation is in `src/windows`.
 
+Only same-architecture processes can be injected with the preload DLL. When a tracked run launches a cross-architecture process (such as a 32-bit x86 binary on 64-bit Windows, or an emulated x64 binary from a native ARM64 process), `fspy` lets it run untracked and reports `TrackingIncomplete::UnsupportedProcessArchitecture` so the task result is not cached.
+
 ## Unified interface
 
 The unified interface of `Command` is in `src/command.rs`.

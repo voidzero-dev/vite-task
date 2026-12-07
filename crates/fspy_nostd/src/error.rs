@@ -1,7 +1,9 @@
 #[cfg(target_os = "macos")]
 use libc::__error;
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GetLastError};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ENOUGH_MEMORY, GetLastError,
+};
 
 /// An operating-system error code.
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
@@ -52,8 +54,12 @@ impl Error {
 
 #[cfg(windows)]
 impl Error {
+    /// The buffer supplied to the call was too small.
+    pub const INSUFFICIENT_BUFFER: Self = Self(ERROR_INSUFFICIENT_BUFFER);
     /// The requested file does not exist.
     pub const NOENT: Self = Self(ERROR_FILE_NOT_FOUND);
+    /// Storage could not be allocated.
+    pub const NOMEM: Self = Self(ERROR_NOT_ENOUGH_MEMORY);
 
     /// Creates an error from a raw Windows error code.
     #[must_use]

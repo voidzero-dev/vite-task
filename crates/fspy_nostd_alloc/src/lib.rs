@@ -22,6 +22,8 @@ mod mmap;
 mod pool;
 #[cfg(windows)]
 mod virtual_alloc;
+#[cfg(windows)]
+mod windows;
 
 use allocator_api2::alloc::Allocator;
 /// The bump interface [`pooled_bump`] returns, re-exported so callers can
@@ -39,6 +41,8 @@ pub use mmap::MmapAllocator as PageAllocator;
 use pool::ChunkPool;
 #[cfg(windows)]
 pub use virtual_alloc::VirtualAllocator as PageAllocator;
+#[cfg(windows)]
+pub use windows::query_process_image_name_in;
 
 /// Every cached chunk is 64 KiB: a whole multiple of the page size on all
 /// supported targets, and big enough that most intercepted calls fit their
