@@ -165,6 +165,9 @@ pub enum SavedCacheNotUpdatedReason {
     /// Automatic file tracking could not record everything the task did, so
     /// the inferred inputs and outputs were a subset of what it touched.
     TrackingIncomplete(SavedError),
+    /// The task ran inside an outer tracked session, so it ran without a
+    /// second tracer and left tracking to the outer session.
+    NestedTracking,
     /// A runner-aware tool called `disableCache()`, skipping cache update.
     ToolRequested,
 }
@@ -338,6 +341,8 @@ impl SavedCacheNotUpdatedReason {
             CacheNotUpdatedReason::TrackingIncomplete(reason) => {
                 Self::TrackingIncomplete(SavedError::new(reason))
             }
+            #[cfg(fspy)]
+            CacheNotUpdatedReason::NestedTracking => Self::NestedTracking,
         }
     }
 }
@@ -589,6 +594,11 @@ impl TaskResult {
                     ),
                     Vec::new(),
                     &error.causes,
+                ),
+                SavedCacheNotUpdatedReason::NestedTracking => (
+                    Str::from("→ Not cached separately: tracked and cached by the outer task"),
+                    Vec::new(),
+                    &[],
                 ),
                 SavedCacheNotUpdatedReason::FspyUnsupported => (
                     Str::from(

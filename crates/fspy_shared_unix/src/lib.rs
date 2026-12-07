@@ -3,6 +3,7 @@
 pub mod exec;
 pub(crate) mod open_exec;
 pub mod payload;
+pub mod probe;
 pub mod spawn;
 
 #[cfg(target_os = "linux")]

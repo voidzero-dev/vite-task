@@ -118,6 +118,11 @@ pub enum CacheNotUpdatedReason {
     /// user-facing reporting.
     #[cfg(fspy)]
     TrackingIncomplete(fspy::TrackingIncomplete),
+    /// This `vp run` is already running inside an outer tracked session, so
+    /// the task ran without a second tracer and left tracking to the outer
+    /// session.
+    #[cfg(fspy)]
+    NestedTracking,
 }
 
 /// Outcome of the post-run cache update after a spawned process exited with

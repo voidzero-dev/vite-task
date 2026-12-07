@@ -5,8 +5,6 @@ use bstr::BStr;
 use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 use wincode::{SchemaRead, SchemaWrite};
 
-use crate::exec::Env;
-
 /// The payload as it travels between processes.
 ///
 /// A payload is a view: every path in it borrows from storage its producer
@@ -51,20 +49,6 @@ pub(crate) const PAYLOAD_ENV_NAME: &str = "FSPY_PAYLOAD";
 pub struct EncodedPayload<'a> {
     pub payload: Payload<'a>,
     pub encoded_string: &'a BStr,
-}
-
-impl EncodedPayload<'_> {
-    /// Returns whether `envs` carries another tracer's payload.
-    ///
-    /// A traced process that runs its own fspy session (a nested `vp run`)
-    /// prepares each child for that inner session. Such an exec belongs to
-    /// the inner trace and must not be injected with this payload.
-    pub fn is_overridden_in<A: Allocator>(&self, envs: &[Env<A>]) -> bool {
-        envs.iter().any(|(name, value)| {
-            name.as_slice() == PAYLOAD_ENV_NAME.as_bytes()
-                && value.as_deref() != Some(self.encoded_string.as_ref())
-        })
-    }
 }
 
 // Seals the view-only design: every field is an inert borrow of leaked

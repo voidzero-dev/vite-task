@@ -9,7 +9,7 @@
       "cache": true
     },
     "check": {
-      "command": "vt run lint; vt run compile",
+      "command": "vt run -v lint && vt run -v compile || vtt exit 1",
       "cache": true
     }
   }

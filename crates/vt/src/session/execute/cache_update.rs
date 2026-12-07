@@ -15,6 +15,8 @@ use vt_plan::cache_metadata::{CacheMetadata, EnvValueHash};
 use vt_server::Reports;
 use vt_str::Str;
 
+#[cfg(fspy)]
+use super::spawn::TrackedAccesses;
 use super::{
     CacheState,
     fingerprint::{PathRead, PostRunFingerprint, TrackedEnvQuery},
@@ -71,7 +73,7 @@ pub(super) async fn update_cache(
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
     state: CacheState<'_>,
-    #[cfg(fspy)] path_accesses: Option<&Result<fspy::PathAccessIterable, fspy::TrackingIncomplete>>,
+    #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
     reports: Option<&Reports>,
     duration: Duration,
     cancel_token: &CancellationToken,
@@ -107,11 +109,14 @@ pub(super) async fn update_cache(
     // built from a subset would replay with inputs and outputs missing.
     #[cfg(fspy)]
     let path_accesses = match path_accesses {
-        Some(Ok(accesses)) => Some(accesses),
-        Some(Err(reason)) => {
+        Some(TrackedAccesses::Recorded(accesses)) => Some(accesses),
+        Some(TrackedAccesses::Incomplete(reason)) => {
             return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
                 reason.clone(),
             ));
+        }
+        Some(TrackedAccesses::NestedTracking) => {
+            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking);
         }
         None => None,
     };

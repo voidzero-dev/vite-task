@@ -119,12 +119,6 @@ impl<'a> Client<'a> {
         // SAFETY: raw_exec contains valid pointers to C strings and
         // null-terminated arrays, as provided by the caller.
         let mut exec = unsafe { raw_exec.to_exec(allocator) };
-        if self.encoded_payload.is_overridden_in(&exec.envs) {
-            // A nested fspy session owns this child and traces it itself.
-            // This trace cannot see the child, so it must not be cached.
-            self.report_loss();
-            return Ok((raw_exec, None));
-        }
         let pre_exec = handle_exec(&mut exec, config, &self.encoded_payload, |path| {
             self.send(AccessMode::Read, path);
         })?;

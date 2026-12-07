@@ -7,6 +7,7 @@ use libc::{seccomp_notif, seccomp_notif_resp};
 use tokio::io::unix::AsyncFd;
 use tracing::trace;
 
+use super::handler::NotifyAction;
 use crate::bindings::{
     alloc::{Alloced, alloc_seccomp_notif},
     notif_recv,
@@ -37,21 +38,30 @@ impl AsFd for NotifyListener {
 const SECCOMP_IOCTL_NOTIF_SEND: libc::Ioctl = 3_222_806_785u64 as libc::Ioctl;
 
 impl NotifyListener {
-    /// Sends a `SECCOMP_USER_NOTIF_FLAG_CONTINUE` response for the given request ID.
+    /// Sends a response for the given request ID, either continuing the
+    /// syscall in the kernel or returning a synthesized value to the tracee.
     ///
     /// # Errors
     /// Returns an error if the ioctl call fails, except for `ENOENT` which is
     /// silently ignored (indicates the target process's syscall was interrupted).
-    pub fn send_continue(
+    pub fn send_response(
         &self,
         req_id: u64,
+        action: NotifyAction,
         buf: &mut Alloced<seccomp_notif_resp>,
     ) -> io::Result<()> {
         let resp = buf.zeroed();
         resp.id = req_id;
-        #[expect(clippy::cast_possible_truncation, reason = "flag constant fits in u32")]
-        {
-            resp.flags = libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32;
+        match action {
+            NotifyAction::Continue => {
+                #[expect(clippy::cast_possible_truncation, reason = "flag constant fits in u32")]
+                {
+                    resp.flags = libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32;
+                }
+            }
+            NotifyAction::Return(val) => {
+                resp.val = val;
+            }
         }
 
         // SAFETY: `resp` is a valid mutable pointer to a zeroed and populated
