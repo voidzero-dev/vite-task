@@ -1,8 +1,15 @@
-use core::{ffi::c_void, marker::PhantomData, ptr::NonNull};
+use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull, slice};
 
-use windows_sys::Win32::{Security::SECURITY_ATTRIBUTES, System::LibraryLoader::GetModuleHandleW};
+use windows_sys::Win32::{
+    Foundation::ERROR_INVALID_DATA,
+    Security::SECURITY_ATTRIBUTES,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{GetCurrentProcess, PROCESS_NAME_WIN32, QueryFullProcessImageNameW},
+    },
+};
 
-use crate::{Result, WideCStr};
+use crate::{Error, Fat, Result, WideCStr};
 
 /// A raw Windows kernel handle.
 pub type RawHandle = *mut c_void;
@@ -127,12 +134,94 @@ pub fn get_module_handle<R>(name: WideCStr<'_, R>) -> Result<NonNull<c_void>> {
     NonNull::new(module).ok_or_else(crate::Error::last_os_error)
 }
 
+/// Returns a borrowed pseudo-handle representing the current process.
+#[must_use]
+pub fn current_process() -> BorrowedHandle<'static> {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that remains valid
+    // for the lifetime of the current process and must not be closed.
+    unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) }
+}
+
+/// Queries the full Win32 executable image path of `process` into `buf`.
+///
+/// The returned wide C string borrows the initialized prefix of `buf`,
+/// including its terminating NUL.
+///
+/// This function performs one `QueryFullProcessImageNameW` call and does not
+/// retry when `buf` is too small.
+///
+/// # Errors
+///
+/// Returns [`Error::INSUFFICIENT_BUFFER`] when `buf` cannot hold the path and
+/// its terminating NUL, or the error reported by `QueryFullProcessImageNameW`.
+pub fn query_process_image_name<'buf>(
+    process: BorrowedHandle<'_>,
+    buf: &'buf mut [MaybeUninit<u16>],
+) -> Result<WideCStr<'buf, Fat>> {
+    if buf.is_empty() {
+        return Err(Error::INSUFFICIENT_BUFFER);
+    }
+    let cap = buf.len();
+    let mut size = u32::try_from(cap).unwrap_or(u32::MAX);
+    // SAFETY: `process` keeps the opaque handle open for the call, `buf` is
+    // writable for at least `size` UTF-16 code units, and `size` is writable.
+    // Windows validates that `process` is a process handle with query access.
+    bool_result(unsafe {
+        QueryFullProcessImageNameW(
+            process.as_raw_handle(),
+            PROCESS_NAME_WIN32,
+            buf.as_mut_ptr().cast(),
+            &raw mut size,
+        )
+    })?;
+    let written = usize::try_from(size).map_err(|_| Error::INSUFFICIENT_BUFFER)?;
+    let len_with_nul =
+        written.checked_add(1).filter(|&n| n <= cap).ok_or(Error::INSUFFICIENT_BUFFER)?;
+    // SAFETY: `QueryFullProcessImageNameW` initialized `written` UTF-16 code
+    // units followed by a terminating NUL within `buf`.
+    let units = unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u16>(), len_with_nul) };
+    WideCStr::<Fat>::from_units_with_nul(units)
+        .ok_or_else(|| Error::from_raw_os_error(ERROR_INVALID_DATA))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
+
     use super::*;
 
     #[test]
     fn finds_a_loaded_system_module() {
         let _module = get_module_handle(crate::wide_cstr!("kernel32.dll")).unwrap();
+    }
+
+    #[test]
+    fn queries_current_process_image_name() {
+        let mut empty = [];
+        assert_eq!(
+            query_process_image_name(current_process(), &mut empty).err(),
+            Some(Error::INSUFFICIENT_BUFFER)
+        );
+
+        let mut tiny = [MaybeUninit::uninit(); 4];
+        assert_eq!(
+            query_process_image_name(current_process(), &mut tiny).err(),
+            Some(Error::INSUFFICIENT_BUFFER)
+        );
+
+        let mut buf = vec![MaybeUninit::uninit(); 32_768];
+        let path = query_process_image_name(current_process(), &mut buf).unwrap();
+        assert!(!path.as_units().is_empty());
+        assert_eq!(path.as_units_with_nul().last(), Some(&0));
+
+        let actual = OsString::from_wide(path.as_units());
+        let actual_text = actual.to_string_lossy();
+        let actual_name = actual_text.rsplit('\\').next().unwrap();
+        let expected = std::env::current_exe().unwrap();
+        let expected_name = expected.file_name().unwrap().to_string_lossy();
+        assert!(
+            actual_name.eq_ignore_ascii_case(&expected_name),
+            "expected image name ending in {expected_name}, got {actual_text}"
+        );
     }
 }

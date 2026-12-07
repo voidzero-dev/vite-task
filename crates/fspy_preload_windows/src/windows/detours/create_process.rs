@@ -5,9 +5,11 @@ use std::{
 };
 
 use fspy_detours_sys::DetourUpdateProcessWithDll;
+use fspy_nostd::BorrowedHandle;
+use fspy_nostd_alloc::query_process_image_name_in;
 use fspy_shared::{
     ipc::{IpcStr, TrackingLoss},
-    windows::{query_process_image_name, unsupported_process_machine},
+    windows::unsupported_process_machine,
 };
 use winapi::{
     shared::{
@@ -86,6 +88,11 @@ impl PendingChild {
 
     fn process_handle(&self) -> HANDLE {
         self.process.as_raw_handle().cast()
+    }
+
+    fn borrowed_process_handle(&self) -> BorrowedHandle<'_> {
+        // SAFETY: `self.process` stays open for the lifetime of `&self`.
+        unsafe { BorrowedHandle::borrow_raw(self.process.as_raw_handle()) }
     }
 
     fn thread_handle(&self) -> HANDLE {
@@ -178,8 +185,8 @@ unsafe fn create_process_with_tracking(
     let client = unsafe { global_client() };
 
     let process_handle = child.process_handle();
-    // SAFETY: `process_handle` is a valid handle to the freshly created suspended child.
-    let prepared = unsafe { unsupported_process_machine(process_handle) }.map_or_else(
+    let borrowed_process = child.borrowed_process_handle();
+    let prepared = unsupported_process_machine(borrowed_process).map_or_else(
         || {
             let mut dll_path = client.ansi_dll_path().as_ptr().cast::<c_char>();
             // SAFETY: `process_handle` is a valid handle to the suspended child
@@ -193,11 +200,11 @@ unsafe fn create_process_with_tracking(
             // Publish-before-act: report the loss before resuming the untracked
             // child so the receiver cannot miss it if the root task exits soon
             // after the child finishes.
-            // SAFETY: `process_handle` is a valid handle to the suspended child.
-            let image_name = unsafe {
-                query_process_image_name(process_handle, fspy_nostd_alloc::pooled_bump())
-            };
-            let program = image_name.as_deref().map(IpcStr::from_wide);
+            let image_name =
+                query_process_image_name_in(borrowed_process, fspy_nostd_alloc::pooled_bump())
+                    .ok()
+                    .filter(|path| !path.as_units().is_empty());
+            let program = image_name.as_ref().map(|path| IpcStr::from_os_c_str(path.as_c_str()));
             client.report_loss(TrackingLoss::UnsupportedProcessArchitecture { program, machine });
             true
         },

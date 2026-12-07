@@ -3,18 +3,14 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering},
 };
 
-use allocator_api2::alloc::Allocator;
+use fspy_nostd::{BorrowedHandle, current_process};
 use winapi::DEFINE_GUID;
 use wincode::{SchemaRead, SchemaWrite};
-use windows_sys::Win32::{
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError},
-    System::{
-        LibraryLoader::GetProcAddress,
-        SystemInformation::IMAGE_FILE_MACHINE_UNKNOWN,
-        Threading::{
-            GetCurrentProcess, GetProcessInformation, IsWow64Process, PROCESS_MACHINE_INFORMATION,
-            PROCESS_NAME_WIN32, ProcessMachineTypeInfo, QueryFullProcessImageNameW,
-        },
+use windows_sys::Win32::System::{
+    LibraryLoader::GetProcAddress,
+    SystemInformation::IMAGE_FILE_MACHINE_UNKNOWN,
+    Threading::{
+        GetProcessInformation, IsWow64Process, PROCESS_MACHINE_INFORMATION, ProcessMachineTypeInfo,
     },
 };
 
@@ -133,10 +129,15 @@ fn self_wow64_machine(is_wow64_process2: IsWow64Process2Fn) -> Option<u16> {
     }
     let mut self_wow = IMAGE_FILE_MACHINE_UNKNOWN;
     let mut self_native = IMAGE_FILE_MACHINE_UNKNOWN;
-    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle for the
-    // current process and both output pointers are valid writable `u16`s.
-    let ok =
-        unsafe { is_wow64_process2(GetCurrentProcess(), &raw mut self_wow, &raw mut self_native) };
+    // SAFETY: `current_process()` is a valid pseudo-handle for the current
+    // process and both output pointers are valid writable `u16`s.
+    let ok = unsafe {
+        is_wow64_process2(
+            current_process().as_raw_handle(),
+            &raw mut self_wow,
+            &raw mut self_native,
+        )
+    };
     if ok == 0 {
         return None;
     }
@@ -151,9 +152,9 @@ fn self_is_wow64() -> Option<bool> {
         _ => {}
     }
     let mut is_wow64: i32 = 0;
-    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle and
-    // `is_wow64` is a valid writable `BOOL`.
-    if unsafe { IsWow64Process(GetCurrentProcess(), &raw mut is_wow64) } == 0 {
+    // SAFETY: `current_process()` is a valid pseudo-handle and `is_wow64` is a
+    // valid writable `BOOL`.
+    if unsafe { IsWow64Process(current_process().as_raw_handle(), &raw mut is_wow64) } == 0 {
         return None;
     }
     let wow = is_wow64 != 0;
@@ -173,21 +174,18 @@ enum Wow64Probe {
 
 /// `IsWow64Process2` fallback for [`unsupported_process_machine`] (Windows 10
 /// 1709+ / Server 2019+ when `ProcessMachineTypeInfo` is unavailable).
-///
-/// # Safety
-///
-/// `process_handle` must be a valid Windows process handle with at least
-/// `PROCESS_QUERY_LIMITED_INFORMATION` access.
-unsafe fn unsupported_process_machine_via_wow64_2(process_handle: *mut c_void) -> Wow64Probe {
+fn unsupported_process_machine_via_wow64_2(process: BorrowedHandle<'_>) -> Wow64Probe {
     let Some(is_wow64_process2) = is_wow64_process2_fn() else {
         return Wow64Probe::Unavailable;
     };
     let mut child_wow = IMAGE_FILE_MACHINE_UNKNOWN;
     let mut native_machine = IMAGE_FILE_MACHINE_UNKNOWN;
-    // SAFETY: `process_handle` is a valid process handle and both output
-    // pointers are valid writable `u16`s.
-    let child_ok =
-        unsafe { is_wow64_process2(process_handle, &raw mut child_wow, &raw mut native_machine) };
+    // SAFETY: `process` keeps the opaque handle open for the call and both
+    // output pointers are valid writable `u16`s. Windows validates the handle's
+    // object type and query access.
+    let child_ok = unsafe {
+        is_wow64_process2(process.as_raw_handle(), &raw mut child_wow, &raw mut native_machine)
+    };
     if child_ok == 0 {
         return Wow64Probe::Resolved(None);
     }
@@ -203,16 +201,12 @@ unsafe fn unsupported_process_machine_via_wow64_2(process_handle: *mut c_void) -
 
 /// `IsWow64Process` fallback for [`unsupported_process_machine`] (Windows
 /// versions before 10 1709 / Server 2016 that predate `IsWow64Process2`).
-///
-/// # Safety
-///
-/// `process_handle` must be a valid Windows process handle with at least
-/// `PROCESS_QUERY_LIMITED_INFORMATION` access.
-unsafe fn unsupported_process_machine_via_is_wow64(process_handle: *mut c_void) -> Option<u16> {
+fn unsupported_process_machine_via_is_wow64(process: BorrowedHandle<'_>) -> Option<u16> {
     let mut child_is_wow64: i32 = 0;
-    // SAFETY: `process_handle` is a valid process handle and `child_is_wow64`
-    // is a valid writable `BOOL`.
-    if unsafe { IsWow64Process(process_handle, &raw mut child_is_wow64) } == 0 {
+    // SAFETY: `process` keeps the opaque handle open for the call and
+    // `child_is_wow64` is a valid writable `BOOL`. Windows validates the
+    // handle's object type and query access.
+    if unsafe { IsWow64Process(process.as_raw_handle(), &raw mut child_is_wow64) } == 0 {
         return None;
     }
     let self_wow = self_is_wow64()?;
@@ -229,20 +223,16 @@ unsafe fn unsupported_process_machine_via_is_wow64(process_handle: *mut c_void) 
 /// spawned by a 64-bit process, or `Some(IMAGE_FILE_MACHINE_AMD64)` for an
 /// emulated x64 child spawned by a native ARM64 process on Windows 11 ARM64.
 /// Returns `None` when the architectures match or cannot be determined.
-///
-/// # Safety
-///
-/// `process_handle` must be a valid Windows process handle with at least
-/// `PROCESS_QUERY_LIMITED_INFORMATION` access.
 #[must_use]
-pub unsafe fn unsupported_process_machine(process_handle: *mut c_void) -> Option<u16> {
+pub fn unsupported_process_machine(process: BorrowedHandle<'_>) -> Option<u16> {
     let mut info = PROCESS_MACHINE_INFORMATION::default();
     let info_size = u32::try_from(size_of::<PROCESS_MACHINE_INFORMATION>()).ok()?;
-    // SAFETY: `process_handle` is a valid process handle and `info` is a
-    // writable `PROCESS_MACHINE_INFORMATION` buffer of `info_size` bytes.
+    // SAFETY: `process` keeps the opaque handle open for the call and `info`
+    // is a writable `PROCESS_MACHINE_INFORMATION` buffer of `info_size` bytes.
+    // Windows validates that `process` is a process handle with query access.
     let ok = unsafe {
         GetProcessInformation(
-            process_handle,
+            process.as_raw_handle(),
             ProcessMachineTypeInfo,
             (&raw mut info).cast(),
             info_size,
@@ -256,71 +246,11 @@ pub unsafe fn unsupported_process_machine(process_handle: *mut c_void) -> Option
         );
     }
 
-    // SAFETY: caller guarantees `process_handle` is valid with
-    // `PROCESS_QUERY_LIMITED_INFORMATION` access.
-    let probe = unsafe { unsupported_process_machine_via_wow64_2(process_handle) };
-    if let Wow64Probe::Resolved(result) = probe {
+    if let Wow64Probe::Resolved(result) = unsupported_process_machine_via_wow64_2(process) {
         return result;
     }
 
-    // SAFETY: caller guarantees `process_handle` is valid with
-    // `PROCESS_QUERY_LIMITED_INFORMATION` access.
-    unsafe { unsupported_process_machine_via_is_wow64(process_handle) }
-}
-
-/// Queries the full Win32 executable image path of `process_handle` as UTF-16
-/// code units (without a trailing NUL), allocating with `allocator`.
-///
-/// Uses fallible allocation so callers inside the Windows preload DLL can pass
-/// [`fspy_nostd_alloc::pooled_bump`] without touching the process heap or
-/// panicking on OOM.
-///
-/// # Safety
-///
-/// `process_handle` must be a valid Windows process handle with at least
-/// `PROCESS_QUERY_LIMITED_INFORMATION` access.
-#[must_use]
-pub unsafe fn query_process_image_name<A: Allocator>(
-    process_handle: *mut c_void,
-    allocator: A,
-) -> Option<allocator_api2::vec::Vec<u16, A>> {
-    // Windows paths are capped at 32,767 UTF-16 code units plus NUL.
-    const INITIAL_WIDE_LEN: usize = 260;
-    const MAX_WIDE_LEN: usize = 32_768;
-
-    let mut len: usize = INITIAL_WIDE_LEN;
-    let mut buf = allocator_api2::vec::Vec::new_in(allocator);
-    buf.try_reserve_exact(len).ok()?;
-    loop {
-        let cap = buf.capacity();
-        let mut size = u32::try_from(cap).ok()?;
-        // SAFETY: `process_handle` is valid and `buf` has capacity for `size`
-        // UTF-16 code units.
-        let ok = unsafe {
-            QueryFullProcessImageNameW(
-                process_handle,
-                PROCESS_NAME_WIN32,
-                buf.as_mut_ptr(),
-                &raw mut size,
-            )
-        };
-        if ok != 0 {
-            let written = usize::try_from(size).ok()?;
-            if written == 0 || written > cap {
-                return None;
-            }
-            // SAFETY: `QueryFullProcessImageNameW` initialized `written` UTF-16
-            // code units at the start of `buf`.
-            unsafe { buf.set_len(written) };
-            return Some(buf);
-        }
-        // SAFETY: `GetLastError` reads the calling thread's last-error code.
-        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || len >= MAX_WIDE_LEN {
-            return None;
-        }
-        len = (len * 2).min(MAX_WIDE_LEN);
-        buf.try_reserve_exact(len).ok()?;
-    }
+    unsupported_process_machine_via_is_wow64(process)
 }
 
 #[cfg(test)]
@@ -332,14 +262,15 @@ mod tests {
     };
 
     use allocator_api2::alloc::Global;
+    use fspy_nostd::{BorrowedHandle, current_process};
+    use fspy_nostd_alloc::query_process_image_name_in;
     use windows_sys::Win32::System::{
-        SystemInformation::IMAGE_FILE_MACHINE_I386,
-        Threading::{CREATE_SUSPENDED, GetCurrentProcess},
+        SystemInformation::IMAGE_FILE_MACHINE_I386, Threading::CREATE_SUSPENDED,
     };
 
     use super::{
-        Wow64Probe, query_process_image_name, unsupported_process_machine,
-        unsupported_process_machine_via_is_wow64, unsupported_process_machine_via_wow64_2,
+        Wow64Probe, unsupported_process_machine, unsupported_process_machine_via_is_wow64,
+        unsupported_process_machine_via_wow64_2,
     };
 
     struct KillOnDrop(Child);
@@ -372,18 +303,10 @@ mod tests {
 
     #[test]
     fn machine_detection_fast_path_and_wow64_fallbacks() {
-        // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle for the
-        // current process.
-        let current = unsafe { GetCurrentProcess() };
-        // SAFETY: `current` is the current process pseudo-handle.
-        unsafe {
-            assert_eq!(unsupported_process_machine(current), None);
-            assert_eq!(
-                unsupported_process_machine_via_wow64_2(current),
-                Wow64Probe::Resolved(None)
-            );
-            assert_eq!(unsupported_process_machine_via_is_wow64(current), None);
-        }
+        let current = current_process();
+        assert_eq!(unsupported_process_machine(current), None);
+        assert_eq!(unsupported_process_machine_via_wow64_2(current), Wow64Probe::Resolved(None));
+        assert_eq!(unsupported_process_machine_via_is_wow64(current), None);
 
         let cmd32 = syswow64_cmd_exe();
         let child = KillOnDrop(
@@ -393,27 +316,25 @@ mod tests {
                 .spawn()
                 .expect("failed to spawn suspended SysWOW64 cmd.exe"),
         );
-        let raw = child.0.as_raw_handle().cast();
+        // SAFETY: `child` stays alive and its handle remains open for this test.
+        let process = unsafe { BorrowedHandle::borrow_raw(child.0.as_raw_handle()) };
 
-        // SAFETY: `raw` is a valid handle to the suspended 32-bit child.
-        unsafe {
-            assert_eq!(unsupported_process_machine(raw), Some(IMAGE_FILE_MACHINE_I386));
-            assert_eq!(
-                unsupported_process_machine_via_wow64_2(raw),
-                Wow64Probe::Resolved(Some(IMAGE_FILE_MACHINE_I386))
-            );
-            assert_eq!(
-                unsupported_process_machine_via_is_wow64(raw),
-                Some(IMAGE_FILE_MACHINE_I386)
-            );
+        assert_eq!(unsupported_process_machine(process), Some(IMAGE_FILE_MACHINE_I386));
+        assert_eq!(
+            unsupported_process_machine_via_wow64_2(process),
+            Wow64Probe::Resolved(Some(IMAGE_FILE_MACHINE_I386))
+        );
+        assert_eq!(
+            unsupported_process_machine_via_is_wow64(process),
+            Some(IMAGE_FILE_MACHINE_I386)
+        );
 
-            let image_global =
-                query_process_image_name(raw, Global).expect("expected image name (Global)");
-            assert_ends_with_syswow64_cmd(&image_global);
+        let image_global =
+            query_process_image_name_in(process, Global).expect("expected image name (Global)");
+        assert_ends_with_syswow64_cmd(image_global.as_units());
 
-            let image_pooled = query_process_image_name(raw, fspy_nostd_alloc::pooled_bump())
-                .expect("expected image name (pooled_bump)");
-            assert_eq!(image_pooled.as_slice(), image_global.as_slice());
-        }
+        let image_pooled = query_process_image_name_in(process, fspy_nostd_alloc::pooled_bump())
+            .expect("expected image name (pooled_bump)");
+        assert_eq!(image_pooled.as_units_with_nul(), image_global.as_units_with_nul());
     }
 }

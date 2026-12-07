@@ -1369,6 +1369,8 @@ dependencies = [
  "derive_more",
  "flate2",
  "fspy_detours_sys",
+ "fspy_nostd",
+ "fspy_nostd_alloc",
  "fspy_preload_unix",
  "fspy_preload_windows",
  "fspy_seccomp_unotify",

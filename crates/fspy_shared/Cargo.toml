@@ -25,7 +25,6 @@ bytemuck = { workspace = true }
 omnipath = { workspace = true }
 winapi = { workspace = true, features = ["std"] }
 windows-sys = { workspace = true, features = [
-  "Win32_Foundation",
   "Win32_System_LibraryLoader",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
