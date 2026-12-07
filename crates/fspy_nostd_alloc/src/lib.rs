@@ -15,7 +15,7 @@
 #![cfg_attr(not(test), no_std)]
 
 mod c_string;
-#[cfg(any(unix, target_os = "none"))]
+#[cfg(any(unix, windows, target_os = "none"))]
 pub mod fs;
 #[cfg(any(unix, target_os = "none"))]
 mod mmap;

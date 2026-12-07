@@ -70,5 +70,5 @@ return their error directly, so that method deliberately does not exist there.
 - `env`: allocation-free process argument and environment iteration.
 - `fs`: filesystem operations with caller-owned paths and buffers.
 - `param`: page-size access.
-- `get_module_handle`: allocation-free lookup of an already-loaded Windows module.
-- `query_process_image_name`: allocation-free query of a Windows process executable image path into caller-owned storage.
+- `get_module_handle` / `get_proc_address`: allocation-free lookup of loaded Windows modules and exported symbols.
+- `query_process_image_name` / `get_process_machine` / `get_is_wow64_process2` / `is_wow64_process`: allocation-free Windows process inspection helpers.

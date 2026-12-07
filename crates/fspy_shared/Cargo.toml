@@ -24,11 +24,9 @@ vt_path = { workspace = true }
 bytemuck = { workspace = true }
 omnipath = { workspace = true }
 winapi = { workspace = true, features = ["std"] }
-windows-sys = { workspace = true, features = [
-  "Win32_System_LibraryLoader",
-  "Win32_System_SystemInformation",
-  "Win32_System_Threading",
-] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+winapi = { workspace = true, features = ["winbase"] }
 
 [dev-dependencies]
 assert2 = { workspace = true }

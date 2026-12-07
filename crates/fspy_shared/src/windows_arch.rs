@@ -3,9 +3,11 @@
 //! Separated from `windows` so the architecture matrix can be
 //! unit-tested on non-Windows hosts as well as on Windows.
 
-const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0;
-const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
-const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+pub const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0;
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+#[cfg(any(all(windows, target_arch = "aarch64"), test))]
+pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 
 /// Converts `IsWow64Process` booleans (used on Windows versions before 1709
 /// that predate `IsWow64Process2`, where only x86-on-x64 WOW64 exists) into
@@ -69,13 +71,12 @@ pub const fn detect_unsupported_machine(
 #[cfg(test)]
 mod tests {
     use super::{
-        IMAGE_FILE_MACHINE_UNKNOWN, detect_unsupported_machine, wow64_fallback_from_is_wow64,
+        IMAGE_FILE_MACHINE_AMD64 as AMD64, IMAGE_FILE_MACHINE_ARM64 as ARM64,
+        IMAGE_FILE_MACHINE_I386 as I386, IMAGE_FILE_MACHINE_UNKNOWN, detect_unsupported_machine,
+        wow64_fallback_from_is_wow64,
     };
 
-    const I386: u16 = 0x014c;
     const ARMNT: u16 = 0x01c4;
-    const AMD64: u16 = 0x8664;
-    const ARM64: u16 = 0xaa64;
 
     #[test]
     fn is_wow64_process_fallback_pre_1709() {

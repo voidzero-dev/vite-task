@@ -239,6 +239,24 @@ impl<'a, U: CStrUnit> CStr<'a, Fat, U> {
     }
 }
 
+impl<'a> From<&'a core::ffi::CStr> for CStr<'a, Thin> {
+    #[inline]
+    fn from(value: &'a core::ffi::CStr) -> Self {
+        // SAFETY: `core::ffi::CStr` is guaranteed non-null, immutable, and
+        // NUL-terminated for `'a`.
+        unsafe { Self::from_ptr(value.as_ptr().cast()) }
+    }
+}
+
+impl<'a> From<&'a core::ffi::CStr> for CStr<'a, Fat> {
+    #[inline]
+    fn from(value: &'a core::ffi::CStr) -> Self {
+        // SAFETY: `core::ffi::CStr::to_bytes_with_nul` ends with a single NUL
+        // byte and contains no interior NULs.
+        unsafe { Self::from_units_with_nul_unchecked(value.to_bytes_with_nul()) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::{mem::size_of, ptr::NonNull};

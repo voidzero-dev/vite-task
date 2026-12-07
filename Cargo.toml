@@ -142,7 +142,6 @@ shell-escape = "0.1.5"
 fspy_nostd = { path = "crates/fspy_nostd" }
 fspy_nostd_alloc = { path = "crates/fspy_nostd_alloc" }
 similar = "3.0.0"
-smallvec = "2.0.0-alpha.12"
 static_cell = "2"
 supports-color = "3.0.1"
 syn = "2"
