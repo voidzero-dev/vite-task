@@ -27,6 +27,11 @@ pub enum SpawnError {
     #[error("failed to prepare the command for injection: {0}")]
     Injection(std::io::Error),
 
+    /// The current process is already tracked by an outer fspy session, so a
+    /// second tracer cannot be started inside it.
+    #[error("already tracked by an outer fspy session")]
+    AlreadyTraced,
+
     #[error("underlying os error: {0}")]
     OsSpawn(std::io::Error),
 }

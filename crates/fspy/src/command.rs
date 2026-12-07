@@ -171,11 +171,16 @@ impl Command {
     ///
     /// # Errors
     ///
-    /// Returns [`SpawnError`] if program resolution fails or the process cannot be spawned.
+    /// Returns [`SpawnError::AlreadyTraced`] if the current process is already
+    /// tracked by an outer fspy session, or another [`SpawnError`] if program
+    /// resolution fails or the process cannot be spawned.
     pub async fn spawn(
         mut self,
         cancellation_token: CancellationToken,
     ) -> Result<TrackedChild, SpawnError> {
+        if crate::os_impl::is_traced_by_outer_fspy() {
+            return Err(SpawnError::AlreadyTraced);
+        }
         self.resolve_program()?;
         SPY_IMPL.spawn(self, cancellation_token).await
     }

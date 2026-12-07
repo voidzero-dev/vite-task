@@ -227,7 +227,7 @@ impl<'a> ExecutionMode<'a> {
                     spawn_command,
                     piped_mode,
                     fast_fail_token.clone(),
-                    state.tracking.injected_envs(),
+                    &state.tracking.injected_envs(),
                 )
                 .await
                 .map_err(ExecutionError::Spawn)?;
@@ -270,14 +270,10 @@ impl<'a> ExecutionMode<'a> {
                 })
             }
             Self::Uncached { pipe_writers: Some(mut pipe_writers) } => {
-                let child = spawn_piped(
-                    spawn_command,
-                    PipedMode::Plain,
-                    fast_fail_token.clone(),
-                    std::iter::empty::<(&OsStr, &OsStr)>(),
-                )
-                .await
-                .map_err(ExecutionError::Spawn)?;
+                let child =
+                    spawn_piped(spawn_command, PipedMode::Plain, fast_fail_token.clone(), &[])
+                        .await
+                        .map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = false,
                     elapsed = ?start.elapsed(),

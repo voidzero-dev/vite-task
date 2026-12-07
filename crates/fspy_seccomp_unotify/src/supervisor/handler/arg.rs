@@ -152,6 +152,11 @@ impl Fd {
     pub const fn cwd() -> Self {
         Self { fd: libc::AT_FDCWD }
     }
+
+    #[must_use]
+    pub const fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
 }
 
 impl FromSyscallArg for Fd {

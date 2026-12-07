@@ -10,7 +10,9 @@ use std::{
 };
 
 use allocator_api2::alloc::Global;
-use fspy_detours_sys::{DetourCopyPayloadToProcess, DetourUpdateProcessWithDll};
+use fspy_detours_sys::{
+    DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,
+};
 use fspy_nostd_alloc::query_process_image_name_in;
 use fspy_shared::{
     ipc::{AccessReceiver, PathAccess, access_channel},
@@ -32,6 +34,13 @@ use crate::{
     error::{SpawnError, TrackingIncomplete},
     ipc::ChannelAccesses,
 };
+
+/// Returns whether the current process is already traced by an outer fspy
+/// session via Detours payload injection.
+pub fn is_traced_by_outer_fspy() -> bool {
+    // SAFETY: `PAYLOAD_ID` is a static GUID and `pcbData` is optional (`_Out_opt_`).
+    unsafe { !DetourFindPayloadEx(&PAYLOAD_ID, std::ptr::null_mut()).is_null() }
+}
 
 enum TrackingState {
     Channel(AccessReceiver<Global>),
