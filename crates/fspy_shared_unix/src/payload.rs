@@ -2,9 +2,7 @@ use allocator_api2::alloc::Allocator;
 use base64::{Engine as _, prelude::BASE64_STANDARD_NO_PAD};
 use bstr::BStr;
 #[cfg(not(target_env = "musl"))]
-use fspy_shared::ipc::IpcStr;
-#[cfg(not(target_env = "musl"))]
-use fspy_shared::ipc::channel::ChannelConf;
+use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 use wincode::{SchemaRead, SchemaWrite};
 
 /// The payload as it travels between processes.
@@ -17,7 +15,7 @@ use wincode::{SchemaRead, SchemaWrite};
 #[derive(Debug, SchemaWrite, SchemaRead)]
 pub struct Payload<'a> {
     #[cfg(not(target_env = "musl"))]
-    pub ipc_channel_conf: ChannelConf<'a>,
+    pub ipc_channel_conf: AccessChannelConf<'a>,
     #[cfg(target_env = "musl")]
     pub ipc_channel_conf: core::marker::PhantomData<&'a ()>,
 

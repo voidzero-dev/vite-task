@@ -9,7 +9,9 @@ use core::{
 
 use super::{
     AsRawSlice,
-    layout::{CLOSED, MappedLayout, SlotState, to_usize},
+    layout::{
+        ANY_CLOSED, AbortSlotState, GATE_ABORTED, GATE_OVERFLOW, MappedLayout, SlotState, to_usize,
+    },
 };
 
 /// A shared-memory frame writer, usable from many threads and processes at
@@ -35,14 +37,14 @@ unsafe impl<M: Sync> Sync for ShmWriter<M> {}
 /// Why a frame could not be claimed.
 #[derive(thiserror::Error, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClaimError {
-    /// The CLOSED gate is set, by a seal, by an earlier failed claim, or by
-    /// [`ShmWriter::report_loss`]. Dropping the record is right in every
-    /// case: the receiver had stopped collecting, or that same bit already
+    /// A close gate is set, by a seal, by an earlier failed claim, or by
+    /// [`AbortFrameMut::finish`]. Dropping the record is right in every
+    /// case: the receiver had stopped collecting, or that same gate already
     /// fails its seal.
     #[error("the channel has been closed")]
     Closed,
     /// No room left, or a frame longer than the `u32::MAX` a descriptor
-    /// can describe. This claim set the CLOSED gate on its way out, so the
+    /// can describe. This claim set `GATE_OVERFLOW` on its way out, so the
     /// seal will fail and every later claim is refused.
     #[error("no space left in the shared-memory region")]
     Capacity,
@@ -70,26 +72,86 @@ impl<M: AsRawSlice> ShmWriter<M> {
         Some(Self { mapped, _mem: mem })
     }
 
-    /// Whether the CLOSED gate is set, by a seal, by a failed claim, or by
-    /// [`ShmWriter::report_loss`].
+    /// Whether any close gate is set, by a seal, by a failed claim, or by
+    /// [`AbortFrameMut::finish`].
     pub fn is_closed(&self) -> bool {
-        self.mapped.claims().load(Ordering::Relaxed) & CLOSED != 0
+        self.mapped.claims().load(Ordering::Relaxed) & ANY_CLOSED != 0
     }
 
-    /// Sets the CLOSED gate to report that this writer went on to perform an
-    /// operation it could not record.
+    /// Claims an opaque abort payload of `payload_size` bytes to abort the
+    /// channel (rule 4).
     ///
-    /// The seal then fails and every later claim is refused, so the receiver
-    /// learns the frames are incomplete rather than mistaking what arrived
-    /// for the whole trace.
+    /// Unlike [`Self::claim_frame`], `payload_size` may be zero (which needs no
+    /// payload bytes and cannot fail on capacity). The channel stays open until
+    /// [`AbortFrameMut::finish`] runs; dropping the returned handle abandons
+    /// the abort cleanly, as if the writer died before performing the
+    /// unrecorded action.
     ///
-    /// Storing the gate rather than or-ing it in drops the claim count,
-    /// which nothing reads once the gate is set. The seal fails on the
-    /// bit before it looks at the count, and a claim that reads the
-    /// cleared count reads the gate along with it, so it gives up
-    /// before using a slot index.
-    pub fn report_loss(&self) {
-        self.mapped.claims().store(CLOSED, Ordering::Relaxed);
+    /// If the payload area has no room for `payload_size` bytes (or it exceeds
+    /// `u32::MAX`), this sets `GATE_OVERFLOW` and returns
+    /// [`ClaimError::Capacity`] so the receiver still knows records were lost.
+    pub fn claim_abort(&self, payload_size: usize) -> Result<AbortFrameMut<'_>, ClaimError> {
+        let mapped = self.mapped;
+        if self.is_closed() {
+            return Err(ClaimError::Closed);
+        }
+
+        let Some(payload_size) = NonZeroUsize::new(payload_size) else {
+            return Ok(AbortFrameMut {
+                claims: self.mapped.claims(),
+                abort_slot: self.mapped.abort_slot(),
+                slot_to_commit: AbortSlotState::CommittedEmpty.encode(),
+                content: &mut [],
+            });
+        };
+
+        let mark_overflow = || {
+            self.mark_overflow();
+            ClaimError::Capacity
+        };
+
+        let Ok(payload_size) = NonZeroU32::try_from(payload_size) else {
+            return Err(mark_overflow());
+        };
+        let reservation = u64::from(payload_size.get());
+        let payload_start = mapped.payload_reserved().fetch_add(reservation, Ordering::Relaxed);
+        let Some(payload_offset) =
+            fitted_offset(payload_start, payload_size.get(), mapped.payload_len)
+        else {
+            return Err(mark_overflow());
+        };
+
+        // SAFETY: the reservation owns this span exclusively inside the payload
+        // area; nothing reads it until `AbortFrameMut::finish` publishes its
+        // descriptor into `abort_slot` and sets `GATE_ABORTED`.
+        let content = unsafe {
+            slice::from_raw_parts_mut(
+                mapped.payload_start.add(to_usize(payload_offset)).as_ptr(),
+                to_usize(payload_size.get()),
+            )
+        };
+        Ok(AbortFrameMut {
+            claims: self.mapped.claims(),
+            abort_slot: self.mapped.abort_slot(),
+            slot_to_commit: AbortSlotState::Committed { offset: payload_offset, len: payload_size }
+                .encode(),
+            content,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn try_abort(&self, payload: &[u8]) -> bool {
+        let Ok(mut frame) = self.claim_abort(payload.len()) else {
+            return false;
+        };
+        frame.copy_from_slice(payload);
+        frame.finish();
+        true
+    }
+
+    /// Marks the channel overflowed, shutting it against further claims.
+    fn mark_overflow(&self) {
+        self.mapped.claims().fetch_or(GATE_OVERFLOW, Ordering::Relaxed);
     }
 
     /// Claims a frame of exactly `frame_size` bytes. Wait-free: two
@@ -98,22 +160,28 @@ impl<M: AsRawSlice> ShmWriter<M> {
     /// The receiver cannot see the frame until [`FrameMut::finish`]
     /// commits it. Dropping it gives the claim up, and the receiver
     /// ignores the slot as if the writer had died. A claim that does not
-    /// fit returns [`ClaimError::Capacity`], after setting the CLOSED
-    /// gate.
+    /// fit returns [`ClaimError::Capacity`], after setting `GATE_OVERFLOW`.
     pub fn claim_frame(&self, frame_size: NonZeroUsize) -> Result<FrameMut<'_>, ClaimError> {
         let mapped = self.mapped;
 
-        // The loss report (rule 1): the gate marks the frames incomplete
-        // and shuts the channel down for later claims.
-        let report_loss = || {
-            self.report_loss();
+        // Best-effort fast path: bail before reserving payload bytes when a
+        // gate is already shut, avoiding unnecessary atomic RMWs and spurious
+        // `Capacity` errors for late writers.
+        if self.is_closed() {
+            return Err(ClaimError::Closed);
+        }
+
+        // Capacity overflow (rule 1): the overflow gate marks the frames
+        // incomplete and shuts the channel down for later claims.
+        let mark_overflow = || {
+            self.mark_overflow();
             ClaimError::Capacity
         };
 
         // A frame too long for the descriptor's 32-bit length field cannot
         // be described, so this conversion is the oversize check.
         let Ok(frame_size) = NonZeroU32::try_from(frame_size) else {
-            return Err(report_loss());
+            return Err(mark_overflow());
         };
         // The payload space this claim takes, as the counter's `u64`.
         // Widening a 32-bit size never loses anything.
@@ -124,17 +192,17 @@ impl<M: AsRawSlice> ShmWriter<M> {
         let Some(payload_offset) =
             fitted_offset(payload_start, frame_size.get(), mapped.payload_len)
         else {
-            return Err(report_loss());
+            return Err(mark_overflow());
         };
 
         let claims = mapped.claims().fetch_add(1, Ordering::Relaxed);
-        if claims & CLOSED != 0 {
-            // Not a loss: the receiver had already stopped collecting when
-            // this record was refused.
+        if claims & ANY_CLOSED != 0 {
+            // Not an overflow: the channel had already closed when this record
+            // was refused.
             return Err(ClaimError::Closed);
         }
         let Some(slot) = self.mapped.table().get(to_usize(claims)) else {
-            return Err(report_loss());
+            return Err(mark_overflow());
         };
 
         // SAFETY: the claim reserved this span for itself, and the check
@@ -221,5 +289,54 @@ impl FrameMut<'_> {
         // Rule 2: `Release` orders every payload write before the
         // descriptor. This writer owns the slot, so a store is enough.
         self.slot.store(self.slot_to_commit, Ordering::Release);
+    }
+}
+
+/// An exclusively owned abort payload, claimed but not yet published.
+///
+/// [`AbortFrameMut::finish`] publishes the payload into the channel's abort
+/// slot (first writer wins) and sets `GATE_ABORTED`. Dropping without calling
+/// `finish` abandons the abort cleanly, leaving the channel open.
+#[derive(Debug)]
+pub struct AbortFrameMut<'a> {
+    claims: &'a AtomicU64,
+    abort_slot: &'a AtomicU64,
+    slot_to_commit: u64,
+    content: &'a mut [u8],
+}
+
+impl Deref for AbortFrameMut<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.content
+    }
+}
+
+impl DerefMut for AbortFrameMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.content
+    }
+}
+
+impl AbortFrameMut<'_> {
+    /// Commits the abort payload and shuts the channel against further claims.
+    ///
+    /// First writer wins `abort_slot`; concurrent losers still synchronize with
+    /// the winner and ensure `GATE_ABORTED` is visible before returning
+    /// (rule 4).
+    ///
+    /// If a writer dies in the single-instruction window between winning
+    /// `abort_slot` and setting `GATE_ABORTED`, `seal` succeeds unless another
+    /// writer later aborts, in which case `seal` observes `GATE_ABORTED` with
+    /// the first writer's already-committed payload.
+    pub fn finish(self) {
+        let _ = self.abort_slot.compare_exchange(
+            0,
+            self.slot_to_commit,
+            Ordering::Release,
+            Ordering::Acquire,
+        );
+        self.claims.fetch_or(GATE_ABORTED, Ordering::Release);
     }
 }
