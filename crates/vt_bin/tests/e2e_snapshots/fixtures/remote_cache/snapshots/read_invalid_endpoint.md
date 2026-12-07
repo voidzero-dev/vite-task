@@ -1,29 +1,12 @@
 # read_invalid_endpoint
 
-## `VP_REMOTE_CACHE_URL=cache.example/projects/test vt run build`
+## `VP_REMOTE_CACHE_URL=ftp://cache.example/projects/test vt run build`
 
-The failed fetch is the miss reason. Read failures aren't warnings.
+An unsupported URL scheme fails before running tasks.
 
-```
-$ vtt write-file dist/output.txt built ○ cache miss: remote cache fetch failed, executing
-```
-
-## `vt run --last-details`
+**Exit code:** 1
 
 ```
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    Vite+ Task Runner • Execution Summary
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-Statistics:   1 task • 0 cache hits • 1 cache miss
-Performance:  0% cache hit rate
-
-Task Details:
-────────────────────────────────────────────────
-  [1] remote-cache#build: $ vtt write-file dist/output.txt built ✓
-      → Cache miss: remote cache fetch failed
-        ↳ invalid endpoint
-        ↳ relative URL without a base
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+error: Invalid value for VP_REMOTE_CACHE_URL
+* URL scheme must be http or https
 ```

@@ -3,7 +3,7 @@ use std::{cell::SyncUnsafeCell, ffi::CStr, mem::MaybeUninit};
 use allocator_api2::alloc::Allocator;
 use fspy_detours_sys::DetourCopyPayloadToProcess;
 use fspy_shared::{
-    ipc::{PathAccess, channel::Sender},
+    ipc::{AccessSender, PathAccess},
     windows::{PAYLOAD_ID, Payload},
 };
 use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
@@ -11,17 +11,17 @@ use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
 pub struct Client<'a> {
     payload: Payload<'a>,
     payload_bytes: &'a [u8],
-    ipc_sender: Option<Sender>,
+    ipc_sender: Option<AccessSender>,
 }
 
 impl<'a> Client<'a> {
     pub fn from_payload_bytes(payload_bytes: &'a [u8], allocator: impl Allocator) -> Self {
         let payload: Payload<'a> = wincode::deserialize_exact(payload_bytes).unwrap();
 
-        // `None` when the channel is already over, which happens when this
-        // process starts after the root target exited. Nothing is said
-        // about it: a detours DLL writing to the traced process's stderr
-        // corrupts whatever that process is printing.
+        // `None` when the channel is already closed — because the root target
+        // exited, the channel overflowed, or an earlier process aborted
+        // tracking. Nothing is said about it: a detours DLL writing to the
+        // traced process's stderr corrupts whatever that process is printing.
         let ipc_sender = payload.channel_conf.sender(allocator);
 
         Self { payload, payload_bytes, ipc_sender }
