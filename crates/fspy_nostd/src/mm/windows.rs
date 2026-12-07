@@ -7,7 +7,6 @@ use bitflags::bitflags;
 use windows_sys::Win32::{
     Foundation::HANDLE,
     System::{
-        LibraryLoader::GetProcAddress,
         Memory::{
             CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_ADDRESS_REQUIREMENTS,
             MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0, MEM_EXTENDED_PARAMETER_1,
@@ -19,7 +18,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{BorrowedHandle, OwnedHandle, Result, SecurityAttributes};
+use crate::{BorrowedHandle, CStr, OwnedHandle, Result, SecurityAttributes, Thin};
 
 /// Page protection for a file mapping.
 ///
@@ -193,13 +192,13 @@ pub struct MapViewOfFile3 {
 #[must_use]
 pub fn get_map_view_of_file3() -> Option<MapViewOfFile3> {
     let kernelbase = crate::windows::get_module_handle(crate::wide_cstr!("kernelbase.dll")).ok()?;
-    // SAFETY: `kernelbase` is a loaded module handle and the symbol name is a
-    // NUL-terminated ANSI string.
-    let symbol = unsafe { GetProcAddress(kernelbase.as_ptr(), c"MapViewOfFile3".as_ptr().cast()) }?;
+    // SAFETY: `kernelbase.dll` remains loaded for the lifetime of the process.
+    let symbol = unsafe {
+        crate::windows::get_proc_address(kernelbase, CStr::<Thin>::from(c"MapViewOfFile3"))
+    }?;
     // SAFETY: `MapViewOfFile3` has exactly the signature of `MapViewOfFile3Fn`.
-    let function = unsafe {
-        core::mem::transmute::<unsafe extern "system" fn() -> isize, MapViewOfFile3Fn>(symbol)
-    };
+    let function =
+        unsafe { core::mem::transmute::<*mut c_void, MapViewOfFile3Fn>(symbol.as_ptr()) };
     Some(MapViewOfFile3 { function })
 }
 

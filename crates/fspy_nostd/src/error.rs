@@ -2,7 +2,8 @@
 use libc::__error;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ENOUGH_MEMORY, GetLastError,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY,
+    GetLastError,
 };
 
 /// An operating-system error code.
@@ -56,6 +57,8 @@ impl Error {
 impl Error {
     /// The buffer supplied to the call was too small.
     pub const INSUFFICIENT_BUFFER: Self = Self(ERROR_INSUFFICIENT_BUFFER);
+    /// The returned data did not satisfy the expected format.
+    pub const INVALID_DATA: Self = Self(ERROR_INVALID_DATA);
     /// The requested file does not exist.
     pub const NOENT: Self = Self(ERROR_FILE_NOT_FOUND);
     /// Storage could not be allocated.
