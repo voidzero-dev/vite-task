@@ -5,7 +5,7 @@ use allocator_api2::{alloc::Allocator, vec::Vec};
 use bstr::BStr;
 use fspy_nostd::{CWD, Error, Result};
 use fspy_nostd_alloc::CString;
-use fspy_shared::ipc::{IpcStr, channel::ChannelConf};
+use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 use phf::{Set, phf_set};
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -30,7 +30,7 @@ const DYLD_INSERT_LIBRARIES: &[u8] = b"DYLD_INSERT_LIBRARIES";
 /// process environment.
 #[derive(Debug, SchemaWrite, SchemaRead)]
 pub struct Payload<'a> {
-    pub ipc_channel_conf: ChannelConf<'a>,
+    pub ipc_channel_conf: AccessChannelConf<'a>,
     pub preload_path: &'a IpcStr,
     pub bash_path: &'a IpcStr,
     pub coreutils_path: &'a IpcStr,
@@ -97,7 +97,7 @@ impl<'a> EncodedPayload<'a> {
 
     /// Returns the shared-memory IPC channel configuration.
     #[must_use]
-    pub const fn ipc_channel_conf(&self) -> ChannelConf<'a> {
+    pub const fn ipc_channel_conf(&self) -> AccessChannelConf<'a> {
         self.payload.ipc_channel_conf
     }
 
@@ -339,7 +339,7 @@ mod tests {
         };
 
         use allocator_api2::alloc::Global;
-        use fspy_shared::ipc::{IpcStr, channel::channel};
+        use fspy_shared::ipc::{IpcStr, access_channel};
 
         use super::{EncodedPayload, Payload};
         use crate::nostd_exec::{Exec, to_vec_in};
@@ -352,7 +352,7 @@ mod tests {
         fs::write(&outer, format!("#!{}\n", inner.display())).unwrap();
         fs::set_permissions(&outer, Permissions::from_mode(0o755)).unwrap();
 
-        let receiver = channel(1 << 30, Global).unwrap();
+        let receiver = access_channel(1 << 30, Global).unwrap();
         let payload = EncodedPayload::encode(
             Payload {
                 ipc_channel_conf: receiver.conf(),
@@ -376,12 +376,12 @@ mod tests {
         use std::os::unix::ffi::OsStrExt as _;
 
         use allocator_api2::alloc::Global;
-        use fspy_shared::ipc::{IpcStr, channel::channel};
+        use fspy_shared::ipc::{IpcStr, access_channel};
 
         use super::{DYLD_INSERT_LIBRARIES, EncodedPayload, PAYLOAD_ENV_NAME, Payload};
         use crate::nostd_exec::{Exec, to_vec_in};
 
-        let receiver = channel(1 << 30, Global).unwrap();
+        let receiver = access_channel(1 << 30, Global).unwrap();
         let preload = b"/tmp/fspy_preload.dylib";
         let payload = EncodedPayload::encode(
             Payload {
@@ -447,12 +447,12 @@ mod tests {
     #[test]
     fn inject_env_sets_dyld_and_payload_without_modifying_program() {
         use allocator_api2::alloc::Global;
-        use fspy_shared::ipc::{IpcStr, channel::channel};
+        use fspy_shared::ipc::{IpcStr, access_channel};
 
         use super::{DYLD_INSERT_LIBRARIES, EncodedPayload, PAYLOAD_ENV_NAME, Payload};
         use crate::nostd_exec::{Exec, to_vec_in};
 
-        let receiver = channel(1 << 30, Global).unwrap();
+        let receiver = access_channel(1 << 30, Global).unwrap();
         let preload = b"/tmp/fspy_preload.dylib";
         let payload = EncodedPayload::encode(
             Payload {

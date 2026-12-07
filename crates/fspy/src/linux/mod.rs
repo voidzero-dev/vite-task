@@ -6,7 +6,7 @@ use std::{
     sync::RwLock,
 };
 
-use fspy_shared::ipc::{IpcStr, PathAccess, channel::channel};
+use fspy_shared::ipc::{IpcStr, PathAccess, access_channel};
 use fspy_shared_unix::linux::{BOOTSTRAP_ENV_NAME, Bootstrap, Target, encode_bootstrap};
 use futures_util::FutureExt as _;
 use linux_raw_sys::{
@@ -36,7 +36,9 @@ pub struct SpyImpl {
     /// from the temp directory (e.g. by `systemd-tmpfiles`) can be lazily
     /// re-materialized on `ENOENT`.
     preload_path: RwLock<Option<Box<IpcStr>>>,
-    seccomp_available: bool,
+    /// The `errno` that installing a seccomp filter failed with, or `None`
+    /// when this environment permits it.
+    seccomp_errno: Option<i32>,
 }
 
 impl SpyImpl {
@@ -47,8 +49,8 @@ impl SpyImpl {
         reason = "matches cross-platform SpyImpl::init() -> io::Result<Self> signature"
     )]
     pub fn init() -> io::Result<Self> {
-        let seccomp_available = probe_seccomp_available();
-        let preload_path = if seccomp_available {
+        let seccomp_errno = probe_seccomp().err();
+        let preload_path = if seccomp_errno.is_none() {
             let materialized = materialize_preload();
             if materialized.is_none() {
                 tracing::warn!(
@@ -60,11 +62,11 @@ impl SpyImpl {
         } else {
             None
         };
-        Ok(Self { preload_path: RwLock::new(preload_path), seccomp_available })
+        Ok(Self { preload_path: RwLock::new(preload_path), seccomp_errno })
     }
 
     fn preload_path(&self) -> Option<Box<IpcStr>> {
-        if !self.seccomp_available {
+        if self.seccomp_errno.is_some() {
             return None;
         }
         self.preload_path
@@ -94,7 +96,14 @@ impl SpyImpl {
         cancellation_token: CancellationToken,
     ) -> Result<TrackedChild, SpawnError> {
         let Some(mut preload_path) = self.preload_path() else {
-            return spawn_untracked(command, cancellation_token);
+            let reason =
+                self.seccomp_errno.map_or(TrackingIncomplete::TrackerUnavailable, |errno| {
+                    TrackingIncomplete::SeccompInstallFailed {
+                        program: command.target_program().into(),
+                        errno,
+                    }
+                });
+            return spawn_untracked(command, cancellation_token, reason);
         };
         // If the cached launcher binary was removed mid-process (e.g. by
         // `systemd-tmpfiles`), re-materialize before building `tokio_command`
@@ -103,12 +112,19 @@ impl SpyImpl {
         if !Path::new(preload_path.as_os_str()).exists() {
             match self.rematerialize_preload(&preload_path) {
                 Some(new_path) => preload_path = new_path,
-                None => return spawn_untracked(command, cancellation_token),
+                None => {
+                    return spawn_untracked(
+                        command,
+                        cancellation_token,
+                        TrackingIncomplete::TrackerUnavailable,
+                    );
+                }
             }
         }
 
-        let ipc_receiver = channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
-            .map_err(SpawnError::ChannelCreation)?;
+        let ipc_receiver =
+            access_channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
+                .map_err(SpawnError::ChannelCreation)?;
 
         let (read_end, write_end) = create_error_pipe().map_err(SpawnError::OsSpawn)?;
         let pipe_reader = tokio::net::unix::pipe::Receiver::from_owned_fd(read_end)
@@ -240,6 +256,7 @@ async fn await_startup_handshake(
 fn spawn_untracked(
     command: Command,
     cancellation_token: CancellationToken,
+    reason: TrackingIncomplete,
 ) -> Result<TrackedChild, SpawnError> {
     let mut tokio_command = command.into_tokio_command();
     let mut child = tokio_command.spawn().map_err(SpawnError::OsSpawn)?;
@@ -255,7 +272,7 @@ fn spawn_untracked(
                     child.wait().await?
                 }
             };
-            io::Result::Ok(ChildTermination { status, path_accesses: Err(TrackingIncomplete) })
+            io::Result::Ok(ChildTermination { status, path_accesses: Err(reason) })
         })
         .map(|f| f?)
         .boxed(),
@@ -275,13 +292,14 @@ fn materialize_preload() -> Option<Box<IpcStr>> {
 
 /// Probes once on a dedicated short-lived OS thread whether
 /// `PR_SET_NO_NEW_PRIVS` and `seccomp(SECCOMP_SET_MODE_FILTER)` with
-/// `SECCOMP_RET_TRAP` are permitted in the current environment.
+/// `SECCOMP_RET_TRAP` are permitted in the current environment, returning the
+/// `errno` of the call that failed.
 ///
 /// Both `PR_SET_NO_NEW_PRIVS` and `SECCOMP_SET_MODE_FILTER` (without
 /// `SECCOMP_FILTER_FLAG_TSYNC`) are per-thread in Linux, so running the probe
 /// on a dedicated thread avoids `fork()` in multi-threaded processes while
 /// leaving every other thread completely unaffected.
-fn probe_seccomp_available() -> bool {
+fn probe_seccomp() -> Result<(), i32> {
     const SENTINEL_SYSNO: u32 = 0x7fff_ffff;
 
     let Ok(handle) = std::thread::Builder::new().name("fspy-seccomp-probe".into()).spawn(|| {
@@ -309,14 +327,17 @@ fn probe_seccomp_available() -> bool {
         // SAFETY: installs a per-thread seccomp filter on this short-lived
         // probe thread using a valid stack-local cBPF program.
         unsafe {
-            syscalls::syscall!(Sysno::prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).is_ok()
-                && syscalls::syscall!(Sysno::seccomp, SECCOMP_SET_MODE_FILTER, 0, &raw const prog)
-                    .is_ok()
+            syscalls::syscall!(Sysno::prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+                .and_then(|_| {
+                    syscalls::syscall!(Sysno::seccomp, SECCOMP_SET_MODE_FILTER, 0, &raw const prog)
+                })
+                .map(drop)
+                .map_err(syscalls::Errno::into_raw)
         }
     }) else {
-        return false;
+        return Err(libc::EAGAIN);
     };
-    handle.join().unwrap_or(false)
+    handle.join().unwrap_or(Err(libc::EAGAIN))
 }
 
 /// Creates a `CLOEXEC` pipe whose read end is non-blocking (for tokio's async

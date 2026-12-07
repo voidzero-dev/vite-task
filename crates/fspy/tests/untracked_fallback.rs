@@ -1,7 +1,7 @@
 //! Tests for Linux untracked fallback and authentic exec errors:
 //! - When `seccomp` is blocked by an outer sandbox, `fspy` runs commands
-//!   untracked and reports `Err(TrackingIncomplete)` rather than failing every
-//!   spawn.
+//!   untracked and reports `Err(TrackingIncomplete::SeccompInstallFailed)`
+//!   rather than failing every spawn.
 //! - Authentic exec errors (such as `ENOEXEC` on a script without a `#!` line)
 //!   propagate normally and keep the trace complete.
 #![cfg(target_os = "linux")]
@@ -53,7 +53,8 @@ async fn exec_errors_are_not_reported_as_lost() {
 
 /// When an outer sandbox blocks `SYS_seccomp` with `EPERM`, `fspy` detects
 /// this during initialization, runs spawned commands untracked, and reports
-/// `Err(TrackingIncomplete)` so callers do not cache partial traces.
+/// the failed install with its program and `errno` so callers do not cache
+/// partial traces.
 #[test]
 fn seccomp_blocked_sandbox_falls_back_to_untracked() {
     let cmd = command_for_fn!((), |()| {
@@ -103,7 +104,13 @@ fn seccomp_blocked_sandbox_falls_back_to_untracked() {
             let termination = tracked.wait_handle.await.unwrap();
             assert!(termination.status.success());
             assert_eq!(stdout, b"sandbox-ok\n");
-            assert!(matches!(termination.path_accesses, Err(TrackingIncomplete)));
+            let Err(TrackingIncomplete::SeccompInstallFailed { program, errno }) =
+                termination.path_accesses
+            else {
+                panic!("the untracked spawn did not report the failed seccomp install");
+            };
+            assert_eq!(program, std::path::Path::new("/bin/echo"));
+            assert_eq!(errno, EPERM.cast_signed());
         });
     });
 

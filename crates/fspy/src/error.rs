@@ -43,14 +43,19 @@ pub enum TrackingIncomplete {
     #[error("the tracking channel ran out of capacity")]
     ChannelCapacityExceeded,
 
-    /// Installing the Linux seccomp-unotify filter failed before executing a
-    /// binary, so it ran untracked.
+    /// Installing the Linux seccomp filter failed before executing a binary,
+    /// so it ran untracked.
     #[error(
         "could not install seccomp filter for `{}`: {}",
         .program.display(),
         std::io::Error::from_raw_os_error(*.errno)
     )]
     SeccompInstallFailed { program: PathBuf, errno: i32 },
+
+    /// The Linux file-access tracker binary could not be written to the temp
+    /// directory, so the command ran untracked.
+    #[error("could not prepare the Linux file-access tracker")]
+    TrackerUnavailable,
 }
 
 impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {

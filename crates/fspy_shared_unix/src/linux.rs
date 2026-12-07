@@ -14,7 +14,7 @@ use fspy_nostd_alloc::{
     CString,
     fs::{fd_path, format_proc_self_fd, resolve_path_at},
 };
-use fspy_shared::ipc::{IpcStr, channel::ChannelConf};
+use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::{
@@ -74,7 +74,7 @@ pub enum Target<'a> {
 /// [`BOOTSTRAP_ENV_NAME`].
 #[derive(Debug, SchemaWrite, SchemaRead)]
 pub struct Bootstrap<'a> {
-    pub ipc_channel_conf: ChannelConf<'a>,
+    pub ipc_channel_conf: AccessChannelConf<'a>,
     pub preload_path: &'a IpcStr,
     pub target: Target<'a>,
 }
@@ -363,7 +363,7 @@ mod tests {
     };
 
     use allocator_api2::alloc::Global;
-    use fspy_shared::ipc::channel::channel;
+    use fspy_shared::ipc::access_channel;
 
     use super::*;
 
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn bootstrap_round_trips_all_target_variants() {
-        let receiver = channel(1 << 30, Global).unwrap();
+        let receiver = access_channel(1 << 30, Global).unwrap();
         let preload = IpcStr::from_bytes(b"/tmp/fspy_preload");
         let target_path = IpcStr::from_bytes(b"/usr/bin/env");
         let execfn = IpcStr::from_bytes(b"env");
