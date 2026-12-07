@@ -105,14 +105,17 @@ pub(super) async fn update_cache(
     // `Err` means tracking was incomplete or delegated to an outer tracker, so
     // we must not build a cache entry from missing or partial accesses.
     #[cfg(fspy)]
-    let path_accesses = match path_accesses.map(Result::as_ref).transpose() {
-        Ok(accesses) => accesses,
-        Err(fspy::UntrackedReason::Incomplete) => {
-            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete);
+    let path_accesses = match path_accesses {
+        Some(Ok(accesses)) => Some(accesses),
+        Some(Err(fspy::UntrackedReason::Incomplete(reason))) => {
+            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
+                reason.clone(),
+            ));
         }
-        Err(fspy::UntrackedReason::Nested) => {
+        Some(Err(fspy::UntrackedReason::Nested)) => {
             return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking);
         }
+        None => None,
     };
 
     // Every schema version's folder is in the task cache, not only this one.

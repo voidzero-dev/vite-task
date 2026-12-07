@@ -1,10 +1,7 @@
 use allocator_api2::alloc::Global;
-use fspy_shared::ipc::{
-    PathAccess,
-    channel::{FrameReader, Receiver},
-};
+use fspy_shared::ipc::{AccessCloseError, AccessReader, AccessReceiver, PathAccess};
 
-use crate::error::UntrackedReason;
+use crate::error::TrackingIncomplete;
 
 /// Shared memory for one tracked run's file-access records.
 ///
@@ -35,11 +32,11 @@ pub fn shm_capacity() -> usize {
 
 /// The path accesses a run reported through the IPC channel.
 pub struct ChannelAccesses {
-    frames: FrameReader,
+    reader: AccessReader,
 }
 
-impl TryFrom<Receiver<Global>> for ChannelAccesses {
-    type Error = UntrackedReason;
+impl TryFrom<AccessReceiver<Global>> for ChannelAccesses {
+    type Error = TrackingIncomplete;
 
     /// Closes the channel and takes every record it collected.
     ///
@@ -53,16 +50,60 @@ impl TryFrom<Receiver<Global>> for ChannelAccesses {
     /// [`UntrackedReason::Incomplete`] when a tracked process could not record
     /// something it went on to do. What did arrive is then a subset of
     /// what the run really touched, so none of it is handed back.
-    fn try_from(receiver: Receiver<Global>) -> Result<Self, UntrackedReason> {
-        Ok(Self { frames: receiver.close().map_err(|_| UntrackedReason::Incomplete)? })
+    fn try_from(receiver: AccessReceiver<Global>) -> Result<Self, TrackingIncomplete> {
+        match receiver.close() {
+            Ok(reader) => Ok(Self { reader }),
+            Err(AccessCloseError::Capacity) => Err(TrackingIncomplete::ChannelCapacityExceeded),
+            Err(AccessCloseError::Reported(report)) => {
+                // Decode into an owned `TrackingIncomplete`; `report` drops
+                // here, immediately releasing the shared-memory mapping.
+                Err(report.decode().into())
+            }
+        }
     }
 }
 
 impl ChannelAccesses {
     pub fn iter_path_accesses(&self) -> impl Iterator<Item = PathAccess<'_>> {
-        self.frames.iter().map(|frame| {
-            wincode::deserialize_exact(frame)
-                .expect("committed frames are complete under the channel protocol")
-        })
+        self.reader.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use allocator_api2::alloc::Global;
+    use fspy_shared::ipc::{IpcStr, TrackingLoss, access_channel};
+
+    use super::ChannelAccesses;
+    use crate::error::TrackingIncomplete;
+
+    #[test]
+    fn channel_accesses_decodes_reported_loss() {
+        let receiver = access_channel(1 << 30, Global).unwrap();
+        let sender = receiver.sender().unwrap();
+
+        #[cfg(unix)]
+        let raw = b"/usr/bin/esbuild";
+        #[cfg(unix)]
+        let program = IpcStr::from_bytes(raw);
+        #[cfg(windows)]
+        let raw: Vec<u16> = r"C:\tools\esbuild.exe".encode_utf16().collect();
+        #[cfg(windows)]
+        let program = IpcStr::from_wide(&raw);
+
+        sender.report_loss(&TrackingLoss::SeccompInstallFailed { program, errno: 1 });
+        drop(sender);
+
+        let Err(incomplete) = ChannelAccesses::try_from(receiver) else {
+            panic!("expected TrackingIncomplete");
+        };
+        let expected_path = PathBuf::from(program.to_cow_os_str().into_owned());
+        assert_eq!(
+            incomplete,
+            TrackingIncomplete::SeccompInstallFailed { program: expected_path, errno: 1 }
+        );
+        assert!(incomplete.to_string().contains("could not install seccomp filter"));
     }
 }

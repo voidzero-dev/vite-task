@@ -28,10 +28,7 @@ mod runtime {
         page_bump, pooled_bump,
     };
     use fspy_shared::{
-        ipc::{
-            AccessMode, IpcPath, IpcStr,
-            channel::{ChannelConf, Sender},
-        },
+        ipc::{AccessChannelConf, AccessMode, AccessSender, IpcPath, IpcStr},
         probe::NESTED_PROBE_PATH_UNIX_BYTES,
     };
     use fspy_shared_unix::{
@@ -66,9 +63,9 @@ mod runtime {
     unsafe impl<T> Sync for SyncCell<T> {}
 
     struct Runtime {
-        ipc_channel_conf: ChannelConf<'static>,
+        ipc_channel_conf: AccessChannelConf<'static>,
         preload_path: &'static IpcStr,
-        sender: Option<Sender>,
+        sender: Option<AccessSender>,
     }
 
     /// Scratch memory for one `execve` re-routed through the launcher: the

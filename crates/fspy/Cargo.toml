@@ -20,7 +20,6 @@ tracing = { workspace = true }
 vt_casefold = { workspace = true }
 vt_materialized_artifact = { workspace = true }
 which = { workspace = true, features = ["tracing"] }
-wincode = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 bumpalo = { workspace = true, features = ["allocator-api2", "collections"] }
@@ -52,6 +51,7 @@ fspy_detours_sys = { workspace = true }
 fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleapi", "ntstatus"] }
+wincode = { workspace = true }
 winsafe = { workspace = true, features = ["kernel"] }
 
 [dev-dependencies]

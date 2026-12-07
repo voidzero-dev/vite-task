@@ -164,7 +164,7 @@ pub enum SavedCacheNotUpdatedReason {
     IpcServerError(SavedError),
     /// Automatic file tracking could not record everything the task did, so
     /// the inferred inputs and outputs were a subset of what it touched.
-    TrackingIncomplete,
+    TrackingIncomplete(SavedError),
     /// Automatic file tracking is already active in a parent task, so this
     /// nested task ran untracked and its accesses were tracked by the parent.
     NestedTracking,
@@ -337,7 +337,10 @@ impl SavedCacheNotUpdatedReason {
                 Self::IpcServerError(SavedError::new(err))
             }
             CacheNotUpdatedReason::ToolRequested => Self::ToolRequested,
-            CacheNotUpdatedReason::TrackingIncomplete => Self::TrackingIncomplete,
+            #[cfg(fspy)]
+            CacheNotUpdatedReason::TrackingIncomplete(reason) => {
+                Self::TrackingIncomplete(SavedError::new(reason))
+            }
             CacheNotUpdatedReason::NestedTracking => Self::NestedTracking,
         }
     }
@@ -583,12 +586,13 @@ impl TaskResult {
                 SavedCacheNotUpdatedReason::ToolRequested => {
                     (Str::from("→ Not cached: the task opted out of caching"), Vec::new(), &[])
                 }
-                SavedCacheNotUpdatedReason::TrackingIncomplete => (
-                    Str::from(
-                        "→ Not cached: automatic file tracking couldn't record everything this task did. Configure `input` and `output` manually to enable caching.",
+                SavedCacheNotUpdatedReason::TrackingIncomplete(error) => (
+                    vt_str::format!(
+                        "→ Not cached: automatic file tracking couldn't record everything this task did: {}. Configure `input` and `output` manually to enable caching.",
+                        error.message,
                     ),
                     Vec::new(),
-                    &[],
+                    &error.causes,
                 ),
                 SavedCacheNotUpdatedReason::NestedTracking => (
                     Str::from(
@@ -1903,7 +1907,13 @@ mod tests {
 
         let summary = full_summary(vec![
             not_updated("opt-out", SavedCacheNotUpdatedReason::ToolRequested),
-            not_updated("incomplete", SavedCacheNotUpdatedReason::TrackingIncomplete),
+            not_updated(
+                "incomplete",
+                SavedCacheNotUpdatedReason::TrackingIncomplete(saved_error(
+                    "the tracking channel ran out of capacity",
+                    &[],
+                )),
+            ),
             not_updated("nested", SavedCacheNotUpdatedReason::NestedTracking),
             not_updated("no-fspy", SavedCacheNotUpdatedReason::FspyUnsupported),
             not_updated(
@@ -1929,11 +1939,9 @@ mod tests {
         ]);
 
         assert!(summary.as_str().contains("→ Not cached: the task opted out of caching"));
-        assert!(
-            summary
-                .as_str()
-                .contains("→ Not cached: automatic file tracking couldn't record everything")
-        );
+        assert!(summary.as_str().contains(
+            "→ Not cached: automatic file tracking couldn't record everything this task did: the tracking channel ran out of capacity. Configure `input` and `output` manually to enable caching."
+        ));
         assert!(summary.as_str().contains(
             "→ Not cached: automatic file tracking is already active in a parent task. The parent task tracks these accesses; configure `input` and `output` manually to also cache this nested task."
         ));
@@ -1953,5 +1961,38 @@ mod tests {
             "{summary}"
         );
         assert!(summary.as_str().contains("• 1 failed"), "{summary}");
+    }
+
+    #[cfg(fspy)]
+    #[test]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "fspy::TrackingIncomplete::SeccompInstallFailed takes std::path::PathBuf"
+    )]
+    fn full_summary_formats_seccomp_tracking_incomplete_reason() {
+        let reason = CacheNotUpdatedReason::TrackingIncomplete(
+            fspy::TrackingIncomplete::SeccompInstallFailed {
+                program: std::path::PathBuf::from("/usr/bin/esbuild"),
+                errno: 1,
+            },
+        );
+        let summary = full_summary(vec![TaskSummary {
+            package_name: Str::from("pkg"),
+            task_name: Str::from("build"),
+            command: Str::from("esbuild"),
+            cwd: Str::default(),
+            result: TaskResult::Spawned {
+                cache_status: SpawnedCacheStatus::Miss(SavedCacheMissReason::NotFound),
+                outcome: SpawnOutcome::Success(SavedCacheOutcome::NotUpdated(
+                    SavedCacheNotUpdatedReason::from_reason(&reason),
+                )),
+            },
+        }]);
+        assert!(
+            summary.as_str().contains(
+                "→ Not cached: automatic file tracking couldn't record everything this task did: could not install seccomp filter for `/usr/bin/esbuild`:"
+            ),
+            "{summary}"
+        );
     }
 }

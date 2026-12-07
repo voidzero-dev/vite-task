@@ -2,7 +2,7 @@ mod macos_artifacts;
 
 use std::io;
 
-use fspy_shared::ipc::{IpcPath, IpcStr, PathAccess, channel::channel};
+use fspy_shared::ipc::{IpcPath, IpcStr, PathAccess, access_channel};
 use fspy_shared_unix::macos::{EncodedPayload, Payload};
 use futures_util::FutureExt as _;
 use tokio_util::sync::CancellationToken;
@@ -103,8 +103,9 @@ impl SpyImpl {
             });
         };
 
-        let ipc_receiver = channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
-            .map_err(SpawnError::ChannelCreation)?;
+        let ipc_receiver =
+            access_channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
+                .map_err(SpawnError::ChannelCreation)?;
 
         let payload = Payload {
             ipc_channel_conf: ipc_receiver.conf(),
@@ -143,7 +144,8 @@ impl SpyImpl {
                 };
 
                 let path_accesses = ChannelAccesses::try_from(ipc_receiver)
-                    .map(|ipc_accesses| PathAccessIterable { exec_resolve_accesses, ipc_accesses });
+                    .map(|ipc_accesses| PathAccessIterable { exec_resolve_accesses, ipc_accesses })
+                    .map_err(UntrackedReason::from);
                 io::Result::Ok(ChildTermination { status, path_accesses })
             })
             .map(|f| f?)

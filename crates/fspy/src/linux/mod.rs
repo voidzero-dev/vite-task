@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     io,
     mem::offset_of,
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
@@ -6,7 +7,7 @@ use std::{
     sync::RwLock,
 };
 
-use fspy_shared::ipc::{IpcStr, PathAccess, channel::channel};
+use fspy_shared::ipc::{IpcStr, PathAccess, access_channel};
 use fspy_shared_unix::linux::{BOOTSTRAP_ENV_NAME, Bootstrap, Target, encode_bootstrap};
 use futures_util::FutureExt as _;
 use linux_raw_sys::{
@@ -22,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 use vt_materialized_artifact::{Artifact, artifact};
 
 use crate::{
-    ChildTermination, Command, TrackedChild, UntrackedReason, error::SpawnError,
-    ipc::ChannelAccesses,
+    ChildTermination, Command, TrackedChild, TrackingIncomplete, UntrackedReason,
+    error::SpawnError, ipc::ChannelAccesses,
 };
 
 const PRELOAD_LINUX: Artifact = artifact!("fspy_preload", "CARGO_BIN_FILE_FSPY_PRELOAD_LINUX");
@@ -35,7 +36,10 @@ enum LinuxTracker {
     /// `systemd-tmpfiles`) can be lazily re-materialized on `ENOENT`, or
     /// cleared to `None` if re-materialization fails.
     Active(RwLock<Option<Box<IpcStr>>>),
-    /// Untracked fallback with the exact reason (`Nested` or `Incomplete`).
+    /// Installing a seccomp filter fails in this environment with `errno`, so
+    /// commands run untracked.
+    SeccompUnavailable { errno: i32 },
+    /// Untracked fallback with the exact reason.
     Untracked(UntrackedReason),
 }
 
@@ -58,28 +62,38 @@ impl SpyImpl {
             );
             return Ok(Self { tracker: LinuxTracker::Untracked(UntrackedReason::Nested) });
         }
-        if !probe_seccomp_available() {
-            return Ok(Self { tracker: LinuxTracker::Untracked(UntrackedReason::Incomplete) });
+        if let Err(errno) = probe_seccomp() {
+            return Ok(Self { tracker: LinuxTracker::SeccompUnavailable { errno } });
         }
         let Some(preload_path) = materialize_preload() else {
             tracing::warn!(
                 "failed to materialize the Linux task tracker binary, so Linux task \
                  tracking is off and caching is disabled"
             );
-            return Ok(Self { tracker: LinuxTracker::Untracked(UntrackedReason::Incomplete) });
+            return Ok(Self {
+                tracker: LinuxTracker::Untracked(TrackingIncomplete::TrackerUnavailable.into()),
+            });
         };
         Ok(Self { tracker: LinuxTracker::Active(RwLock::new(Some(preload_path))) })
     }
 
-    fn preload_path(&self) -> Result<Box<IpcStr>, UntrackedReason> {
+    /// Returns the launcher to run `program` through, or why it runs untracked.
+    fn preload_path(&self, program: &OsStr) -> Result<Box<IpcStr>, UntrackedReason> {
         match &self.tracker {
-            LinuxTracker::Untracked(reason) => Err(*reason),
+            LinuxTracker::Untracked(reason) => Err(reason.clone()),
+            LinuxTracker::SeccompUnavailable { errno } => {
+                Err(TrackingIncomplete::SeccompInstallFailed {
+                    program: program.into(),
+                    errno: *errno,
+                }
+                .into())
+            }
             LinuxTracker::Active(lock) => lock
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_deref()
                 .map(clone_ipc_str)
-                .ok_or(UntrackedReason::Incomplete),
+                .ok_or_else(|| TrackingIncomplete::TrackerUnavailable.into()),
         }
     }
 
@@ -104,7 +118,7 @@ impl SpyImpl {
         mut command: Command,
         cancellation_token: CancellationToken,
     ) -> Result<TrackedChild, SpawnError> {
-        let mut preload_path = match self.preload_path() {
+        let mut preload_path = match self.preload_path(command.target_program()) {
             Ok(path) => path,
             Err(reason) => return spawn_untracked(command, cancellation_token, reason),
         };
@@ -119,14 +133,15 @@ impl SpyImpl {
                     return spawn_untracked(
                         command,
                         cancellation_token,
-                        UntrackedReason::Incomplete,
+                        TrackingIncomplete::TrackerUnavailable.into(),
                     );
                 }
             }
         }
 
-        let ipc_receiver = channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
-            .map_err(SpawnError::ChannelCreation)?;
+        let ipc_receiver =
+            access_channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
+                .map_err(SpawnError::ChannelCreation)?;
 
         let (read_end, write_end) = create_error_pipe().map_err(SpawnError::OsSpawn)?;
         let pipe_reader = tokio::net::unix::pipe::Receiver::from_owned_fd(read_end)
@@ -198,7 +213,8 @@ impl SpyImpl {
                 };
 
                 let path_accesses = ChannelAccesses::try_from(ipc_receiver)
-                    .map(|ipc_accesses| PathAccessIterable { ipc_accesses });
+                    .map(|ipc_accesses| PathAccessIterable { ipc_accesses })
+                    .map_err(UntrackedReason::from);
                 io::Result::Ok(ChildTermination { status, path_accesses })
             })
             .map(|f| f?)
@@ -294,13 +310,14 @@ fn materialize_preload() -> Option<Box<IpcStr>> {
 
 /// Probes once on a dedicated short-lived OS thread whether
 /// `PR_SET_NO_NEW_PRIVS` and `seccomp(SECCOMP_SET_MODE_FILTER)` with
-/// `SECCOMP_RET_TRAP` are permitted in the current environment.
+/// `SECCOMP_RET_TRAP` are permitted in the current environment, returning the
+/// `errno` of the call that failed.
 ///
 /// Both `PR_SET_NO_NEW_PRIVS` and `SECCOMP_SET_MODE_FILTER` (without
 /// `SECCOMP_FILTER_FLAG_TSYNC`) are per-thread in Linux, so running the probe
 /// on a dedicated thread avoids `fork()` in multi-threaded processes while
 /// leaving every other thread completely unaffected.
-fn probe_seccomp_available() -> bool {
+fn probe_seccomp() -> Result<(), i32> {
     const SENTINEL_SYSNO: u32 = 0x7fff_ffff;
 
     let Ok(handle) = std::thread::Builder::new().name("fspy-seccomp-probe".into()).spawn(|| {
@@ -328,14 +345,17 @@ fn probe_seccomp_available() -> bool {
         // SAFETY: installs a per-thread seccomp filter on this short-lived
         // probe thread using a valid stack-local cBPF program.
         unsafe {
-            syscalls::syscall!(Sysno::prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).is_ok()
-                && syscalls::syscall!(Sysno::seccomp, SECCOMP_SET_MODE_FILTER, 0, &raw const prog)
-                    .is_ok()
+            syscalls::syscall!(Sysno::prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+                .and_then(|_| {
+                    syscalls::syscall!(Sysno::seccomp, SECCOMP_SET_MODE_FILTER, 0, &raw const prog)
+                })
+                .map(drop)
+                .map_err(syscalls::Errno::into_raw)
         }
     }) else {
-        return false;
+        return Err(libc::EAGAIN);
     };
-    handle.join().unwrap_or(false)
+    handle.join().unwrap_or(Err(libc::EAGAIN))
 }
 
 /// Creates a `CLOEXEC` pipe whose read end is non-blocking (for tokio's async

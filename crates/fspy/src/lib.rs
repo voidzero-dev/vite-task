@@ -22,7 +22,7 @@ mod command;
 use std::{io, process::ExitStatus, sync::LazyLock};
 
 pub use command::Command;
-pub use error::UntrackedReason;
+pub use error::{TrackingIncomplete, UntrackedReason};
 pub use fspy_shared::ipc::{IpcPath, PathAccess};
 use futures_util::future::BoxFuture;
 pub use os_impl::PathAccessIterable;

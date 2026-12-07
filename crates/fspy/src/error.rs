@@ -35,19 +35,54 @@ pub enum SpawnError {
 /// the work. What cannot be done is anything that needs every access, caching
 /// above all, which has to treat the run as untracked rather than as having
 /// touched only a subset of paths.
-#[derive(thiserror::Error, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(thiserror::Error, Clone, PartialEq, Eq, Debug)]
 pub enum UntrackedReason {
     /// A tracked process could not record a file access it went on to perform,
     /// so the accesses collected for the run are a subset of what it really
-    /// touched (for example, the tracking channel filled up, or on Linux the
-    /// seccomp filter could not be installed or the launcher could not be
-    /// materialized).
-    #[error("automatic file tracking could not record every file access")]
-    Incomplete,
+    /// touched.
+    #[error(transparent)]
+    Incomplete(#[from] TrackingIncomplete),
 
     /// The current process is already running inside an outer `fspy` tracker,
     /// so this child was spawned untracked and its accesses are captured by
     /// the outer tracker instead.
     #[error("automatic file tracking is already active in a parent process")]
     Nested,
+}
+
+/// Why a tracked process could not record every file access it went on to
+/// perform.
+#[derive(thiserror::Error, Clone, PartialEq, Eq, Debug)]
+pub enum TrackingIncomplete {
+    /// The shared-memory tracking channel ran out of capacity (buffer space,
+    /// descriptor slots, or the single-record length limit).
+    #[error("the tracking channel ran out of capacity")]
+    ChannelCapacityExceeded,
+
+    /// Installing the Linux seccomp filter failed before executing a binary,
+    /// so it ran untracked.
+    #[error(
+        "could not install seccomp filter for `{}`: {}",
+        .program.display(),
+        std::io::Error::from_raw_os_error(*.errno)
+    )]
+    SeccompInstallFailed { program: PathBuf, errno: i32 },
+
+    /// The Linux file-access tracker binary could not be written to the temp
+    /// directory, so the command ran untracked.
+    #[error("could not prepare the Linux file-access tracker")]
+    TrackerUnavailable,
+}
+
+impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {
+    fn from(loss: fspy_shared::ipc::TrackingLoss<'_>) -> Self {
+        match loss {
+            fspy_shared::ipc::TrackingLoss::SeccompInstallFailed { program, errno } => {
+                Self::SeccompInstallFailed {
+                    program: PathBuf::from(program.to_cow_os_str().into_owned()),
+                    errno,
+                }
+            }
+        }
+    }
 }

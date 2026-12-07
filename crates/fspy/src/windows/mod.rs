@@ -10,7 +10,7 @@ use std::{
 
 use fspy_detours_sys::{DetourCopyPayloadToProcess, DetourUpdateProcessWithDll};
 use fspy_shared::{
-    ipc::{PathAccess, channel::channel},
+    ipc::{PathAccess, access_channel},
     windows::{PAYLOAD_ID, Payload},
 };
 use futures_util::FutureExt;
@@ -135,7 +135,7 @@ impl SpyImpl {
         };
         command.env("FSPY", "1");
 
-        let receiver = channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
+        let receiver = access_channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
             .map_err(SpawnError::ChannelCreation)?;
 
         let payload = Payload {
@@ -216,7 +216,8 @@ impl SpyImpl {
                 // Close the ipc channel after the child has exited.
                 // We are not interested in path accesses from descendants after the main child has exited.
                 let path_accesses = ChannelAccesses::try_from(receiver)
-                    .map(|ipc_accesses| PathAccessIterable { ipc_accesses });
+                    .map(|ipc_accesses| PathAccessIterable { ipc_accesses })
+                    .map_err(UntrackedReason::from);
 
                 io::Result::Ok(ChildTermination { status, path_accesses })
             })

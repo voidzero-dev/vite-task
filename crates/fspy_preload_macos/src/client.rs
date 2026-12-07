@@ -4,13 +4,13 @@ use allocator_api2::alloc::Allocator;
 use bstr::BStr;
 use fspy_nostd::{BorrowedFd, CStr, CWD, Error, Result, Thin};
 use fspy_nostd_alloc::fs::{fd_path, resolve_path_at};
-use fspy_shared::ipc::{AccessMode, IpcPath, channel::Sender};
+use fspy_shared::ipc::{AccessMode, AccessSender, IpcPath};
 use fspy_shared_unix::{Exec, RawExec, macos::EncodedPayload};
 use libc::{c_char, c_int};
 
 pub struct Client<'a> {
     encoded_payload: EncodedPayload<'a>,
-    ipc_sender: Option<Sender>,
+    ipc_sender: Option<AccessSender>,
 }
 
 const _: () = {
