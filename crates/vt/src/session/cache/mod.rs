@@ -575,17 +575,18 @@ impl Validation {
 
 impl ExecutionCache {
     pub fn load_from_path(path: &AbsolutePath) -> anyhow::Result<Self> {
-        Self::load_from_path_with_remote(path, false, TlsConfig::default())
+        Self::load_from_path_with_remote(path, false, TlsConfig::default)
     }
 
     /// Load the cache at `path`. Its remote cache requests skip backoff
-    /// between retries if `no_backoff` is set, and verify certificates as
-    /// `tls` configures.
+    /// between retries if `no_backoff` is set, and verify certificates as the
+    /// settings from `tls` configure. `tls` is called once, when the first
+    /// remote cache client is created.
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn load_from_path_with_remote(
         path: &AbsolutePath,
         no_backoff: bool,
-        tls: TlsConfig,
+        tls: impl FnOnce() -> TlsConfig + Send + 'static,
     ) -> anyhow::Result<Self> {
         tracing::info!("Creating task cache directory at {}", path.as_path().display());
         std::fs::create_dir_all(path)?;

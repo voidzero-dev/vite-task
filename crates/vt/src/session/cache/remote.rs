@@ -18,7 +18,7 @@ mod retry;
 use std::{
     fs::File,
     io::{self, Read as _, Write as _},
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::Instant,
 };
 
@@ -392,7 +392,8 @@ impl RemoteEndpoint {
 pub struct RemoteClients {
     clients: Mutex<FxHashMap<ClientKey, Arc<RemoteEndpoint>>>,
     retry: RetryConfig,
-    tls: TlsConfig,
+    /// Resolved when the first client is created.
+    tls: LazyLock<TlsConfig, Box<dyn FnOnce() -> TlsConfig + Send>>,
 }
 
 impl Default for RemoteClients {
@@ -402,13 +403,19 @@ impl Default for RemoteClients {
 }
 
 impl RemoteClients {
-    pub(super) fn new(no_backoff: bool, tls: TlsConfig) -> Self {
+    /// Clients that skip backoff between retries if `no_backoff` is set.
+    /// `tls` is called once, when the first client is created.
+    pub(super) fn new(no_backoff: bool, tls: impl FnOnce() -> TlsConfig + Send + 'static) -> Self {
         let retry = if no_backoff { RetryConfig::NO_BACKOFF } else { RetryConfig::DEFAULT };
-        Self { tls, ..Self::with_retry(retry) }
+        Self { tls: LazyLock::new(Box::new(tls)), ..Self::with_retry(retry) }
     }
 
     fn with_retry(retry: RetryConfig) -> Self {
-        Self { clients: Mutex::new(FxHashMap::default()), retry, tls: TlsConfig::default() }
+        Self {
+            clients: Mutex::new(FxHashMap::default()),
+            retry,
+            tls: LazyLock::new(Box::new(TlsConfig::default)),
+        }
     }
 
     fn endpoint(
@@ -424,7 +431,8 @@ impl RemoteClients {
         if let Some(endpoint) = clients.get(&key) {
             return Ok(Arc::clone(endpoint));
         }
-        let endpoint = Arc::new(RemoteEndpoint::new(remote_config, self.retry, &self.tls)?);
+        let tls = LazyLock::force(&self.tls);
+        let endpoint = Arc::new(RemoteEndpoint::new(remote_config, self.retry, tls)?);
         clients.insert(key, Arc::clone(&endpoint));
         drop(clients);
         Ok(endpoint)
@@ -1903,6 +1911,24 @@ mod tests {
         let endpoint_b = clients.endpoint(&make("beta")).unwrap();
         assert!(Arc::ptr_eq(&endpoint_a, &endpoint_a_again));
         assert!(!Arc::ptr_eq(&endpoint_a, &endpoint_b));
+    }
+
+    #[test]
+    fn resolves_tls_settings_when_the_first_client_is_created() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let clients = RemoteClients::new(true, {
+            let calls = Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                TlsConfig::default()
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        clients.endpoint(&anonymous("http://127.0.0.1:1/a")).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        clients.endpoint(&anonymous("http://127.0.0.1:1/b")).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
