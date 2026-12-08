@@ -1,0 +1,91 @@
+[[e2e]]
+name = "list_folder_through_link"
+comment = """
+`link` links to `fixtures`, like a package manager linking a workspace package into `node_modules`. The task makes `fixtures/app/gen`, writes `fixtures/app/gen/a.txt` and lists the same folder as `link/app`, like a test writing into its fixture and a module scan walking the package through its link.
+"""
+steps = [
+  [
+    "vtt",
+    "symlink",
+    "fixtures",
+    "link",
+  ],
+  [
+    "vt",
+    "run",
+    "list-through-link",
+  ],
+  { argv = [
+    "vtt",
+    "rm",
+    "-r",
+    "fixtures/app/gen",
+  ], comment = "remove the output folder, as on a clean checkout" },
+  [
+    "vt",
+    "run",
+    "list-through-link",
+  ],
+  [
+    "vtt",
+    "print-file",
+    "fixtures/app/gen/a.txt",
+  ],
+  { argv = [
+    "vtt",
+    "write-file",
+    "fixtures/app/notes.txt",
+    "x",
+  ], comment = "other entries of the listing still count" },
+  { argv = [
+    "vt",
+    "run",
+    "list-through-link",
+  ], comment = "fspy records the listing at both paths, and either may report the change first", redact = { "'(link|fixtures)/app'" = "'<link or fixtures>/app'" } },
+]
+
+[[e2e]]
+name = "write_through_link"
+comment = """
+`link` links to `fixtures`. The task makes `link/app/gen`, writes `link/app/gen/a.txt` and lists the same folder as `fixtures/app`.
+"""
+steps = [
+  [
+    "vtt",
+    "symlink",
+    "fixtures",
+    "link",
+  ],
+  [
+    "vt",
+    "run",
+    "write-through-link",
+  ],
+  { argv = [
+    "vtt",
+    "rm",
+    "-r",
+    "fixtures/app/gen",
+  ], comment = "remove the output folder, as on a clean checkout" },
+  [
+    "vt",
+    "run",
+    "write-through-link",
+  ],
+  [
+    "vtt",
+    "print-file",
+    "fixtures/app/gen/a.txt",
+  ],
+  { argv = [
+    "vtt",
+    "write-file",
+    "fixtures/app/notes.txt",
+    "x",
+  ], comment = "other entries of the listing still count" },
+  [
+    "vt",
+    "run",
+    "write-through-link",
+  ],
+]

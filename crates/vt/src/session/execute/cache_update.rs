@@ -283,7 +283,7 @@ fn observe_fspy(
             rebuildable = if filtered_path_reads.is_empty() {
                 rebuildable.with_empty_folders(workspace_root, cache_root)
             } else {
-                rebuildable.with_folders(workspace_root, cache_root)
+                rebuildable.with_folders(&filtered_path_reads, workspace_root, cache_root)
             };
             TrackingOutcome {
                 path_reads: filtered_path_reads,
