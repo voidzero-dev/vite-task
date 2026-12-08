@@ -34,7 +34,7 @@ use vt_plan::{
 };
 use vt_remote_cache::{
     Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
-    RetryHint,
+    RetryHint, TlsConfig,
     auth::{Anonymous, Auth, GithubOidc},
 };
 use vt_str::Str;
@@ -294,9 +294,11 @@ impl RemoteEndpoint {
     fn new(
         remote_config: &ResolvedRemoteCacheConfig,
         retry: RetryConfig,
+        tls: &TlsConfig,
     ) -> Result<Self, vt_remote_cache::Error> {
         let headers = build_headers(&remote_config.headers)?;
-        let client = Client::new(&remote_config.url, build_auth(&remote_config.auth), headers)?;
+        let client =
+            Client::new(&remote_config.url, build_auth(&remote_config.auth), headers, tls)?;
         Ok(Self {
             client,
             store_permits: Semaphore::new(MAX_CONCURRENT_STORES),
@@ -390,6 +392,7 @@ impl RemoteEndpoint {
 pub struct RemoteClients {
     clients: Mutex<FxHashMap<ClientKey, Arc<RemoteEndpoint>>>,
     retry: RetryConfig,
+    tls: TlsConfig,
 }
 
 impl Default for RemoteClients {
@@ -399,12 +402,13 @@ impl Default for RemoteClients {
 }
 
 impl RemoteClients {
-    pub(super) fn from_no_backoff(no_backoff: bool) -> Self {
-        Self::with_retry(if no_backoff { RetryConfig::NO_BACKOFF } else { RetryConfig::DEFAULT })
+    pub(super) fn new(no_backoff: bool, tls: TlsConfig) -> Self {
+        let retry = if no_backoff { RetryConfig::NO_BACKOFF } else { RetryConfig::DEFAULT };
+        Self { tls, ..Self::with_retry(retry) }
     }
 
     fn with_retry(retry: RetryConfig) -> Self {
-        Self { clients: Mutex::new(FxHashMap::default()), retry }
+        Self { clients: Mutex::new(FxHashMap::default()), retry, tls: TlsConfig::default() }
     }
 
     fn endpoint(
@@ -420,7 +424,7 @@ impl RemoteClients {
         if let Some(endpoint) = clients.get(&key) {
             return Ok(Arc::clone(endpoint));
         }
-        let endpoint = Arc::new(RemoteEndpoint::new(remote_config, self.retry)?);
+        let endpoint = Arc::new(RemoteEndpoint::new(remote_config, self.retry, &self.tls)?);
         clients.insert(key, Arc::clone(&endpoint));
         drop(clients);
         Ok(endpoint)

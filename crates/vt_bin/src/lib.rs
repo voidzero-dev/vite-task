@@ -159,6 +159,8 @@ impl OwnedSessionConfig {
             user_config_loader: &mut self.user_config_loader,
             program_name: Str::from("vt"),
             extra_untracked_env: Vec::new(),
+            // Only vp adds trusted certificates; vt uses the system trust store.
+            remote_cache_tls: vt::remote_cache::TlsConfig::default(),
         }
     }
 }

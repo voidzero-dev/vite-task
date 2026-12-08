@@ -31,6 +31,8 @@ reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 

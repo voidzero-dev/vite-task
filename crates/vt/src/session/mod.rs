@@ -35,6 +35,7 @@ use vt_plan::{
     },
     prepend_path_env,
 };
+use vt_remote_cache::TlsConfig;
 use vt_select::SelectItem;
 use vt_str::Str;
 use vt_workspace::{WorkspaceRoot, find_workspace_root, package_graph::PackageQuery};
@@ -110,6 +111,9 @@ pub struct SessionConfig<'a> {
     /// Additional environment variable patterns passed through to cached tasks
     /// without fingerprinting, on top of the built-in defaults.
     pub extra_untracked_env: Vec<Str>,
+    /// How remote cache requests verify certificates, beyond the system trust
+    /// store.
+    pub remote_cache_tls: TlsConfig,
 }
 
 /// The result of a [`CommandHandler::handle_command`] call.
@@ -209,6 +213,8 @@ pub struct Session<'a> {
 
     program_name: Str,
 
+    remote_cache_tls: TlsConfig,
+
     /// Cache is lazily initialized to avoid `SQLite` race conditions when multiple
     /// processes (e.g., parallel `vt lib` commands) start simultaneously.
     cache: OnceCell<ExecutionCache>,
@@ -301,6 +307,7 @@ impl<'a> Session<'a> {
             cwd,
             plan_request_parser: PlanRequestParser { command_handler: config.command_handler },
             program_name: config.program_name,
+            remote_cache_tls: config.remote_cache_tls,
             cache: OnceCell::new(),
             cache_path,
             cache_root,
@@ -670,7 +677,11 @@ impl<'a> Session<'a> {
         let no_backoff =
             self.envs.contains_key(EnvName::from_ref(OsStr::new(REMOTE_CACHE_NO_BACKOFF_ENV)));
         self.cache.get_or_try_init(|| {
-            ExecutionCache::load_from_path_with_no_backoff(&self.cache_path, no_backoff)
+            ExecutionCache::load_from_path_with_remote(
+                &self.cache_path,
+                no_backoff,
+                self.remote_cache_tls.clone(),
+            )
         })
     }
 
@@ -1116,6 +1127,7 @@ mod tests {
                 user_config_loader: &mut loader,
                 program_name: Str::from("vt"),
                 extra_untracked_env,
+                remote_cache_tls: TlsConfig::default(),
             },
         )
         .unwrap();

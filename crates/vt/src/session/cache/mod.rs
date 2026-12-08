@@ -31,7 +31,7 @@ use vt_plan::{
     cache_metadata::{CacheMetadata, ExecutionCacheKey, SpawnFingerprint},
     remote_cache::{RemoteCacheAccess, ResolvedRemoteCacheConfig},
 };
-use vt_remote_cache::Fetched;
+use vt_remote_cache::{Fetched, TlsConfig};
 use vt_str::Str;
 use wincode::{
     SchemaRead, SchemaReadOwned, SchemaWrite,
@@ -575,13 +575,17 @@ impl Validation {
 
 impl ExecutionCache {
     pub fn load_from_path(path: &AbsolutePath) -> anyhow::Result<Self> {
-        Self::load_from_path_with_no_backoff(path, false)
+        Self::load_from_path_with_remote(path, false, TlsConfig::default())
     }
 
+    /// Load the cache at `path`. Its remote cache requests skip backoff
+    /// between retries if `no_backoff` is set, and verify certificates as
+    /// `tls` configures.
     #[tracing::instrument(level = "debug", skip_all)]
-    pub fn load_from_path_with_no_backoff(
+    pub fn load_from_path_with_remote(
         path: &AbsolutePath,
         no_backoff: bool,
+        tls: TlsConfig,
     ) -> anyhow::Result<Self> {
         tracing::info!("Creating task cache directory at {}", path.as_path().display());
         std::fs::create_dir_all(path)?;
@@ -609,7 +613,7 @@ impl ExecutionCache {
         Ok(Self {
             conn: Mutex::new(conn),
             dir: path.to_absolute_path_buf(),
-            remote_clients: RemoteClients::from_no_backoff(no_backoff),
+            remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
         })
     }

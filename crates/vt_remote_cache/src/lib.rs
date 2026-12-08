@@ -11,14 +11,14 @@ use std::{
 };
 
 use bytes::Bytes;
+pub use reqwest::{
+    Certificate, StatusCode,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
 use reqwest::{
     Response,
     header::{CONTENT_TYPE, RETRY_AFTER},
     multipart::{Form, Part},
-};
-pub use reqwest::{
-    StatusCode,
-    header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use url::{ParseError, Url};
@@ -241,6 +241,18 @@ pub enum Fetched {
     },
 }
 
+/// How remote cache requests verify certificates, beyond the system store.
+///
+/// The embedding process (such as vp) fills it, so remote cache requests trust
+/// the same certificates as its other requests.
+#[derive(Clone, Debug, Default)]
+pub struct TlsConfig {
+    /// Certificates trusted as roots together with the system trust store.
+    pub extra_roots: Vec<Certificate>,
+    /// Accept any server certificate, for diagnosing TLS failures.
+    pub danger_accept_invalid_certs: bool,
+}
+
 /// A client for one remote cache endpoint.
 ///
 /// Each method sends a single HTTP/1.1 request and leaves retry, rate-limit,
@@ -265,6 +277,8 @@ impl Client {
     /// Each cache request carries `headers` along with any headers that `auth`
     /// supplies for it. `headers` are never sent on requests `auth` makes with
     /// the client's HTTP client (such as GitHub Actions OIDC token requests).
+    /// Every request, `auth`'s included, verifies certificates as `tls`
+    /// configures.
     ///
     /// # Errors
     ///
@@ -272,7 +286,12 @@ impl Client {
     /// [`Error::InvalidHeader`] if `headers` contains a reserved HTTP
     /// framing/transport header, or [`Error::HttpClient`] if the HTTP client
     /// can't be created.
-    pub fn new(endpoint: &str, auth: Arc<dyn Auth>, headers: HeaderMap) -> Result<Self, Error> {
+    pub fn new(
+        endpoint: &str,
+        auth: Arc<dyn Auth>,
+        headers: HeaderMap,
+        tls: &TlsConfig,
+    ) -> Result<Self, Error> {
         let endpoint = parse_endpoint(endpoint)?;
         let fetch_url = route_url(&endpoint, "fetch")?;
         let store_url = route_url(&endpoint, "store")?;
@@ -311,6 +330,8 @@ impl Client {
             .read_timeout(READ_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .tls_certs_merge(tls.extra_roots.iter().cloned())
+            .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs)
             .build()
             .map_err(Error::HttpClient)?;
         Ok(Self { http, auth, headers: sanitized_headers, fetch_url, store_url, blob_url })
@@ -557,7 +578,9 @@ mod tests {
     use super::*;
     use crate::{
         auth::{Anonymous, AuthHeaders},
-        test_server::{contains, no_request_waiting, serve_once, serve_raw_once},
+        test_server::{
+            TestCa, contains, no_request_waiting, serve_once, serve_raw_once, serve_tls_once,
+        },
     };
 
     fn store_url(endpoint: &str) -> Result<Url, Error> {
@@ -606,7 +629,8 @@ mod tests {
     fn rejects_endpoints_that_are_not_http_urls() {
         for endpoint in ["cache.example/projects/test", "ftp://cache.example", "mailto:a@b.example"]
         {
-            let client = Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new());
+            let client =
+                Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default());
             assert!(matches!(client, Err(Error::InvalidEndpoint(_))), "{endpoint}");
         }
     }
@@ -748,8 +772,13 @@ mod tests {
         headers: HeaderMap,
     ) -> Client {
         let port = listener.local_addr().unwrap().port();
-        Client::new(&vt_str::format!("http://127.0.0.1:{port}/projects/test"), auth, headers)
-            .unwrap()
+        Client::new(
+            &vt_str::format!("http://127.0.0.1:{port}/projects/test"),
+            auth,
+            headers,
+            &TlsConfig::default(),
+        )
+        .unwrap()
     }
 
     /// The `metadata` part of a store request for key `k`, secondary key `s`,
@@ -1055,6 +1084,7 @@ mod tests {
             &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
             Arc::new(Anonymous),
             HeaderMap::new(),
+            &TlsConfig::default(),
         )
         .unwrap();
         let server = std::thread::spawn(move || read_client_hello(&listener));
@@ -1107,10 +1137,71 @@ mod tests {
         acceptor.accept().unwrap().expect("a complete ClientHello")
     }
 
+    /// Fetch from a local HTTPS server whose certificate `ca` signs, with a
+    /// client that verifies certificates as `tls` configures. Returns the
+    /// result of the fetch and whether the server received the request.
+    async fn fetch_over_tls(
+        ca: &TestCa,
+        tls: &TlsConfig,
+    ) -> (Result<Option<Fetched>, Error>, bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = Client::new(
+            &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
+            Arc::new(Anonymous),
+            HeaderMap::new(),
+            tls,
+        )
+        .unwrap();
+        let config = ca.server_config();
+        let server = std::thread::spawn(move || {
+            serve_tls_once(&listener, config, "HTTP/1.1 404 Not Found").is_some()
+        });
+
+        let fetched = client.fetch(b"k", b"s").await;
+        (fetched, server.join().unwrap())
+    }
+
+    #[tokio::test]
+    async fn trusts_a_certificate_from_an_extra_root() {
+        let ca = TestCa::new("vp test root");
+        let tls = TlsConfig { extra_roots: vec![ca.certificate()], ..TlsConfig::default() };
+
+        let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+        assert!(matches!(fetched, Ok(None)), "{fetched:?}");
+        assert!(served);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_certificate_from_an_untrusted_ca() {
+        let ca = TestCa::new("vp test root");
+        let other = TestCa::new("vp test other root");
+        let trusting_other =
+            TlsConfig { extra_roots: vec![other.certificate()], ..TlsConfig::default() };
+
+        for tls in [TlsConfig::default(), trusting_other] {
+            let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+            assert!(matches!(fetched, Err(Error::Network(_))), "{fetched:?}");
+            assert!(!served);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_any_certificate_when_told_to() {
+        let ca = TestCa::new("vp test root");
+        let tls = TlsConfig { danger_accept_invalid_certs: true, ..TlsConfig::default() };
+
+        let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+        assert!(matches!(fetched, Ok(None)), "{fetched:?}");
+        assert!(served);
+    }
+
     #[tokio::test]
     async fn network_errors_leave_out_the_url() {
         let endpoint = "http://user:password@127.0.0.1:0/projects/test?token=secret";
-        let client = Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new()).unwrap();
+        let client =
+            Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default())
+                .unwrap();
 
         let error = client.fetch(b"k", b"s").await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
@@ -1130,9 +1221,13 @@ mod tests {
                 HeaderName::from_bytes(blocked.as_bytes()).unwrap(),
                 HeaderValue::from_static("value"),
             );
-            let error =
-                Client::new("http://127.0.0.1:1/projects/test", Arc::new(Anonymous), headers)
-                    .unwrap_err();
+            let error = Client::new(
+                "http://127.0.0.1:1/projects/test",
+                Arc::new(Anonymous),
+                headers,
+                &TlsConfig::default(),
+            )
+            .unwrap_err();
             assert!(
                 matches!(&error, Error::InvalidHeader(name) if name.as_str() == *blocked),
                 "{blocked}: {error:?}"
@@ -1208,7 +1303,7 @@ mod tests {
         );
 
         let auth = Arc::new(GithubOidc::new(&request_url, "request-token", &endpoint));
-        let client = Client::new(&endpoint, auth, headers).unwrap();
+        let client = Client::new(&endpoint, auth, headers, &TlsConfig::default()).unwrap();
 
         let exp = (SystemTime::now() + Duration::from_secs(300))
             .duration_since(SystemTime::UNIX_EPOCH)
