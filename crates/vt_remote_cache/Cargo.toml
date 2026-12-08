@@ -11,13 +11,7 @@ rust-version.workspace = true
 base64 = { workspace = true }
 bytes = { workspace = true }
 ciborium = { workspace = true }
-reqwest = { workspace = true, features = [
-  "multipart",
-  "rustls-no-provider",
-  "stream",
-  "system-proxy",
-] }
-rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+reqwest = { workspace = true, features = ["multipart", "stream", "system-proxy"] }
 serde = { workspace = true, features = ["derive"] }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }
@@ -28,7 +22,19 @@ url = { workspace = true }
 vt_path = { workspace = true }
 vt_str = { workspace = true }
 
+# SChannel, as in the other HTTP clients of vp on Windows.
+[target.'cfg(windows)'.dependencies]
+reqwest = { workspace = true, features = ["native-tls"] }
+
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+
 [dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+# TLS 1.2 lets the test server reach SChannel on Windows 10 and Windows Server
+# 2019, which have no TLS 1.3.
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
