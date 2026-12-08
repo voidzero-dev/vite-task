@@ -959,7 +959,7 @@ mod tests {
                 &workspace_root,
                 None,
             )
-            .with_folders(&workspace_root, None),
+            .with_folders(&path_reads, &workspace_root, None),
             &PathGlobSet::default(),
             &FxHashSet::default(),
             &workspace_root,
@@ -993,7 +993,7 @@ mod tests {
             &workspace_root,
             None,
         )
-        .with_folders(&workspace_root, None);
+        .with_folders(&HashMap::default(), &workspace_root, None);
         assert!(rebuildable.is_rebuildable_folder(&rel("out")));
         assert!(!rebuildable.is_rebuildable_folder(&rel("out/tmp")));
     }
@@ -1025,7 +1025,7 @@ mod tests {
             )
         };
         let empty_folders = FxHashSet::from_iter([rel("out/empty"), rel("out/drained")]);
-        let rebuildable = new().with_folders(&workspace_root, None);
+        let rebuildable = new().with_folders(&HashMap::default(), &workspace_root, None);
         assert_eq!(rebuildable.empty_folders(), &empty_folders);
         // Without climbing, the archive gets the same empty folders.
         assert_eq!(new().with_empty_folders(&workspace_root, None).empty_folders(), &empty_folders);
@@ -1071,7 +1071,7 @@ mod tests {
             &workspace_root,
             None,
         )
-        .with_folders(&workspace_root, None);
+        .with_folders(&HashMap::default(), &workspace_root, None);
         let mut written: Vec<&str> =
             rebuildable.written().iter().map(|path| path.as_str()).collect();
         written.sort_unstable();
@@ -1119,10 +1119,12 @@ mod tests {
         )
         .unwrap();
 
-        let path_reads = [".vite", ".vite/deps_temp_1a2b", ".vite/probe"]
-            .map(|read| (rel(read), PathRead { read_dir_entries: false }));
+        let path_reads = HashMap::from(
+            [".vite", ".vite/deps_temp_1a2b", ".vite/probe"]
+                .map(|read| (rel(read), PathRead { read_dir_entries: false })),
+        );
         let fingerprint = PostRunFingerprint::create(
-            &HashMap::from(path_reads),
+            &path_reads,
             &Rebuildable::new(
                 FxHashSet::from_iter([rel(".vite/deps_temp_1a2b/package.json")]),
                 FxHashSet::from_iter([rel(".vite/deps")]),
@@ -1130,7 +1132,7 @@ mod tests {
                 &workspace_root,
                 None,
             )
-            .with_folders(&workspace_root, None),
+            .with_folders(&path_reads, &workspace_root, None),
             &PathGlobSet::default(),
             &FxHashSet::default(),
             &workspace_root,
@@ -1166,7 +1168,7 @@ mod tests {
             &workspace_root,
             None,
         )
-        .with_folders(&workspace_root, None);
+        .with_folders(&HashMap::default(), &workspace_root, None);
         let file = PathFingerprint::FileContentHash(0);
         assert!(!rebuildable.may_be_missing(&rel("deps/a.js"), &file, &workspace_root));
         assert!(!rebuildable.may_be_missing(
@@ -1214,7 +1216,7 @@ mod tests {
                 &workspace_root,
                 None,
             )
-            .with_folders(&workspace_root, None),
+            .with_folders(&path_reads, &workspace_root, None),
             &PathGlobSet::default(),
             &FxHashSet::default(),
             &workspace_root,
@@ -1250,6 +1252,77 @@ mod tests {
             }
             other => panic!("expected `pkg/notes.txt` added, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reads_through_a_symlink_match_what_the_task_wrote_at_the_real_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let rel = |path: &str| RelativePathBuf::new(path).unwrap();
+        // `node_modules/pkg` links to `packages/pkg`, as a package manager links
+        // a workspace package. The task writes into `packages/pkg` and reads it
+        // through the link.
+        for dir in ["packages/pkg/logs", "node_modules"] {
+            std::fs::create_dir_all(workspace_root.join(dir).as_path()).unwrap();
+        }
+        let written = ["packages/pkg/logs/a.log", "packages/pkg/out.txt"];
+        for file in written.iter().copied().chain(["packages/pkg/index.js"]) {
+            std::fs::write(workspace_root.join(file).as_path(), "x").unwrap();
+        }
+        let target = workspace_root.join("packages/pkg");
+        let link = workspace_root.join("node_modules/pkg");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target.as_path(), link.as_path()).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target.as_path(), link.as_path()).unwrap();
+
+        let path_reads = HashMap::from([
+            (rel("node_modules/pkg"), PathRead { read_dir_entries: true }),
+            (rel("node_modules/pkg/logs"), PathRead { read_dir_entries: true }),
+            (rel("node_modules/pkg/out.txt"), PathRead { read_dir_entries: false }),
+            (rel("node_modules/pkg/index.js"), PathRead { read_dir_entries: false }),
+        ]);
+        let fingerprint = PostRunFingerprint::create(
+            &path_reads,
+            &Rebuildable::new(
+                written.into_iter().map(rel).collect(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+                &workspace_root,
+                None,
+            )
+            .with_folders(&path_reads, &workspace_root, None),
+            &PathGlobSet::default(),
+            &FxHashSet::default(),
+            &workspace_root,
+            None,
+            &BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let inputs = &fingerprint.inferred_inputs;
+        assert_eq!(
+            inputs[&rel("node_modules/pkg")].fingerprint,
+            PathFingerprint::Folder(Some(DirListing {
+                entries: BTreeMap::from([("index.js".into(), DirEntryKind::File)]),
+                ignored_entries: BTreeSet::from(["logs".into(), "out.txt".into()]),
+            }))
+        );
+        assert!(!inputs.contains_key(&rel("node_modules/pkg/logs")));
+        assert!(inputs[&rel("node_modules/pkg/out.txt")].may_be_missing);
+        assert!(!inputs[&rel("node_modules/pkg/index.js")].may_be_missing);
+
+        // A clean checkout lacks what the task wrote.
+        std::fs::remove_dir_all(workspace_root.join("packages/pkg/logs").as_path()).unwrap();
+        std::fs::remove_file(workspace_root.join("packages/pkg/out.txt").as_path()).unwrap();
+        let changes = fingerprint.input_changes(
+            &workspace_root,
+            &PathGlobSet::default(),
+            None,
+            FileCheck::First,
+        );
+        assert!(changes.is_empty(), "expected no changes, got {changes:?}");
     }
 
     #[test]
@@ -1443,7 +1516,7 @@ mod tests {
             &workspace_root,
             Some(&cache_root),
         )
-        .with_folders(&workspace_root, Some(&cache_root));
+        .with_folders(&HashMap::default(), &workspace_root, Some(&cache_root));
 
         assert!(rebuildable.is_rebuildable_folder(&rel("node_modules/.vite/deps")));
         assert!(rebuildable.is_rebuildable_folder(&rel("node_modules/.vite")));

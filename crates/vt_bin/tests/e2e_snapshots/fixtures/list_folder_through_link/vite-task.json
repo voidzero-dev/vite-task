@@ -1,0 +1,12 @@
+{
+  "tasks": {
+    "list-through-link": {
+      "command": "vtt fs mkdir fixtures/app/gen write fixtures/app/gen/a.txt hi list link/app",
+      "cache": true
+    },
+    "write-through-link": {
+      "command": "vtt fs mkdir link/app/gen write link/app/gen/a.txt hi list fixtures/app",
+      "cache": true
+    }
+  }
+}
