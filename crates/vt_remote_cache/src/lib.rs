@@ -294,9 +294,9 @@ impl Client {
         }
 
         // reqwest configures TLS with the process's default crypto provider.
-        // Installing fails if one is already installed; vite-plus installs
-        // ring too.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Installing fails if the embedding process (such as vp) already
+        // installed one, and reqwest then uses that provider.
+        let _ = crypto_provider().install_default();
         // A redirect fails like any other status. Following one could turn a
         // store into a GET of a login page that responds with 200. Force
         // HTTP/1.1 connection pooling (even if another crate enables reqwest's
@@ -439,6 +439,14 @@ impl Client {
     }
 }
 
+/// The rustls crypto provider for remote cache requests.
+///
+/// aws-lc-rs verifies ECDSA signatures from P-521 keys and with SHA-512, which
+/// ring can't. TLS-intercepting proxies may issue such certificates.
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 /// Log the status and length of `response`, and the time since `start`, when
 /// the operation started. The request URL is left out, since the endpoint may
 /// contain credentials.
@@ -551,6 +559,31 @@ mod tests {
             ("https://cache.example/ns?token=a", "https://cache.example/ns/store?token=a"),
         ] {
             assert_eq!(store_url(endpoint).unwrap().as_str(), expected, "{endpoint}");
+        }
+    }
+
+    /// On Linux, rustls verifies the signatures in a certificate chain itself;
+    /// macOS and Windows leave that to the OS. A TLS-intercepting proxy may
+    /// sign with an ECDSA P-521 key or with SHA-512.
+    #[test]
+    fn crypto_provider_verifies_ecdsa_p521_and_sha512_certificate_signatures() {
+        use rustls::pki_types::alg_id;
+
+        let algorithms = crypto_provider().signature_verification_algorithms.all;
+        for (name, public_key, signature) in [
+            ("P-521 key, SHA-512", alg_id::ECDSA_P521, alg_id::ECDSA_SHA512),
+            ("P-521 key, SHA-384", alg_id::ECDSA_P521, alg_id::ECDSA_SHA384),
+            ("P-521 key, SHA-256", alg_id::ECDSA_P521, alg_id::ECDSA_SHA256),
+            ("P-384 key, SHA-512", alg_id::ECDSA_P384, alg_id::ECDSA_SHA512),
+            ("P-256 key, SHA-512", alg_id::ECDSA_P256, alg_id::ECDSA_SHA512),
+        ] {
+            assert!(
+                algorithms.iter().any(|algorithm| {
+                    algorithm.public_key_alg_id() == public_key
+                        && algorithm.signature_alg_id() == signature
+                }),
+                "{name}"
+            );
         }
     }
 
@@ -998,8 +1031,9 @@ mod tests {
         record
     }
 
-    #[tokio::test]
-    async fn uses_http1_only_over_tls() {
+    /// The `ClientHello` record that a fetch from an HTTPS endpoint starts
+    /// its connection with.
+    async fn client_hello_of_a_fetch() -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let client = Client::new(
@@ -1012,11 +1046,30 @@ mod tests {
 
         let error = client.fetch(b"k", b"s").await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
+        server.join().unwrap()
+    }
 
+    #[tokio::test]
+    async fn uses_http1_only_over_tls() {
         // HTTP/1.1 only: the ALPN extension lists http/1.1 and must not offer h2.
-        let client_hello = server.join().unwrap();
+        let client_hello = client_hello_of_a_fetch().await;
         assert!(contains(&client_hello, b"\x08http/1.1"));
         assert!(!contains(&client_hello, b"\x02h2"));
+    }
+
+    /// A server whose certificate has an ECDSA P-521 key, such as a
+    /// TLS-intercepting proxy, can sign a TLS 1.3 handshake only with
+    /// `ecdsa_secp521r1_sha512`. It fails the handshake when the client
+    /// doesn't offer that scheme.
+    #[tokio::test]
+    async fn offers_handshake_signatures_from_ecdsa_p521_keys() {
+        let record = client_hello_of_a_fetch().await;
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut record.as_slice()).unwrap();
+        let accepted = acceptor.accept().unwrap().expect("a complete ClientHello");
+        let client_hello = accepted.client_hello();
+        let schemes = client_hello.signature_schemes();
+        assert!(schemes.contains(&rustls::SignatureScheme::ECDSA_NISTP521_SHA512), "{schemes:?}");
     }
 
     #[tokio::test]

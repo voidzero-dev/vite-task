@@ -266,16 +266,6 @@ jobs:
           # `export RUSTFLAGS="";` — actually remove it so it cannot shadow the
           # target-specific rustflags set above.
           unset RUSTFLAGS
-          if [[ "$WINDOWS_TARGET" == "aarch64-pc-windows-msvc" ]]; then
-            # ring's build script switches from clang-cl to plain clang on
-            # Windows ARM64, which rejects clang-cl's `/imsvc`. Using plain
-            # clang for C with `-idirafter` keeps MSVC SDK headers after
-            # Clang's builtin headers (so `arm64_neon.h` resolves to Clang's
-            # intrinsics for zstd-sys) while keeping `CXX` as `clang-cl` for
-            # Detours.
-            export CC_aarch64_pc_windows_msvc="clang"
-            export CFLAGS_aarch64_pc_windows_msvc="${CFLAGS_aarch64_pc_windows_msvc//\/imsvc/-idirafter}"
-          fi
           cargo nextest archive --workspace --target "$WINDOWS_TARGET" --archive-file "windows-${WINDOWS_ARCH}-tests.tar.zst"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
