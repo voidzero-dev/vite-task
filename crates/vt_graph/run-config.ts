@@ -183,9 +183,6 @@ export type RunConfig = {
 /**
  * Root-level cache configuration.
  *
- * `true` caches both tasks and package.json scripts. See `scripts` before you
- * cache scripts that have side effects.
- *
  * This option can only be set in the workspace root's config file.
  * Setting it in a package's config will result in an error.
  */
