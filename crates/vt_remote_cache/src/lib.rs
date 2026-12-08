@@ -324,16 +324,21 @@ impl Client {
         // `http2` feature) so concurrent uploads and fetches get independent
         // sockets instead of sharing fate on one multiplexed H2 connection.
         // reqwest's default 15s TCP keep-alive stays enabled.
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .http1_only()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .tls_certs_merge(tls.extra_roots.iter().cloned())
-            .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs)
-            .build()
-            .map_err(Error::HttpClient)?;
+            .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs);
+        // reqwest picks native-tls whenever another crate in the build enables
+        // it, so name the backend this crate configures.
+        #[cfg(windows)]
+        let builder = builder.tls_backend_native();
+        #[cfg(not(windows))]
+        let builder = builder.tls_backend_rustls();
+        let http = builder.build().map_err(Error::HttpClient)?;
         Ok(Self { http, auth, headers: sanitized_headers, fetch_url, store_url, blob_url })
     }
 

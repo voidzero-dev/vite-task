@@ -1,5 +1,6 @@
 # Changelog
 
+- **Fixed** Remote cache requests now trust the certificates that vp trusts for its other requests: the CA bundles that `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` name, and the built-in Mozilla roots on Linux images without CA certificates. `VP_INSECURE_TLS` now turns off their certificate verification too ([#1073](https://github.com/voidzero-dev/vite-task/pull/1073)).
 - **Fixed** Remote cache requests no longer fail when the server or a TLS-intercepting proxy presents a certificate with an ECDSA P-521 key or an ECDSA signature with SHA-512 ([#1070](https://github.com/voidzero-dev/vite-task/pull/1070)).
 - **Fixed** Nested `vp run` calls inside a cached task (such as `vp run lint; vp run compile` or scripts invoking `vp run`) no longer fail to spawn with `Invalid argument` or interfere with tracking; the nested run leaves automatic file tracking to the outer task ([#1045](https://github.com/voidzero-dev/vite-task/pull/1045)).
 - **Fixed** On Windows, cached tasks that run or spawn 32-bit (or other cross-architecture) programs, such as 32-bit `gpg.exe` during Git commit signing, no longer trigger a `RunDLL` error dialog or fail to start. The program runs untracked instead, and the run is reported as not cached with the untracked executable and architecture ([#1058](https://github.com/voidzero-dev/vite-task/pull/1058)).
