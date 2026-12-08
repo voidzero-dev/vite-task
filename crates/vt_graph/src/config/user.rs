@@ -219,6 +219,11 @@ pub struct EnabledCacheConfig {
     pub env: Option<Box<[Str]>>,
 
     /// Environment variable names to be passed to the task without fingerprinting.
+    ///
+    /// These names are added to a default list of common system and tool variables.
+    /// The default list does not include platform or credential variables,
+    /// such as `GITHUB_*` or `*_TOKEN`. Add each one that the task reads here,
+    /// or to `env` if its value changes the task result.
     pub untracked_env: Option<Vec<Str>>,
 
     /// Files to include in the cache fingerprint.
@@ -378,6 +383,13 @@ pub enum UserGlobalCacheConfig {
         ///
         /// When `false`, package.json scripts will not be cached.
         /// When `true`, package.json scripts will be cached with default settings.
+        ///
+        /// A cached script receives only the default untracked environment variables,
+        /// because a script cannot set `env` or `untrackedEnv`. To pass other variables,
+        /// define the command as a task in the `tasks` map.
+        ///
+        /// Do not cache scripts that have side effects, such as `publish` or `deploy`.
+        /// On a cache hit, the output is replayed and the command does not run.
         ///
         /// Default: `false`
         scripts: Option<bool>,
