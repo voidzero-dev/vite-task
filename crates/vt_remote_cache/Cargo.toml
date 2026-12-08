@@ -32,7 +32,9 @@ rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
-rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+# TLS 1.2 lets the test server reach SChannel on Windows 10 and Windows Server
+# 2019, which have no TLS 1.3.
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
