@@ -293,9 +293,11 @@ impl Client {
             }
         }
 
-        // reqwest configures TLS with the process's default crypto provider.
+        // reqwest configures rustls with the process's default crypto provider.
         // Installing fails if the embedding process (such as vp) already
-        // installed one, and reqwest then uses that provider.
+        // installed one, and reqwest then uses that provider. Windows uses
+        // SChannel instead.
+        #[cfg(not(windows))]
         let _ = crypto_provider().install_default();
         // A redirect fails like any other status. Following one could turn a
         // store into a GET of a login page that responds with 200. Force
@@ -439,12 +441,24 @@ impl Client {
     }
 }
 
-/// The rustls crypto provider for remote cache requests.
+/// The rustls crypto provider for remote cache requests: aws-lc-rs with the
+/// key exchange groups of ring, the provider that the other HTTP clients of vp
+/// install. Whichever of the two the process installs first, every request
+/// offers the same groups.
 ///
 /// aws-lc-rs verifies ECDSA signatures from P-521 keys and with SHA-512, which
 /// ring can't. TLS-intercepting proxies may issue such certificates.
+#[cfg(not(windows))]
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    rustls::crypto::CryptoProvider {
+        // The aws-lc-rs default also offers X25519MLKEM768, last and without
+        // a key share. A server that prefers it replies with a
+        // HelloRetryRequest, which costs a round trip on each new connection.
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..default_provider()
+    }
 }
 
 /// Log the status and length of `response`, and the time since `start`, when
@@ -565,6 +579,7 @@ mod tests {
     /// On Linux, rustls verifies the signatures in a certificate chain itself;
     /// macOS and Windows leave that to the OS. A TLS-intercepting proxy may
     /// sign with an ECDSA P-521 key or with SHA-512.
+    #[cfg(not(windows))]
     #[test]
     fn crypto_provider_verifies_ecdsa_p521_and_sha512_certificate_signatures() {
         use rustls::pki_types::alg_id;
@@ -1061,15 +1076,35 @@ mod tests {
     /// TLS-intercepting proxy, can sign a TLS 1.3 handshake only with
     /// `ecdsa_secp521r1_sha512`. It fails the handshake when the client
     /// doesn't offer that scheme.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn offers_handshake_signatures_from_ecdsa_p521_keys() {
-        let record = client_hello_of_a_fetch().await;
-        let mut acceptor = rustls::server::Acceptor::default();
-        acceptor.read_tls(&mut record.as_slice()).unwrap();
-        let accepted = acceptor.accept().unwrap().expect("a complete ClientHello");
+        let accepted = parse_client_hello(&client_hello_of_a_fetch().await);
         let client_hello = accepted.client_hello();
         let schemes = client_hello.signature_schemes();
         assert!(schemes.contains(&rustls::SignatureScheme::ECDSA_NISTP521_SHA512), "{schemes:?}");
+    }
+
+    /// The other HTTP clients of vp offer the key exchange groups of ring. In
+    /// a vp process, the first of them to install its crypto provider sets
+    /// the groups for all, so the remote cache must offer the same ones.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn offers_the_key_exchange_groups_of_ring() {
+        use rustls::NamedGroup;
+
+        let accepted = parse_client_hello(&client_hello_of_a_fetch().await);
+        assert_eq!(
+            accepted.client_hello().named_groups(),
+            Some([NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1].as_slice())
+        );
+    }
+
+    #[cfg(not(windows))]
+    fn parse_client_hello(record: &[u8]) -> rustls::server::Accepted {
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut &record[..]).unwrap();
+        acceptor.accept().unwrap().expect("a complete ClientHello")
     }
 
     #[tokio::test]
