@@ -21,6 +21,7 @@ use writer::GroupedWriter;
 pub struct GroupedReporterBuilder {
     workspace_path: Arc<AbsolutePath>,
     writer: Box<dyn Write>,
+    error_writer: Box<dyn Write>,
     color_support: ColorSupport,
 }
 
@@ -30,12 +31,14 @@ impl GroupedReporterBuilder {
     /// `LeafExecutionReporter::start`) strip ANSI on the way into the buffer,
     /// so by the time the buffer reaches `writer` it already matches the
     /// terminal's colour capability. `writer` is therefore stored unwrapped.
+    /// Task errors go to `error_writer` (stderr).
     pub fn new(
         workspace_path: Arc<AbsolutePath>,
         writer: Box<dyn Write>,
+        error_writer: Box<dyn Write>,
         color_support: ColorSupport,
     ) -> Self {
-        Self { workspace_path, writer, color_support }
+        Self { workspace_path, writer, error_writer, color_support }
     }
 }
 
@@ -43,6 +46,7 @@ impl GraphExecutionReporterBuilder for GroupedReporterBuilder {
     fn build(self: Box<Self>) -> Box<dyn GraphExecutionReporter> {
         Box::new(GroupedGraphReporter {
             writer: Rc::new(RefCell::new(self.writer)),
+            error_writer: Rc::new(RefCell::new(self.error_writer)),
             workspace_path: self.workspace_path,
             color_support: self.color_support,
         })
@@ -51,6 +55,7 @@ impl GraphExecutionReporterBuilder for GroupedReporterBuilder {
 
 struct GroupedGraphReporter {
     writer: Rc<RefCell<Box<dyn Write>>>,
+    error_writer: Rc<RefCell<Box<dyn Write>>>,
     workspace_path: Arc<AbsolutePath>,
     color_support: ColorSupport,
 }
@@ -65,6 +70,7 @@ impl GraphExecutionReporter for GroupedGraphReporter {
         let label = format_task_label(display);
         Box::new(GroupedLeafReporter {
             writer: Rc::clone(&self.writer),
+            error_writer: Rc::clone(&self.error_writer),
             display: display.clone(),
             workspace_path: Arc::clone(&self.workspace_path),
             label,
@@ -83,6 +89,7 @@ impl GraphExecutionReporter for GroupedGraphReporter {
 
 struct GroupedLeafReporter {
     writer: Rc<RefCell<Box<dyn Write>>>,
+    error_writer: Rc<RefCell<Box<dyn Write>>>,
     display: ExecutionItemDisplay,
     workspace_path: Arc<AbsolutePath>,
     label: vt_str::Str,
@@ -146,7 +153,7 @@ impl LeafExecutionReporter for GroupedLeafReporter {
             }
         }
 
-        write_leaf_trailing_output(&self.writer, error, self.started, &extra);
+        write_leaf_trailing_output(&self.writer, &self.error_writer, error, self.started, &extra);
     }
 }
 
@@ -156,10 +163,14 @@ mod tests {
 
     use super::*;
     use crate::session::{
-        event::CacheDisabledReason,
+        cache::CacheMiss,
+        event::{
+            CacheDisabledReason, CacheErrorKind, CacheUpdateOutcome, ExecutionError,
+            LiveSpawnCacheStatus, SpawnLeafOutcome,
+        },
         reporter::{
             StdioSuggestion,
-            test_fixtures::{spawn_task, test_path},
+            test_fixtures::{SharedBuffer, spawn_task, test_path},
         },
     };
 
@@ -178,6 +189,7 @@ mod tests {
         let builder = Box::new(GroupedReporterBuilder::new(
             test_path(),
             Box::new(std::io::sink()),
+            Box::new(std::io::sink()),
             ColorSupport::uniform(false),
         ));
         let mut reporter = builder.build();
@@ -185,5 +197,37 @@ mod tests {
             reporter.new_leaf_execution(&[], &item.execution_item_display, leaf_kind(item));
         let stdio_config = leaf.start(&CacheStatus::Disabled(CacheDisabledReason::NoCacheMetadata));
         assert_eq!(stdio_config.suggestion, StdioSuggestion::Piped);
+    }
+
+    /// Wrappers that keep only stderr must still see why a task failed.
+    #[test]
+    fn failed_cache_update_is_printed_to_stderr() {
+        let task = spawn_task("build");
+        let item = &task.items[0];
+        let output = SharedBuffer::default();
+        let errors = SharedBuffer::default();
+        let mut reporter = Box::new(GroupedReporterBuilder::new(
+            test_path(),
+            Box::new(output.clone()),
+            Box::new(errors.clone()),
+            ColorSupport::uniform(false),
+        ))
+        .build();
+        let mut leaf =
+            reporter.new_leaf_execution(&[], &item.execution_item_display, leaf_kind(item));
+        leaf.start(&CacheStatus::Miss(CacheMiss::NotFound));
+        leaf.finish(LeafOutcome::Spawned {
+            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
+            outcome: SpawnLeafOutcome::Success {
+                cache_update: CacheUpdateOutcome::Failed(ExecutionError::Cache {
+                    kind: CacheErrorKind::Update,
+                    source: anyhow::anyhow!("disk full"),
+                }),
+            },
+        });
+        reporter.finish().unwrap();
+
+        assert_eq!(output.text().as_str(), "[pkg#build] $ build\n\n");
+        assert_eq!(errors.text().as_str(), "✗ Cache update failed: disk full\n");
     }
 }

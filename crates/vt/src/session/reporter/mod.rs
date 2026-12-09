@@ -237,6 +237,9 @@ const CACHE_MISS_STYLE: Style = Style::new().bright_black();
 /// not control.
 trait ColorizeExt: owo_colors::OwoColorize {
     fn style(&self, style: Style) -> impl std::fmt::Display + '_;
+
+    /// Like [`ColorizeExt::style`], for text written to stderr.
+    fn style_stderr(&self, style: Style) -> impl std::fmt::Display + '_;
 }
 
 impl<T> ColorizeExt for T
@@ -245,6 +248,12 @@ where
 {
     fn style(&self, style: Style) -> impl std::fmt::Display + '_ {
         self.if_supports_color(owo_colors::Stream::Stdout, move |s| {
+            owo_colors::OwoColorize::style(s, style)
+        })
+    }
+
+    fn style_stderr(&self, style: Style) -> impl std::fmt::Display + '_ {
+        self.if_supports_color(owo_colors::Stream::Stderr, move |s| {
             owo_colors::OwoColorize::style(s, style)
         })
     }
@@ -312,40 +321,49 @@ fn format_command_with_cache_status(
     )
 }
 
-/// Format an error message in red with an error icon.
+/// Format an error message for stderr, in red with an error icon.
 fn format_error_message(message: &str) -> Str {
     vt_str::format!(
         "{} {}\n",
-        "✗".style(Style::new().red().bold()),
-        message.style(Style::new().red())
+        "✗".style_stderr(Style::new().red().bold()),
+        message.style_stderr(Style::new().red())
     )
 }
 
+/// Write `error` to `error_writer` (stderr), so callers that only keep
+/// stderr still see why a task failed.
+fn write_error_message(error_writer: &mut dyn Write, error: ExecutionError) {
+    let message = vt_str::format!("{:#}", anyhow::Error::from(error));
+    let _ = error_writer.write_all(format_error_message(&message).as_bytes());
+    let _ = error_writer.flush();
+}
+
 /// Write the trailing output for a leaf execution: optional extra content (e.g., grouped
-/// output block), error message, and a separating newline.
+/// output block) to `writer`, the error message to `error_writer`, and a separating
+/// newline to `writer`.
 fn write_leaf_trailing_output(
     writer: &std::cell::RefCell<Box<dyn Write>>,
+    error_writer: &std::cell::RefCell<Box<dyn Write>>,
     error: Option<ExecutionError>,
     started: bool,
     extra: &[u8],
 ) {
-    let mut buf = Vec::new();
+    let write = |bytes: &[u8]| {
+        let mut writer = writer.borrow_mut();
+        let _ = writer.write_all(bytes);
+        let _ = writer.flush();
+    };
 
-    buf.extend_from_slice(extra);
+    if !extra.is_empty() {
+        write(extra);
+    }
 
     if let Some(error) = error {
-        let message = vt_str::format!("{:#}", anyhow::Error::from(error));
-        buf.extend_from_slice(format_error_message(&message).as_bytes());
+        write_error_message(&mut **error_writer.borrow_mut(), error);
     }
 
     if started {
-        buf.push(b'\n');
-    }
-
-    if !buf.is_empty() {
-        let mut writer = writer.borrow_mut();
-        let _ = writer.write_all(&buf);
-        let _ = writer.flush();
+        write(b"\n");
     }
 }
 

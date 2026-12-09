@@ -85,6 +85,8 @@ All output (stdout and stderr) for each task is buffered and printed as a single
 
 3. **stderr follows the same rules as stdout in all modes.** Unlike npm-run-all2 where `--aggregate-output` only groups stdout while inheriting stderr, `grouped` mode buffers both stdout and stderr, keeping a task's error output together with its regular output.
 
+`vp run`'s own error line for a task (`✗ ...`, such as a failed cache lookup) goes to stderr, while command lines and the summary stay on stdout.
+
 ## Cache Replay
 
 When a cached task is replayed, its stored stdout and stderr are written to the terminal using the same formatting rules as the current `--log` mode. For example, a task cached in `interleaved` mode can be replayed in `labeled` mode and will receive the appropriate prefix.

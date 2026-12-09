@@ -790,6 +790,7 @@ impl<'a> Session<'a> {
         let plain_reporter = reporter::PlainReporter::new(
             silent_if_cache_hit,
             Box::new(std::io::stdout()),
+            Box::new(std::io::stderr()),
             ColorSupport { stdout: stdout_supports_color(), stderr: stderr_supports_color() },
         );
 
@@ -870,6 +871,7 @@ impl<'a> Session<'a> {
     ) -> Box<dyn reporter::GraphExecutionReporterBuilder> {
         let workspace_path = self.workspace_path();
         let writer: Box<dyn std::io::Write> = Box::new(std::io::stdout());
+        let error_writer: Box<dyn std::io::Write> = Box::new(std::io::stderr());
 
         // Detect color support once at the point where reporters are
         // constructed. The reporters and their pipe writers then strip
@@ -883,17 +885,20 @@ impl<'a> Session<'a> {
             crate::cli::LogMode::Interleaved => Box::new(InterleavedReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
+                error_writer,
                 color_support,
                 run_kind,
             )),
             crate::cli::LogMode::Labeled => Box::new(LabeledReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
+                error_writer,
                 color_support,
             )),
             crate::cli::LogMode::Grouped => Box::new(GroupedReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
+                error_writer,
                 color_support,
             )),
         };
