@@ -1,0 +1,27 @@
+// run a#where
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/packages/a",
+        "where"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Leaf": {
+                "Spawn": {
+                  "spawn_command": {
+                    "spawn_envs": {},
+                    "cwd": "<workspace>/packages/a"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

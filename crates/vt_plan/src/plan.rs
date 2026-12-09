@@ -628,11 +628,30 @@ fn plan_spawn_execution(
     program_path: Arc<AbsolutePath>,
     args: Arc<[Str]>,
 ) -> Result<SpawnExecution, Error> {
-    // The child env starts from the full context and is filtered in place by
-    // `EnvFingerprints::resolve` below — this clone is the one place the map's
-    // contents are actually copied per spawn.
-    let mut spawn_envs = (**envs).clone();
     let cwd = Arc::clone(&resolved_task_options.cwd);
+
+    // Keep `PWD` in line with the directory the task runs in, as a shell
+    // `cd` would — both in the spawned process and in `unfiltered_envs` (so
+    // runner-aware IPC `getEnv("PWD")` agrees with `process.env.PWD`).
+    // Otherwise a task run from another directory (`-r`, `pkg#task`, the `cwd`
+    // option, or a `cd` in its command) inherits the caller's `PWD`, and tools
+    // that check it against the real working directory complain. Only an
+    // inherited `PWD` that isn't overridden by a prefix assignment
+    // (`PWD=… command`) is replaced, so none is added where the caller had
+    // none. Set before `EnvFingerprints::resolve` so a task that lists `PWD`
+    // in `env` fingerprints the value it sees.
+    let mut envs = Arc::clone(envs);
+    let pwd_key = EnvName::from_ref(OsStr::new("PWD"));
+    if !prefix_envs.contains_key(pwd_key)
+        && envs.get(pwd_key).is_some_and(|existing| existing.as_ref() != cwd.as_path().as_os_str())
+        && let Some(pwd) = Arc::make_mut(&mut envs).get_mut(pwd_key)
+    {
+        *pwd = Arc::from(cwd.as_path().as_os_str());
+    }
+
+    // The child env starts from the full context and is filtered in place by
+    // `EnvFingerprints::resolve` below.
+    let mut spawn_envs = (*envs).clone();
 
     let mut resolved_cache_metadata = None;
     if let Some(cache_config) = &resolved_task_options.cache_config {
@@ -702,7 +721,7 @@ fn plan_spawn_execution(
                 } else {
                     None
                 },
-                unfiltered_envs: Arc::clone(envs),
+                unfiltered_envs: envs,
             });
         }
     }
@@ -1245,5 +1264,89 @@ mod tests {
         assert!(result.env_config.untracked_env.contains("VP_VERSION"));
         assert!(result.env_config.untracked_env.contains("SYNTHETIC_VAR"));
         assert!(!result.env_config.untracked_env.contains("VP_*"));
+    }
+
+    #[test]
+    fn unfiltered_envs_pwd_follows_cwd_and_respects_prefix() {
+        use std::{collections::BTreeMap, ffi::OsStr, sync::Arc};
+
+        use rustc_hash::FxHashMap;
+        use vt_casefold::EnvName;
+        use vt_graph::config::ResolvedTaskOptions;
+        use vt_path::AbsolutePath;
+
+        use super::plan_spawn_execution;
+        use crate::cache_metadata::ExecutionCacheKey;
+
+        let (pkg, ws) = test_paths();
+        let pkg: Arc<AbsolutePath> = pkg.into();
+        let ws: Arc<AbsolutePath> = ws.into();
+        let program: Arc<AbsolutePath> = ws.join("tool").into();
+        let resolved_options = ResolvedTaskOptions {
+            cwd: Arc::clone(&pkg),
+            cache_config: Some(parent_config(true, &[])),
+        };
+        let pwd_key = EnvName::from_ref(OsStr::new("PWD"));
+
+        // Inherited PWD is replaced with the task's cwd in unfiltered_envs.
+        let inherited = Arc::new(FxHashMap::from_iter([(
+            EnvName::new(Arc::<OsStr>::from(OsStr::new("PWD"))),
+            Arc::<OsStr>::from(OsStr::new("/caller")),
+        )]));
+        let exec = plan_spawn_execution(
+            &ws,
+            Some(ExecutionCacheKey::ExecAPI(Arc::new([Str::from("k")]))),
+            &BTreeMap::new(),
+            &resolved_options,
+            None,
+            &inherited,
+            Arc::clone(&program),
+            Arc::new([]),
+        )
+        .unwrap();
+        let meta = exec.cache_metadata.unwrap();
+        assert_eq!(
+            meta.unfiltered_envs.get(pwd_key).map(AsRef::as_ref),
+            Some(pkg.as_path().as_os_str())
+        );
+
+        // Prefix assignment (`PWD=/custom cmd`) wins in unfiltered_envs too.
+        let with_prefix = Arc::new(FxHashMap::from_iter([(
+            EnvName::new(Arc::<OsStr>::from(OsStr::new("PWD"))),
+            Arc::<OsStr>::from(OsStr::new("/custom")),
+        )]));
+        let prefix_envs = BTreeMap::from([(EnvName::new(Str::from("PWD")), Str::from("/custom"))]);
+        let exec = plan_spawn_execution(
+            &ws,
+            Some(ExecutionCacheKey::ExecAPI(Arc::new([Str::from("k")]))),
+            &prefix_envs,
+            &resolved_options,
+            None,
+            &with_prefix,
+            Arc::clone(&program),
+            Arc::new([]),
+        )
+        .unwrap();
+        let meta = exec.cache_metadata.unwrap();
+        assert_eq!(
+            meta.unfiltered_envs.get(pwd_key).map(AsRef::as_ref),
+            Some(OsStr::new("/custom"))
+        );
+
+        // Absent PWD is not added to unfiltered_envs.
+        let empty = Arc::new(FxHashMap::default());
+        let exec = plan_spawn_execution(
+            &ws,
+            Some(ExecutionCacheKey::ExecAPI(Arc::new([Str::from("k")]))),
+            &BTreeMap::new(),
+            &resolved_options,
+            None,
+            &empty,
+            program,
+            Arc::new([]),
+        )
+        .unwrap();
+        let meta = exec.cache_metadata.unwrap();
+        assert!(!meta.unfiltered_envs.contains_key(pwd_key));
     }
 }
