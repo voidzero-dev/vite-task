@@ -1,15 +1,27 @@
 //! Allocating filesystem wrappers.
 
+use allocator_api2::alloc::Allocator;
 #[cfg(target_os = "macos")]
 use allocator_api2::boxed::Box;
-use allocator_api2::{alloc::Allocator, vec::Vec};
+#[cfg(any(unix, target_os = "none"))]
+use allocator_api2::vec::Vec;
+#[cfg(any(unix, target_os = "none"))]
+use fspy_nostd::Error;
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 use fspy_nostd::Thin;
 #[cfg(any(target_os = "linux", target_os = "none"))]
 use fspy_nostd::{BorrowedFd, CStr};
-use fspy_nostd::{Error, Fat, Result};
+#[cfg(windows)]
+use fspy_nostd::{BorrowedHandle, WideCStr};
+use fspy_nostd::{Fat, Result};
 
+#[cfg(any(unix, target_os = "none"))]
 use crate::CString;
+#[cfg(windows)]
+use crate::{
+    OsCString,
+    windows::{INITIAL_WIDE_LEN, alloc_wide_c_string_in},
+};
 
 /// Returns the absolute pathname of the current working directory, allocated
 /// with `allocator`.
@@ -18,6 +30,7 @@ use crate::CString;
 ///
 /// Returns [`Error::NOMEM`] if storage cannot be allocated, or the error from
 /// [`fspy_nostd::fs::getcwd`].
+#[cfg(any(unix, target_os = "none"))]
 pub fn getcwd<A: Allocator>(allocator: A) -> Result<CString<Fat, A>> {
     let mut bytes = Vec::new_in(allocator);
     bytes.try_reserve_exact(fspy_nostd::fs::PATH_MAX).map_err(|_| Error::NOMEM)?;
@@ -103,10 +116,56 @@ fn path_buffer<A: Allocator>(
     Ok(unsafe { bytes.assume_init() })
 }
 
+/// Queries the normalized final path for `file` via
+/// [`fspy_nostd::fs::get_final_path_name`], allocated with `allocator`.
+///
+/// The buffer starts at `MAX_PATH` (260 UTF-16 code units) and doubles up to
+/// the Win32 extended-length path cap (32,768 UTF-16 code units including NUL)
+/// while [`fspy_nostd::fs::get_final_path_name`] reports
+/// [`fspy_nostd::Error::INSUFFICIENT_BUFFER`].
+///
+/// # Errors
+///
+/// Returns [`fspy_nostd::Error::NOMEM`] if storage cannot be allocated, or the
+/// error from [`fspy_nostd::fs::get_final_path_name`].
+#[cfg(windows)]
+pub fn get_final_path_name_in<A: Allocator>(
+    file: BorrowedHandle<'_>,
+    allocator: A,
+) -> Result<OsCString<Fat, A>> {
+    alloc_wide_c_string_in(allocator, INITIAL_WIDE_LEN, |buf| {
+        fspy_nostd::fs::get_final_path_name(file, buf)
+    })
+}
+
+/// Combines two Windows paths via [`fspy_nostd::fs::combine_paths`], allocated
+/// with `allocator`.
+///
+/// The buffer starts at `MAX_PATH` (260 UTF-16 code units) and doubles up to
+/// the Win32 extended-length path cap (32,768 UTF-16 code units including NUL)
+/// while [`fspy_nostd::fs::combine_paths`] reports
+/// [`fspy_nostd::Error::INSUFFICIENT_BUFFER`].
+///
+/// # Errors
+///
+/// Returns [`fspy_nostd::Error::NOMEM`] if storage cannot be allocated, or the
+/// error from [`fspy_nostd::fs::combine_paths`].
+#[cfg(windows)]
+pub fn combine_paths_in<R1: Copy, R2: Copy, A: Allocator>(
+    base: WideCStr<'_, R1>,
+    more: WideCStr<'_, R2>,
+    allocator: A,
+) -> Result<OsCString<Fat, A>> {
+    alloc_wide_c_string_in(allocator, INITIAL_WIDE_LEN, |buf| {
+        fspy_nostd::fs::combine_paths(base, more, buf)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use allocator_api2::alloc::Global;
 
+    #[cfg(any(unix, target_os = "none"))]
     #[test]
     fn getcwd_allocates_a_c_string() {
         let path = super::getcwd(Global).unwrap();
@@ -149,5 +208,63 @@ mod tests {
             target.as_slice(),
             std::fs::read_link("/proc/self/exe").unwrap().as_os_str().as_encoded_bytes()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn get_final_path_name_in_handles_short_and_long_paths() {
+        use std::{
+            ffi::OsString,
+            fs::File,
+            os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _},
+        };
+
+        for name in ["foo".to_owned(), "a".repeat(255)] {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let expected = tmpdir.path().canonicalize().unwrap().join(&name);
+            let file = File::create(&expected).unwrap();
+            // SAFETY: `file` stays open for the duration of this loop body.
+            let handle = unsafe { fspy_nostd::BorrowedHandle::borrow_raw(file.as_raw_handle()) };
+
+            let global = super::get_final_path_name_in(handle, Global).unwrap();
+            assert_eq!(OsString::from_wide(global.as_units()), expected.as_os_str());
+
+            let pooled = super::get_final_path_name_in(handle, crate::pooled_bump()).unwrap();
+            assert_eq!(pooled.as_units_with_nul(), global.as_units_with_nul());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn combine_paths_in_joins_and_grows_for_long_paths() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
+
+        let combined = super::combine_paths_in(
+            fspy_nostd::wide_cstr!(r"C:\foo"),
+            fspy_nostd::wide_cstr!(r"bar\baz"),
+            crate::pooled_bump(),
+        )
+        .unwrap();
+        assert_eq!(OsString::from_wide(combined.as_units()), OsString::from(r"C:\foo\bar\baz"));
+
+        // Exceeds INITIAL_WIDE_LEN (260) to exercise the grow-and-retry path.
+        let mut long_more: Vec<u16> = std::iter::repeat_n(u16::from(b'a'), 150)
+            .chain(std::iter::once(u16::from(b'\\')))
+            .chain(std::iter::repeat_n(u16::from(b'b'), 150))
+            .collect();
+        long_more.push(0);
+        let long_more = fspy_nostd::WideCStr::<fspy_nostd::Fat>::from_units_with_nul(&long_more)
+            .expect("NUL-terminated wide string");
+        let long_combined = super::combine_paths_in(
+            fspy_nostd::wide_cstr!(r"C:\foo"),
+            long_more,
+            crate::pooled_bump(),
+        )
+        .unwrap();
+        let mut expected_long = OsString::from(r"\\?\C:\foo\");
+        expected_long.push("a".repeat(150));
+        expected_long.push(r"\");
+        expected_long.push("b".repeat(150));
+        assert_eq!(OsString::from_wide(long_combined.as_units()), expected_long);
     }
 }

@@ -1,4 +1,4 @@
-use std::{ffi::OsString, path::PathBuf};
+use std::{ffi::OsString, fmt, path::PathBuf};
 
 #[derive(thiserror::Error, Debug)]
 pub enum SpawnError {
@@ -27,8 +27,24 @@ pub enum SpawnError {
     #[error("failed to prepare the command for injection: {0}")]
     Injection(std::io::Error),
 
+    /// The current process is already tracked by an outer fspy session, so a
+    /// second tracer cannot be started inside it.
+    #[error("already tracked by an outer fspy session")]
+    AlreadyTraced,
+
     #[error("underlying os error: {0}")]
     OsSpawn(std::io::Error),
+}
+
+/// Human-readable name for a Windows PE `IMAGE_FILE_MACHINE_*` constant.
+const fn process_architecture_name(machine: u16) -> Option<&'static str> {
+    match machine {
+        0x014c => Some("32-bit x86"),
+        0x01c4 => Some("32-bit ARM"),
+        0x8664 => Some("x64"),
+        0xaa64 => Some("ARM64"),
+        _ => None,
+    }
 }
 
 /// A tracked process could not record a file access it went on to perform,
@@ -54,6 +70,36 @@ pub enum TrackingIncomplete {
         std::io::Error::from_raw_os_error(*.errno)
     )]
     SeccompInstallFailed { program: PathBuf, errno: i32 },
+
+    /// A spawned Windows process had a different processor architecture than
+    /// the tracker (for example, a 32-bit x86 child launched from a 64-bit
+    /// process), so it ran untracked.
+    #[error("{}", UnsupportedArchDisplay(.program.as_deref(), *.machine))]
+    UnsupportedProcessArchitecture { program: Option<PathBuf>, machine: u16 },
+}
+
+struct UnsupportedArchDisplay<'a>(Option<&'a std::path::Path>, u16);
+
+impl fmt::Display for UnsupportedArchDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (process_architecture_name(self.1), self.0) {
+            (Some(arch), Some(path)) => {
+                write!(f, "cannot track {arch} process `{}`", path.display())
+            }
+            (Some(arch), None) => write!(f, "cannot track {arch} process"),
+            (None, Some(path)) => {
+                write!(
+                    f,
+                    "cannot track process `{}` (unsupported architecture 0x{:04x})",
+                    path.display(),
+                    self.1
+                )
+            }
+            (None, None) => {
+                write!(f, "cannot track process (unsupported architecture 0x{:04x})", self.1)
+            }
+        }
+    }
 }
 
 impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {
@@ -63,6 +109,12 @@ impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {
                 Self::SeccompInstallFailed {
                     program: PathBuf::from(program.to_cow_os_str().into_owned()),
                     errno,
+                }
+            }
+            fspy_shared::ipc::TrackingLoss::UnsupportedProcessArchitecture { program, machine } => {
+                Self::UnsupportedProcessArchitecture {
+                    program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
+                    machine,
                 }
             }
         }

@@ -362,12 +362,16 @@ impl GlobResolver {
                 };
                 let (invariant_prefix, variant) =
                     wax::Glob::new(pattern).map_err(invalid)?.partition();
-                entry.insert(Rc::new(PartitionedGlob {
-                    // The prefix is made of the pattern's own literal components, so this is
-                    // lossless.
-                    invariant_prefix: Str::from(invariant_prefix.to_string_lossy().as_ref()),
-                    variant: variant.map(|glob| Str::from(glob.to_string().as_str())),
-                }))
+                // `str` owns into `String`, not `Str`, so pass the key explicitly.
+                entry.insert_with_key(
+                    Str::from(pattern),
+                    Rc::new(PartitionedGlob {
+                        // The prefix is made of the pattern's own literal components, so this is
+                        // lossless.
+                        invariant_prefix: Str::from(invariant_prefix.to_string_lossy().as_ref()),
+                        variant: variant.map(|glob| Str::from(glob.to_string().as_str())),
+                    }),
+                )
             }
         };
         Ok(Rc::clone(partition))

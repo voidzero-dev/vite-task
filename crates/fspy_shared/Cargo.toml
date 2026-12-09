@@ -25,6 +25,9 @@ bytemuck = { workspace = true }
 omnipath = { workspace = true }
 winapi = { workspace = true, features = ["std"] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+winapi = { workspace = true, features = ["winbase"] }
+
 [dev-dependencies]
 assert2 = { workspace = true }
 bstr = { workspace = true, features = ["alloc", "std"] }

@@ -1,6 +1,10 @@
-use std::io;
+use std::{ffi::c_int, io};
 
-use fspy_seccomp_unotify::supervisor::handler::arg::{CStrPtr, Caller, Fd};
+use fspy_seccomp_unotify::supervisor::{
+    NotifyAction,
+    handler::arg::{CStrPtr, Caller, Fd},
+};
+use fspy_shared_unix::probe::{PROBE_REPLY, is_probe_call};
 
 use super::SyscallHandler;
 
@@ -52,17 +56,25 @@ impl SyscallHandler {
     pub(super) fn faccessat(
         &mut self,
         caller: Caller,
-        (dir_fd, path_ptr): (Fd, CStrPtr),
-    ) -> io::Result<()> {
-        self.handle_open(caller, dir_fd, path_ptr, libc::O_RDONLY)
+        (dir_fd, path_ptr, mode): (Fd, CStrPtr, c_int),
+    ) -> io::Result<NotifyAction> {
+        if is_probe_call(dir_fd.as_raw_fd(), mode, 0) {
+            return Ok(NotifyAction::Return(PROBE_REPLY.into()));
+        }
+        self.handle_open(caller, dir_fd, path_ptr, libc::O_RDONLY)?;
+        Ok(NotifyAction::Continue)
     }
 
     /// faccessat2(2) — extended faccessat with flags parameter.
     pub(super) fn faccessat2(
         &mut self,
         caller: Caller,
-        (dir_fd, path_ptr): (Fd, CStrPtr),
-    ) -> io::Result<()> {
-        self.handle_open(caller, dir_fd, path_ptr, libc::O_RDONLY)
+        (dir_fd, path_ptr, mode, flags): (Fd, CStrPtr, c_int, c_int),
+    ) -> io::Result<NotifyAction> {
+        if is_probe_call(dir_fd.as_raw_fd(), mode, flags) {
+            return Ok(NotifyAction::Return(PROBE_REPLY.into()));
+        }
+        self.handle_open(caller, dir_fd, path_ptr, libc::O_RDONLY)?;
+        Ok(NotifyAction::Continue)
     }
 }

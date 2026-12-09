@@ -57,13 +57,24 @@ pub struct InheritedChild {
     pub wait: ChildWait,
 }
 
+/// Outcome of fspy filesystem tracking for a [`PipedMode::Tracked`] child.
+#[cfg(fspy)]
+pub enum TrackedAccesses {
+    /// fspy tracked this process and collected its accesses.
+    Recorded(PathAccessIterable),
+    /// fspy tracked this process, but could not record everything it did.
+    Incomplete(fspy::TrackingIncomplete),
+    /// The current process is already tracked by an outer fspy session, so the
+    /// child was spawned without starting a second tracer.
+    NestedTracking,
+}
+
 /// Result of waiting for a child to exit.
 pub struct ChildOutcome {
     pub exit_status: std::process::ExitStatus,
-    /// Raw fspy accesses. `Some` iff spawned with [`PipedMode::Tracked`], and
-    /// `Err` when a tracked process could not record everything it did.
+    /// fspy tracking outcome. `Some` iff spawned with [`PipedMode::Tracked`].
     #[cfg(fspy)]
-    pub path_accesses: Option<Result<PathAccessIterable, fspy::TrackingIncomplete>>,
+    pub path_accesses: Option<TrackedAccesses>,
 }
 
 /// Spawn a command with piped stdout/stderr (`stdin` set to `/dev/null`) and
@@ -80,29 +91,44 @@ pub struct ChildOutcome {
 /// On builds without `cfg(fspy)`, [`PipedMode::Tracked`] falls back to the
 /// plain tokio path.
 #[tracing::instrument(level = "debug", skip_all)]
-pub async fn spawn_piped<E, K, V>(
+pub async fn spawn_piped(
     cmd: &SpawnCommand,
     mode: PipedMode,
     cancellation_token: CancellationToken,
-    extra_envs: E,
-) -> anyhow::Result<PipedChild>
-where
-    E: IntoIterator<Item = (K, V)>,
-    K: AsRef<OsStr>,
-    V: AsRef<OsStr>,
-{
+    extra_envs: &[(&OsStr, &OsStr)],
+) -> anyhow::Result<PipedChild> {
     #[cfg(fspy)]
-    if mode == PipedMode::Tracked {
-        return spawn_fspy(cmd, cancellation_token, extra_envs).await;
-    }
+    let nested_tracking = if mode == PipedMode::Tracked {
+        match spawn_fspy(cmd, cancellation_token.clone(), extra_envs).await {
+            Ok(child) => return Ok(child),
+            Err(FspySpawnError::AlreadyTraced) => {
+                tracing::debug!(
+                    "already tracked by an outer fspy session; spawning without a second tracer"
+                );
+                true
+            }
+            Err(FspySpawnError::Other(err)) => return Err(err),
+        }
+    } else {
+        false
+    };
     #[cfg(not(fspy))]
     let _ = mode;
 
     let mut tokio_cmd = build_tokio_command(cmd, extra_envs);
+    #[cfg(fspy)]
+    if nested_tracking {
+        tokio_cmd.env("FSPY", "1");
+    }
     tokio_cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = tokio_cmd.spawn()?;
     let pipes = take_pipes(&mut child.stdout, &mut child.stderr);
-    let wait = spawn_tokio_wait(child, cancellation_token)?;
+    let wait = spawn_tokio_wait(
+        child,
+        cancellation_token,
+        #[cfg(fspy)]
+        nested_tracking.then_some(TrackedAccesses::NestedTracking),
+    )?;
     Ok(PipedChild { pipes, wait })
 }
 
@@ -116,7 +142,7 @@ pub fn spawn_inherited(
     cmd: &SpawnCommand,
     cancellation_token: CancellationToken,
 ) -> anyhow::Result<InheritedChild> {
-    let mut tokio_cmd = build_tokio_command(cmd, std::iter::empty::<(&OsStr, &OsStr)>());
+    let mut tokio_cmd = build_tokio_command(cmd, &[]);
     tokio_cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     // libuv (used by Node.js) marks stdin/stdout/stderr as close-on-exec;
     // without this fix the child reopens fds 0-2 as /dev/null after exec.
@@ -128,36 +154,46 @@ pub fn spawn_inherited(
         tokio_cmd.pre_exec(clear_stdio_cloexec);
     }
     let child = tokio_cmd.spawn()?;
-    let wait = spawn_tokio_wait(child, cancellation_token)?;
+    let wait = spawn_tokio_wait(
+        child,
+        cancellation_token,
+        #[cfg(fspy)]
+        None,
+    )?;
     Ok(InheritedChild { wait })
 }
 
 #[cfg(fspy)]
-async fn spawn_fspy<E, K, V>(
+enum FspySpawnError {
+    AlreadyTraced,
+    Other(anyhow::Error),
+}
+
+#[cfg(fspy)]
+async fn spawn_fspy(
     cmd: &SpawnCommand,
     cancellation_token: CancellationToken,
-    extra_envs: E,
-) -> anyhow::Result<PipedChild>
-where
-    E: IntoIterator<Item = (K, V)>,
-    K: AsRef<OsStr>,
-    V: AsRef<OsStr>,
-{
+    extra_envs: &[(&OsStr, &OsStr)],
+) -> Result<PipedChild, FspySpawnError> {
     let mut fspy_cmd = fspy::Command::new(cmd.program_path.as_path());
     fspy_cmd.args(cmd.args.iter().map(vt_str::Str::as_str));
     fspy_cmd.envs(cmd.spawn_envs.iter());
-    fspy_cmd.envs(extra_envs);
+    fspy_cmd.envs(extra_envs.iter().copied());
     fspy_cmd.current_dir(&*cmd.cwd);
     fspy_cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut tracked = fspy_cmd.spawn(cancellation_token).await?;
+    let mut tracked = fspy_cmd.spawn(cancellation_token).await.map_err(|err| match err {
+        fspy::error::SpawnError::AlreadyTraced => FspySpawnError::AlreadyTraced,
+        other => FspySpawnError::Other(other.into()),
+    })?;
 
     // On Windows, assign the child to a Job Object so that killing the child
     // also kills all descendant processes (e.g., node.exe via a .cmd shim).
     #[cfg(windows)]
     let job = {
         use std::os::windows::io::AsRawHandle;
-        super::win_job::assign_to_kill_on_close_job(tracked.process_handle.as_raw_handle())?
+        super::win_job::assign_to_kill_on_close_job(tracked.process_handle.as_raw_handle())
+            .map_err(|err| FspySpawnError::Other(err.into()))?
     };
 
     let pipes = take_pipes(&mut tracked.stdout, &mut tracked.stderr);
@@ -170,10 +206,11 @@ where
         // token and killed the direct child.
         #[cfg(windows)]
         drop(job);
-        Ok(ChildOutcome {
-            exit_status: termination.status,
-            path_accesses: Some(termination.path_accesses),
-        })
+        let path_accesses = match termination.path_accesses {
+            Ok(accesses) => TrackedAccesses::Recorded(accesses),
+            Err(reason) => TrackedAccesses::Incomplete(reason),
+        };
+        Ok(ChildOutcome { exit_status: termination.status, path_accesses: Some(path_accesses) })
     }
     .boxed_local();
 
@@ -190,17 +227,15 @@ const fn take_pipes(
     }
 }
 
-fn build_tokio_command<E, K, V>(cmd: &SpawnCommand, extra_envs: E) -> tokio::process::Command
-where
-    E: IntoIterator<Item = (K, V)>,
-    K: AsRef<OsStr>,
-    V: AsRef<OsStr>,
-{
+fn build_tokio_command(
+    cmd: &SpawnCommand,
+    extra_envs: &[(&OsStr, &OsStr)],
+) -> tokio::process::Command {
     let mut tokio_cmd = tokio::process::Command::new(cmd.program_path.as_path());
     tokio_cmd.args(cmd.args.iter().map(vt_str::Str::as_str));
     tokio_cmd.env_clear();
     tokio_cmd.envs(cmd.spawn_envs.iter());
-    tokio_cmd.envs(extra_envs);
+    tokio_cmd.envs(extra_envs.iter().copied());
     tokio_cmd.current_dir(&*cmd.cwd);
     tokio_cmd
 }
@@ -212,6 +247,7 @@ where
 fn spawn_tokio_wait(
     mut child: tokio::process::Child,
     cancellation_token: CancellationToken,
+    #[cfg(fspy)] path_accesses: Option<TrackedAccesses>,
 ) -> anyhow::Result<ChildWait> {
     #[cfg(windows)]
     let job = {
@@ -240,7 +276,7 @@ fn spawn_tokio_wait(
         Ok(ChildOutcome {
             exit_status,
             #[cfg(fspy)]
-            path_accesses: None,
+            path_accesses,
         })
     }
     .boxed_local();

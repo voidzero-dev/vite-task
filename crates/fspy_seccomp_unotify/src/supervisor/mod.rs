@@ -14,7 +14,7 @@ use futures_util::{
     future::{Either, select},
     pin_mut,
 };
-pub use handler::SeccompNotifyHandler;
+pub use handler::{NotifyAction, SeccompNotifyHandler};
 use listener::NotifyListener;
 use passfd::tokio::FdPassingExt;
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
@@ -118,9 +118,9 @@ where
                     let _span = span!(Level::TRACE, "notify loop tick");
                     // Errors on the supervisor side could be caused by a target process aborting.
                     // It shouldn't break the syscall handling loop as there might be target processes.
-                    let _handle_result = handler.handle_notify(notify);
+                    let action = handler.handle_notify(notify).unwrap_or(NotifyAction::Continue);
                     let req_id = notify.id;
-                    listener.send_continue(req_id, &mut resp_buf)?;
+                    listener.send_response(req_id, action, &mut resp_buf)?;
                 }
                 io::Result::Ok(handler)
             });

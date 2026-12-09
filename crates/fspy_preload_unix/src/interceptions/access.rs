@@ -1,4 +1,5 @@
 use fspy_shared::ipc::AccessMode;
+use fspy_shared_unix::probe::{PROBE_REPLY, is_probe_call};
 use libc::{c_char, c_int};
 
 use crate::{
@@ -23,6 +24,9 @@ unsafe extern "C" fn faccessat(
     mode: c_int,
     flags: c_int,
 ) -> c_int {
+    if is_probe_call(dirfd, mode, flags) {
+        return PROBE_REPLY;
+    }
     // SAFETY: dirfd is -1 or a valid file descriptor, and pathname is a valid C string, provided by the caller of the interposed function
     unsafe {
         handle_open(PathAt::borrow_raw(dirfd, pathname), AccessMode::Read);

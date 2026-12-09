@@ -11,14 +11,14 @@ use std::{
 };
 
 use bytes::Bytes;
+pub use reqwest::{
+    Certificate, StatusCode,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
 use reqwest::{
     Response,
     header::{CONTENT_TYPE, RETRY_AFTER},
     multipart::{Form, Part},
-};
-pub use reqwest::{
-    StatusCode,
-    header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use url::{ParseError, Url};
@@ -241,6 +241,18 @@ pub enum Fetched {
     },
 }
 
+/// How remote cache requests verify certificates, beyond the system store.
+///
+/// The embedding process (such as vp) fills it, so remote cache requests trust
+/// the same certificates as its other requests.
+#[derive(Clone, Debug, Default)]
+pub struct TlsConfig {
+    /// Certificates trusted as roots together with the system trust store.
+    pub extra_roots: Vec<Certificate>,
+    /// Accept any server certificate, for diagnosing TLS failures.
+    pub danger_accept_invalid_certs: bool,
+}
+
 /// A client for one remote cache endpoint.
 ///
 /// Each method sends a single HTTP/1.1 request and leaves retry, rate-limit,
@@ -265,6 +277,8 @@ impl Client {
     /// Each cache request carries `headers` along with any headers that `auth`
     /// supplies for it. `headers` are never sent on requests `auth` makes with
     /// the client's HTTP client (such as GitHub Actions OIDC token requests).
+    /// Every request, `auth`'s included, verifies certificates as `tls`
+    /// configures.
     ///
     /// # Errors
     ///
@@ -272,7 +286,12 @@ impl Client {
     /// [`Error::InvalidHeader`] if `headers` contains a reserved HTTP
     /// framing/transport header, or [`Error::HttpClient`] if the HTTP client
     /// can't be created.
-    pub fn new(endpoint: &str, auth: Arc<dyn Auth>, headers: HeaderMap) -> Result<Self, Error> {
+    pub fn new(
+        endpoint: &str,
+        auth: Arc<dyn Auth>,
+        headers: HeaderMap,
+        tls: &TlsConfig,
+    ) -> Result<Self, Error> {
         let endpoint = parse_endpoint(endpoint)?;
         let fetch_url = route_url(&endpoint, "fetch")?;
         let store_url = route_url(&endpoint, "store")?;
@@ -293,24 +312,33 @@ impl Client {
             }
         }
 
-        // reqwest configures TLS with the process's default crypto provider.
-        // Installing fails if one is already installed; vite-plus installs
-        // ring too.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // reqwest configures rustls with the process's default crypto provider.
+        // Installing fails if the embedding process (such as vp) already
+        // installed one, and reqwest then uses that provider. Windows uses
+        // SChannel instead.
+        #[cfg(not(windows))]
+        let _ = crypto_provider().install_default();
         // A redirect fails like any other status. Following one could turn a
         // store into a GET of a login page that responds with 200. Force
         // HTTP/1.1 connection pooling (even if another crate enables reqwest's
         // `http2` feature) so concurrent uploads and fetches get independent
         // sockets instead of sharing fate on one multiplexed H2 connection.
         // reqwest's default 15s TCP keep-alive stays enabled.
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .http1_only()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(Error::HttpClient)?;
+            .tls_certs_merge(tls.extra_roots.iter().cloned())
+            .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs);
+        // reqwest picks native-tls whenever another crate in the build enables
+        // it, so name the backend this crate configures.
+        #[cfg(windows)]
+        let builder = builder.tls_backend_native();
+        #[cfg(not(windows))]
+        let builder = builder.tls_backend_rustls();
+        let http = builder.build().map_err(Error::HttpClient)?;
         Ok(Self { http, auth, headers: sanitized_headers, fetch_url, store_url, blob_url })
     }
 
@@ -439,6 +467,26 @@ impl Client {
     }
 }
 
+/// The rustls crypto provider for remote cache requests: aws-lc-rs with the
+/// key exchange groups of ring, the provider that the other HTTP clients of vp
+/// install. Whichever of the two the process installs first, every request
+/// offers the same groups.
+///
+/// aws-lc-rs verifies ECDSA signatures from P-521 keys and with SHA-512, which
+/// ring can't. TLS-intercepting proxies may issue such certificates.
+#[cfg(not(windows))]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    rustls::crypto::CryptoProvider {
+        // The aws-lc-rs default also offers X25519MLKEM768, last and without
+        // a key share. A server that prefers it replies with a
+        // HelloRetryRequest, which costs a round trip on each new connection.
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..default_provider()
+    }
+}
+
 /// Log the status and length of `response`, and the time since `start`, when
 /// the operation started. The request URL is left out, since the endpoint may
 /// contain credentials.
@@ -535,7 +583,9 @@ mod tests {
     use super::*;
     use crate::{
         auth::{Anonymous, AuthHeaders},
-        test_server::{contains, no_request_waiting, serve_once, serve_raw_once},
+        test_server::{
+            TestCa, contains, no_request_waiting, serve_once, serve_raw_once, serve_tls_once,
+        },
     };
 
     fn store_url(endpoint: &str) -> Result<Url, Error> {
@@ -554,11 +604,38 @@ mod tests {
         }
     }
 
+    /// On Linux, rustls verifies the signatures in a certificate chain itself;
+    /// macOS and Windows leave that to the OS. A TLS-intercepting proxy may
+    /// sign with an ECDSA P-521 key or with SHA-512.
+    #[cfg(not(windows))]
+    #[test]
+    fn crypto_provider_verifies_ecdsa_p521_and_sha512_certificate_signatures() {
+        use rustls::pki_types::alg_id;
+
+        let algorithms = crypto_provider().signature_verification_algorithms.all;
+        for (name, public_key, signature) in [
+            ("P-521 key, SHA-512", alg_id::ECDSA_P521, alg_id::ECDSA_SHA512),
+            ("P-521 key, SHA-384", alg_id::ECDSA_P521, alg_id::ECDSA_SHA384),
+            ("P-521 key, SHA-256", alg_id::ECDSA_P521, alg_id::ECDSA_SHA256),
+            ("P-384 key, SHA-512", alg_id::ECDSA_P384, alg_id::ECDSA_SHA512),
+            ("P-256 key, SHA-512", alg_id::ECDSA_P256, alg_id::ECDSA_SHA512),
+        ] {
+            assert!(
+                algorithms.iter().any(|algorithm| {
+                    algorithm.public_key_alg_id() == public_key
+                        && algorithm.signature_alg_id() == signature
+                }),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_endpoints_that_are_not_http_urls() {
         for endpoint in ["cache.example/projects/test", "ftp://cache.example", "mailto:a@b.example"]
         {
-            let client = Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new());
+            let client =
+                Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default());
             assert!(matches!(client, Err(Error::InvalidEndpoint(_))), "{endpoint}");
         }
     }
@@ -700,8 +777,13 @@ mod tests {
         headers: HeaderMap,
     ) -> Client {
         let port = listener.local_addr().unwrap().port();
-        Client::new(&vt_str::format!("http://127.0.0.1:{port}/projects/test"), auth, headers)
-            .unwrap()
+        Client::new(
+            &vt_str::format!("http://127.0.0.1:{port}/projects/test"),
+            auth,
+            headers,
+            &TlsConfig::default(),
+        )
+        .unwrap()
     }
 
     /// The `metadata` part of a store request for key `k`, secondary key `s`,
@@ -998,31 +1080,133 @@ mod tests {
         record
     }
 
-    #[tokio::test]
-    async fn uses_http1_only_over_tls() {
+    /// The `ClientHello` record that a fetch from an HTTPS endpoint starts
+    /// its connection with.
+    async fn client_hello_of_a_fetch() -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let client = Client::new(
             &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
             Arc::new(Anonymous),
             HeaderMap::new(),
+            &TlsConfig::default(),
         )
         .unwrap();
         let server = std::thread::spawn(move || read_client_hello(&listener));
 
         let error = client.fetch(b"k", b"s").await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
+        server.join().unwrap()
+    }
 
+    #[tokio::test]
+    async fn uses_http1_only_over_tls() {
         // HTTP/1.1 only: the ALPN extension lists http/1.1 and must not offer h2.
-        let client_hello = server.join().unwrap();
+        let client_hello = client_hello_of_a_fetch().await;
         assert!(contains(&client_hello, b"\x08http/1.1"));
         assert!(!contains(&client_hello, b"\x02h2"));
+    }
+
+    /// A server whose certificate has an ECDSA P-521 key, such as a
+    /// TLS-intercepting proxy, can sign a TLS 1.3 handshake only with
+    /// `ecdsa_secp521r1_sha512`. It fails the handshake when the client
+    /// doesn't offer that scheme.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn offers_handshake_signatures_from_ecdsa_p521_keys() {
+        let accepted = parse_client_hello(&client_hello_of_a_fetch().await);
+        let client_hello = accepted.client_hello();
+        let schemes = client_hello.signature_schemes();
+        assert!(schemes.contains(&rustls::SignatureScheme::ECDSA_NISTP521_SHA512), "{schemes:?}");
+    }
+
+    /// The other HTTP clients of vp offer the key exchange groups of ring. In
+    /// a vp process, the first of them to install its crypto provider sets
+    /// the groups for all, so the remote cache must offer the same ones.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn offers_the_key_exchange_groups_of_ring() {
+        use rustls::NamedGroup;
+
+        let accepted = parse_client_hello(&client_hello_of_a_fetch().await);
+        assert_eq!(
+            accepted.client_hello().named_groups(),
+            Some([NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1].as_slice())
+        );
+    }
+
+    #[cfg(not(windows))]
+    fn parse_client_hello(record: &[u8]) -> rustls::server::Accepted {
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut &record[..]).unwrap();
+        acceptor.accept().unwrap().expect("a complete ClientHello")
+    }
+
+    /// Fetch from a local HTTPS server whose certificate `ca` signs, with a
+    /// client that verifies certificates as `tls` configures. Returns the
+    /// result of the fetch and whether the server received the request.
+    async fn fetch_over_tls(
+        ca: &TestCa,
+        tls: &TlsConfig,
+    ) -> (Result<Option<Fetched>, Error>, bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = Client::new(
+            &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
+            Arc::new(Anonymous),
+            HeaderMap::new(),
+            tls,
+        )
+        .unwrap();
+        let config = ca.server_config();
+        let server = std::thread::spawn(move || {
+            serve_tls_once(&listener, config, "HTTP/1.1 404 Not Found").is_some()
+        });
+
+        let fetched = client.fetch(b"k", b"s").await;
+        (fetched, server.join().unwrap())
+    }
+
+    #[tokio::test]
+    async fn trusts_a_certificate_from_an_extra_root() {
+        let ca = TestCa::new("vp test root");
+        let tls = TlsConfig { extra_roots: vec![ca.certificate()], ..TlsConfig::default() };
+
+        let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+        assert!(matches!(fetched, Ok(None)), "{fetched:?}");
+        assert!(served);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_certificate_from_an_untrusted_ca() {
+        let ca = TestCa::new("vp test root");
+        let other = TestCa::new("vp test other root");
+        let trusting_other =
+            TlsConfig { extra_roots: vec![other.certificate()], ..TlsConfig::default() };
+
+        for tls in [TlsConfig::default(), trusting_other] {
+            let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+            assert!(matches!(fetched, Err(Error::Network(_))), "{fetched:?}");
+            assert!(!served);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_any_certificate_when_told_to() {
+        let ca = TestCa::new("vp test root");
+        let tls = TlsConfig { danger_accept_invalid_certs: true, ..TlsConfig::default() };
+
+        let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+        assert!(matches!(fetched, Ok(None)), "{fetched:?}");
+        assert!(served);
     }
 
     #[tokio::test]
     async fn network_errors_leave_out_the_url() {
         let endpoint = "http://user:password@127.0.0.1:0/projects/test?token=secret";
-        let client = Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new()).unwrap();
+        let client =
+            Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default())
+                .unwrap();
 
         let error = client.fetch(b"k", b"s").await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
@@ -1042,9 +1226,13 @@ mod tests {
                 HeaderName::from_bytes(blocked.as_bytes()).unwrap(),
                 HeaderValue::from_static("value"),
             );
-            let error =
-                Client::new("http://127.0.0.1:1/projects/test", Arc::new(Anonymous), headers)
-                    .unwrap_err();
+            let error = Client::new(
+                "http://127.0.0.1:1/projects/test",
+                Arc::new(Anonymous),
+                headers,
+                &TlsConfig::default(),
+            )
+            .unwrap_err();
             assert!(
                 matches!(&error, Error::InvalidHeader(name) if name.as_str() == *blocked),
                 "{blocked}: {error:?}"
@@ -1120,7 +1308,7 @@ mod tests {
         );
 
         let auth = Arc::new(GithubOidc::new(&request_url, "request-token", &endpoint));
-        let client = Client::new(&endpoint, auth, headers).unwrap();
+        let client = Client::new(&endpoint, auth, headers, &TlsConfig::default()).unwrap();
 
         let exp = (SystemTime::now() + Duration::from_secs(300))
             .duration_since(SystemTime::UNIX_EPOCH)

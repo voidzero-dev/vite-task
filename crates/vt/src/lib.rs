@@ -16,6 +16,11 @@ pub use vt_graph::{
     },
     loader,
 };
+/// TLS settings of the remote cache client, for
+/// [`SessionConfig::remote_cache_tls`].
+pub mod remote_cache {
+    pub use vt_remote_cache::{Certificate, TlsConfig};
+}
 /// Re-exports useful for `CommandHandler` implementations.
 pub use vt_plan::get_path_env;
 pub use vt_plan::{MARKER_ENV_NAME, plan_request, plan_request::ScriptCommand};

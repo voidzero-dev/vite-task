@@ -1,5 +1,7 @@
 use std::mem::{offset_of, size_of, size_of_val};
 
+use fspy_nostd::BorrowedHandle;
+use fspy_nostd_alloc::{fs::get_final_path_name_in, pooled_bump};
 use fspy_shared::ipc::{AccessMode, IpcPath, PathAccess};
 use ntapi::{
     ntioapi::{
@@ -30,7 +32,6 @@ use crate::windows::{
     client::global_client,
     convert::{ToAbsolutePath, ToAccessMode},
     detour::{Detour, DetourAny},
-    winapi_utils::get_path_name,
 };
 
 // CreateProcess ultimately asks NtCreateUserProcess to open the executable image. Some Windows
@@ -329,19 +330,27 @@ unsafe fn handle_destination(
     };
     // A bare name is a sibling of the source: resolve it against the source's
     // folder, from the handle's path.
-    let sibling: Vec<u16>;
+    let bump = pooled_bump();
+    let mut sibling = allocator_api2::vec::Vec::new_in(&bump);
     let file_name = if root_directory.is_null()
         && !file_name.is_empty()
         && !file_name.contains(&u16::from(b'\\'))
     {
-        // SAFETY: the source handle is valid for the duration of the call
-        let Ok(source) = (unsafe { get_path_name(file_handle) }) else {
+        // SAFETY: the source handle stays open for the duration of the call.
+        let borrowed_file = unsafe { BorrowedHandle::borrow_raw(file_handle.cast()) };
+        let Ok(source) = get_final_path_name_in(borrowed_file, &bump) else {
             return;
         };
-        let Some(folder_end) = source.iter().rposition(|c| *c == u16::from(b'\\')) else {
+        let source_units = source.as_units();
+        let Some(folder_end) = source_units.iter().rposition(|c| *c == u16::from(b'\\')) else {
             return;
         };
-        sibling = [&source[..=folder_end], file_name].concat();
+        let prefix = &source_units[..=folder_end];
+        let total_len =
+            prefix.len().checked_add(file_name.len()).expect("sibling path length overflow");
+        sibling.try_reserve_exact(total_len).expect("failed to allocate sibling path buffer");
+        sibling.extend_from_slice(prefix);
+        sibling.extend_from_slice(file_name);
         sibling.as_slice()
     } else {
         file_name
