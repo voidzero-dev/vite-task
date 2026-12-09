@@ -1,0 +1,9 @@
+{
+  "tasks": {
+    "build": "echo build",
+    "generate": {
+      "command": "echo generate",
+      "cache": { "outputs": ["generated.txt"] }
+    }
+  }
+}

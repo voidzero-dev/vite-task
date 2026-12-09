@@ -1,9 +1,12 @@
 //! Configuration structures for user-defined tasks in `vite.config.*`
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Deserializer};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error as _, MapAccess, Visitor},
+};
 use serde_untagged::UntaggedEnumVisitor;
 #[cfg(all(test, not(clippy)))]
 use ts_rs::TS;
@@ -518,6 +521,7 @@ pub struct UserRunConfig {
     pub cache: Option<UserGlobalCacheConfig>,
 
     /// Task definitions: full task objects, command strings, or command string arrays.
+    #[serde(default, deserialize_with = "deserialize_tasks")]
     pub tasks: Option<FxHashMap<Str, UserTaskDefinition>>,
 
     /// Whether to automatically run `preX`/`postX` package.json scripts as
@@ -529,6 +533,42 @@ pub struct UserRunConfig {
     /// This option can only be set in the workspace root's config file.
     /// Setting it in a package's config will result in an error.
     pub enable_pre_post_scripts: Option<bool>,
+}
+
+/// Deserializes the `tasks` map, naming the task in an error from its definition.
+fn deserialize_tasks<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<FxHashMap<Str, UserTaskDefinition>>, D::Error> {
+    struct Tasks(FxHashMap<Str, UserTaskDefinition>);
+
+    struct TasksVisitor;
+
+    impl<'de> Visitor<'de> for TasksVisitor {
+        type Value = Tasks;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of task names to task definitions")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Tasks, A::Error> {
+            let mut tasks = FxHashMap::default();
+            while let Some(name) = map.next_key::<Str>()? {
+                let task = map.next_value::<UserTaskDefinition>().map_err(|err| {
+                    A::Error::custom(vt_str::format!("Invalid config for task `{name}`: {err}"))
+                })?;
+                tasks.insert(name, task);
+            }
+            Ok(Tasks(tasks))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Tasks {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_map(TasksVisitor)
+        }
+    }
+
+    Ok(Option::<Tasks>::deserialize(deserializer)?.map(|Tasks(tasks)| tasks))
 }
 
 impl UserRunConfig {
@@ -1188,7 +1228,18 @@ mod tests {
         for (task, expected) in cases {
             let user_config_json = json!({ "tasks": { "build": task } });
             let error = serde_json::from_value::<UserRunConfig>(user_config_json).unwrap_err();
-            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                error.to_string(),
+                vt_str::format!("Invalid config for task `build`: {expected}").as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn test_tasks_null_or_omitted() {
+        for config_json in [json!({}), json!({ "tasks": null })] {
+            let config: UserRunConfig = serde_json::from_value(config_json).unwrap();
+            assert!(config.tasks.is_none());
         }
     }
 
