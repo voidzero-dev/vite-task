@@ -256,6 +256,7 @@ async fn plan_task_as_execution_node(
                         // Save task name before consuming the request
                         let task_name = query_plan_request.query.task_name.clone();
                         let QueryPlanRequest { query, plan_options } = query_plan_request;
+                        let if_present = plan_options.if_present;
                         let query = Arc::new(query);
                         let nested_plan =
                             plan_query_request(Arc::clone(&query), plan_options, context)
@@ -270,10 +271,12 @@ async fn plan_task_as_execution_node(
                         //      treat as a no-op so a script's `vp run --filter X build` does
                         //      not break when X happens to match nothing. The planner has
                         //      already printed any per-filter warnings.
-                        //   2. Packages were selected but none have the task: there is no
-                        //      task selector in a nested context, so surface NoTasksMatched.
+                        //   2. Packages were selected but none have the task: a no-op with
+                        //      `--if-present`; otherwise there is no task selector in a
+                        //      nested context, so surface NoTasksMatched.
                         if nested_plan.graph.graph.node_count() == 0
                             && !nested_plan.no_packages_matched
+                            && !if_present
                         {
                             return Err(Error::NestPlan {
                                 task_display: task_node.task_display.clone(),
