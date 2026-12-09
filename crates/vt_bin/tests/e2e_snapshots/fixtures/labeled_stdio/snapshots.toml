@@ -74,3 +74,21 @@ comment = """
 In labeled mode, task stdin is always `/dev/null` regardless of the parent's stdin — piping data in from outside must not reach the task.
 """
 steps = [["vtt", "pipe-stdin", "from-stdin", "--", "vt", "run", "--log=labeled", "read-stdin"]]
+
+[[e2e]]
+name = "multiple_tasks__label_colors"
+comment = """
+With color on, each task's label gets its own color, assigned in plan order, in both the command line and the task's output. With color off, the labels carry no escapes, as before.
+"""
+
+[[e2e.steps]]
+argv = ["vt", "run", "--log=labeled", "-r", "check-tty"]
+envs = [["FORCE_COLOR", "1"]]
+comment = "color on: the two tasks' labels differ in color"
+formatted-snapshot = true
+
+[[e2e.steps]]
+argv = ["vt", "run", "--log=labeled", "-r", "check-tty"]
+envs = [["NO_COLOR", "1"]]
+comment = "color off: no escapes in the labels. `other#check-tty` replays from the cache the previous step filled, so replayed output has plain labels too"
+formatted-snapshot = true

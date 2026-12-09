@@ -32,6 +32,7 @@
 mod grouped;
 mod interleaved;
 mod json;
+mod label_colors;
 mod labeled;
 mod plain;
 mod retrying_writer;
@@ -43,6 +44,7 @@ use std::{io::Write, num::NonZeroUsize};
 pub use grouped::GroupedReporterBuilder;
 pub use interleaved::InterleavedReporterBuilder;
 pub use json::{JsonReporterBuilder, RUN_PLAN_SCHEMA};
+pub use label_colors::LabelColors;
 pub use labeled::LabeledReporterBuilder;
 use owo_colors::Style;
 pub use plain::PlainReporter;
@@ -261,11 +263,12 @@ fn format_cwd_relative(display: &ExecutionItemDisplay, workspace_path: &Absolute
     if cwd_relative.is_empty() { Str::default() } else { vt_str::format!("~/{cwd_relative}") }
 }
 
-/// Format the task label for labeled/grouped modes (e.g., `[pkg#task]`).
-fn format_task_label(display: &ExecutionItemDisplay) -> Str {
+/// Format the task label for labeled/grouped modes (e.g., `[pkg#task]`) in the
+/// task's color from `label_colors`.
+fn format_task_label(display: &ExecutionItemDisplay, label_colors: &LabelColors) -> Str {
     vt_str::format!(
         "{}",
-        vt_str::format!("[{}]", display.task_display).style(Style::new().bright_black())
+        vt_str::format!("[{}]", display.task_display).style(label_colors.style(display))
     )
 }
 

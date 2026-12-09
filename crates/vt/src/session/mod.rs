@@ -16,7 +16,7 @@ use once_cell::sync::OnceCell;
 pub use reporter::ExitStatus;
 use reporter::{
     ColorSupport, GroupedReporterBuilder, InterleavedReporterBuilder, JsonReporterBuilder,
-    LabeledReporterBuilder, RUN_PLAN_SCHEMA, SummaryReporterBuilder,
+    LabelColors, LabeledReporterBuilder, RUN_PLAN_SCHEMA, SummaryReporterBuilder,
     summary::{LastRunSummary, ReadSummaryError, format_full_summary},
 };
 use rustc_hash::FxHashMap;
@@ -361,11 +361,16 @@ impl<'a> Session<'a> {
                     RunMode::Dry | RunMode::DryJson => RunKind::Dry,
                 };
                 let builder = match run_command.mode {
-                    RunMode::Real { log } => self.text_reporter(&run_command, log, run_kind),
-                    // A dry run's lines are the interleaved reporter's.
-                    RunMode::Dry => {
-                        self.text_reporter(&run_command, crate::cli::LogMode::Interleaved, run_kind)
+                    RunMode::Real { log } => {
+                        self.text_reporter(&run_command, &graph, log, run_kind)
                     }
+                    // A dry run's lines are the interleaved reporter's.
+                    RunMode::Dry => self.text_reporter(
+                        &run_command,
+                        &graph,
+                        crate::cli::LogMode::Interleaved,
+                        run_kind,
+                    ),
                     RunMode::DryJson => {
                         let stdout = std::io::stdout();
                         let pretty = stdout.is_terminal();
@@ -860,11 +865,12 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// The reporters of a run that prints text: the lines of the `log` reporter,
-    /// as a real or dry run (`run_kind`) prints them, and the summary.
+    /// The reporters of a run of `graph` that prints text: the lines of the `log`
+    /// reporter, as a real or dry run (`run_kind`) prints them, and the summary.
     fn text_reporter(
         &self,
         run_command: &ResolvedRunCommand,
+        graph: &ExecutionGraph,
         log: crate::cli::LogMode,
         run_kind: RunKind,
     ) -> Box<dyn reporter::GraphExecutionReporterBuilder> {
@@ -890,11 +896,13 @@ impl<'a> Session<'a> {
                 Arc::clone(&workspace_path),
                 writer,
                 color_support,
+                LabelColors::new(graph),
             )),
             crate::cli::LogMode::Grouped => Box::new(GroupedReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
                 color_support,
+                LabelColors::new(graph),
             )),
         };
 

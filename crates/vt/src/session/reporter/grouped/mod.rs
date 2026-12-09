@@ -8,7 +8,7 @@ use vt_plan::{ExecutionItemDisplay, LeafExecutionKind};
 
 use super::{
     ColorSupport, ColorizeExt, ExitStatus, GraphExecutionReporter, GraphExecutionReporterBuilder,
-    LeafExecutionReporter, LeafPath, PipeWriters, StdioConfig, StdioSuggestion,
+    LabelColors, LeafExecutionReporter, LeafPath, PipeWriters, StdioConfig, StdioSuggestion,
     format_command_with_cache_status, format_task_label, maybe_strip_writer,
     write_leaf_trailing_output,
 };
@@ -22,6 +22,7 @@ pub struct GroupedReporterBuilder {
     workspace_path: Arc<AbsolutePath>,
     writer: Box<dyn Write>,
     color_support: ColorSupport,
+    label_colors: LabelColors,
 }
 
 impl GroupedReporterBuilder {
@@ -30,12 +31,14 @@ impl GroupedReporterBuilder {
     /// `LeafExecutionReporter::start`) strip ANSI on the way into the buffer,
     /// so by the time the buffer reaches `writer` it already matches the
     /// terminal's colour capability. `writer` is therefore stored unwrapped.
+    /// `label_colors` gives each task's label its color.
     pub fn new(
         workspace_path: Arc<AbsolutePath>,
         writer: Box<dyn Write>,
         color_support: ColorSupport,
+        label_colors: LabelColors,
     ) -> Self {
-        Self { workspace_path, writer, color_support }
+        Self { workspace_path, writer, color_support, label_colors }
     }
 }
 
@@ -45,6 +48,7 @@ impl GraphExecutionReporterBuilder for GroupedReporterBuilder {
             writer: Rc::new(RefCell::new(self.writer)),
             workspace_path: self.workspace_path,
             color_support: self.color_support,
+            label_colors: self.label_colors,
         })
     }
 }
@@ -53,6 +57,7 @@ struct GroupedGraphReporter {
     writer: Rc<RefCell<Box<dyn Write>>>,
     workspace_path: Arc<AbsolutePath>,
     color_support: ColorSupport,
+    label_colors: LabelColors,
 }
 
 impl GraphExecutionReporter for GroupedGraphReporter {
@@ -62,7 +67,7 @@ impl GraphExecutionReporter for GroupedGraphReporter {
         display: &ExecutionItemDisplay,
         _leaf_kind: &LeafExecutionKind,
     ) -> Box<dyn LeafExecutionReporter> {
-        let label = format_task_label(display);
+        let label = format_task_label(display, &self.label_colors);
         Box::new(GroupedLeafReporter {
             writer: Rc::clone(&self.writer),
             display: display.clone(),
@@ -179,6 +184,7 @@ mod tests {
             test_path(),
             Box::new(std::io::sink()),
             ColorSupport::uniform(false),
+            LabelColors::default(),
         ));
         let mut reporter = builder.build();
         let mut leaf =

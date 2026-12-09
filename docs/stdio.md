@@ -20,6 +20,8 @@ The flag goes before the task name. Anything after the task name is passed to th
 
 In `interleaved` mode, task names are omitted from the command line to keep output clean. In `labeled` and `grouped` modes, the `[pkg#task]` prefix is necessary to identify which task produced each line.
 
+When the terminal supports color, each task's `[pkg#task]` label has its own color, cycling through cyan, magenta, yellow and green in the order the tasks appear in the plan. A task keeps its color for the whole run. Without color support (for example with `NO_COLOR` set, or when output is piped), labels are plain text.
+
 #### `interleaved`
 
 Output goes to the terminal as soon as it's produced. When running multiple tasks in parallel, lines from different tasks may intermix:
