@@ -27,7 +27,8 @@ const STEP_TIMEOUT: Duration =
         Duration::from_secs(20)
     };
 
-/// Screen size for the PTY terminal. Large enough to avoid line wrapping.
+/// Screen size for the PTY terminal. Large enough to avoid line wrapping
+/// unless a step narrows it with `cols`.
 const SCREEN_SIZE: ScreenSize = ScreenSize { rows: 500, cols: 500 };
 
 #[derive(serde::Deserialize, Debug)]
@@ -53,6 +54,10 @@ struct StepConfig {
     /// Extra environment variables set for this step.
     #[serde(default)]
     envs: Vec<(Str, Str)>,
+    /// Terminal width in columns, defaulting to [`SCREEN_SIZE`]'s. The height
+    /// stays the same, so output still never scrolls off the screen.
+    #[serde(default)]
+    cols: Option<u16>,
     #[serde(default)]
     interactions: Vec<Interaction>,
     /// When true, render the terminal snapshot with inline ANSI escape codes
@@ -144,6 +149,15 @@ impl Step {
         match self {
             Self::Detailed(config) => config.cwd.as_ref(),
             Self::Simple(_) => None,
+        }
+    }
+
+    const fn screen_size(&self) -> ScreenSize {
+        match self {
+            Self::Detailed(StepConfig { cols: Some(cols), .. }) => {
+                ScreenSize { rows: SCREEN_SIZE.rows, cols: *cols }
+            }
+            _ => SCREEN_SIZE,
         }
     }
 
@@ -395,6 +409,10 @@ fn link_tools_node_modules(tmp_dir: &std::path::Path) {
 /// fences sit on their own lines, and trailing whitespace inside `body` is
 /// trimmed so the close fence isn't preceded by blank lines.
 ///
+/// Trailing spaces are also trimmed from every line. They look the same as
+/// empty cells, but Windows `ConPTY` sometimes clears the end of a wrapped
+/// row by writing spaces, where Unix leaves the cells empty.
+///
 /// The `^C` that Unix terminal drivers echo when ETX (0x03) is written to the
 /// PTY is removed first, so a screen left with only the echo is as empty as
 /// on Windows, whose `ConPTY` doesn't echo it.
@@ -405,8 +423,10 @@ fn push_fenced_block(out: &mut String, body: &str) {
     let trimmed = body.trim_end_matches(['\n', ' ', '\t']);
     out.push_str("```\n");
     if !trimmed.is_empty() {
-        out.push_str(trimmed);
-        out.push('\n');
+        for line in trimmed.split('\n') {
+            out.push_str(line.trim_end_matches(' '));
+            out.push('\n');
+        }
     }
     out.push_str("```\n");
 }
@@ -574,7 +594,7 @@ fn run_case(
             }
             cmd.cwd(spawn_cwd);
 
-            let terminal = TestTerminal::spawn(SCREEN_SIZE, cmd).unwrap();
+            let terminal = TestTerminal::spawn(step.screen_size(), cmd).unwrap();
             let mut killer = terminal.child_handle.clone();
             let interactions = step.interactions().to_vec();
             let formatted_snapshot = step.formatted_snapshot();
