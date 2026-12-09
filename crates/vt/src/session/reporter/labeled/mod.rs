@@ -6,7 +6,7 @@ use vt_path::AbsolutePath;
 use vt_plan::{ExecutionItemDisplay, LeafExecutionKind};
 
 use super::{
-    ColorSupport, ExitStatus, GraphExecutionReporter, GraphExecutionReporterBuilder,
+    ColorSupport, ExitStatus, GraphExecutionReporter, GraphExecutionReporterBuilder, LabelColors,
     LeafExecutionReporter, LeafPath, PipeWriters, RetryingWriter, StdioConfig, StdioSuggestion,
     format_command_with_cache_status, format_task_label, maybe_strip_writer,
     write_leaf_trailing_output,
@@ -21,18 +21,21 @@ pub struct LabeledReporterBuilder {
     workspace_path: Arc<AbsolutePath>,
     writer: Box<dyn Write>,
     color_support: ColorSupport,
+    label_colors: LabelColors,
 }
 
 impl LabeledReporterBuilder {
     /// `writer` is stored unwrapped — the reporter's own writes pick
     /// colour-vs-plain at format time via `ColorizeExt`. Child-process
     /// pipes are stripped per-stream inside `LeafExecutionReporter::start`.
+    /// `label_colors` gives each task's label its color.
     pub fn new(
         workspace_path: Arc<AbsolutePath>,
         writer: Box<dyn Write>,
         color_support: ColorSupport,
+        label_colors: LabelColors,
     ) -> Self {
-        Self { workspace_path, writer, color_support }
+        Self { workspace_path, writer, color_support, label_colors }
     }
 }
 
@@ -42,6 +45,7 @@ impl GraphExecutionReporterBuilder for LabeledReporterBuilder {
             writer: Rc::new(RefCell::new(self.writer)),
             workspace_path: self.workspace_path,
             color_support: self.color_support,
+            label_colors: self.label_colors,
         })
     }
 }
@@ -50,6 +54,7 @@ struct LabeledGraphReporter {
     writer: Rc<RefCell<Box<dyn Write>>>,
     workspace_path: Arc<AbsolutePath>,
     color_support: ColorSupport,
+    label_colors: LabelColors,
 }
 
 impl GraphExecutionReporter for LabeledGraphReporter {
@@ -63,6 +68,7 @@ impl GraphExecutionReporter for LabeledGraphReporter {
             writer: Rc::clone(&self.writer),
             display: display.clone(),
             workspace_path: Arc::clone(&self.workspace_path),
+            label: format_task_label(display, &self.label_colors),
             started: false,
             color_support: self.color_support,
         })
@@ -79,13 +85,14 @@ struct LabeledLeafReporter {
     writer: Rc<RefCell<Box<dyn Write>>>,
     display: ExecutionItemDisplay,
     workspace_path: Arc<AbsolutePath>,
+    label: vt_str::Str,
     started: bool,
     color_support: ColorSupport,
 }
 
 impl LeafExecutionReporter for LabeledLeafReporter {
     fn start(&mut self, cache_status: &CacheStatus) -> StdioConfig {
-        let label = format_task_label(&self.display);
+        let label = &self.label;
         let line = format_command_with_cache_status(
             &self.display,
             &self.workspace_path,
@@ -158,6 +165,7 @@ mod tests {
             test_path(),
             Box::new(std::io::sink()),
             ColorSupport::uniform(false),
+            LabelColors::default(),
         ));
         let mut reporter = builder.build();
         let mut leaf =
