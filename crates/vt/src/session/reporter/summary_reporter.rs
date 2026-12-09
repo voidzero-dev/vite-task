@@ -282,6 +282,7 @@ mod tests {
             Box::new(InterleavedReporterBuilder::new(
                 test_path(),
                 Box::new(std::io::sink()),
+                Box::new(std::io::sink()),
                 ColorSupport::uniform(false),
                 RunKind::Real,
             )),
@@ -331,6 +332,7 @@ mod tests {
             let mut reporter = Box::new(SummaryReporterBuilder::new(
                 Box::new(InterleavedReporterBuilder::new(
                     test_path(),
+                    Box::new(std::io::sink()),
                     Box::new(std::io::sink()),
                     ColorSupport::uniform(false),
                     run_kind,

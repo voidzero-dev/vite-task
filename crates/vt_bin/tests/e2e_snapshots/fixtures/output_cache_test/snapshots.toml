@@ -73,6 +73,34 @@ steps = [
 ]
 
 [[e2e]]
+name = "output_globs___restore_error_goes_to_stderr"
+comment = """
+A cache error is printed to stderr, so callers that keep only stderr still see why the task failed. Here restoring a missing archive fails, which is printed the same way as a failed cache lookup.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "first run — cache miss, writes the archive" },
+  { argv = [
+    "vtt",
+    "rm",
+    "--ext",
+    ".tar.zst",
+    "node_modules/.vite/task-cache",
+  ], comment = "delete the archive" },
+  { argv = [
+    "vtt",
+    "pipe-stdout",
+    "--",
+    "vt",
+    "run",
+    "build",
+  ], comment = "the error is printed before `--- stdout ---`, so it went to stderr" },
+]
+
+[[e2e]]
 name = "output_globs___old_archive_removed_on_rewrite"
 comment = """
 When a cached task re-runs (cache miss because an input changed), it writes a new archive and the previous archive file is cleaned up. After two cache-missing runs of the same task the cache directory still contains only one `.tar.zst` archive.

@@ -7,7 +7,7 @@ use std::io::Write;
 
 use super::{
     ColorSupport, LeafExecutionReporter, PipeWriters, RetryingWriter, StdioConfig, StdioSuggestion,
-    format_cache_hit_message, format_error_message, maybe_strip_writer,
+    format_cache_hit_message, maybe_strip_writer, write_error_message,
 };
 // `maybe_strip_writer` is used for the child-process pipe writers; reporter
 // output decides colour-vs-plain at format time via the `ColorizeExt` helpers
@@ -18,7 +18,7 @@ use crate::session::event::{CacheStatus, LeafOutcome};
 /// (e.g., `execute_synthetic`).
 ///
 /// This reporter:
-/// - Writes display output (errors, cache-hit messages) to the provided writer
+/// - Writes cache-hit messages to the provided writer, and errors to the error writer
 /// - Has no display info (synthetic executions have no task display)
 /// - Does not track stats or print summaries
 /// - Supports `silent_if_cache_hit` to suppress output for cached executions
@@ -26,8 +26,10 @@ use crate::session::event::{CacheStatus, LeafOutcome};
 /// The exit status is determined by the caller from the `execute_spawn` return value,
 /// not from the reporter.
 pub struct PlainReporter {
-    /// Writer for reporter display output (errors, cache-hit messages).
+    /// Writer for reporter display output (cache-hit messages).
     writer: Box<dyn Write>,
+    /// Writer for errors (stderr).
+    error_writer: Box<dyn Write>,
     /// When true, suppresses all output (command line, process output, cache hit message)
     /// for executions that are cache hits.
     silent_if_cache_hit: bool,
@@ -43,13 +45,15 @@ impl PlainReporter {
     ///
     /// - `silent_if_cache_hit`: If true, suppress all output when the execution is a cache hit.
     /// - `writer`: Writer for reporter display output.
+    /// - `error_writer`: Writer for errors (stderr).
     /// - `color_support`: Per-stream colour-support decision.
     pub fn new(
         silent_if_cache_hit: bool,
         writer: Box<dyn Write>,
+        error_writer: Box<dyn Write>,
         color_support: ColorSupport,
     ) -> Self {
-        Self { writer, silent_if_cache_hit, color_support }
+        Self { writer, error_writer, silent_if_cache_hit, color_support }
     }
 }
 
@@ -99,11 +103,7 @@ impl LeafExecutionReporter for PlainReporter {
                 let _ = self.writer.flush();
             }
         } else if let Some(error) = outcome.into_error() {
-            // Handle errors — format the full error chain and print inline.
-            let message = vt_str::format!("{:#}", anyhow::Error::from(error));
-            let line = format_error_message(&message);
-            let _ = self.writer.write_all(line.as_bytes());
-            let _ = self.writer.flush();
+            write_error_message(&mut *self.error_writer, error);
         }
     }
 }
@@ -115,8 +115,12 @@ mod tests {
 
     #[test]
     fn plain_reporter_always_suggests_inherited() {
-        let mut reporter =
-            PlainReporter::new(false, Box::new(std::io::sink()), ColorSupport::uniform(false));
+        let mut reporter = PlainReporter::new(
+            false,
+            Box::new(std::io::sink()),
+            Box::new(std::io::sink()),
+            ColorSupport::uniform(false),
+        );
         let stdio_config =
             reporter.start(&CacheStatus::Disabled(CacheDisabledReason::NoCacheMetadata));
         assert_eq!(stdio_config.suggestion, StdioSuggestion::Inherited);
@@ -124,8 +128,12 @@ mod tests {
 
     #[test]
     fn plain_reporter_suggests_inherited_even_when_silent() {
-        let mut reporter =
-            PlainReporter::new(true, Box::new(std::io::sink()), ColorSupport::uniform(false));
+        let mut reporter = PlainReporter::new(
+            true,
+            Box::new(std::io::sink()),
+            Box::new(std::io::sink()),
+            ColorSupport::uniform(false),
+        );
         let stdio_config =
             reporter.start(&CacheStatus::Disabled(CacheDisabledReason::NoCacheMetadata));
         assert_eq!(stdio_config.suggestion, StdioSuggestion::Inherited);
