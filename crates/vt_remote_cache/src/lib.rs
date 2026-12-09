@@ -241,14 +241,17 @@ pub enum Fetched {
     },
 }
 
-/// How remote cache requests verify certificates, beyond the system store.
+/// How remote cache requests verify certificates.
 ///
 /// The embedding process (such as vp) fills it, so remote cache requests trust
 /// the same certificates as its other requests.
 #[derive(Clone, Debug, Default)]
 pub struct TlsConfig {
-    /// Certificates trusted as roots together with the system trust store.
+    /// Certificates trusted as roots together with the system trust store, or
+    /// alone when [`Self::roots_only`] is set.
     pub extra_roots: Vec<Certificate>,
+    /// Trust `extra_roots` alone and skip the system trust store.
+    pub roots_only: bool,
     /// Accept any server certificate, for diagnosing TLS failures.
     pub danger_accept_invalid_certs: bool,
 }
@@ -330,8 +333,12 @@ impl Client {
             .read_timeout(READ_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .tls_certs_merge(tls.extra_roots.iter().cloned())
             .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs);
+        let builder = if tls.roots_only {
+            builder.tls_certs_only(tls.extra_roots.iter().cloned())
+        } else {
+            builder.tls_certs_merge(tls.extra_roots.iter().cloned())
+        };
         // reqwest picks native-tls whenever another crate in the build enables
         // it, so name the backend this crate configures.
         #[cfg(windows)]
@@ -1178,6 +1185,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trusts_a_certificate_with_roots_only() {
+        let ca = TestCa::new("vp test root");
+        let tls = TlsConfig {
+            extra_roots: vec![ca.certificate()],
+            roots_only: true,
+            ..TlsConfig::default()
+        };
+
+        let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+        assert!(matches!(fetched, Ok(None)), "{fetched:?}");
+        assert!(served);
+    }
+
+    #[tokio::test]
     async fn rejects_a_certificate_from_an_untrusted_ca() {
         let ca = TestCa::new("vp test root");
         let other = TestCa::new("vp test other root");
@@ -1192,13 +1213,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_a_certificate_from_an_untrusted_ca_with_roots_only() {
+        let ca = TestCa::new("vp test root");
+        let other = TestCa::new("vp test other root");
+        let empty = TlsConfig { roots_only: true, ..TlsConfig::default() };
+        let trusting_other = TlsConfig {
+            extra_roots: vec![other.certificate()],
+            roots_only: true,
+            ..TlsConfig::default()
+        };
+
+        for tls in [empty, trusting_other] {
+            let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+            assert!(matches!(fetched, Err(Error::Network(_))), "{fetched:?}");
+            assert!(!served);
+        }
+    }
+
+    #[tokio::test]
     async fn accepts_any_certificate_when_told_to() {
         let ca = TestCa::new("vp test root");
-        let tls = TlsConfig { danger_accept_invalid_certs: true, ..TlsConfig::default() };
+        for roots_only in [false, true] {
+            let tls =
+                TlsConfig { roots_only, danger_accept_invalid_certs: true, ..TlsConfig::default() };
 
-        let (fetched, served) = fetch_over_tls(&ca, &tls).await;
-        assert!(matches!(fetched, Ok(None)), "{fetched:?}");
-        assert!(served);
+            let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+            assert!(matches!(fetched, Ok(None)), "{fetched:?}");
+            assert!(served);
+        }
     }
 
     #[tokio::test]

@@ -111,9 +111,9 @@ pub struct SessionConfig<'a> {
     /// Additional environment variable patterns passed through to cached tasks
     /// without fingerprinting, on top of the built-in defaults.
     pub extra_untracked_env: Vec<Str>,
-    /// Returns how remote cache requests verify certificates, beyond the
-    /// system trust store. Called once, when the first remote cache client is
-    /// created, so commands without a remote cache never call it.
+    /// Returns how remote cache requests verify certificates. Called once,
+    /// when the first remote cache client is created, so commands without a
+    /// remote cache never call it.
     pub remote_cache_tls: Arc<dyn Fn() -> TlsConfig + Send + Sync>,
 }
 
