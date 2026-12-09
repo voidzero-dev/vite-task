@@ -6,6 +6,7 @@ use crossterm::{
     style::{Attribute, Color, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use vt_str::Str;
 
 use crate::{RenderState, SelectItem, fuzzy::fuzzy_match};
@@ -119,7 +120,7 @@ struct State<'a> {
     /// Max visible lines (display rows) in the viewport.
     page_size: usize,
     /// Number of lines rendered in the last frame (for clearing).
-    rendered_lines: usize,
+    rendered_lines: u16,
 }
 
 impl<'a> State<'a> {
@@ -226,8 +227,7 @@ struct InteractiveRender<'a> {
     visible_row_range: std::ops::Range<usize>,
     /// Number of selectable items beyond the visible range.
     hidden_count: usize,
-    /// Maximum visible width per line. Descriptions are truncated to prevent
-    /// line wrapping, which would break cursor-based clearing in raw mode.
+    /// Terminal width in columns, used for description truncation and soft wrapping.
     max_line_width: usize,
 }
 
@@ -244,11 +244,44 @@ fn truncate_desc<'a>(desc: &'a str, max_chars: usize, buf: &'a mut Str) -> &'a s
     buf.as_str()
 }
 
+/// Count the physical rows occupied by one line of visible text, excluding its final CRLF.
+fn wrapped_rows(columns: usize, parts: &[&str]) -> usize {
+    let columns = columns.max(1);
+    let mut rows = 1;
+    let mut column = 0;
+    for part in parts {
+        for grapheme in console::strip_ansi_codes(part).graphemes(true) {
+            match grapheme {
+                "\r\n" => {
+                    rows += 1;
+                    column = 0;
+                }
+                "\n" => {
+                    rows += 1;
+                    column = column.min(columns - 1);
+                }
+                "\r" => column = 0,
+                "\t" => column = ((column / 8 + 1) * 8).min(columns - 1),
+                _ => {
+                    let width = console::measure_text_width(grapheme).min(columns);
+                    // A full row wraps only when the next visible character is written.
+                    if column + width > columns {
+                        rows += 1;
+                        column = 0;
+                    }
+                    column += width;
+                }
+            }
+        }
+    }
+    rows
+}
+
 /// Render the interactive terminal UI (`\r\n` line endings, prompt + query,
 /// aligned descriptions truncated to `max_line_width`, group headers,
 /// highlight marker, pagination footer, and empty-search hint).
 ///
-/// Returns the number of lines written.
+/// Returns the number of physical terminal rows written.
 fn render_interactive_items(
     writer: &mut impl Write,
     items: &[SelectItem],
@@ -258,23 +291,22 @@ fn render_interactive_items(
 ) -> anyhow::Result<usize> {
     const LINE_ENDING: &str = "\r\n";
 
-    let mut lines = 0usize;
+    let rows = |parts: &[&str]| wrapped_rows(interactive.max_line_width, parts);
+    let mut lines = 0;
 
     // Header (e.g. error message)
     if let Some(header) = header {
         write!(writer, "{header}{LINE_ENDING}")?;
-        lines += 1;
+        lines += rows(&[header]);
     }
 
     // Print " " separator before query only when query is non-empty,
     // to avoid a trailing space that Windows ConPTY would strip.
-    if interactive.query.is_empty() {
-        write!(writer, "{}{LINE_ENDING}", interactive.prompt)?;
-    } else {
-        write!(writer, "{} {}{LINE_ENDING}", interactive.prompt, interactive.query)?;
-    }
-    write!(writer, "{LINE_ENDING}")?;
-    lines += 2;
+    let separator = if interactive.query.is_empty() { "" } else { " " };
+    let prompt = interactive.prompt;
+    let query = interactive.query;
+    write!(writer, "{prompt}{separator}{query}{LINE_ENDING}{LINE_ENDING}")?;
+    lines += rows(&[prompt, separator, query]) + 1;
 
     // Single pre-pass: compute has_groups, max_name_width, has_items, and
     // item_ordinal (count of Item rows before the visible range) together.
@@ -315,7 +347,7 @@ fn render_interactive_items(
                     name = group_name,
                     reset = SetAttribute(Attribute::Reset),
                 )?;
-                lines += 1;
+                lines += rows(&["    ", group_name]);
             }
             DisplayRow::Item { item_index } => {
                 let item = &items[*item_index];
@@ -341,6 +373,7 @@ fn render_interactive_items(
                     (false, true) => "      ",
                     (false, false) => "    ",
                 };
+                let details = vt_str::format!("{:>pad$} {display_desc}", "", pad = name_padding);
                 let reset = SetAttribute(Attribute::Reset);
                 let dark_grey = SetForegroundColor(Color::DarkGrey);
                 if is_selected {
@@ -348,35 +381,28 @@ fn render_interactive_items(
                     let bold = SetAttribute(Attribute::Bold);
                     write!(
                         writer,
-                        "{dark_grey}{prefix}{reset}{blue}{bold}{name}{reset}{dark_grey}{:>pad$} {desc}{reset}{LINE_ENDING}",
-                        "",
-                        pad = name_padding,
-                        desc = display_desc,
+                        "{dark_grey}{prefix}{reset}{blue}{bold}{name}{reset}{dark_grey}{details}{reset}{LINE_ENDING}",
                     )?;
                 } else {
-                    write!(
-                        writer,
-                        "{prefix}{name}{dark_grey}{:>pad$} {desc}{reset}{LINE_ENDING}",
-                        "",
-                        pad = name_padding,
-                        desc = display_desc,
-                    )?;
+                    write!(writer, "{prefix}{name}{dark_grey}{details}{reset}{LINE_ENDING}")?;
                 }
-                lines += 1;
+                lines += rows(&[prefix, name, &details]);
             }
         }
     }
 
     // Footer: hidden items count
     if interactive.hidden_count > 0 {
-        write!(writer, "  (\u{2026}{} more){LINE_ENDING}", interactive.hidden_count)?;
-        lines += 1;
+        let footer = vt_str::format!("  (\u{2026}{} more)", interactive.hidden_count);
+        write!(writer, "{footer}{LINE_ENDING}")?;
+        lines += rows(&[&footer]);
     }
 
     // Empty state
     if !has_items {
-        write!(writer, "  No matching tasks. Press Escape to clear search.{LINE_ENDING}")?;
-        lines += 1;
+        const HINT: &str = "  No matching tasks. Press Escape to clear search.";
+        write!(writer, "{HINT}{LINE_ENDING}")?;
+        lines += rows(&[HINT]);
     }
 
     writer.flush()?;
@@ -418,11 +444,9 @@ fn render(
 ) -> anyhow::Result<()> {
     // Move cursor up to clear previous render
     if state.rendered_lines > 0 {
-        let move_up = u16::try_from(state.rendered_lines)
-            .expect("rendered_lines fits in u16: at most header + page_size + footer lines");
         crossterm::execute!(
             stdout,
-            cursor::MoveUp(move_up),
+            cursor::MoveUp(state.rendered_lines),
             MoveToColumn(0),
             Clear(ClearType::FromCursorDown),
         )?;
@@ -446,7 +470,7 @@ fn render(
         },
     )?;
 
-    state.rendered_lines = lines;
+    state.rendered_lines = u16::try_from(lines).unwrap_or(u16::MAX);
     Ok(())
 }
 
@@ -516,11 +540,9 @@ pub fn run(
 /// Clear the widget output and restore cursor.
 fn cleanup(stdout: &mut impl Write, state: &State<'_>) -> anyhow::Result<()> {
     if state.rendered_lines > 0 {
-        let move_up = u16::try_from(state.rendered_lines)
-            .expect("rendered_lines fits in u16: at most header + page_size + footer lines");
         crossterm::execute!(
             stdout,
-            cursor::MoveUp(move_up),
+            cursor::MoveUp(state.rendered_lines),
             MoveToColumn(0),
             Clear(ClearType::FromCursorDown),
         )?;
@@ -617,6 +639,36 @@ mod tests {
         )
         .unwrap();
         strip_ansi(&String::from_utf8(buf).unwrap())
+    }
+
+    #[test]
+    fn wide_search_text_wraps_before_the_last_column() {
+        assert_eq!(wrapped_rows(3, &["ab", "界XX"]), 3);
+        assert_eq!(wrapped_rows(3, &["a", "\x1b[31m界\x1b[0m"]), 1);
+    }
+
+    #[test]
+    fn counts_wrapped_prompt_rows_for_clearing() {
+        let items = make_items(&[("test", "echo test")]);
+        let display_rows = build_display_rows(&items, "test");
+        for (columns, expected_rows) in [(40, 4), (54, 4), (55, 3), (80, 3)] {
+            let rows = render_interactive_items(
+                &mut std::io::sink(),
+                &items,
+                &display_rows,
+                None,
+                &InteractiveRender {
+                    selected: 0,
+                    prompt: TASK_PROMPT,
+                    query: "test",
+                    visible_row_range: 0..display_rows.len(),
+                    hidden_count: 0,
+                    max_line_width: columns,
+                },
+            )
+            .unwrap();
+            assert_eq!(rows, expected_rows, "terminal width: {columns}");
+        }
     }
 
     #[test]

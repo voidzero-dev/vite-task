@@ -40,7 +40,7 @@ Select a task (↑/↓, Enter to run, type to search): bl
 **→ expect-milestone:** `task-select:bld:0`
 
 ```
-Select a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bld
+Select a task (↑/↓, Enter to run, type to search): bld
 
   › build echo build app
 ```
@@ -52,7 +52,7 @@ Select a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, 
 **→ expect-milestone:** `task-select:b:0`
 
 ```
-Select a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): b
+Select a task (↑/↓, Enter to run, type to search): b
 
   › build echo build app
 ```
@@ -62,7 +62,7 @@ Select a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, 
 **→ expect-milestone:** `task-select:bl:0`
 
 ```
-Select a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bl
+Select a task (↑/↓, Enter to run, type to search): bl
 
   › build echo build app
 ```
@@ -70,7 +70,7 @@ Select a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, 
 **← write-key:** `enter`
 
 ```
-Select a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bSelect a task (↑/↓, Enter to run, type to search): bSelected task: build
+Selected task: build
 ~/packages/app$ echo build app ⊘ cache disabled
 build app
 ```
