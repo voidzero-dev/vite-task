@@ -1,13 +1,6 @@
-#[cfg(target_os = "linux")]
-#[path = "./linux/mod.rs"]
-mod os_specific;
-
-#[cfg(target_os = "macos")]
 #[path = "./macos.rs"]
 mod os_specific;
 
-// musl targets never preload, so they never inject environment variables.
-#[cfg(any(target_os = "macos", not(target_env = "musl")))]
 mod env;
 
 use std::{
@@ -19,7 +12,6 @@ use std::{
 use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
-#[cfg(target_os = "macos")]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;
 pub use os_specific::PreExec;
 

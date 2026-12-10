@@ -6,48 +6,6 @@ use fspy_nostd::{BorrowedFd, CWD};
 use fspy_shared::ipc::AccessMode;
 use libc::{c_char, c_int};
 
-#[cfg(target_os = "linux")]
-fn get_fd_path<A: Allocator>(allocator: A, fd: BorrowedFd<'_>) -> nix::Result<Option<Vec<u8, A>>> {
-    if fd.as_raw_fd() == CWD.as_raw_fd() {
-        let path = fspy_nostd_alloc::fs::getcwd(allocator)
-            .map_err(|errno| nix::errno::Errno::from_raw(errno.raw_os_error()))?
-            .into_units();
-        return Ok(Some(path));
-    }
-    let mut path = [0; PROC_FD_PATH_CAPACITY];
-    let path = proc_fd_path(fd.as_raw_fd(), &mut path);
-    match fspy_nostd_alloc::fs::readlinkat(allocator, CWD, path) {
-        Ok(path) => Ok(Some(path)),
-        Err(fspy_nostd::Error::BADF | fspy_nostd::Error::NOENT) => Ok(None),
-        Err(errno) => Err(nix::errno::Errno::from_raw(errno.raw_os_error())),
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub const PROC_FD_PATH_CAPACITY: usize =
-    b"/proc/self/fd/".len() + <c_int as itoa::Integer>::MAX_STR_LEN + 1;
-
-/// Formats `/proc/self/fd/{fd}` into `buf`, without allocating.
-#[cfg(target_os = "linux")]
-pub fn proc_fd_path(
-    fd: c_int,
-    buf: &mut [u8; PROC_FD_PATH_CAPACITY],
-) -> fspy_nostd::CStr<'_, fspy_nostd::Thin> {
-    const PREFIX: &[u8] = b"/proc/self/fd/";
-
-    let mut formatted = itoa::Buffer::new();
-    let fd = formatted.format(fd).as_bytes();
-
-    buf[..PREFIX.len()].copy_from_slice(PREFIX);
-    let end = PREFIX.len() + fd.len();
-    buf[PREFIX.len()..end].copy_from_slice(fd);
-    buf[end] = 0;
-
-    // SAFETY: the initialized prefix ends in NUL and lives as long as `buf`.
-    unsafe { fspy_nostd::CStr::from_ptr(buf.as_ptr().cast()) }
-}
-
-#[cfg(target_os = "macos")]
 fn get_fd_path<A: Allocator>(allocator: A, fd: BorrowedFd<'_>) -> nix::Result<Option<Vec<u8, A>>> {
     if fd.as_raw_fd() == CWD.as_raw_fd() {
         let path = fspy_nostd_alloc::fs::getcwd(allocator)

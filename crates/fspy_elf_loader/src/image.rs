@@ -34,6 +34,25 @@ const MACHINE: u16 = abi::EM_AARCH64;
 #[cfg(target_arch = "x86_64")]
 const MACHINE: u16 = abi::EM_X86_64;
 
+/// Returns whether `header`, the first bytes of a file, starts an ELF header
+/// for an image this crate loads: native little-endian ELF64, `ET_EXEC` or
+/// `ET_DYN`.
+#[must_use]
+pub fn is_native_executable(header: &[u8]) -> bool {
+    let Some(ident) =
+        header.get(..16).and_then(|ident| file::parse_ident::<LittleEndian>(ident).ok())
+    else {
+        return false;
+    };
+    ident.1 == Class::ELF64
+        && header
+            .get(16..EHDR_SIZE)
+            .and_then(|tail| FileHeader::parse_tail(ident, tail).ok())
+            .is_some_and(|header| {
+                header.e_machine == MACHINE && matches!(header.e_type, abi::ET_DYN | abi::ET_EXEC)
+            })
+}
+
 /// A temporary read-only view used to parse file offsets, not to execute code.
 pub struct File {
     fd: OwnedFd,

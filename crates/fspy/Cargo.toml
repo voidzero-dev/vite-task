@@ -23,9 +23,7 @@ vt_casefold = { workspace = true }
 which = { workspace = true, features = ["tracing"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fspy_seccomp_unotify = { workspace = true, features = ["supervisor"] }
-nix = { workspace = true, features = ["uio"] }
-tokio = { workspace = true, features = ["bytes"] }
+fspy_elf_loader = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 fspy_exec = { workspace = true }
@@ -37,14 +35,19 @@ nix = { workspace = true, features = ["fs", "process", "socket", "feature"] }
 # build-override profile (opt-level 0 in release; see
 # https://github.com/rust-lang/cargo/issues/16719) — so they get the normal
 # profile, in this workspace and downstream ones, with no per-package profile
-# overrides. Cargo provides `CARGO_CDYLIB_FILE_*` while compiling this crate
-# for `artifact!` to embed. Each dep is scoped to the targets whose code
-# embeds it, so other targets (e.g. musl, which never dynamically links a
-# preload) don't build a useless empty cdylib. Scoping artifact deps under
-# `[target.cfg…]` is only safe for normal deps: the same shape under
+# overrides. Cargo provides `CARGO_BIN_FILE_*` / `CARGO_CDYLIB_FILE_*` while
+# compiling this crate for `artifact!` to embed. Each dep is scoped to the
+# targets whose code embeds it. Scoping artifact deps under `[target.cfg…]` is
+# only safe for normal deps: the same shape under
 # `[target.cfg….build-dependencies]` panics cargo's resolver on cross-compile.
-[target.'cfg(all(unix, not(target_env = "musl")))'.dependencies]
-fspy_preload_unix = { workspace = true }
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target = "x86_64-unknown-none" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target = "aarch64-unknown-none-softfloat" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+fspy_preload_macos = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 fspy_detours_sys = { workspace = true }
@@ -61,6 +64,10 @@ winapi = { workspace = true, features = ["synchapi"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+linux-raw-sys = { workspace = true, features = ["errno", "general", "prctl", "ptrace"] }
+syscalls = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
@@ -90,4 +97,10 @@ workspace = true
 doctest = false
 
 [package.metadata.cargo-shear]
-ignored = ["ctor", "fspy_test_bin", "fspy_preload_unix", "fspy_preload_windows"]
+ignored = [
+  "ctor",
+  "fspy_test_bin",
+  "fspy_preload_linux",
+  "fspy_preload_macos",
+  "fspy_preload_windows",
+]
