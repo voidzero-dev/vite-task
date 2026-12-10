@@ -1245,6 +1245,51 @@ mod tests {
         }
     }
 
+    /// `TlsRoots::Only` leaves out a root that the system store trusts. The
+    /// tests above cannot tell `Only` from `System`: the system store has none
+    /// of their fresh CAs either way.
+    ///
+    /// Runs in a child process whose `SSL_CERT_FILE` names a bundle with the
+    /// server's CA, on the targets where that variable replaces the system
+    /// store. macOS and Windows verify through the OS, which gives a process
+    /// no way to swap its trust store.
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    #[test]
+    fn only_roots_leave_out_the_system_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("system-roots.pem");
+        let mut command = vt_subprocess_test::command_for_fn!(
+            Str::from(bundle.to_str().unwrap()),
+            |bundle: Str| {
+                let system = TestCa::new("vp test system root");
+                let other = TestCa::new("vp test other root");
+                std::fs::write(bundle.as_str(), system.pem()).unwrap();
+                let only =
+                    |roots| TlsConfig { roots: TlsRoots::Only(roots), ..TlsConfig::default() };
+
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    for tls in [TlsConfig::default(), only(vec![system.certificate()])] {
+                        let (fetched, served) = fetch_over_tls(&system, &tls).await;
+                        assert!(matches!(fetched, Ok(None)), "{tls:?}: {fetched:?}");
+                        assert!(served);
+                    }
+                    for tls in [only(vec![other.certificate()]), only(Vec::new())] {
+                        let (fetched, served) = fetch_over_tls(&system, &tls).await;
+                        assert!(matches!(fetched, Err(Error::Network(_))), "{tls:?}: {fetched:?}");
+                        assert!(!served);
+                    }
+                });
+            }
+        );
+        command.envs.insert("SSL_CERT_FILE".into(), bundle.into());
+        // A directory here would add roots to the bundle.
+        command.envs.remove(std::ffi::OsStr::new("SSL_CERT_DIR"));
+
+        assert!(std::process::Command::from(command).status().unwrap().success());
+    }
+
     #[tokio::test]
     async fn accepts_any_certificate_when_told_to() {
         let ca = TestCa::new("vp test root");

@@ -5573,6 +5573,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "ciborium",
+ "ctor",
  "rcgen",
  "reqwest",
  "rustls",
@@ -5586,6 +5587,7 @@ dependencies = [
  "url",
  "vt_path",
  "vt_str",
+ "vt_subprocess_test",
 ]
 
 [[package]]
