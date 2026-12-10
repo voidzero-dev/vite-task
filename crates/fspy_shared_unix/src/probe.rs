@@ -2,9 +2,9 @@
 //! traced by an outer fspy session.
 //!
 //! A caller probes by invoking `faccessat(PROBE_DIRFD, "", PROBE_MODE, PROBE_FLAGS)`.
-//! Both the preload library's `faccessat` interposer and the Linux
-//! `seccomp_unotify` supervisor's `faccessat`/`faccessat2` handlers recognize
-//! the sentinel arguments and short-circuit with [`PROBE_REPLY`]. Without an
+//! Both the macOS preload library's `faccessat` interposer and the Linux
+//! launcher's `SIGSYS` handler recognize the sentinel arguments and
+//! short-circuit with [`PROBE_REPLY`]. Without an
 //! outer tracer, the kernel rejects the invalid descriptor/mode with `-1`.
 
 use core::ffi::c_int;

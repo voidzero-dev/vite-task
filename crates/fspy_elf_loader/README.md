@@ -4,17 +4,15 @@ Linux userland exec for fspy, the file tracker behind `vp run`: map a target
 ELF into the current process and jump to it, so intercept state installed
 before entry (SIGSYS, handlers, mappings) survives.
 
-The **Linux end state** is this path alone. Kernel `execve` of the target
-would reset intercept state, so fspy must not exec the target. Resolve PATH
-and shebang in userland, kernel-exec a freestanding launcher, then
-[`exec_elf`](src/lib.rs). That replaces today's `LD_PRELOAD` vs
-`seccomp_unotify` split (chosen from `PT_INTERP`). SIGSYS stays as the
-intercept; it is not a second spawn backend.
+Kernel `execve` of the target would reset intercept state, so fspy never
+execs the target. It resolves PATH and shebang in userland, kernel-execs a
+freestanding launcher ([`fspy_preload_linux`](../fspy_preload_linux/README.md)),
+which calls [`exec_elf`](src/lib.rs).
 
 This is a **compatibility contract**, not a complete `execve`. This crate
 only maps and enters an ELF. PATH, shebang, policy, nested exec, and fspy
-wiring belong above it. fspy already parses shebang in `fspy_shared_unix`;
-the kernel will not, once it never sees the target.
+wiring belong above it. fspy parses shebang with `fspy_exec`; the kernel
+does not, since it never sees the target.
 
 ## Support
 
@@ -84,15 +82,3 @@ working under the target:
 - `readlink` of `/proc/self/exe` returns the target's path.
 - `clone3` and `io_uring_setup` fail with `ENOSYS`, so callers fall back to
   `clone` (which cannot clear signal handlers) and plain syscalls.
-
-## Product work (elsewhere)
-
-fspy still spawns with `LD_PRELOAD` or `seccomp_unotify`. The loader is not
-wired in. Remaining work is to make launcher + userland shebang + `exec_elf`
-the only Linux spawn:
-
-1. Shebang and PATH above `exec_elf`, then load the resulting ELF. Scripts
-   never hit kernel `binfmt_script`. Nested `execve` must re-enter this path
-   instead of kernel-execing the child image.
-2. Drop the Linux preload/seccomp spawn split. One intercept setup in the
-   launcher covers dynamic glibc, musl, and static images.
