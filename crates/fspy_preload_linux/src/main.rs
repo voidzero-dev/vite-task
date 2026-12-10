@@ -1,0 +1,237 @@
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+
+#[cfg(not(target_os = "none"))]
+const fn main() {}
+
+#[cfg(target_os = "none")]
+mod exec;
+#[cfg(target_os = "none")]
+mod report;
+
+#[cfg(target_os = "none")]
+mod launcher {
+    use core::{cell::UnsafeCell, iter::once, ptr::with_exposed_provenance};
+
+    use allocator_api2::{SliceExt, vec::Vec};
+    use fspy_elf_loader::sigsys::{self, Syscall, SyscallAction, SyscallInterceptor};
+    use fspy_nostd::{
+        CStr, CWD, Thin,
+        env::InitialStack,
+        fs::{Mode, OFlags, openat},
+    };
+    use fspy_nostd_alloc::{PageBump, page_bump};
+    use fspy_shared::ipc::{AccessSender, IpcStr, TrackingLoss};
+    use fspy_shared_unix::{
+        linux::{Launch, MODE_NESTED, decode_bootstrap},
+        probe::{PROBE_REPLY, is_probe_call},
+    };
+    use linux_raw_sys::{
+        auxvec::AT_EXECFN,
+        general::{AT_FDCWD, SIG_SETMASK, SIGSYS, kernel_sigset_t},
+    };
+    use syscalls::Sysno;
+
+    use crate::{
+        exec,
+        report::{self, arg_i32, arg_u32},
+    };
+
+    fspy_nostd::main!(run);
+    fspy_nostd::no_global_alloc!();
+
+    struct SyncCell<T>(UnsafeCell<T>);
+
+    // SAFETY: `run` writes both cells once, single-threaded, before the filter
+    // traps anything; afterwards they are only read.
+    unsafe impl<T> Sync for SyncCell<T> {}
+
+    /// What the `SIGSYS` handler needs from startup.
+    pub struct Runtime {
+        /// This launcher's bootstrap argument, passed on to nested launchers.
+        pub bootstrap: &'static [u8],
+        /// The path this launcher was exec'd by, which nested execs reuse.
+        pub launcher: &'static [u8],
+        /// `None` when the channel is already closed.
+        pub sender: Option<AccessSender>,
+    }
+
+    static STARTUP_BUMP: SyncCell<PageBump> = SyncCell(UnsafeCell::new(page_bump()));
+    static RUNTIME: SyncCell<Option<Runtime>> = SyncCell(UnsafeCell::new(None));
+
+    pub fn runtime() -> &'static Runtime {
+        // SAFETY: `run` sets `RUNTIME` before the filter traps anything.
+        unsafe { (*RUNTIME.0.get()).as_ref() }.unwrap()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const TRACKED_SYSCALLS: &[Sysno] = &[
+        Sysno::open,
+        Sysno::openat,
+        Sysno::openat2,
+        Sysno::creat,
+        Sysno::getdents,
+        Sysno::getdents64,
+        Sysno::stat,
+        Sysno::lstat,
+        Sysno::newfstatat,
+        Sysno::statx,
+        Sysno::access,
+        Sysno::faccessat,
+        Sysno::faccessat2,
+        Sysno::mkdir,
+        Sysno::mkdirat,
+        Sysno::rename,
+        Sysno::renameat,
+        Sysno::renameat2,
+        Sysno::link,
+        Sysno::linkat,
+        Sysno::symlink,
+        Sysno::symlinkat,
+        Sysno::execve,
+        Sysno::execveat,
+    ];
+
+    #[cfg(target_arch = "aarch64")]
+    const TRACKED_SYSCALLS: &[Sysno] = &[
+        Sysno::openat,
+        Sysno::openat2,
+        Sysno::getdents64,
+        Sysno::fstatat,
+        Sysno::statx,
+        Sysno::faccessat,
+        Sysno::faccessat2,
+        Sysno::mkdirat,
+        Sysno::renameat,
+        Sysno::renameat2,
+        Sysno::linkat,
+        Sysno::symlinkat,
+        Sysno::execve,
+        Sysno::execveat,
+    ];
+
+    static INTERCEPTOR: SyscallInterceptor =
+        SyscallInterceptor { syscalls: TRACKED_SYSCALLS, handle };
+
+    fn handle(call: &Syscall) -> SyscallAction {
+        let args = call.args;
+        match call.sysno {
+            Sysno::execve => exec::handle(AT_FDCWD, args[0], args[1], args[2], 0, call.sigmask),
+            Sysno::execveat => {
+                let flags = arg_u32(args[4]);
+                exec::handle(arg_i32(args[0]), args[1], args[2], args[3], flags, call.sigmask)
+            }
+            Sysno::faccessat | Sysno::faccessat2
+                if is_probe_call(
+                    arg_i32(args[0]),
+                    arg_i32(args[2]),
+                    if call.sysno == Sysno::faccessat2 { arg_i32(args[3]) } else { 0 },
+                ) =>
+            {
+                SyscallAction::Return(PROBE_REPLY as isize)
+            }
+            sysno => {
+                report::syscall(sysno, args);
+                SyscallAction::Replay
+            }
+        }
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "signature required by main!")]
+    fn run(stack: InitialStack<'_>) -> ! {
+        // SAFETY: only this single-threaded startup uses the bump.
+        let bump: &'static PageBump = unsafe { &*STARTUP_BUMP.0.get() };
+        let mut launch = None;
+        let mut envs = Vec::with_capacity_in(stack.envs().len(), bump);
+        for &env in stack.envs() {
+            match Launch::from_env_entry(env.count().as_units()) {
+                Some(found) => launch = Some(found),
+                None => envs.push(env),
+            }
+        }
+        let Some(Launch { mode, sigmask, bootstrap, program }) = launch else {
+            panic!(
+                "usage: FSPY_LAUNCH=MODE:SIGMASK:BOOTSTRAP:PROGRAM fspy_preload_linux ARGV0 [ARGS...]"
+            );
+        };
+        // SAFETY: `program` ends its environment entry, a C string on the
+        // initial stack.
+        let program = unsafe { CStr::<Thin>::from_ptr(program.as_ptr()) };
+        let args = stack.args();
+
+        let bootstrap = SliceExt::to_vec_in(bootstrap, bump).leak();
+        let execfn = stack
+            .auxv()
+            .iter()
+            .find(|entry| entry.key == usize::try_from(AT_EXECFN).unwrap())
+            .expect("missing AT_EXECFN")
+            .value;
+        // SAFETY: the kernel points `AT_EXECFN` at a C string on the initial
+        // stack, which is intact during startup.
+        let launcher = unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(execfn)) };
+        let launcher = SliceExt::to_vec_in(launcher.count().as_units(), bump).leak();
+        let sender = decode_bootstrap(bootstrap, bump).expect("invalid bootstrap").sender(bump);
+        // SAFETY: single-threaded, before the filter traps anything.
+        unsafe { *RUNTIME.0.get() = Some(Runtime { bootstrap, launcher, sender }) };
+
+        let file = openat(CWD, program, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+            .expect("cannot open the program");
+        // `/proc/self/exe` names the program by its resolved path.
+        let exe_path = report::fd_path(bump, file.as_raw_fd()).expect("cannot resolve the program");
+        // SAFETY: this fresh single-threaded launcher has not entered the
+        // target, and the kernel's auxv describes it.
+        let installed = unsafe {
+            sigsys::install(stack.auxv(), &exe_path, &INTERCEPTOR, mode != MODE_NESTED, page_bump())
+        };
+        if let Err(error) = installed {
+            // Run untracked, and say so, so the run is not cached.
+            if let Some(sender) = &runtime().sender {
+                sender.report_loss(&TrackingLoss::SeccompInstallFailed {
+                    program: IpcStr::from_bytes(program.count().as_units()),
+                    errno: error.raw_os_error(),
+                });
+            }
+            let mut env_pointers = Vec::with_capacity_in(envs.len() + 1, bump);
+            env_pointers
+                .extend(envs.iter().map(|env| env.as_ptr().expose_provenance()).chain(once(0)));
+            // SAFETY: `program` is a C string, `args` is the kernel's
+            // NULL-terminated array of C strings, and `env_pointers` is a
+            // NULL-terminated array of the kernel's environment strings.
+            let error = unsafe {
+                syscalls::syscall3(
+                    Sysno::execve,
+                    program.as_ptr().expose_provenance(),
+                    args.as_ptr().expose_provenance(),
+                    env_pointers.as_ptr().expose_provenance(),
+                )
+            };
+            panic!("cannot exec the program untracked: {error:?}");
+        }
+        if let Some(sigmask) = sigmask {
+            // `SIGSYS` stays unblocked: a trap with it blocked kills the thread.
+            let sigmask = kernel_sigset_t { sig: [sigmask & !(1 << (SIGSYS - 1))] };
+            // SAFETY: `sigmask` is a valid kernel `sigset_t`.
+            unsafe {
+                syscalls::syscall!(
+                    Sysno::rt_sigprocmask,
+                    SIG_SETMASK,
+                    &raw const sigmask,
+                    0,
+                    size_of::<kernel_sigset_t>()
+                )
+            }
+            .expect("cannot restore the signal mask");
+        }
+        // SAFETY: the launcher is fresh and single-threaded, and the kernel's
+        // auxv describes it.
+        unsafe {
+            fspy_elf_loader::exec_elf(
+                file,
+                program,
+                args.iter().copied(),
+                envs.iter().copied(),
+                stack.auxv(),
+            )
+        }
+    }
+}

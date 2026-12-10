@@ -21,7 +21,9 @@ use fspy_nostd::mm::{self, MapFlags, ProtFlags};
 use linux_raw_sys::general::stack_t;
 use syscalls::Sysno;
 
-const STACK_SIZE: usize = 64 * 1024;
+/// Unoptimized builds of an exec callback, which resolves the program and
+/// rebuilds its arguments, need more than 128 KiB.
+const STACK_SIZE: usize = 256 * 1024;
 const SLOTS: usize = 16;
 
 /// Tops of cached stacks; `0` marks an empty slot.

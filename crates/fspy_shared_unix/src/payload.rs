@@ -1,7 +1,5 @@
 use allocator_api2::alloc::Allocator;
-use base64::{Engine as _, prelude::BASE64_STANDARD_NO_PAD};
 use bstr::BStr;
-#[cfg(not(target_env = "musl"))]
 use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -14,26 +12,11 @@ use wincode::{SchemaRead, SchemaWrite};
 /// fields.
 #[derive(Debug, SchemaWrite, SchemaRead)]
 pub struct Payload<'a> {
-    #[cfg(not(target_env = "musl"))]
     pub ipc_channel_conf: AccessChannelConf<'a>,
-    #[cfg(target_env = "musl")]
-    pub ipc_channel_conf: core::marker::PhantomData<&'a ()>,
-
-    #[cfg(not(target_env = "musl"))]
     pub preload_path: &'a IpcStr,
-
-    #[cfg(target_os = "macos")]
     pub artifacts: Artifacts<'a>,
-
-    #[cfg(target_os = "linux")]
-    #[cfg_attr(
-        not(target_env = "musl"),
-        expect(clippy::struct_field_names, reason = "descriptive field name for clarity")
-    )]
-    pub seccomp_payload: fspy_seccomp_unotify::payload::SeccompPayload,
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Debug, SchemaWrite, SchemaRead, Clone, Copy)]
 pub struct Artifacts<'a> {
     pub bash_path: &'a IpcStr,
@@ -75,21 +58,8 @@ pub fn encode_payload<'a, A: Allocator + Clone + 'a>(
     payload: Payload<'a>,
     allocator: A,
 ) -> EncodedPayload<'a> {
-    let serialized_size = usize::try_from(wincode::serialized_size(&payload).unwrap())
-        .expect("serialized size exceeds usize");
-    let mut buffer = allocator_api2::vec::Vec::with_capacity_in(serialized_size, allocator.clone());
-    buffer.resize(serialized_size, 0);
-    let mut writer: &mut [u8] = &mut buffer;
-    wincode::serialize_into(&mut writer, &payload).unwrap();
-    assert!(writer.is_empty(), "the payload wrote fewer bytes than the size it reported");
-
-    let encoded_len =
-        base64::encoded_len(serialized_size, false).expect("encoded payload length exceeds usize");
-    let mut encoded = allocator_api2::vec::Vec::with_capacity_in(encoded_len, allocator);
-    encoded.resize(encoded_len, 0);
-    let written = BASE64_STANDARD_NO_PAD.encode_slice(&buffer, &mut encoded).unwrap();
-    encoded.truncate(written);
-    EncodedPayload { payload, encoded_string: BStr::new(encoded.leak()) }
+    let encoded_string = BStr::new(crate::codec::encode(&payload, allocator));
+    EncodedPayload { payload, encoded_string }
 }
 
 /// Decodes the fspy payload from an iterator over environment entries.
@@ -128,12 +98,7 @@ pub fn decode_payload_from_env<'a, A: Allocator + Clone + 'a>(
         anyhow::bail!("Environment variable '{PAYLOAD_ENV_NAME}' not found");
     };
 
-    let decoded_len_estimate = base64::decoded_len_estimate(encoded_string.len());
-    let mut buffer = allocator_api2::vec::Vec::with_capacity_in(decoded_len_estimate, allocator);
-    buffer.resize(decoded_len_estimate, 0);
-    let decoded_len = BASE64_STANDARD_NO_PAD.decode_slice(encoded_string, &mut buffer)?;
-    buffer.truncate(decoded_len);
-    let payload: Payload<'a> = wincode::deserialize_exact(buffer.leak())?;
-
+    let payload: Payload<'a> = crate::codec::decode(encoded_string, allocator)
+        .map_err(|_| anyhow::anyhow!("Environment variable '{PAYLOAD_ENV_NAME}' is invalid"))?;
     Ok(EncodedPayload { payload, encoded_string })
 }

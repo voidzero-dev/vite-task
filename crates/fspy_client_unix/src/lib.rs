@@ -1,9 +1,7 @@
 //! Reusable Unix client for reporting file accesses to the fspy supervisor.
 
-// Compile as an empty crate on non-Unix targets and on musl, matching the
-// current preload client. Musl support will be enabled as its dependencies are
-// made usable before libc initialization.
-#![cfg(all(unix, not(target_env = "musl")))]
+// Compile as an empty crate on targets other than macOS.
+#![cfg(target_os = "macos")]
 
 pub mod convert;
 
@@ -74,10 +72,7 @@ impl<'a> Client<'a> {
             return;
         };
         let path_bytes = path.as_os_str().as_bytes();
-        if path_bytes.starts_with(b"/dev/")
-            || (cfg!(target_os = "linux")
-                && (path_bytes.starts_with(b"/proc/") || path_bytes.starts_with(b"/sys/")))
-        {
+        if path_bytes.starts_with(b"/dev/") {
             return;
         }
         // The interception proceeds whether or not the record could be
