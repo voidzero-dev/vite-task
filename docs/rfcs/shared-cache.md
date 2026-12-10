@@ -301,6 +301,19 @@ The two acceptance rules are code changes to the write policy. For `merge_group`
 
 **Two namespaces, optional.** A deployment can register one namespace for `protected` records, with pull request uploads off, and one for `shared` records, with them on. A `shared` run reads both. A `protected` run reads its own, unless config lets it accept `shared` results. Each writes to the one its trust class names. The write policy then rejects a pull request's attempt to write a `protected` result, and the `shared` namespace gets its own retention and byte budget. Each namespace holds the selectors its index entries point to.
 
+## Compatibility
+
+Every key carries the cache version, so old and new clients share no entries and nothing migrates. The endpoints keep their shape, so each pairing of client and server works:
+
+|            | Old server                                                              | New server                                                          |
+| ---------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Old client | Today                                                                   | Hits as today. A cold miss loses the reason that fallback supplied. |
+| New client | Works. Stacked pull requests and merge queue runs read and can't write. | This RFC                                                            |
+
+- **The default branch upgrades before pull request uploads turn on.** An old client has no trust class. Its default-branch build would restore what a pull request stored, the problem in [vite-plus-remote-cache-cloudflare#42](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/42).
+- **The server keeps its 16 KiB key limit while old clients remain.** New keys are 32 bytes. Old clients send whole keys.
+- **The client drops `secondary_key` at its first cache version bump after the reference server accepts requests without it,** step 2 of [removing fallback](#removing-fallback-without-a-breaking-change). Until then it sends the field empty, which today's reference server accepts. That server answers `400` to a request that lacks the field, so other servers take that release as their deadline.
+
 ## Changes to existing behaviour
 
 - The cache version goes up. Local and remote caches start empty.
