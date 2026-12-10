@@ -69,7 +69,7 @@ impl TestCa {
     }
 
     /// The CA's own certificate as a PEM bundle, for `SSL_CERT_FILE`.
-    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    #[cfg(target_os = "linux")]
     pub fn pem(&self) -> Vec<u8> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 
