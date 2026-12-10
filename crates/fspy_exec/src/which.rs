@@ -1,7 +1,6 @@
-use allocator_api2::{alloc::Allocator, vec::Vec};
-use bstr::{BStr, ByteSlice};
-
-use super::to_vec_in;
+use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
+use bstr::BStr;
+use fspy_nostd::{Error, Result};
 
 const NAME_MAX: usize = 255;
 
@@ -16,25 +15,24 @@ const NAME_MAX: usize = 255;
 pub fn which<A: Allocator>(
     file: &BStr,
     path: &BStr,
-    mut access_executable: impl FnMut(&BStr) -> nix::Result<()>,
+    mut access_executable: impl FnMut(&[u8]) -> Result<()>,
     allocator: A,
-) -> nix::Result<Vec<u8, A>> {
-    use nix::Error;
+) -> Result<Vec<u8, A>> {
     // 1. If file is empty, return ENOENT
     if file.is_empty() {
-        return Err(Error::ENOENT);
+        return Err(Error::NOENT);
     }
     // 2. If file contains '/', return it directly
     if file.contains(&b'/') {
-        return Ok(to_vec_in(file, allocator));
+        return Ok(SliceExt::to_vec_in(&**file, allocator));
     }
     // 3. If file is too long, return ENAMETOOLONG
     if file.len() > NAME_MAX {
-        return Err(Error::ENAMETOOLONG);
+        return Err(Error::NAMETOOLONG);
     }
     // 4. Search PATH, building each candidate in the same buffer
     let mut seen_eacces = false;
-    let mut last_err = Error::ENOENT;
+    let mut last_err = Error::NOENT;
     let mut candidate = Vec::new_in(allocator);
     for p in path.split(|ch| *ch == b':') {
         candidate.clear();
@@ -44,10 +42,10 @@ pub fn which<A: Allocator>(
             candidate.push(b'/');
         }
         candidate.extend_from_slice(file);
-        match access_executable(candidate.as_bstr()) {
+        match access_executable(&candidate) {
             Ok(()) => return Ok(candidate),
-            Err(err @ (Error::EACCES | Error::ENOENT | Error::ENOTDIR)) => {
-                if err == Error::EACCES {
+            Err(err @ (Error::ACCES | Error::NOENT | Error::NOTDIR)) => {
+                if err == Error::ACCES {
                     seen_eacces = true;
                 }
                 last_err = err;
@@ -55,13 +53,13 @@ pub fn which<A: Allocator>(
             Err(other_err) => return Err(other_err),
         }
     }
-    Err(if seen_eacces { Error::EACCES } else { last_err })
+    Err(if seen_eacces { Error::ACCES } else { last_err })
 }
 
 #[cfg(test)]
 mod tests {
     use allocator_api2::alloc::Global;
-    use bstr::B;
+    use bstr::{B, ByteSlice as _};
 
     use super::*;
 
@@ -69,17 +67,17 @@ mod tests {
         allowed: &'a [&'a str],
         fail_eacces: &'a [&'a str],
         fail_enotdir: &'a [&'a str],
-    ) -> impl FnMut(&BStr) -> nix::Result<()> + 'a {
+    ) -> impl FnMut(&[u8]) -> Result<()> + 'a {
         move |path| {
             let s = std::str::from_utf8(path).unwrap();
             if allowed.contains(&s) {
                 Ok(())
             } else if fail_eacces.contains(&s) {
-                Err(nix::Error::EACCES)
+                Err(Error::ACCES)
             } else if fail_enotdir.contains(&s) {
-                Err(nix::Error::ENOTDIR)
+                Err(Error::NOTDIR)
             } else {
-                Err(nix::Error::ENOENT)
+                Err(Error::NOENT)
             }
         }
     }
@@ -93,7 +91,7 @@ mod tests {
         &'a [&'a str],
         &'a [&'a str],
         &'a [&'a str],
-        Result<&'a str, nix::Error>,
+        core::result::Result<&'a str, Error>,
     );
 
     #[test]
@@ -101,7 +99,7 @@ mod tests {
         let long_name = vec![b'a'; NAME_MAX + 1];
         let cases: &[WhichCase<'_>] = &[
             ("found", b"foo", "/bin:/usr/bin", &["/bin/foo"], &[], &[], Ok("/bin/foo")),
-            ("not found", b"foo", "/bin:/usr/bin", &[], &[], &[], Err(nix::Error::ENOENT)),
+            ("not found", b"foo", "/bin:/usr/bin", &[], &[], &[], Err(Error::NOENT)),
             (
                 "eacces",
                 b"foo",
@@ -109,27 +107,19 @@ mod tests {
                 &[],
                 &["/bin/foo", "/usr/bin/foo"],
                 &[],
-                Err(nix::Error::EACCES),
+                Err(Error::ACCES),
             ),
-            ("enotdir", b"foo", "/usr/bin:/bin", &[], &[], &["/bin/foo"], Err(nix::Error::ENOTDIR)),
+            ("enotdir", b"foo", "/usr/bin:/bin", &[], &[], &["/bin/foo"], Err(Error::NOTDIR)),
             ("slash in file", b"/usr/bin/foo", "", &["/usr/bin/foo"], &[], &[], Ok("/usr/bin/foo")),
-            ("empty file", b"", "/bin:/usr/bin", &[], &[], &[], Err(nix::Error::ENOENT)),
-            (
-                "file too long",
-                &long_name,
-                "/bin:/usr/bin",
-                &[],
-                &[],
-                &[],
-                Err(nix::Error::ENAMETOOLONG),
-            ),
+            ("empty file", b"", "/bin:/usr/bin", &[], &[], &[], Err(Error::NOENT)),
+            ("file too long", &long_name, "/bin:/usr/bin", &[], &[], &[], Err(Error::NAMETOOLONG)),
             ("empty path entry", b"foo", ":/bin", &["foo"], &[], &[], Ok("foo")),
         ];
         for &(case, file, path, executable, fail_eacces, fail_enotdir, expected) in cases {
             let access = mock_access(executable, fail_eacces, fail_enotdir);
             let res = which(B(file).as_bstr(), B(path).as_bstr(), access, Global)
-                .map(|found| found.as_bstr().to_owned());
-            assert_eq!(res, expected.map(|found| B(found).as_bstr().to_owned()), "{case}");
+                .map(|found| found.to_vec());
+            assert_eq!(res, expected.map(|found| found.as_bytes().to_vec()), "{case}");
         }
     }
 }

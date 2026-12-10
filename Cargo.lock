@@ -1509,6 +1509,7 @@ dependencies = [
  "derive_more",
  "flate2",
  "fspy_detours_sys",
+ "fspy_exec",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_preload_unix",
@@ -1573,6 +1574,7 @@ dependencies = [
  "allocator-api2",
  "anyhow",
  "bstr",
+ "fspy_exec",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_shared",
@@ -1634,6 +1636,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fspy_exec"
+version = "0.0.0"
+dependencies = [
+ "allocator-api2",
+ "bstr",
+ "fspy_nostd",
+ "fspy_nostd_alloc",
+]
+
+[[package]]
 name = "fspy_nostd"
 version = "0.0.0"
 dependencies = [
@@ -1664,6 +1676,7 @@ dependencies = [
  "allocator-api2",
  "ctor",
  "fspy_client_unix",
+ "fspy_exec",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_shared",
@@ -1744,6 +1757,7 @@ dependencies = [
  "base64 0.23.1",
  "bstr",
  "elf",
+ "fspy_exec",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_seccomp_unotify",

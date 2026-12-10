@@ -1,13 +1,11 @@
 use std::{ffi::CStr, thread};
 
+use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_shared::ipc::{IpcStr, TrackingLoss};
-use fspy_shared_unix::exec::ExecResolveConfig;
 use libc::{c_char, c_int};
 
-use crate::{
-    client::{global_client, raw_exec::RawExec},
-    macros::intercept,
-};
+use super::caller_path;
+use crate::{client::global_client, macros::intercept};
 
 type PosixSpawnFn = unsafe extern "C" fn(
     pid: *mut libc::pid_t,
@@ -111,7 +109,7 @@ unsafe extern "C" fn posix_spawnp(
     // SAFETY: all arguments are valid pointers forwarded from the interposed posix_spawnp function
     unsafe {
         handle_posix_spawn(
-            ExecResolveConfig::search_path_enabled(None),
+            ExecResolveConfig::search_path_enabled(caller_path()),
             posix_spawnp::original(),
             pid,
             file,

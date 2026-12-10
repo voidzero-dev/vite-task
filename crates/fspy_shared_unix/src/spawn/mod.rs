@@ -6,6 +6,10 @@ mod os_specific;
 #[path = "./macos.rs"]
 mod os_specific;
 
+// musl targets never preload, so they never inject environment variables.
+#[cfg(any(target_os = "macos", not(target_env = "musl")))]
+mod env;
+
 use std::{
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
@@ -13,15 +17,17 @@ use std::{
 };
 
 use allocator_api2::{alloc::Allocator, vec::Vec};
+use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
 #[cfg(target_os = "macos")]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;
 pub use os_specific::PreExec;
 
-use crate::{
-    exec::{Exec, ExecResolveConfig},
-    payload::EncodedPayload,
-};
+use crate::payload::EncodedPayload;
+
+const fn to_nix(errno: fspy_nostd::Error) -> nix::Error {
+    nix::Error::from_raw(errno.raw_os_error())
+}
 
 /// Makes the relative `path` absolute against the current directory, as
 /// [`std::path::absolute`] does, but in `allocator` rather than libc's heap:
@@ -44,9 +50,7 @@ pub(crate) fn absolute<A: Allocator>(path: &Path, allocator: A) -> nix::Result<V
     if path.as_os_str().is_empty() {
         return Err(nix::Error::EINVAL);
     }
-    let mut absolute = fspy_nostd_alloc::fs::getcwd(allocator)
-        .map_err(|errno| nix::Error::from_raw(errno.raw_os_error()))?
-        .into_units();
+    let mut absolute = fspy_nostd_alloc::fs::getcwd(allocator).map_err(to_nix)?.into_units();
     // A relative path's only `.` component is a leading one, which
     // `std::path::absolute` drops.
     for component in path.components().filter(|component| *component != Component::CurDir) {
@@ -93,7 +97,9 @@ pub fn handle_exec<A: Allocator + Clone>(
         }
     };
 
-    command.resolve(&mut on_path_read, config)?;
+    command
+        .resolve(|path| on_path_read(Path::new(OsStr::from_bytes(path))), config)
+        .map_err(to_nix)?;
     on_path_read(Path::new(OsStr::from_bytes(&command.program)));
 
     os_specific::handle_exec(command, encoded_payload)
