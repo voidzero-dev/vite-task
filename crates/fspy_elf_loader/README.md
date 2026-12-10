@@ -60,14 +60,30 @@ Do not try to close these in this crate unless a real target requires it:
 - **`brk` / `start_brk`.** The kernel's brk belongs to the high launcher
   mapping. It cannot be moved to a Linux-faithful image end. glibc malloc
   still works via mmap; leave brk alone.
-- **`/proc` identity.** `/proc/self/exe` and parent-visible `/proc/<pid>/exe`
-  still name the launcher. Parent `/proc/<pid>/exe` is not a JS/Chromium
-  identity gate. `/proc/self/exe` is, and needs virtualization later.
+- **`/proc` identity.** Parent-visible `/proc/<pid>/exe` still names the
+  launcher. It is not a JS/Chromium identity gate. The SIGSYS runtime
+  virtualizes `readlink("/proc/self/exe")`, which is.
 - GNU properties, executable stacks, ELF32, other arches, growable stack
   (fixed 8 MiB + guard), fd/signal/personality cleanup.
 
 Load failures panic and terminate. `exec_elf` is for a fresh single-threaded
 process with no libc or TLS init. Trusted images only; this is not a sandbox.
+
+## SIGSYS runtime
+
+[`sigsys::install`](src/sigsys/mod.rs) traps a caller-chosen syscall set with
+seccomp `SECCOMP_RET_TRAP` and runs a callback for each in a `SIGSYS` handler,
+which replays the syscall or returns a value. Syscalls from the launcher's
+executable segment pass, so the handler can issue them. The handler runs on
+private stacks with other signals blocked, and the runtime keeps itself
+working under the target:
+
+- `rt_sigaction(SIGSYS)` reads and writes a virtual disposition.
+- `rt_sigprocmask` is applied to the interrupted context's mask with `SIGSYS`
+  left unblocked, since a trap with `SIGSYS` blocked kills the thread.
+- `readlink` of `/proc/self/exe` returns the target's path.
+- `clone3` and `io_uring_setup` fail with `ENOSYS`, so callers fall back to
+  `clone` (which cannot clear signal handlers) and plain syscalls.
 
 ## Product work (elsewhere)
 
@@ -78,7 +94,5 @@ the only Linux spawn:
 1. Shebang and PATH above `exec_elf`, then load the resulting ELF. Scripts
    never hit kernel `binfmt_script`. Nested `execve` must re-enter this path
    instead of kernel-execing the child image.
-2. Virtualize `/proc/self/exe` so the target sees its own path (`process.execPath`
-   / `fs.realpath`). The ignored Node test does not do this.
-3. Drop the Linux preload/seccomp spawn split. One intercept setup in the
+2. Drop the Linux preload/seccomp spawn split. One intercept setup in the
    launcher covers dynamic glibc, musl, and static images.
