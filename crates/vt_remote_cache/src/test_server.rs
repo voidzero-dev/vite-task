@@ -68,6 +68,20 @@ impl TestCa {
         crate::Certificate::from_der(self.0.der()).unwrap()
     }
 
+    /// The CA's own certificate as a PEM bundle, for `SSL_CERT_FILE`.
+    #[cfg(target_os = "linux")]
+    pub fn pem(&self) -> Vec<u8> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let mut pem = b"-----BEGIN CERTIFICATE-----\n".to_vec();
+        for line in STANDARD.encode(self.0.der()).as_bytes().chunks(64) {
+            pem.extend_from_slice(line);
+            pem.push(b'\n');
+        }
+        pem.extend_from_slice(b"-----END CERTIFICATE-----\n");
+        pem
+    }
+
     /// A server configuration with a certificate for `127.0.0.1` that this
     /// CA signs.
     pub fn server_config(&self) -> Arc<rustls::ServerConfig> {

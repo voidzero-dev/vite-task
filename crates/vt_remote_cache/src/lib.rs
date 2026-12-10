@@ -241,16 +241,37 @@ pub enum Fetched {
     },
 }
 
-/// How remote cache requests verify certificates, beyond the system store.
+/// How remote cache requests verify certificates.
 ///
 /// The embedding process (such as vp) fills it, so remote cache requests trust
 /// the same certificates as its other requests.
 #[derive(Clone, Debug, Default)]
 pub struct TlsConfig {
-    /// Certificates trusted as roots together with the system trust store.
-    pub extra_roots: Vec<Certificate>,
-    /// Accept any server certificate, for diagnosing TLS failures.
+    /// The certificates trusted as roots.
+    pub roots: TlsRoots,
+    /// Accept any server certificate, whatever `roots` holds. For diagnosing
+    /// TLS failures.
     pub danger_accept_invalid_certs: bool,
+}
+
+/// The certificates remote cache requests trust as roots.
+#[derive(Clone, Debug)]
+pub enum TlsRoots {
+    /// The system trust store, plus `extra`.
+    System {
+        /// Certificates trusted together with the system trust store.
+        extra: Vec<Certificate>,
+    },
+    /// These certificates alone, skipping the system trust store. For targets
+    /// where the system trust store is unavailable, such as Android outside an
+    /// app. An empty list trusts no server.
+    Only(Vec<Certificate>),
+}
+
+impl Default for TlsRoots {
+    fn default() -> Self {
+        Self::System { extra: Vec::new() }
+    }
 }
 
 /// A client for one remote cache endpoint.
@@ -330,8 +351,11 @@ impl Client {
             .read_timeout(READ_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .tls_certs_merge(tls.extra_roots.iter().cloned())
             .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs);
+        let builder = match &tls.roots {
+            TlsRoots::System { extra } => builder.tls_certs_merge(extra.iter().cloned()),
+            TlsRoots::Only(roots) => builder.tls_certs_only(roots.iter().cloned()),
+        };
         // reqwest picks native-tls whenever another crate in the build enables
         // it, so name the backend this crate configures.
         #[cfg(windows)]
@@ -1168,37 +1192,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusts_a_certificate_from_an_extra_root() {
+    async fn trusts_a_certificate_from_a_given_root() {
         let ca = TestCa::new("vp test root");
-        let tls = TlsConfig { extra_roots: vec![ca.certificate()], ..TlsConfig::default() };
 
-        let (fetched, served) = fetch_over_tls(&ca, &tls).await;
-        assert!(matches!(fetched, Ok(None)), "{fetched:?}");
-        assert!(served);
+        for roots in [
+            TlsRoots::System { extra: vec![ca.certificate()] },
+            TlsRoots::Only(vec![ca.certificate()]),
+        ] {
+            let tls = TlsConfig { roots, ..TlsConfig::default() };
+            let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+            assert!(matches!(fetched, Ok(None)), "{tls:?}: {fetched:?}");
+            assert!(served);
+        }
     }
 
     #[tokio::test]
     async fn rejects_a_certificate_from_an_untrusted_ca() {
         let ca = TestCa::new("vp test root");
         let other = TestCa::new("vp test other root");
-        let trusting_other =
-            TlsConfig { extra_roots: vec![other.certificate()], ..TlsConfig::default() };
 
-        for tls in [TlsConfig::default(), trusting_other] {
+        for roots in [
+            TlsRoots::default(),
+            TlsRoots::System { extra: vec![other.certificate()] },
+            TlsRoots::Only(Vec::new()),
+            TlsRoots::Only(vec![other.certificate()]),
+        ] {
+            let tls = TlsConfig { roots, ..TlsConfig::default() };
             let (fetched, served) = fetch_over_tls(&ca, &tls).await;
-            assert!(matches!(fetched, Err(Error::Network(_))), "{fetched:?}");
+            assert!(matches!(fetched, Err(Error::Network(_))), "{tls:?}: {fetched:?}");
             assert!(!served);
         }
+    }
+
+    /// `TlsRoots::Only` leaves out a root that the system store trusts. The
+    /// tests above cannot tell `Only` from `System`: the system store has none
+    /// of their fresh CAs either way.
+    ///
+    /// Runs on Linux, in a child process whose `SSL_CERT_FILE` names a bundle
+    /// with the server's CA: there the variable replaces the system store.
+    /// macOS and Windows verify through the OS, which gives a process no way
+    /// to swap its trust store.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_roots_leave_out_the_system_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = vt_subprocess_test::command_for_fn!((), |()| {
+            let system = TestCa::new("vp test system root");
+            let other = TestCa::new("vp test other root");
+            std::fs::write(std::env::var_os("SSL_CERT_FILE").unwrap(), system.pem()).unwrap();
+
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                for roots in [TlsRoots::default(), TlsRoots::Only(vec![system.certificate()])] {
+                    let tls = TlsConfig { roots, ..TlsConfig::default() };
+                    let (fetched, served) = fetch_over_tls(&system, &tls).await;
+                    assert!(matches!(fetched, Ok(None)), "{tls:?}: {fetched:?}");
+                    assert!(served);
+                }
+                for roots in [TlsRoots::Only(vec![other.certificate()]), TlsRoots::Only(Vec::new())]
+                {
+                    let tls = TlsConfig { roots, ..TlsConfig::default() };
+                    let (fetched, served) = fetch_over_tls(&system, &tls).await;
+                    assert!(matches!(fetched, Err(Error::Network(_))), "{tls:?}: {fetched:?}");
+                    assert!(!served);
+                }
+            });
+        });
+        command.envs.insert("SSL_CERT_FILE".into(), dir.path().join("system-roots.pem").into());
+        // A directory here would add roots to the bundle.
+        command.envs.remove(std::ffi::OsStr::new("SSL_CERT_DIR"));
+
+        assert!(std::process::Command::from(command).status().unwrap().success());
     }
 
     #[tokio::test]
     async fn accepts_any_certificate_when_told_to() {
         let ca = TestCa::new("vp test root");
-        let tls = TlsConfig { danger_accept_invalid_certs: true, ..TlsConfig::default() };
+        for roots in [TlsRoots::default(), TlsRoots::Only(Vec::new())] {
+            let tls = TlsConfig { roots, danger_accept_invalid_certs: true };
 
-        let (fetched, served) = fetch_over_tls(&ca, &tls).await;
-        assert!(matches!(fetched, Ok(None)), "{fetched:?}");
-        assert!(served);
+            let (fetched, served) = fetch_over_tls(&ca, &tls).await;
+            assert!(matches!(fetched, Ok(None)), "{fetched:?}");
+            assert!(served);
+        }
     }
 
     #[tokio::test]
