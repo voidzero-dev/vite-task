@@ -76,7 +76,7 @@ Each record's key is a digest of a domain tag, the cache version, the OS, the ar
 | Run manifest | Lineage                         | For each task of one run: its identity, readable weak-fingerprint fields, selector, result.   |
 
 - **Index entries are a hint.** They answer "which path sets should I try?". A missing entry costs a hit. It can't produce a wrong one, because a result's key covers every observed value.
-- **The client keeps index entries distinct.** It adds an entry when the list it fetched for its own lineage lacks the selector. A key's N slots then hold N path sets, which change less often than file contents do. A run whose files predate a task's last N path sets on its base misses that task once.
+- **The client keeps index entries distinct.** It adds an entry to its own lineage when neither that lineage's list nor the default branch's has the selector. Every run reads the default branch's list, so a copy of an entry there would serve no reader. A key's N slots then hold N path sets, which change less often than file contents do. A run whose files predate a task's last N path sets on its base misses that task once.
 - **A result's origin says who produced it:** trust class, branch, commit, and CI run. `vp run -vv` can show it.
 - **The run manifest is optional.** It serves [miss explanations](#miss-explanations-and-fallback-lookup).
 
@@ -85,21 +85,25 @@ Each record's key is a digest of a domain tag, the cache version, the OS, the ar
 A run's lineage is its branch. The run reads the index of its own branch, its base branch, and the default branch, in that order. It writes its own branch's index.
 
 - **One list per branch.** A key keeps N entries. With one list for the repository, the selectors of twenty open pull requests would push out the default branch's, and a default-branch run with unchanged files would miss.
-- **Branch names.** In CI the client takes them from the environment: the head and base branch of a pull request, the pushed branch, or the branch a merge queue targets. On a developer machine it reads the current and default branch from the repository's ref files, without running git. Config can override them.
-- **Deep stacks.** A run that hits through a selector it found in another lineage adds that selector to its own. For pull requests C on B on A, B's run copies A's selectors, and C finds them in B's index.
+- **Branch names.** In CI the client takes them from the environment: the head and base branch of a pull request, the pushed branch, or the branch a merge queue targets. On a developer machine it reads the current and default branch from the repository's ref files, without running git, and knows no base. A run with no branch, on a tag or a detached commit, reads the default branch's index and writes none. Config can override the names.
+- **Deep stacks.** A run that uses a selector its base's index lists and the default branch's doesn't adds that selector to its own lineage. For pull requests C on B on A, B's run copies the selectors that A changed, and C finds them in B's index.
 
 ### Trust class
 
-| Run                                            | Writes results as | Accepts results from  |
-| ---------------------------------------------- | ----------------- | --------------------- |
-| Push to the default branch, or its merge queue | `protected`       | `protected`           |
-| Pull request, or push to any branch            | `shared`          | `protected`, `shared` |
-| Developer machine                              | `shared`, if any  | `protected`, `shared` |
+| Run                                              | Its results are | Accepts results from  |
+| ------------------------------------------------ | --------------- | --------------------- |
+| Push to the default branch, or its merge queue   | `protected`     | `protected`           |
+| Any other run on the default branch, or on a tag | `shared`        | `protected`           |
+| Pull request, or a run on any other branch       | `shared`        | `protected`, `shared` |
+| Developer machine                                | `shared`        | `protected`, `shared` |
 
-- **By default, the default branch restores what the default branch built.** A release build takes no outputs from a pull request's job.
+- **By default, the default branch and tags restore what default-branch pushes built.** What a run accepts follows its ref, whatever started the run. A scheduled or manual run on the default branch and a release run on a tag take no outputs from a pull request's job. This RFC calls the runs in the table's first two rows `protected` runs.
+- **Two kinds of run produce `protected` results:** a push to the default branch and a run of its merge queue. An event such as `pull_request_target` runs on the default branch's ref and can build a pull request's code, so the ref alone doesn't make a result `protected`.
+- **A client stores from the runs the server's write policy accepts.** On the reference server those are pushes to the registered branch, runs of its merge queue, and pull requests. A scheduled or manual run, a run on a tag, a push to another branch and a developer machine read the remote cache and keep their results in the local store. A scheduled run on the default branch hits what the last push built.
 - **Pull requests see each other's results.** A match needs equal inputs, and the repository trusts its own branches. A stack of any depth finds results without knowing its chain.
+- **A pull request from a fork reads and doesn't store.** GitHub gives its job no token, and the reference server serves reads without one.
 - **A merge queue run counts as a push to the branch it targets.** GitHub's `merge_group` run builds the commit that becomes the branch's head. It writes `protected` results and uses that branch as its lineage, so the push after the merge hits them. A group that fails leaves results for a commit that never lands. A later run matches them when its inputs are the same.
-- **Config can let `protected` runs accept `shared` results.** The option is off by default and changes what those runs read. They still write `protected`. The client reads it from the `vite.config.*` of the commit it runs, so a pull request can't turn it on for the default branch before its change merges. With it on, a default-branch run after a merge reuses the pull request's results when the merged files equal the ones the pull request built. A task whose selector changed in the pull request, by an added file for example, still runs once on the default branch: the new selector sits in the pull request's lineage, which the default branch doesn't read. The option also restores outputs from toolchains the fingerprint can't see.
+- **Config can let `protected` runs accept `shared` results.** The option is off by default and changes what those runs read. What they produce doesn't change. The client reads it from the `vite.config.*` of the commit it runs, so a pull request can't turn it on for the default branch before its change merges. With it on, a default-branch run after a merge reuses the pull request's results when the merged files equal the ones the pull request built. A task whose selector changed in the pull request, by an added file for example, still runs once on the default branch: the new selector sits in the pull request's lineage, which the default branch doesn't read. The option also restores outputs from toolchains the fingerprint can't see.
 - **The server doesn't enforce the class.** A client that follows this RFC writes `protected` results from default-branch pushes and merge queue runs alone. The class is a convention among writers the repository trusts. [Server changes](#server-changes) shows how two namespaces add enforcement without new server code.
 - **Config can name more protected branches,** such as release branches.
 
@@ -107,7 +111,7 @@ A run's lineage is its branch. The run reads the index of its own branch, its ba
 
 BuildXL's [two-phase lookup](https://github.com/microsoft/BuildXL/blob/main/Documentation/Wiki/Advanced-Features/Two-Phase-Cache-Lookup.md) uses the same split: weak fingerprint, path set, strong fingerprint. Its `GetSelectors` call returns pairs of a path set and a digest of the observations, one pair per stored state. The client compares digests on its side and asks for one result.
 
-This design lists path sets without observation digests. The server keeps the newest N entries of a key, and a list with one entry per state would reach back N states, as the cache does today. The cost is one request per candidate selector that returns `404` when no result exists.
+This design lists path sets without observation digests. The server keeps the newest N entries of a key, and a list with one entry per state would reach back N states, as the cache does today. The cost is a request for each candidate selector, and for each trust class the run accepts, that returns `404` when no result exists.
 
 ## Server API
 
@@ -126,6 +130,7 @@ GET  {endpoint}/blob/{blob_id}
 - **Semantics.** A store adds an entry to its key. A key keeps its newest N entries, and each entry expires after the namespace's retention. Keys, values and blobs are opaque. N is a setting of the namespace, 8 by default on the reference server.
 - **Changes from today.** `secondary_key` leaves both requests, and the `fallback` response leaves fetch. Keys shrink from up to 16 KiB to 32 bytes.
 - **Server requirements.** An object store that lists a prefix newest first and expires objects can implement all three endpoints. It needs no second index and no transaction across keys.
+- **The client can't ask for N or the retention.** It assumes the reference server's defaults, 8 entries and 7 days, unless config names the namespace's values.
 
 ## Client workflow
 
@@ -141,30 +146,33 @@ GET  {endpoint}/blob/{blob_id}
    - On a match, check the self-written paths, download the blob, restore the outputs, and record the selector and the result in the local store.
 4. With no match, run the task.
 
+A lookup tries at most N selectors in each store. In the local store those are the selector of this worktree's last run of the task and the most recently used. In the remote cache they are the newest across the lineages' lists, duplicates removed. A cold miss then makes at most 3 index fetches, N selector fetches and 2N probes.
+
 One run hashes a file once. Candidate selectors of a task overlap, and tasks share dependencies, so the client keeps a path-to-hash table for the run and invalidates the paths each task writes.
 
 ### After a task runs
 
 - **Local store.** Record the selector, an index entry and the result, and name them as this worktree's last run of the task.
-- **Remote cache,** when the run writes to it: store the result with its blob. Store the selector and an index entry when the run's own lineage lacks them.
-- **After a remote hit** through another lineage's index: store an index entry in the run's own lineage.
+- **Remote cache,** when the run writes to it: store the result with its blob. Store the selector when no list the run read names it, and an index entry when neither the run's own lineage nor the default branch lists the selector.
+- **After a remote hit** through a selector that the base's index lists and the default branch's doesn't: store an index entry in the run's own lineage.
 - **At the end of the run:** store one run manifest.
 
-A task that ran costs one store in the steady state, as today. Its first run in a lineage costs up to two more small ones.
+A task that ran costs one store, as today, and two more small ones when its path set is new to its branch and to the default branch. A hit stores nothing, as today. The exception is a stack: a hit through a selector that the base alone lists stores one index entry.
 
 ### Walkthrough
 
 `@acme/ui` has `build: tsdown`. The build reads `src/index.ts` and `src/button.tsx`.
 
-| Run                                                  | Index read            | Result                                                       | Stored                                             |
-| ---------------------------------------------------- | --------------------- | ------------------------------------------------------------ | -------------------------------------------------- |
-| Push to `main`                                       | `main`: empty         | Miss, runs                                                   | Selector S1, index `main` → S1, `protected` result |
-| PR `feat` edits `button.tsx`                         | `feat`, `main` → S1   | S1's fingerprint has no result. Miss, runs                   | Index `feat` → S1, `shared` result                 |
-| `feat`, second push, edits `README.md`               | `feat` → S1           | Same fingerprint. Hit from `shared`                          | Nothing                                            |
-| PR `feat-2` on `feat` adds `card.tsx` and imports it | `feat-2`, `feat` → S1 | `index.ts` changed. Miss, runs, and the run reads `card.tsx` | Selector S2, index `feat-2` → S2, `shared` result  |
-| `feat-2`, a task that `feat` changed and it didn't   | `feat` → its selector | Hit from `feat`'s `shared` result                            | Index entry in `feat-2`                            |
-| `feat` merges, push to `main`                        | `main` → S1           | No `protected` result for the merged files. Miss, runs       | `protected` result                                 |
-| New worktree on `feat`, after a build in another one | Local index → S1      | Hit from the local store, no request                         | Nothing                                            |
+| Run                                                           | Index read                 | Result                                                       | Stored                                             |
+| ------------------------------------------------------------- | -------------------------- | ------------------------------------------------------------ | -------------------------------------------------- |
+| Push to `main`                                                | `main`: empty              | Miss, runs                                                   | Selector S1, index `main` → S1, `protected` result |
+| PR `feat` edits `button.tsx`                                  | `feat`: empty, `main` → S1 | S1's fingerprint has no result. Miss, runs                   | `shared` result                                    |
+| `feat`, second push, edits `README.md`                        | `main` → S1                | Same fingerprint. Hit from `shared`                          | Nothing                                            |
+| PR `feat-2` on `feat` adds `card.tsx` and imports it          | `main` → S1                | `index.ts` changed. Miss, runs, and the run reads `card.tsx` | Selector S2, index `feat-2` → S2, `shared` result  |
+| `feat-2`, a task whose path set `feat` changed                | `feat` → its selector      | Hit from `feat`'s `shared` result                            | Index entry in `feat-2`                            |
+| `feat` merges, push to `main`                                 | `main` → S1                | No `protected` result for the merged files. Miss, runs       | `protected` result                                 |
+| PR `fix` on `main`, opened after the merge, edits `README.md` | `fix`: empty, `main` → S1  | Same fingerprint as the push. Hit from `protected`           | Nothing                                            |
+| New worktree on `feat`, after a build in another one          | Local index → S1           | Hit from the local store, no request                         | Nothing                                            |
 
 With a merge queue, the queue's run does the build in the "`feat` merges" row, and the push to `main` hits its `protected` result. With `shared` results accepted, the push hits `feat`'s `shared` result when the merged files equal the ones `feat` built.
 
@@ -172,7 +180,7 @@ With a merge queue, the queue's run does the build in the "`feat` merges" row, a
 
 - **One store per repository, in the user's cache directory.** `vp` keeps one directory per project under its cache directory, `~/.cache/vite-plus` by default. It names the directory from the path of the repository's common git directory, which every worktree resolves to the same path. A workspace outside a git repository gets a directory named from its root. The task cache takes one subdirectory of the project's directory, and other tools can take their own, as Rolldown's cache may.
 - **Nothing stays in the checkout.** `node_modules/.vite/task-cache` goes away. The store keeps each worktree's last run of each task, so a miss compares against the run the developer made in this checkout.
-- **The same records.** Index entries, selectors and results, with one lineage. The local index has no N: entries leave when they pass the age limit.
+- **The same records.** Index entries, selectors and results, with one lineage. The local index keeps entries until they pass the age limit, and a lookup tries N of them.
 - **Archives are immutable.** A second input state adds an archive and leaves the first. [Limits](#limits) says when the store removes them.
 - **`VITE_CACHE_PATH` names the store's folder.** Worktrees that name the same folder share results.
 - **A run that can't write the store runs without a local cache.** It prints one notice, executes its tasks, and still uses the remote cache. It saves no summary for `vp run --last-details`. `vp`'s other caches skip a failed write the same way.
@@ -279,13 +287,21 @@ On a cold miss, the client fetches the manifests of its lineages once per run an
 
 An older client against a newer server gets `exact` or `404`, both of which it handles. The cache version changes with this RFC, so old and new clients share no entries at any step.
 
-## HTTP/2 and batching
+## Client HTTP changes
 
-A lookup makes more requests than today's fetch and download: an estimated 6 to 8 for a hit on a cold CI machine in a pull request, and 2 to 4 on a developer machine.
+A lookup makes more requests than today's fetch and download: an estimated 6 to 8 for a hit on a cold CI machine in a pull request, and 2 to 4 on a developer machine. A cold miss tries every candidate, at most 3 + 3N requests: 27 at N = 8, against one today. A lookup sends its requests in parallel, and so do the other tasks that start with it. The server's endpoints don't change. The client changes how it connects for one of them and caps how many it sends at once:
 
-- **No batch endpoint.** Over one HTTP/2 connection, parallel small requests take one round trip, as a batch does. A batch would save request count on the server's bill. It would add partial failures and a framed response for every server to implement.
-- **Reads on HTTP/2, blobs on their own connections.** The client moved to HTTP/1.1 in [vite-task#1016](https://github.com/voidzero-dev/vite-task/pull/1016), after a stalled upload on a shared HTTP/2 connection failed 28 fetches at once. Index, selector and result fetches are small and suit multiplexing. Blob uploads and downloads keep pooled HTTP/1.1 connections.
-- **A batch fetch can come later** as an optional endpoint. A client falls back to single fetches on `404`.
+| Requests                  | Today           | With this RFC                                                     |
+| ------------------------- | --------------- | ----------------------------------------------------------------- |
+| `fetch`                   | Pooled HTTP/1.1 | One HTTP/2 connection per endpoint, at most 16 requests in flight |
+| `store` and blob download | Pooled HTTP/1.1 | Pooled HTTP/1.1                                                   |
+
+- **Fetches share one HTTP/2 connection.** Index, selector and result fetches are small. On HTTP/1.1 each fetch in flight needs its own connection, and a CI job starts with none, so a burst of lookups pays one TLS handshake per connection. Multiplexed, the burst pays one.
+- **At most 16 fetches are in flight per endpoint.** Today the client caps uploads alone, and an HTTP/2 connection carries any number of requests at once. The reference server admits 32 reads per isolate and holds the rest for up to 10 seconds, which is also the client's fetch timeout. Four tasks that look up together, the default concurrency, can send that many.
+- **Stores and blob downloads stay on pooled HTTP/1.1 connections.** The client moved every request to HTTP/1.1 in [vite-task#1016](https://github.com/voidzero-dev/vite-task/pull/1016), after a shared HTTP/2 connection stalled for 31 seconds alongside a failing upload and 28 fetches failed at once. Large bodies stay off the connection the fetches use.
+- **The rest of that change stays:** the 10-second fetch timeout, the retries, the cap of 4 concurrent uploads, and the outage breakers. The HTTP/2 connection sends keep-alive pings, so a stalled connection closes and the retry opens another. A fetch that still fails is a miss.
+- **Servers need no change.** The client negotiates HTTP/2 per connection and falls back to HTTP/1.1 where the server doesn't offer it.
+- **Cost:** the client takes back the HTTP/2 dependency that [vite-task#1016](https://github.com/voidzero-dev/vite-task/pull/1016) dropped. Nobody has measured the gain.
 
 ## Server changes
 
@@ -299,7 +315,7 @@ A lookup makes more requests than today's fetch and download: an estimated 6 to 
 
 The two acceptance rules are code changes to the write policy. For `merge_group`, the server checks the token's `event_name` and that `ref` is a queue branch of the registered branch (`refs/heads/gh-readonly-queue/<branch>/*`).
 
-**Two namespaces, optional.** A deployment can register one namespace for `protected` records, with pull request uploads off, and one for `shared` records, with them on. A `shared` run reads both. A `protected` run reads its own, unless config lets it accept `shared` results. Each writes to the one its trust class names. The write policy then rejects a pull request's attempt to write a `protected` result, and the `shared` namespace gets its own retention and byte budget. Each namespace holds the selectors its index entries point to.
+**Two namespaces, optional.** A deployment can register one namespace for `protected` records, with pull request uploads off, and one for `shared` records, with them on. A `shared` run reads both. A `protected` run reads its own, unless config lets it accept `shared` results. Each writes to the one its trust class names. The write policy then rejects a pull request's attempt to write a `protected` result, and the `shared` namespace gets its own retention and limits. The deployment's limits span every namespace, so the `shared` namespace's limits sit below them. Each namespace holds the selectors its index entries point to.
 
 ## Compatibility
 
@@ -323,26 +339,37 @@ Every key carries the cache version, so old and new clients share no entries and
 - A local miss no longer deletes the previous state's result.
 - On a cold machine, a miss's reason comes from the run manifest. The task waits up to 300 ms for it, and a later reason appears in the full summary alone.
 - A default-branch run after a merge still runs the tasks the pull request changed, unless a merge queue built that commit or config lets `protected` runs accept `shared` results.
+- On a runner that keeps the local store between runs, a scheduled or manual run on the default branch no longer hits the results that earlier scheduled or manual runs produced.
+- The client sends `fetch` requests over one HTTP/2 connection, at most 16 at a time. Stores and blob downloads stay on HTTP/1.1.
 
 ## Costs and risks
 
 - **A miss hashes more.** Today validation stops at the first changed file. A strong fingerprint needs every path of every candidate selector. The per-run hash table lets the post-run fingerprint reuse those hashes, so the expected net cost is small. Nobody has measured it.
-- **Storage grows with input states.** Each state of each task that a pull request runs adds a result. Operators tune retention and limits, or give `shared` records their own namespace.
-- **Expiry can cause a miss.** The server doesn't extend retention on reads, so an index entry can expire before the results it leads to. The client stores a fresh index entry and selector when the newest one is older than half the retention.
-- **Small stores are costly on the reference server.** A store reserves about 10 MiB whatever its size ([vite-plus-remote-cache-cloudflare#48](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/48)), and an isolate admits two at a time.
+- **A lookup makes more requests.** A cold hit takes an estimated 6 to 8, against two today, and a cold miss takes up to 27, against one. [Client HTTP changes](#client-http-changes) caps the fetches in flight. The reference server reads one object for each entry of a fetched key. A [batch endpoint](#alternatives-considered) can cut the count later.
+- **The key count grows, and a full namespace rejects stores.** Today a namespace holds about one key per task. Here each input state of each task is a key, and so is each selector, each index list and each lineage's manifest. The reference server counts keys against a limit, 20,000 by default, and past it rejects every store that adds a key, the default branch's included. Past the byte limit it rejects every store. Operators raise the limits, shorten the retention, or give `shared` records their own namespace.
+- **Small stores are costly on the reference server.** A store reserves about 10 MiB whatever its size ([vite-plus-remote-cache-cloudflare#48](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/48)), an isolate admits two at a time, and a run waits for its uploads before it exits. Small stores stay rare: a selector and an index entry when a task's path set is new to its branch and to the default branch, an index entry for a hit in a stack, and one manifest per run.
+- **Parallel jobs store duplicates.** Jobs of one push that run the same task read the same lists before any of them stores, and each adds its entry. With k such jobs, a selector takes k of a key's N slots, and the list reaches back N/k path sets. The jobs also store k results under one key, and a fetch returns every one.
+- **Expiry can cause a miss.** The server doesn't extend retention on reads. An index entry can expire before the results it leads to, so the client stores a fresh index entry and selector when the newest one is older than half the retention. The list holds both until the older one expires. Results expire as they do today: a task whose inputs never change runs once per retention period.
+- **A stacked pull request hits less after the default branch moves.** A `pull_request` run builds the merge of its head and its base. The run of pull request A includes the default branch's newest commits, and B, stacked on A, builds on A's head without them. For a task whose inputs both A and those commits changed, A's result doesn't match what B sees, and B runs the task until A merges those commits in.
+- **A scheduled or manual run on the default branch doesn't reuse its own results.** Its results are `shared`, and it accepts `protected` results alone. On a runner that keeps the local store between runs, a task that only such runs execute, a nightly end-to-end suite for example, runs every time, where today it hits its previous result. A task that pushes also run hits the `protected` result the last push built.
+- **A cold miss starts later.** A task that misses both stores waits up to 300 ms for its reason before it starts.
+- **Manifests share N slots per lineage.** A fetch returns up to N manifests, and the client uses one. A workflow with more than N jobs on one OS can push out the last push's manifests before the next push reads them. A cancelled run stores none, and neither does a run whose manifest exceeds the server's value limit, 4 MiB on the reference server. Each case loses the reason for a miss. None loses a hit.
 - **The fingerprint misses the toolchain.** A program outside the workspace enters the weak fingerprint by name, and reads outside the workspace aren't tracked. A pull request that changes the Node.js version in its workflow produces results under the same fingerprints. `protected` runs don't read them by default. Other pull requests do.
+- **Outputs that embed absolute paths cross worktrees.** Today a local hit restores what the same checkout wrote. A result from another worktree carries that worktree's paths, as a remote hit from CI does today.
 - **One database serves every worktree of a repository.** SQLite can't use WAL mode on a network file system. A user whose home directory sits on one moves the store with `XDG_CACHE_HOME` or `VITE_CACHE_PATH`. A damaged database costs the whole store: the run deletes it and starts empty.
 - **A run that can't write the user's cache directory loses its local cache.** A sandbox that keeps the home directory read-only is the common case. Each run there executes its tasks unless the remote cache has them. Letting the sandbox write `<cache>/projects` restores the local cache.
-- **The local store has no size limit.** Age alone bounds it, at a week of runs across every worktree. `vp cache clean` empties it sooner.
+- **The local store has no size limit.** Age alone bounds it: a week of runs across every worktree, and each worktree's last state until that worktree goes idle. `vp cache clean` empties it sooner.
 
 ## Alternatives considered
 
 - **More entries per key.** It keeps one request per lookup. Slots still hold input states, so reach stays at N states for the whole repository.
 - **Per-pull-request scopes on the server** ([vite-plus-remote-cache-cloudflare#16](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/16)). The server would route scopes, merge them on fetch, and expire them. Lineage and trust class give the same separation from the client, and the local cache gains nothing from server scopes.
-- **Index entries that embed the selector.** One round trip fewer on a cold machine. Each lookup would download N selectors per lineage, most of them duplicates the machine has.
+- **Index entries that embed the selector.** A cold machine would save a round trip and up to N requests per task, and it downloads every candidate either way. A machine with history would download them again on each remote lookup, and a selector that several lineages list would be stored once in each. Measurements of requests against bytes can reopen the choice.
 - **Lineage from commit ancestry.** It matches "the work a run builds on" better than branch names do. CI checkouts are shallow by default, so the client can't walk history there.
 - **No trust class.** The default branch would reuse a merged pull request's results. It would also restore outputs from unreviewed code and from toolchains the fingerprint can't see. A repository that accepts that trade turns on the option in [Trust class](#trust-class).
 - **The store inside the repository.** Under the common git directory, the store would live and die with the repository, and none of the build tools we surveyed keeps its cache there. Under the main worktree's `node_modules/.vite`, as [Turborepo](https://turborepo.dev/docs/crafting-your-repository/caching) does with `.turbo/cache`, a bare repository has no place for it. [Nx](https://nx.dev/docs/kb/change-cache-location) keeps one directory per workspace under the user's home, and this RFC does the same.
 - **A fallback to the workspace when the cache directory can't be written.** Nx falls back to the checkout's own folder. A sandboxed run would keep its local cache, and the client would keep two locations and the rules to pick between them. `vp`'s other caches skip a failed write, and the task cache does the same.
 - **A lineage that carries a merged pull request's selectors to the default branch.** Pull requests could write a second index entry to a lineage their target reads, or every run could index by the hash of its git tree. Either adds an index request to every task of every run, to save one run of the tasks whose selector changed, and only where `shared` results are accepted. A merge queue gives the same hit without it.
 - **Wider file hashes.** 128 bits would add 8 bytes per observed path to every result, and a cryptographic hash would also slow each lookup. Nx and Turborepo key whole tasks by 64-bit hashes.
+- **A batch fetch endpoint.** It would cut the request count on the server's bill. It would add partial failures and a framed response for every server to implement. It can come later as an optional endpoint: a client falls back to single fetches on `404`.
+- **Stores from pushes to any branch.** A workflow that runs on `push` would write as a pull request does. The server's write policy would need a third rule, and a pull request's run covers the same commits.
