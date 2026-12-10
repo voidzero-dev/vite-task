@@ -4,7 +4,7 @@ edition = "2024"
 license.workspace = true
 publish = false
 
-[target.'cfg(all(unix, not(target_env = "musl")))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 fspy_exec = { workspace = true }
 allocator-api2 = { workspace = true, features = ["alloc"] }
 anyhow = { workspace = true }
@@ -15,9 +15,6 @@ libc = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
-
-[target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
-itoa = { workspace = true }
 
 [lints]
 workspace = true
