@@ -21,3 +21,30 @@ steps = [
     { "write-key" = "enter" },
   ] },
 ]
+
+[[e2e]]
+name = "interactive_search_in_narrow_terminal"
+comment = """
+Interactive: in a 52-column terminal, the 50-column prompt fits on one row until the search text pushes it past the edge. Redraws and the final cleanup should clear every row the prompt wrapped onto.
+"""
+cwd = "packages/app"
+steps = [
+  { argv = [
+    "vt",
+    "run",
+  ], cols = 52, interactions = [
+    { "expect-milestone" = "task-select::0" },
+    { "write" = "b" },
+    { "expect-milestone" = "task-select:b:0" },
+    { "write" = "l" },
+    { "expect-milestone" = "task-select:bl:0" },
+    { "write" = "d" },
+    { "expect-milestone" = "task-select:bld:0" },
+    { "write-key" = "backspace" },
+    { "write-key" = "backspace" },
+    { "expect-milestone" = "task-select:b:0" },
+    { "write" = "l" },
+    { "expect-milestone" = "task-select:bl:0" },
+    { "write-key" = "enter" },
+  ] },
+]
