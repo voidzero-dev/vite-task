@@ -232,13 +232,14 @@ The store keeps its records in SQLite, as today. Archives stay files.
 
 ### Limits
 
-| Limit         | Default                    | Applies to                                           |
-| ------------- | -------------------------- | ---------------------------------------------------- |
-| Record age    | 7 days since last use      | Index entries, selectors, results and their archives |
-| Idle worktree | 30 days since its last run | Its rows in `last_runs` and `last_summaries`         |
-| Idle project  | 30 days since any run      | The project's whole directory                        |
+| Limit         | Default                    | Applies to                                   |
+| ------------- | -------------------------- | -------------------------------------------- |
+| Record age    | 7 days since last use      | Index entries, results and their archives    |
+| Idle worktree | 30 days since its last run | Its rows in `last_runs` and `last_summaries` |
+| Idle project  | 30 days since any run      | The project's whole directory                |
 
 - **The age limit skips records that a `last_runs` row names.** A worktree hits its own last state however long ago it ran, as today, until the worktree itself counts as idle.
+- **A selector goes when nothing names it.** It has no last-use time. Trimming removes a selector that no index entry and no `last_runs` row names, so an index entry never points at a selector the store dropped.
 - **Trimming drops the rows of a worktree whose folder is gone,** without waiting for the idle limit.
 - **A run trims at its end,** at most once a day per project. It claims the turn in the database, so two runs don't trim together.
 - **That run also removes other projects' directories that pass the idle limit.** A deleted or moved repository leaves a directory that its own runs will never trim.
