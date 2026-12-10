@@ -9,6 +9,7 @@ fn main() {
         return;
     }
     println!("cargo::rerun-if-changed=fixtures/runtime.c");
+    println!("cargo::rerun-if-changed=fixtures/sigsys.c");
     println!("cargo::rerun-if-env-changed=CC");
 
     let compiler = resolve_compiler();
@@ -53,6 +54,12 @@ fn main() {
         }
         println!("cargo::rustc-env={env_name}={}", dest.to_str().unwrap());
     }
+
+    let mut sigsys_source = env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    sigsys_source.push("/fixtures/sigsys.c");
+    let sigsys = join_out(&out, "/fixture_sigsys");
+    run_compile(Command::new(&compiler), &sigsys_source, &sigsys, &["-fPIE", "-pie"]);
+    println!("cargo::rustc-env=FIXTURE_SIGSYS={}", sigsys.to_str().unwrap());
 }
 
 fn resolve_compiler() -> OsString {

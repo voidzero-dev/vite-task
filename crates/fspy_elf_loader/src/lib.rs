@@ -24,6 +24,7 @@ use linux_raw_sys::auxvec::AT_PAGESZ;
 
 mod image;
 mod mapping;
+pub mod sigsys;
 mod stack;
 
 /// Loads an ELF executable into the current process and enters it.
