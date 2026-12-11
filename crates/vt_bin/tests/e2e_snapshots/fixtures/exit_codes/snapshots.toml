@@ -56,6 +56,8 @@ comment = """
 With `--no-bail`, a failing task doesn't cancel the run: a task running beside it finishes and is cached, new tasks still start, and a task that depends on the failure doesn't run.
 
 `failing` and the two `independent-*` tasks share a barrier: `failing` waits for 2 participants, the others for 3. With a concurrency limit of 2, `failing` and `setup` start first. When `setup` exits, one `independent-*` task takes its slot and joins the barrier, so `failing` exits 42 while that task keeps waiting. Only the slot `failing` frees can start the third participant. If the failure cancelled the run, the waiting task would be killed; if it only stopped scheduling, the run would time out. `keep-going` depends on `failing`, so it doesn't run.
+
+The second step shows what the first one cached. It runs one task at a time, because `failing` runs again while the others replay, and its output would otherwise land among theirs at a different place on each run.
 """
 cwd = "packages/pkg-c"
 steps = [
@@ -72,7 +74,7 @@ steps = [
     "run",
     "--no-bail",
     "--concurrency-limit",
-    "2",
+    "1",
     "keep-going",
   ], comment = "the independent tasks replay from the cache, failing runs again" },
 ]
@@ -110,7 +112,7 @@ steps = [
 [[e2e]]
 name = "no_bail_exits_1_when_several_tasks_fail"
 comment = """
-With `--no-bail`, independent failing tasks all run. With more than one failure, the run exits 1 instead of a task's exit code.
+With `--no-bail`, independent failing tasks all run. With more than one failure, the run exits 1 instead of a task's exit code. With a concurrency limit of 1, the tasks run one after the other, so their output doesn't interleave.
 """
 cwd = "packages/pkg-c"
 steps = [
@@ -118,6 +120,8 @@ steps = [
     "vt",
     "run",
     "--no-bail",
+    "--concurrency-limit",
+    "1",
     "two-failures",
   ], comment = "fail-3 and fail-5 both run" },
 ]
