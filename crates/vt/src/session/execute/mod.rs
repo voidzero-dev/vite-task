@@ -37,10 +37,7 @@ use self::{
     spawn::{ChildOutcome, ChildWait, PipedChild, PipedMode, spawn_inherited, spawn_piped},
 };
 use super::{
-    cache::{
-        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck,
-        run_off_thread,
-    },
+    cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
         CacheUpdateOutcome, ExecutionError, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -637,8 +634,9 @@ enum CacheLookup<'a> {
 /// Phase 1: compute the globbed inputs and try to hit the cache. A remote hit
 /// downloads its output archive into `cache_dir`, except in a dry run. The
 /// inputs are hashed, and entries checked, off the scheduler's thread (see
-/// [`run_off_thread`]). The lookup stops when `stop_token` is cancelled, and
-/// is then [`SpawnReport::Cancelled`] or a miss that isn't reported.
+/// [`ExecutionCache::run_off_thread`]). The lookup stops when `stop_token` is
+/// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
+/// reported.
 async fn lookup_cache<'a>(
     cache_metadata: Option<&'a CacheMetadata>,
     cache: &ExecutionCache,
@@ -655,22 +653,23 @@ async fn lookup_cache<'a>(
     // Compute globbed inputs from positive globs at execution time.
     // Globs are already workspace-root-relative (resolved at task graph stage).
     let (root, input_config) = (Arc::clone(workspace_root), cache_metadata.input_config.clone());
-    let hashed = run_off_thread(stop_token, move || {
-        let start = Instant::now();
-        let globbed_inputs = compute_globbed_inputs(
-            &root,
-            &input_config.positive_globs,
-            &input_config.negative_globs,
-        )?;
-        tracing::debug!(
-            files = globbed_inputs.len(),
-            elapsed = ?start.elapsed(),
-            "hashed the globbed inputs"
-        );
-        anyhow::Ok(globbed_inputs)
-    })
-    .await
-    .ok_or(SpawnReport::Cancelled)?;
+    let hashed = cache
+        .run_off_thread(stop_token, move || {
+            let start = Instant::now();
+            let globbed_inputs = compute_globbed_inputs(
+                &root,
+                &input_config.positive_globs,
+                &input_config.negative_globs,
+            )?;
+            tracing::debug!(
+                files = globbed_inputs.len(),
+                elapsed = ?start.elapsed(),
+                "hashed the globbed inputs"
+            );
+            anyhow::Ok(globbed_inputs)
+        })
+        .await
+        .ok_or(SpawnReport::Cancelled)?;
     let globbed_inputs = Arc::new(hashed.map_err(|err| {
         SpawnReport::FailedBeforeStart(ExecutionError::Cache {
             kind: CacheErrorKind::Lookup,

@@ -40,8 +40,7 @@ const HIDE_PENDING_UPLOADS_ENV: &str = "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS";
 /// Since all futures run on a single thread (no `tokio::spawn`), `RefCell`
 /// is sufficient for interior mutability. That thread also runs any blocking
 /// work done inside them, so a cache lookup hashes inputs and checks entries
-/// on rayon's pool instead (see
-/// [`run_off_thread`](crate::session::cache::run_off_thread)).
+/// on rayon's pool instead (see [`ExecutionCache::run_off_thread`]).
 ///
 /// Cache fields are passed through to [`execute_spawn`] for cache-aware execution.
 struct ExecutionContext<'a> {

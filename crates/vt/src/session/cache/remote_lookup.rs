@@ -36,7 +36,6 @@ use super::{
         self, IndexEntry, Manifest, ManifestTask, ReadError, RemoteEndpoint, UploadError,
         decode_value, encode_value,
     },
-    run_off_thread,
     scope::RunScope,
     store::{self, LocalStore, Used},
 };
@@ -529,10 +528,10 @@ impl ExecutionCache {
             let listed = self.listed(&endpoint, &lists, &computed, &mut miss, cancel_token).await;
             if !listed.is_empty() {
                 let (store, shared) = (Arc::clone(&self.store), Arc::clone(lookup));
-                let computed =
-                    run_off_thread(cancel_token, move || compute_listed(&store, &shared, listed))
-                        .await
-                        .ok_or_else(|| ReadError::Cancelled.into_miss())?;
+                let computed = self
+                    .run_off_thread(cancel_token, move || compute_listed(&store, &shared, listed))
+                    .await
+                    .ok_or_else(|| ReadError::Cancelled.into_miss())?;
                 let probes = probe(&endpoint, &computed, accepted, cancel_token).await;
                 found = self.check(lookup, probes, &mut miss, cancel_token).await?;
             }
@@ -565,7 +564,8 @@ impl ExecutionCache {
             // Now that the archive is here, `-vv` lists its files, as for a
             // local hit. If the run is cancelled meanwhile, it isn't reported.
             if let Some(details) = baseline {
-                let outputs = run_off_thread(cancel_token, move || list_outputs(&archive_path))
+                let outputs = self
+                    .run_off_thread(cancel_token, move || list_outputs(&archive_path))
                     .await
                     .flatten();
                 baseline =
@@ -587,13 +587,14 @@ impl ExecutionCache {
             return Ok(None);
         }
         let (store, lookup) = (Arc::clone(&self.store), Arc::clone(lookup));
-        let (found, reason) = run_off_thread(cancel_token, move || {
-            let mut reason = None;
-            let found = check_probes(&lookup, store.dir(), probes, &mut reason);
-            (found, reason)
-        })
-        .await
-        .ok_or_else(|| ReadError::Cancelled.into_miss())?;
+        let (found, reason) = self
+            .run_off_thread(cancel_token, move || {
+                let mut reason = None;
+                let found = check_probes(&lookup, store.dir(), probes, &mut reason);
+                (found, reason)
+            })
+            .await
+            .ok_or_else(|| ReadError::Cancelled.into_miss())?;
         if let Some(reason) = reason {
             miss.get_or_insert(reason);
         }
@@ -686,25 +687,26 @@ impl ExecutionCache {
             let key = model::result_key(task.trust, &task.strong);
             let entries = endpoint.fetch(&key, cancel_token).await.ok()?;
             let (store, lookup) = (Arc::clone(&self.store), Arc::clone(lookup));
-            return run_off_thread(cancel_token, move || {
-                let value = entries.iter().find_map(|entry| decode_value(&entry.value).ok())?;
-                let checked = lookup.validation.validate(&value).ok()?;
-                if checked.changes.is_empty() {
-                    return None;
-                }
-                let baseline = Self::describe(
-                    lookup.validation.file_check,
-                    &lookup.key,
-                    &value,
-                    CacheHitSource::Remote,
-                    store.dir(),
-                );
-                Some(CacheMiss::Changed(
-                    Comparison::of_value(&value, checked).with_baseline(baseline),
-                ))
-            })
-            .await
-            .flatten();
+            return self
+                .run_off_thread(cancel_token, move || {
+                    let value = entries.iter().find_map(|entry| decode_value(&entry.value).ok())?;
+                    let checked = lookup.validation.validate(&value).ok()?;
+                    if checked.changes.is_empty() {
+                        return None;
+                    }
+                    let baseline = Self::describe(
+                        lookup.validation.file_check,
+                        &lookup.key,
+                        &value,
+                        CacheHitSource::Remote,
+                        store.dir(),
+                    );
+                    Some(CacheMiss::Changed(
+                        Comparison::of_value(&value, checked).with_baseline(baseline),
+                    ))
+                })
+                .await
+                .flatten();
         }
         None
     }
