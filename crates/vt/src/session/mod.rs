@@ -374,11 +374,11 @@ impl<'a> Session<'a> {
                 };
                 // Don't let SIGINT/CTRL_C kill the runner. Child tasks receive
                 // the signal directly from the terminal driver and handle it
-                // themselves. Cancelling the cancel token prevents scheduling
-                // new tasks and caching results of in-flight tasks, and stops
-                // remote cache lookups. It's a child of the fast-fail token,
-                // so fast-fail cancels it too. Only Ctrl-C cancels the
-                // interrupt token, which cancels remote cache uploads.
+                // themselves. Ctrl-C cancels the interrupt token, and nothing
+                // else does. That stops the run without killing running
+                // processes (see `CancelScope`): no new tasks or cache
+                // lookups start, and in-flight results aren't cached. It also
+                // cancels remote cache uploads.
                 //
                 // On Windows, an ancestor process (e.g. cargo) may have been
                 // created with CREATE_NEW_PROCESS_GROUP, which sets a per-process
