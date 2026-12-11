@@ -39,10 +39,10 @@ pub struct PipeSinks<'a> {
 /// real time and, when `sinks.capture` is `Some`, also appended (with adjacent
 /// same-kind chunks coalesced) for cache replay.
 ///
-/// On cancellation: returns `Ok(())` without killing the child — the caller
-/// drives the child's cancellation-aware `wait` future next, which observes the
-/// same already-fired token and performs the kill. Dropping `stdout`/`stderr`
-/// closes the pipe read ends (EPIPE on Unix, `ERROR_BROKEN_PIPE` on Windows).
+/// On cancellation: returns `Ok(())` without killing the child — the child's
+/// cancellation-aware wait, which the caller polls alongside, observes the
+/// same token and performs the kill. Dropping `stdout`/`stderr` closes the
+/// pipe read ends (EPIPE on Unix, `ERROR_BROKEN_PIPE` on Windows).
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn pipe_stdio(
     mut stdout: ChildStdout,
