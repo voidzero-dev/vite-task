@@ -108,6 +108,9 @@ pub enum TaskGraphLoadError {
     )]
     PrePostScriptsInNonRootPackage { package_path: Arc<AbsolutePath> },
 
+    #[error("`bail` can only be set in the workspace root config, but found in {package_path}")]
+    BailInNonRootPackage { package_path: Arc<AbsolutePath> },
+
     #[error(transparent)]
     TopLevelCacheFields(config::user::TopLevelCacheFieldsError),
 }
@@ -157,6 +160,10 @@ pub struct IndexedTaskGraph<'l> {
 
     /// Whether pre/post script hooks are enabled (from `enablePrePostScripts` in workspace root config).
     pre_post_scripts_enabled: bool,
+
+    /// Whether a failing task stops the run (from `bail` in workspace root
+    /// config), if set.
+    bail: Option<bool>,
 }
 
 impl<'l> IndexedTaskGraph<'l> {
@@ -205,6 +212,7 @@ impl<'l> IndexedTaskGraph<'l> {
             graph,
             resolved_global_cache: root_settings.global_cache,
             pre_post_scripts_enabled: root_settings.pre_post_scripts_enabled,
+            bail: root_settings.bail,
         })
     }
 
@@ -271,6 +279,13 @@ impl<'l> IndexedTaskGraph<'l> {
     #[must_use]
     pub const fn pre_post_scripts_enabled(&self) -> bool {
         self.pre_post_scripts_enabled
+    }
+
+    /// `bail` from the workspace root config: whether a failing task stops
+    /// the run, unless a flag or `VP_RUN_BAIL` says otherwise.
+    #[must_use]
+    pub const fn bail(&self) -> Option<bool> {
+        self.bail
     }
 
     /// Returns the pre/post hook for a `PackageJsonScript` task.

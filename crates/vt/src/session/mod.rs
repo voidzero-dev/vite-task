@@ -686,6 +686,7 @@ impl<'a> Session<'a> {
                 remote_cache_mode: run_command.flags.remote_cache.map(Into::into),
                 concurrency_limit: None,
                 parallel: false,
+                bail: run_command.flags.bail(),
                 // The selector path runs whatever the user picked interactively;
                 // there is no `--filter` in play, so strict-mode does not apply.
                 fail_if_no_match: false,
@@ -881,7 +882,8 @@ impl<'a> Session<'a> {
 
         // Execute the spawn directly using the free function, bypassing the graph pipeline
         // Nothing cancels it: there is no Ctrl-C handler, and no other task.
-        let scope = execute::cancel::CancelScope::root(&tokio_util::sync::CancellationToken::new());
+        let scope =
+            execute::cancel::CancelScope::root(&tokio_util::sync::CancellationToken::new(), true);
         let outcome = execute::execute_spawn(
             Box::new(plain_reporter),
             &spawn_execution,

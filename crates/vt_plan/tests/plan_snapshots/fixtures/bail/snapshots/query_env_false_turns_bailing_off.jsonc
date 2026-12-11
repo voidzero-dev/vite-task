@@ -1,0 +1,13 @@
+// run build
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "build"
+      ]
+    }
+  ],
+  "concurrency_limit": 4,
+  "bail": false
+}

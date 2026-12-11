@@ -175,6 +175,9 @@ pub enum Error {
     #[error("Invalid value for VP_RUN_CONCURRENCY_LIMIT: {0:?}")]
     InvalidConcurrencyLimitEnv(Arc<OsStr>),
 
+    #[error("Invalid value for VP_RUN_BAIL: {0:?}, expected true or false")]
+    InvalidBailEnv(Arc<OsStr>),
+
     #[error("Invalid value for VP_REMOTE_CACHE: {0:?}, expected off, read, or read-write")]
     InvalidRemoteCacheModeEnv(Arc<OsStr>),
 
