@@ -125,10 +125,13 @@ POST {endpoint}/store    multipart: metadata { key: bytes, value: bytes }, optio
 
 GET  {endpoint}/blob/{blob_id}
   200  raw bytes
+
+Every response:  VP-Remote-Cache-Protocol: 2
 ```
 
 - **Semantics.** A store adds an entry to its key. A key keeps its newest N entries, and each entry expires after the namespace's retention. Keys, values and blobs are opaque. N is a setting of the namespace, 8 by default on the reference server.
-- **Changes from today.** `secondary_key` leaves both requests, and the `fallback` response leaves fetch. Keys shrink from up to 16 KiB to 32 bytes.
+- **Changes from today.** `secondary_key` leaves both requests, and the `fallback` response leaves fetch. Keys shrink from up to 16 KiB to 32 bytes. Every response gains the `VP-Remote-Cache-Protocol` header.
+- **Protocol version.** The server states the version of this API that it implements, an integer, in `VP-Remote-Cache-Protocol`. This RFC is version 2: these endpoints, with the write policy of [Server changes](#server-changes). A server that sends no header is version 1, today's. A later change to the API raises the number.
 - **Server requirements.** An object store that lists a prefix newest first and expires objects can implement all three endpoints. It needs no second index and no transaction across keys.
 - **The client can't ask for N or the retention.** It assumes the reference server's defaults, 8 entries and 7 days, unless config names the namespace's values.
 
@@ -313,8 +316,9 @@ A lookup makes more requests than today's fetch and download: an estimated 6 to 
 | Accept `merge_group` runs whose queue targets the registered branch | Merge queue runs writing `protected` results            |
 | Operators turn on pull request uploads and raise the entry limit    | Pull requests writing. A key now holds one input state. |
 | Make `secondary_key` optional, then remove associations             | Removing fallback                                       |
+| Send `VP-Remote-Cache-Protocol: 2` on every response                | The client's notice about an old server                 |
 
-The two acceptance rules are code changes to the write policy. For `merge_group`, the server checks the token's `event_name` and that `ref` is a queue branch of the registered branch (`refs/heads/gh-readonly-queue/<branch>/*`).
+The two acceptance rules are code changes to the write policy. The header ships with them, and with requests that lack `secondary_key` accepted: a server that states version 2 does all three. For `merge_group`, the server checks the token's `event_name` and that `ref` is a queue branch of the registered branch (`refs/heads/gh-readonly-queue/<branch>/*`).
 
 **Two namespaces, optional.** A deployment can register one namespace for `protected` records, with pull request uploads off, and one for `shared` records, with them on. A `shared` run reads both. A `protected` run reads its own, unless config lets it accept `shared` results. Each writes to the one its trust class names. The write policy then rejects a pull request's attempt to write a `protected` result, and the `shared` namespace gets its own retention and limits. The deployment's limits span every namespace, so the `shared` namespace's limits sit below them. Each namespace holds the selectors its index entries point to.
 
@@ -322,14 +326,15 @@ The two acceptance rules are code changes to the write policy. For `merge_group`
 
 Every key carries the cache version, so old and new clients share no entries and nothing migrates. The endpoints keep their shape, so each pairing of client and server works:
 
-|            | Old server                                                              | New server                                                          |
-| ---------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| Old client | Today                                                                   | Hits as today. A cold miss loses the reason that fallback supplied. |
-| New client | Works. Stacked pull requests and merge queue runs read and can't write. | This RFC                                                            |
+|            | Old server                                                                             | New server                                                          |
+| ---------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Old client | Today                                                                                  | Hits as today. A cold miss loses the reason that fallback supplied. |
+| New client | Works, with a notice. Stacked pull requests and merge queue runs read and can't write. | This RFC                                                            |
 
 - **The default branch upgrades before pull request uploads turn on.** An old client has no trust class. Its default-branch build would restore what a pull request stored, the problem in [vite-plus-remote-cache-cloudflare#42](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/42).
 - **The server keeps its 16 KiB key limit while old clients remain.** New keys are 32 bytes. Old clients send whole keys.
 - **The client drops `secondary_key` at its first cache version bump after the reference server accepts requests without it,** step 2 of [removing fallback](#removing-fallback-without-a-breaking-change). Until then it sends the field empty, which today's reference server accepts. That server answers `400` to a request that lacks the field, so other servers take that release as their deadline.
+- **A new client says when its server is old.** A version 1 server sends no `VP-Remote-Cache-Protocol`, so its first answer to a fetch or a store gives it away, the `404` of a server that holds nothing included. A run that got such an answer prints a notice below its summary, once: the server's version, the version the client expects, and what the gap costs. An error status without the header can come from a proxy in front of the server, so it doesn't count. A run that sends no request, such as one with only local hits, prints nothing.
 
 ## Changes to existing behaviour
 

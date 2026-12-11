@@ -10,6 +10,10 @@
 # test it stall the uploads instead, with stalled-remote-cache in front of the
 # backend.
 #
+# The backend predates the `VP-Remote-Cache-Protocol` header, so the tool in
+# front of it states version 2 on each answer, as a current server does. A
+# backend started with `--old-server` states none.
+#
 # A request line shows a fetch that finds no record as `miss`, and lists the
 # entries of one that does by blob number, newest first, with `-` for a record
 # without a blob. A lookup sends its fetches in parallel, so each run of fetch
@@ -289,6 +293,59 @@ steps = [
     "run",
     "build",
   ], comment = "No result is stored for the changed command. The newest run manifest lists the task with its earlier command, and the miss reason compares the two." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "old_server_notice"
+comment = "A server states the protocol version it implements in the `VP-Remote-Cache-Protocol` header of each response, and one that predates version 2 sends no header. A run that such a server answers says once, below its summary, that the server needs an upgrade."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+    "--old-server",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The server holds no record yet, so each fetch gets a `404`. The answers carry no version, and the run ends with the notice." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "build",
+  ], comment = "A local hit makes no requests, so nothing tells this run about the server." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "build",
+  ], comment = "A remote hit gets its answers from the same server, and the run ends with the notice too." },
   [
     "remote-cache-server",
     "stop",

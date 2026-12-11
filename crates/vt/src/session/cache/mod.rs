@@ -1135,6 +1135,14 @@ impl ExecutionCache {
         self.uploads.pending()
     }
 
+    /// The protocol version of the oldest remote cache server that answered
+    /// this run, if this client speaks a later one. A server of version 1
+    /// rejects stores from stacked pull requests and merge queue runs, and
+    /// needs the `secondary_key` field that a later client stops sending.
+    pub fn old_remote_server_protocol(&self) -> Option<u32> {
+        self.remote_clients.old_server_protocol()
+    }
+
     /// Wait for the uploads to the remote cache to finish. If
     /// `interrupt_token` is cancelled first, or already was, the uploads are
     /// cancelled instead, each with [`UploadError::Interrupted`] as its error.

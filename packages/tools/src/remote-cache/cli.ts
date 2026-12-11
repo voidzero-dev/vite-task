@@ -21,7 +21,7 @@ import {
 } from './state.ts';
 
 const usage =
-  'Usage: remote-cache-server start [--entries-per-key N] [--pull-requests] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
+  'Usage: remote-cache-server start [--entries-per-key N] [--pull-requests] [--old-server] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
 const directory = resolve(stateDirectory);
 
 function fail(message: string): never {
@@ -80,6 +80,7 @@ function printRequests(lines: string[]): void {
 async function start(argv: string[]): Promise<void> {
   let entriesPerKey: string | undefined;
   let pullRequests = false;
+  let oldServer = false;
   let index = 0;
   while (index < argv.length) {
     const value = argv[index + 1];
@@ -89,12 +90,19 @@ async function start(argv: string[]): Promise<void> {
     } else if (argv[index] === '--pull-requests') {
       pullRequests = true;
       index += 1;
+    } else if (argv[index] === '--old-server') {
+      oldServer = true;
+      index += 1;
     } else {
       fail(usage);
     }
   }
-  // The daemon takes both after the directory.
-  const options = [entriesPerKey ?? 'default', pullRequests ? 'pull-requests' : 'pushes'];
+  // The daemon takes these after the directory.
+  const options = [
+    entriesPerKey ?? 'default',
+    pullRequests ? 'pull-requests' : 'pushes',
+    oldServer ? 'old-server' : 'current-server',
+  ];
   if (existsSync(serverFile(directory))) fail('a backend is already running here.');
   mkdirSync(directory, { recursive: true });
   const log = openSync(logFile(directory), 'a');

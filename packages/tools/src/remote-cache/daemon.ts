@@ -37,6 +37,14 @@ const entriesPerKey =
     : Number(process.argv[3]);
 /** Whether the namespace also takes uploads from pull requests that target the main branch. */
 const pullRequests = process.argv[4] === 'pull-requests';
+/**
+ * The protocol version each answer of the backend carries. The Worker this
+ * tool pins predates the header, as every version 1 server does, so the proxy
+ * adds it. Started with `--old-server`, the proxy leaves the answers as they
+ * are, and vp sees a version 1 server.
+ */
+const protocolHeader: Record<string, string> =
+  process.argv[5] === 'old-server' ? {} : { 'vp-remote-cache-protocol': '2' };
 /** Stop after this long without requests, e.g. when a case timed out before its stop step. */
 const idleTimeout = 10 * 60 * 1000;
 /** Headers about a single connection. Node sets them for each hop itself. */
@@ -345,7 +353,7 @@ function pass(
         // Decrement in-flight count strictly before writing headers so the
         // client cannot release its upload slot and overlap the next store.
         releaseInFlight();
-        response.writeHead(status, endToEnd(reply.headers));
+        response.writeHead(status, { ...endToEnd(reply.headers), ...protocolHeader });
         // Fetch and store responses are CBOR maps with the kind and entries, or
         // the blob ID.
         const chunks: Buffer[] = [];

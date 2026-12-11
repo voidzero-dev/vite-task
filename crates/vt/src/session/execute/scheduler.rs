@@ -370,6 +370,10 @@ impl Session<'_> {
         // Leaf-level errors, non-zero exit statuses, and failed uploads are
         // tracked internally by the reporter.
         let result = reporter.finish();
+        if !interrupt_token.is_cancelled() {
+            // Last, below the summary, where a CI log ends.
+            self.warn_about_an_old_remote_server(cache);
+        }
         self.save_last_summary(cache);
         result
     }

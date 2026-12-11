@@ -6,7 +6,10 @@ pub mod auth;
 mod test_server;
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -46,6 +49,22 @@ pub const BLOCKED_HEADER_NAMES: &[&str] = &[
     "range",
     "proxy-authorization",
 ];
+
+/// The version of the server API this client speaks. A server of version 2
+/// accepts stores from stacked pull requests and merge queue runs, and
+/// requests without `secondary_key`.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// The response header in which a server states the protocol version it
+/// implements. Servers of version 1 predate the header and send none.
+const PROTOCOL_HEADER: &str = "vp-remote-cache-protocol";
+
+/// The protocol version of a server whose answer carries no
+/// [`PROTOCOL_HEADER`].
+const UNSTATED_PROTOCOL_VERSION: u32 = 1;
+
+/// [`Client::server_protocol`]'s state before the server's first answer.
+const NO_ANSWER: u32 = u32::MAX;
 
 /// Time allowed to establish a connection, including the TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -311,6 +330,9 @@ pub struct Client {
     store_url: Url,
     /// `{endpoint}/blob`, to which each download appends a blob ID.
     blob_url: Url,
+    /// The lowest protocol version the server's answers stated so far, or
+    /// [`NO_ANSWER`].
+    server_protocol: AtomicU32,
 }
 
 impl Client {
@@ -404,7 +426,36 @@ impl Client {
             fetch_url,
             store_url,
             blob_url,
+            server_protocol: AtomicU32::new(NO_ANSWER),
         })
+    }
+
+    /// The protocol version the server implements, going by its answers to
+    /// the fetches and stores so far: the lowest version they stated, and 1
+    /// for an answer that stated none. `None` before the first such answer.
+    #[must_use]
+    pub fn server_protocol(&self) -> Option<u32> {
+        let version = self.server_protocol.load(Ordering::Relaxed);
+        (version != NO_ANSWER).then_some(version)
+    }
+
+    /// Take the server's protocol version from `response`. `answers` are the
+    /// statuses with which the server itself answers the request. A response
+    /// with another status and no version may come from a proxy in front of
+    /// the server, and says nothing about it.
+    fn note_protocol(&self, response: &Response, answers: &[StatusCode]) {
+        let stated = response
+            .headers()
+            .get(PROTOCOL_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|version| *version > 0);
+        let version = match stated {
+            Some(version) => version,
+            None if answers.contains(&response.status()) => UNSTATED_PROTOCOL_VERSION,
+            None => return,
+        };
+        self.server_protocol.fetch_min(version, Ordering::Relaxed);
     }
 
     async fn request_headers(&self, operation: Operation) -> Result<HeaderMap, Error> {
@@ -447,6 +498,7 @@ impl Client {
             .await
             .map_err(network_error)?;
         log_response(&response, start);
+        self.note_protocol(&response, &[StatusCode::OK, StatusCode::NOT_FOUND]);
         if response.status() == StatusCode::NOT_FOUND {
             // Read the body so the connection can be reused. It doesn't matter
             // if that fails, because the status alone is the answer.
@@ -523,6 +575,7 @@ impl Client {
             .await
             .map_err(network_error)?;
         log_response(&response, start);
+        self.note_protocol(&response, &[StatusCode::OK]);
         // The response's blob ID isn't needed. Read the body anyway, so the
         // connection can be reused.
         check_status(response).await?.bytes().await.map_err(network_error)?;
@@ -934,6 +987,103 @@ mod tests {
         assert_eq!(error.to_string(), "HTTP status 503");
         assert_eq!(std::error::Error::source(&error).unwrap().to_string(), "try later");
         server.join().unwrap();
+    }
+
+    /// A response with `status_line`, the header lines `headers`, and no
+    /// body.
+    fn head_only(status_line: &str, headers: &str) -> Vec<u8> {
+        vt_str::format!("{status_line}\r\n{headers}connection: close\r\ncontent-length: 0\r\n\r\n")
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// A server that predates the protocol header answers without it: a
+    /// missing key, entries, and a store.
+    #[tokio::test]
+    async fn an_answer_without_the_protocol_header_is_from_a_version_1_server() {
+        let body = exact(vec![cbor_value(vec![
+            ("value", ciborium::Value::Bytes(b"v".to_vec())),
+            ("blob_id", ciborium::Value::Null),
+        ])]);
+        for answer in ["missing key", "entries", "store"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = client_for(&listener);
+            assert_eq!(client.server_protocol(), None, "{answer}");
+            let body = body.clone();
+            let server = std::thread::spawn(move || match answer {
+                "missing key" => serve_once(&listener, "HTTP/1.1 404 Not Found", b"Not found"),
+                "entries" => serve_once(&listener, "HTTP/1.1 200 OK", &body),
+                _ => serve_once(&listener, "HTTP/1.1 200 OK", b""),
+            });
+            if answer == "store" {
+                client.store(b"k", b"v", None).await.unwrap();
+            } else {
+                client.fetch(b"k").await.unwrap();
+            }
+            server.join().unwrap();
+            assert_eq!(client.server_protocol(), Some(1), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_protocol_header_states_the_servers_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let server = std::thread::spawn(move || {
+            serve_raw_once(
+                &listener,
+                &head_only("HTTP/1.1 404 Not Found", "VP-Remote-Cache-Protocol: 2\r\n"),
+            );
+            // The server states its version on a rejected store too.
+            serve_raw_once(
+                &listener,
+                &head_only("HTTP/1.1 403 Forbidden", "vp-remote-cache-protocol: 3\r\n"),
+            );
+        });
+
+        assert_eq!(client.fetch(b"k").await.unwrap(), None);
+        assert_eq!(client.server_protocol(), Some(2));
+        client.store(b"k", b"v", None).await.unwrap_err();
+        // The oldest version the answers stated stands.
+        assert_eq!(client.server_protocol(), Some(2));
+        server.join().unwrap();
+    }
+
+    /// A proxy in front of the server can answer with an error of its own,
+    /// which says nothing about the server behind it.
+    #[tokio::test]
+    async fn an_error_without_the_protocol_header_says_nothing_about_the_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let server = std::thread::spawn(move || {
+            serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"try later");
+            serve_once(&listener, "HTTP/1.1 403 Forbidden", b"");
+            serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+        });
+
+        client.fetch(b"k").await.unwrap_err();
+        client.store(b"k", b"v", None).await.unwrap_err();
+        // The protocol has no `404` answer to a store.
+        client.store(b"k", b"v", None).await.unwrap_err();
+        assert_eq!(client.server_protocol(), None);
+        server.join().unwrap();
+    }
+
+    /// A version that isn't a positive integer counts as none.
+    #[tokio::test]
+    async fn a_malformed_protocol_header_counts_as_missing() {
+        for value in ["0", "v2", ""] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = client_for(&listener);
+            let header = vt_str::format!("vp-remote-cache-protocol: {value}\r\n");
+            let server = std::thread::spawn(move || {
+                serve_raw_once(&listener, &head_only("HTTP/1.1 404 Not Found", &header));
+            });
+
+            assert_eq!(client.fetch(b"k").await.unwrap(), None);
+            assert_eq!(client.server_protocol(), Some(1), "{value:?}");
+            server.join().unwrap();
+        }
     }
 
     async fn read_to_end(mut download: Download) -> Result<Vec<u8>, Error> {

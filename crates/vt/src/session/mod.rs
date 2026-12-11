@@ -704,6 +704,23 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// Tell the user, once per run, that a remote cache server which
+    /// answered it implements an older protocol version than this client
+    /// speaks.
+    #[expect(clippy::print_stderr, reason = "the notice is for the user, whatever the reporter")]
+    fn warn_about_an_old_remote_server(&self, cache: &ExecutionCache) {
+        if let Some(server) = cache.old_remote_server_protocol() {
+            eprintln!(
+                "{program}: the remote cache server implements protocol version {server}, and \
+                 this {program} expects version {expected}. Upgrade the server: it rejects \
+                 results from stacked pull requests and merge queue runs, and later {program} \
+                 releases need version {expected}.",
+                program = self.program_name,
+                expected = vt_remote_cache::PROTOCOL_VERSION,
+            );
+        }
+    }
+
     /// Lazily initializes and returns the execution cache.
     /// The cache is only created when first accessed to avoid `SQLite` race conditions
     /// when multiple processes start simultaneously.
@@ -892,6 +909,7 @@ impl<'a> Session<'a> {
         let uninterrupted = tokio_util::sync::CancellationToken::new();
         cache.finish_run(&uninterrupted).await;
         cache.wait_for_uploads(&uninterrupted).await;
+        self.warn_about_an_old_remote_server(cache);
         match outcome {
             // Cache hit or process exited 0 — success. This is a real run,
             // so nothing is `WouldSpawn`.

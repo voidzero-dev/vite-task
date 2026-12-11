@@ -36,7 +36,7 @@ use vt_plan::remote_cache::{
 };
 use vt_remote_cache::{
     Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
-    RetryHint, TlsConfig,
+    PROTOCOL_VERSION, RetryHint, TlsConfig,
     auth::{Anonymous, Auth, GithubOidc},
 };
 use wincode::{SchemaRead, SchemaReadOwned, SchemaWrite, error::WriteError};
@@ -380,6 +380,18 @@ impl RemoteClients {
         clients.insert(key, Arc::clone(&endpoint));
         drop(clients);
         Ok(endpoint)
+    }
+
+    /// The protocol version of the oldest server that answered this run, if
+    /// that is below [`PROTOCOL_VERSION`], the one this client speaks.
+    pub(super) fn old_server_protocol(&self) -> Option<u32> {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(|endpoint| endpoint.client.server_protocol())
+            .min()
+            .filter(|version| *version < PROTOCOL_VERSION)
     }
 }
 
@@ -1077,6 +1089,36 @@ mod tests {
         let request = server.join().unwrap();
         assert!(contains(&request, &[b"\x63key\x58\x20".as_slice(), key().as_bytes()].concat()));
         assert!(request.ends_with(b"\x6dsecondary_key\x40"));
+    }
+
+    /// A run knows a server as old from the first answer without a protocol
+    /// version, and a server that states the version this client speaks
+    /// isn't one.
+    #[tokio::test]
+    async fn a_server_that_states_no_protocol_version_is_old() {
+        let old = TcpListener::bind("127.0.0.1:0").unwrap();
+        let current = TcpListener::bind("127.0.0.1:0").unwrap();
+        let old_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", old.local_addr().unwrap()));
+        let current_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", current.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            serve_raw_once(
+                &current,
+                b"HTTP/1.1 404 Not Found\r\nvp-remote-cache-protocol: 2\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+            );
+            serve_once(&old, "HTTP/1.1 404 Not Found", b"");
+        });
+
+        let clients = RemoteClients::with_retry(NO_RETRY);
+        assert_eq!(clients.old_server_protocol(), None);
+        let endpoint = clients.endpoint(&current_config).unwrap();
+        assert_eq!(endpoint.fetch(&key(), &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(clients.old_server_protocol(), None);
+        let endpoint = clients.endpoint(&old_config).unwrap();
+        assert_eq!(endpoint.fetch(&key(), &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(clients.old_server_protocol(), Some(1));
+        server.join().unwrap();
     }
 
     #[tokio::test]
