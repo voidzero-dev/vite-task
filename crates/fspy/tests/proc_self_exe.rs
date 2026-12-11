@@ -13,9 +13,10 @@ use std::{
     ptr::null,
 };
 
+use fspy::PathAccess;
 use libc::{c_char, c_int, c_long};
 use test_log::test;
-use test_utils::command_for_fn;
+use test_utils::{assert_contains, command_for_fn};
 
 fn errno() -> c_int {
     std::io::Error::last_os_error().raw_os_error().unwrap()
@@ -151,6 +152,10 @@ fn exe_views() -> Vec<String> {
     views.push(format!("exe at /proc/self: {:?}", view(proc_self, c"exe")));
     // SAFETY: `proc_self` was opened above and is closed once.
     unsafe { libc::close(proc_self) };
+    // The kernel ignores the descriptor for an absolute path, even an invalid
+    // one.
+    let by_pid = CString::new(format!("/proc/{}/exe", std::process::id())).unwrap();
+    views.push(format!("/proc/<pid>/exe at -1: {:?}", view(-1, &by_pid)));
     views
 }
 
@@ -161,6 +166,23 @@ async fn exe_link_names_the_program() -> anyhow::Result<()> {
         assert_eq!(exe_views(), untracked);
     })
     .await?;
+    Ok(())
+}
+
+/// An `O_PATH` open of the link records a read of the program, though it
+/// names a write access mode, which `O_PATH` ignores.
+#[test(tokio::test)]
+async fn path_open_of_exe_link_records_a_read() -> anyhow::Result<()> {
+    let accesses = track_fn!((), |(): ()| {
+        let flags = libc::O_PATH | libc::O_WRONLY | libc::O_CLOEXEC;
+        // SAFETY: the path is a valid C string.
+        let fd = unsafe { libc::open(c"/proc/self/exe".as_ptr(), flags) };
+        assert!(fd >= 0, "open failed with errno {}", errno());
+        // SAFETY: `fd` was opened above and is closed once.
+        unsafe { libc::close(fd) };
+    })
+    .await?;
+    assert_contains(&accesses, &std::env::current_exe()?, PathAccess::Read);
     Ok(())
 }
 
@@ -231,25 +253,28 @@ fn exec_with(
 }
 
 /// `fexecve(open("/proc/self/exe"))`, then `execve("/proc/<pid>/exe")`, each
-/// run the program again. `AT_SYMLINK_NOFOLLOW` refuses the link with `ELOOP`.
+/// run the program again. `AT_SYMLINK_NOFOLLOW` refuses the link with `ELOOP`,
+/// whatever the descriptor, which the kernel ignores for an absolute path.
 #[test(tokio::test)]
 async fn exec_through_exe_link_runs_the_program() -> anyhow::Result<()> {
     track_fn!((), |(): ()| {
         let argv = [c"exe".as_ptr(), null()];
         let envp = [null::<c_char>()];
-        // SAFETY: the path is a valid C string, and `argv` and `envp` are
-        // NULL-terminated arrays of valid C strings.
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_execveat,
-                libc::AT_FDCWD,
-                c"/proc/self/exe".as_ptr(),
-                argv.as_ptr(),
-                envp.as_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        assert_eq!((ret, errno()), (-1, libc::ELOOP));
+        for dirfd in [libc::AT_FDCWD, -1] {
+            // SAFETY: the path is a valid C string, and `argv` and `envp` are
+            // NULL-terminated arrays of valid C strings.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_execveat,
+                    dirfd,
+                    c"/proc/self/exe".as_ptr(),
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            assert_eq!((ret, errno()), (-1, libc::ELOOP));
+        }
 
         let by_pid = command_for_fn!((), |(): ()| {
             let done = command_for_fn!((), |(): ()| {});

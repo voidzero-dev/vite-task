@@ -58,9 +58,16 @@ pub unsafe fn handle(
     // Under `AT_SYMLINK_NOFOLLOW` the kernel fails with `ELOOP` for a symlink,
     // such as `/proc/self/exe`. Only a symlink has a target to read.
     if flags & AT_SYMLINK_NOFOLLOW != 0 && !path.is_empty() {
-        // SAFETY: `dirfd` is the descriptor the traced program passed for
-        // this exec, and the kernel fails one that is not open with `EBADF`.
-        let dir = unsafe { BorrowedFd::try_borrow_raw(dirfd) };
+        // The kernel ignores `dirfd` for an absolute path, even an invalid
+        // one.
+        let dir = if path.starts_with(b"/") {
+            Some(CWD)
+        } else {
+            // SAFETY: `dirfd` is the descriptor the traced program passed for
+            // this exec, and the kernel fails one that is not open with
+            // `EBADF`.
+            unsafe { BorrowedFd::try_borrow_raw(dirfd) }
+        };
         if dir.is_some_and(|dir| readlinkat(dir, c_path, &mut [MaybeUninit::uninit()]).is_ok()) {
             return error(Error::from_raw_os_error(ELOOP.cast_signed()));
         }
