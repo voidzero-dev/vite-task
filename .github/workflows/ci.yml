@@ -439,6 +439,12 @@ jobs:
 
       - uses: oxc-project/setup-node@f46a72f95efdc55273fcd042d61c84e723b2892c # v1.4.1
 
+      # setup-node installs with --ignore-scripts, which leaves a placeholder
+      # in place of Bun's binary. Rebuild only Bun: Deno's postinstall throws
+      # on musl, where Deno has no build.
+      - name: Install Bun
+        run: pnpm --filter vite-task-tools rebuild bun
+
       - name: Run ignored tests
         run: cargo test -- --ignored
 
