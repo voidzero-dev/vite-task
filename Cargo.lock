@@ -1689,7 +1689,6 @@ dependencies = [
  "fspy_shared",
  "fspy_shared_unix",
  "libc",
- "nix 0.32.0",
  "static_cell",
 ]
 

@@ -1,4 +1,4 @@
-use std::{convert::Infallible, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 use allocator_api2::{SliceExt, alloc::Allocator};
 use fspy_exec::Exec;
@@ -10,22 +10,10 @@ use super::{
 };
 use crate::payload::{EncodedPayload, PAYLOAD_ENV_NAME};
 
-pub struct PreExec(Infallible);
-impl PreExec {
-    /// Runs pre-exec operations
-    ///
-    /// # Errors
-    ///
-    /// This function never returns an error as the type is `Infallible`
-    pub const fn run(&self) -> nix::Result<()> {
-        match self.0 {}
-    }
-}
-
 pub fn handle_exec<A: Allocator + Clone>(
     command: &mut Exec<A>,
     encoded_payload: &EncodedPayload,
-) -> nix::Result<Option<PreExec>> {
+) -> nix::Result<()> {
     const DYLD_INSERT_LIBRARIES: &[u8] = b"DYLD_INSERT_LIBRARIES";
 
     if command.program.first() != Some(&b'/') {
@@ -79,7 +67,7 @@ pub fn handle_exec<A: Allocator + Clone>(
             name != DYLD_INSERT_LIBRARIES && name != PAYLOAD_ENV_NAME.as_bytes()
         });
     }
-    Ok(None)
+    Ok(())
 }
 
 pub static COREUTILS_FUNCTIONS: Set<&'static [u8]> = phf_set! {
