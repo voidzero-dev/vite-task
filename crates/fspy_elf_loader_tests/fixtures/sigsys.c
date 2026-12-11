@@ -1,6 +1,7 @@
 // Runs under the test launcher's `--test-interceptor`, which makes `getegid`
 // return SENTINEL, makes `getgid` return the result of a `getppid` that the
-// interceptor issues itself, and replays access checks. Checks that the
+// interceptor issues itself, makes `getuid` return the length of a path that
+// it reads into PATH_BUFFER bytes, and replays access checks. Checks that the
 // SIGSYS runtime keeps working as the target uses signals, threads, child
 // processes, and a seccomp filter of its own, and prints "sigsys-ok" when
 // every check passes.
@@ -29,6 +30,9 @@
 
 // What the target's own SIGSYS handler makes a trapped syscall return.
 #define OWN_RESULT 4242
+
+// The size of the buffer that the interceptor's `getuid` reads a path into.
+#define PATH_BUFFER 16
 
 // Kernel seccomp and cBPF definitions, which musl systems may lack headers
 // for.
@@ -96,6 +100,13 @@ static int child_status(pid_t pid) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+static void install_filter(struct sock_filter *filter, unsigned short len) {
+  struct sock_fprog program = {len, filter};
+  check(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+            syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0,
+        "install the target's own filter");
+}
+
 // The target's own filter, like a browser sandbox's: it traps `getppid`,
 // which the launcher lets pass, and `getegid`, which the launcher traps too,
 // and fails `faccessat`, which the launcher traps, with EROFS.
@@ -113,10 +124,7 @@ static void install_own_filter(void) {
       RET(SECCOMP_RET_ERRNO | EROFS),
       RET(SECCOMP_RET_ALLOW),
   };
-  struct sock_fprog program = {sizeof filter / sizeof filter[0], filter};
-  check(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
-            syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0,
-        "install the target's own filter");
+  install_filter(filter, sizeof filter / sizeof filter[0]);
 }
 
 static long access_root(void) {
@@ -178,6 +186,46 @@ static int with_own_filter(void) {
   check(pthread_create(&thread, NULL, trap_own_in_thread, NULL) == 0 &&
             pthread_join(thread, &result) == 0 && result,
         "the target's traps work in a thread without an alternate stack");
+  return 0;
+}
+
+// What the target's handler reports for the `getcwd` and `readlinkat` it
+// emulates, as a sandbox's broker does, without writing a path.
+static volatile long emulated_length;
+static void on_emulating_sigsys(int signal, siginfo_t *info, void *context) {
+  (void)signal;
+  (void)info;
+  SET_RESULT((ucontext_t *)context, emulated_length);
+}
+
+static long read_path(int cwd) {
+  long length = syscall(SYS_getuid, cwd);
+  return length == -1 ? -errno : length;
+}
+
+// Runs in a child. The interceptor's own `getcwd` and `readlinkat` reach the
+// target's handler, which reports lengths the kernel never would.
+static int with_emulating_filter(void) {
+  struct sigaction action = {0};
+  action.sa_sigaction = on_emulating_sigsys;
+  action.sa_flags = SA_SIGINFO;
+  check(sigaction(SIGSYS, &action, NULL) == 0, "set the target's SIGSYS handler");
+  struct sock_filter filter[] = {
+      LOAD(SECCOMP_DATA_ARCH),
+      JEQ(AUDIT_ARCH_NATIVE, 1, 0),
+      RET(SECCOMP_RET_ALLOW),
+      LOAD(SECCOMP_DATA_NR),
+      JEQ(SYS_getcwd, 1, 0),
+      JEQ(SYS_readlinkat, 0, 1),
+      RET(SECCOMP_RET_TRAP),
+      RET(SECCOMP_RET_ALLOW),
+  };
+  install_filter(filter, sizeof filter / sizeof filter[0]);
+  emulated_length = PATH_BUFFER + 1;
+  check(read_path(0) == -ERANGE, "readlinkat rejects a length past its buffer");
+  check(read_path(1) == -ERANGE, "getcwd rejects a length past its buffer");
+  emulated_length = PATH_BUFFER;
+  check(read_path(1) == -EINVAL, "getcwd rejects a path without a NUL");
   return 0;
 }
 
@@ -294,6 +342,8 @@ int main(void) {
   check(pid > 0 && child_status(pid) == 0, "traps work in a vfork child");
 
   check(in_child(with_own_filter) == 0, "the target's own filter works");
+  check(in_child(with_emulating_filter) == 0,
+        "emulated paths that don't fit are rejected");
   check(in_child(kill_unhandled) == 128 + SIGSYS,
         "an unhandled kill(SIGSYS) kills the target");
   check(in_child(trap_unhandled) == 128 + SIGSYS,
