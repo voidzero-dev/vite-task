@@ -40,10 +40,10 @@ use linux_raw_sys::{
     auxvec::{AT_PHDR, AT_PHNUM},
     errno::EINVAL,
     general::{
-        __kernel_sighandler_t, __sigrestore_t, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_ACCMODE,
-        O_NOFOLLOW, O_PATH, O_TRUNC, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_SETMASK,
-        SIG_UNBLOCK, SIGKILL, SIGSTOP, SIGSYS, SYS_SECCOMP, kernel_sigaction, kernel_sigset_t,
-        open_how, siginfo_t,
+        __kernel_sighandler_t, __sigrestore_t, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_ACCMODE, O_CREAT,
+        O_EXCL, O_NOFOLLOW, O_PATH, O_TRUNC, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SIG_BLOCK,
+        SIG_SETMASK, SIG_UNBLOCK, SIGKILL, SIGSTOP, SIGSYS, SYS_SECCOMP, kernel_sigaction,
+        kernel_sigset_t, open_how, siginfo_t,
     },
 };
 use syscalls::Sysno;
@@ -435,12 +435,15 @@ const CWD_ARG: usize = AT_FDCWD.cast_unsigned() as usize;
 /// it did not exec.
 const OPEN_KEEPS_LINK: u32 = O_NOFOLLOW | O_ACCMODE | O_TRUNC;
 
-/// Whether `open` or `openat` with `flags` follows this process's `exe`
-/// link. Under `O_PATH` the kernel drops the access mode and `O_TRUNC`, so
-/// only `O_NOFOLLOW` keeps the link.
+/// Whether an open with `flags` follows this process's `exe` link. Under
+/// `O_PATH` the kernel drops the other flags, so only `O_NOFOLLOW` keeps the
+/// link. `O_CREAT | O_EXCL` does not follow a symlink at the end of the path.
 const fn open_follows(flags: usize) -> bool {
-    let keeps = if flags & O_PATH as usize == 0 { OPEN_KEEPS_LINK } else { O_NOFOLLOW };
-    flags & keeps as usize == 0
+    if flags & O_PATH as usize != 0 {
+        return flags & O_NOFOLLOW as usize == 0;
+    }
+    let exclusive = (O_CREAT | O_EXCL) as usize;
+    flags & OPEN_KEEPS_LINK as usize == 0 && flags & exclusive != exclusive
 }
 
 /// Replaces the path of a syscall that follows a symlink at the end of its
@@ -495,7 +498,7 @@ unsafe fn open_how_follows(how: usize, size: usize) -> bool {
     // SAFETY: the caller passes `how` readable for `size` bytes, which holds
     // an `open_how`.
     let how = unsafe { core::ptr::with_exposed_provenance::<open_how>(how).read_unaligned() };
-    how.flags & u64::from(OPEN_KEEPS_LINK) == 0 && how.resolve == 0
+    how.resolve == 0 && usize::try_from(how.flags).is_ok_and(open_follows)
 }
 
 /// Whether `path` at `dirfd` names this process's `exe` link, such as
@@ -515,6 +518,11 @@ unsafe fn names_exe(dirfd: usize, path: usize) -> bool {
     let name = path.count().as_units();
     if name != b"exe" && !name.ends_with(b"/exe") {
         return false;
+    }
+    // The usual name needs no descriptor, so it still matches when the
+    // process can open none.
+    if name == b"/proc/self/exe" {
+        return true;
     }
     // The kernel reads `dirfd` as an `int`.
     #[expect(
