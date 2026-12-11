@@ -209,6 +209,37 @@ async fn exe_link_names_the_program_without_descriptors() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Without procfs at `/proc` there is no `exe` link, so
+/// `readlink("/proc/self/exe")` fails as it does untracked.
+// Skipped on musl: the musl CI job runs in a container, which can't create
+// the user namespace that hides `/proc`.
+#[cfg(not(target_env = "musl"))]
+#[ignore = "requires unprivileged user namespaces"]
+#[test(tokio::test)]
+async fn exe_link_needs_procfs() -> anyhow::Result<()> {
+    track_fn!((), |(): ()| {
+        // SAFETY: `getuid` and `getgid` always succeed.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        // SAFETY: the tracked program is single-threaded.
+        let unshared = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) };
+        assert_eq!(unshared, 0, "unshare: {}", errno());
+        std::fs::write("/proc/self/setgroups", "deny").unwrap();
+        std::fs::write("/proc/self/uid_map", format!("0 {uid} 1")).unwrap();
+        std::fs::write("/proc/self/gid_map", format!("0 {gid} 1")).unwrap();
+        // SAFETY: the paths and the file system type are valid C strings.
+        unsafe {
+            let flags = libc::MS_REC | libc::MS_PRIVATE;
+            assert_eq!(libc::mount(null(), c"/".as_ptr(), null(), flags, null()), 0);
+            let tmpfs = c"tmpfs".as_ptr();
+            assert_eq!(libc::mount(tmpfs, c"/proc".as_ptr(), tmpfs, 0, null()), 0);
+        }
+        let link = std::fs::read_link("/proc/self/exe");
+        assert_eq!(link.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    })
+    .await?;
+    Ok(())
+}
+
 /// `O_CREAT | O_EXCL` fails with `EEXIST` on the link itself instead of
 /// following it, so it creates nothing even after the program file is gone.
 #[test(tokio::test)]

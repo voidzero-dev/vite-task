@@ -38,7 +38,7 @@ use fspy_nostd::{
 };
 use linux_raw_sys::{
     auxvec::{AT_PHDR, AT_PHNUM},
-    errno::EINVAL,
+    errno::{EINVAL, EMFILE, ENFILE},
     general::{
         __kernel_sighandler_t, __sigrestore_t, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_ACCMODE, O_CREAT,
         O_EXCL, O_NOFOLLOW, O_PATH, O_TRUNC, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SIG_BLOCK,
@@ -519,11 +519,6 @@ unsafe fn names_exe(dirfd: usize, path: usize) -> bool {
     if name != b"exe" && !name.ends_with(b"/exe") {
         return false;
     }
-    // The usual name needs no descriptor, so it still matches when the
-    // process can open none.
-    if name == b"/proc/self/exe" {
-        return true;
-    }
     // The kernel ignores `dirfd` for an absolute path, even an invalid one.
     let dirfd = if name.starts_with(b"/") {
         CWD
@@ -543,8 +538,16 @@ unsafe fn names_exe(dirfd: usize, path: usize) -> bool {
         dirfd
     };
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(file) = openat(dirfd, path, flags, Mode::empty()) else {
-        return false;
+    let file = match openat(dirfd, path, flags, Mode::empty()) {
+        Ok(file) => file,
+        Err(error) => {
+            // Without a descriptor to spare, the usual name still matches if
+            // it is a symlink, which `readlink` checks without one.
+            let exhausted = [EMFILE, ENFILE].map(u32::cast_signed).contains(&error.raw_os_error());
+            return exhausted
+                && name == b"/proc/self/exe"
+                && readlinkat(CWD, path, &mut [MaybeUninit::uninit()]).is_ok();
+        }
     };
     let fd = file.as_raw_fd().cast_unsigned() as usize;
     // `/proc/self/fd/<fd>` and a NUL.
