@@ -66,13 +66,15 @@ pub struct RunFlags {
     ///
     /// Tasks that depend on a failed task don't run, and the run still exits
     /// with a non-zero code. Without this flag or `--bail`, `VP_RUN_BAIL`
-    /// decides, and runs bail by default.
+    /// decides, then `bail` in the workspace root config, and runs bail by
+    /// default.
     // Named as in pnpm, which has the same behavior.
     #[clap(long, overrides_with = "bail")]
     pub no_bail: bool,
 
     /// Stop the run after the first task fails. This is the default; use it to
-    /// override `VP_RUN_BAIL=false` or an earlier `--no-bail`.
+    /// override `VP_RUN_BAIL=false`, `bail: false` in the config, or an
+    /// earlier `--no-bail`.
     #[clap(long, overrides_with = "no_bail")]
     pub bail: bool,
 

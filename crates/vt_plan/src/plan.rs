@@ -807,18 +807,24 @@ pub async fn plan_query_request(
     // Resolve `--bail` / `--no-bail` for this level the same way: write the
     // result to `VP_RUN_BAIL`, so nested levels inherit it, whether they're
     // expanded here or run by a `vp run` that a task spawns. The flag wins
-    // over `VP_RUN_BAIL`, except that a nested level can turn bailing off but
-    // not back on, so a level that bails never sits below one that doesn't.
-    // The scheduler's single fast-fail token relies on that.
+    // over `VP_RUN_BAIL`, which wins over `bail` in the root config, except
+    // that a nested level can turn bailing off but not back on, so a level
+    // that bails never sits below one that doesn't.
     let inherited_bail = bail_from_env(context.envs())?;
+    let config_bail = context.indexed_task_graph().bail();
     let is_nested = context.expanding_task().is_some()
         || context.envs().contains_key(EnvName::from_ref(OsStr::new(MARKER_ENV_NAME)));
     let bail = if is_nested && inherited_bail == Some(false) {
         false
     } else {
-        plan_options.bail.or(inherited_bail).unwrap_or(true)
+        plan_options.bail.or(inherited_bail).or(config_bail).unwrap_or(true)
     };
-    if inherited_bail.is_some_and(|inherited| inherited != bail) || !bail {
+    // Also write it when it overrides `bail: false` in the config, which a
+    // nested level would otherwise fall back to.
+    if inherited_bail.is_some_and(|inherited| inherited != bail)
+        || !bail
+        || config_bail == Some(false)
+    {
         context.add_envs(std::iter::once((BAIL_ENV_NAME, if bail { "true" } else { "false" })));
     }
 

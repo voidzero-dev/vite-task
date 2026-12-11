@@ -1,0 +1,23 @@
+# How `bail: false` in the workspace root config combines with `--bail` and
+# `VP_RUN_BAIL`. Each graph level shows `bail: false` when it doesn't bail;
+# `bail` is omitted when it does.
+
+[fields]
+key = true
+bail = true
+
+[[plan]]
+name = "config_false_turns_bailing_off"
+args = ["run", "build"]
+
+# `--bail` overrides the config, and the nested run inherits it instead of
+# falling back to the config.
+[[plan]]
+name = "bail_flag_overrides_config"
+args = ["run", "--bail", "nested-plain"]
+
+# `VP_RUN_BAIL` overrides the config too.
+[[plan]]
+name = "env_overrides_config"
+args = ["run", "build"]
+env = { VP_RUN_BAIL = "true" }
