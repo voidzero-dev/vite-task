@@ -16,7 +16,7 @@ libc = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
 # Parsing remains allocation-free and no-std; `atoi` enables `std` by default.
 atoi = { version = "3.1.0", default-features = false }
-linux-raw-sys = { workspace = true, features = ["errno", "general", "no_std"] }
+linux-raw-sys = { workspace = true, features = ["errno", "general", "no_std", "prctl"] }
 syscalls = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

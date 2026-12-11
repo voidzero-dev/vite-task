@@ -6,7 +6,7 @@ use core::{mem::MaybeUninit, ptr::with_exposed_provenance};
 use allocator_api2::SliceExt;
 use fspy_elf_loader::{
     is_native_executable,
-    sigsys::{self, SyscallAction},
+    sigsys::{self, Scratch, SyscallAction},
 };
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_nostd::{
@@ -21,7 +21,6 @@ use linux_raw_sys::{
     errno::ELOOP,
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
 };
-use syscalls::Sysno;
 
 use crate::{launcher::runtime, report};
 
@@ -75,7 +74,8 @@ pub unsafe fn handle(
             return error(Error::from_raw_os_error(ELOOP.cast_signed()));
         }
     }
-    let program = if path.is_empty() {
+    // `None` stands for a call the kernel fails with `EBADF`.
+    let Some(program) = (if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return SyscallAction::Replay;
         }
@@ -84,9 +84,7 @@ pub unsafe fn handle(
         Some(SliceExt::to_vec_in(path, &bump))
     } else {
         report::join_at(&bump, dirfd, path)
-    };
-    // The kernel fails with `EBADF`.
-    let Some(program) = program else {
+    }) else {
         return SyscallAction::Replay;
     };
 
@@ -127,7 +125,7 @@ pub unsafe fn handle(
         Ok(_) => return error(Error::NOEXEC),
         Err(errno) => return error(errno),
     }
-    drop(file);
+    drop((file, c_program));
 
     let runtime = runtime();
     let launch = Launch {
@@ -140,18 +138,14 @@ pub unsafe fn handle(
     exec.envs.push((SliceExt::to_vec_in(LAUNCH_ENV_NAME, &bump), Some(launch)));
     exec.program = SliceExt::to_vec_in(runtime.launcher, &bump);
     let raw = RawExec::from_exec(exec);
-    // SAFETY: `from_exec` built a C string and NULL-terminated arrays of C
-    // strings in `bump`, which outlives the call.
-    let result = unsafe {
-        syscalls::syscall3(
-            Sysno::execve,
-            raw.prog.expose_provenance(),
-            raw.argv.expose_provenance(),
-            raw.envp.expose_provenance(),
-        )
-    };
-    match result {
-        Ok(_) => unreachable!("execve returned"),
-        Err(errno) => SyscallAction::Return(-(errno.into_raw() as isize)),
-    }
+    // `from_exec` built a C string and NULL-terminated arrays of C strings in
+    // `bump`, which the handler keeps until the exec no longer needs them.
+    SyscallAction::Exec(sigsys::Exec {
+        prog: raw.prog.expose_provenance(),
+        argv: raw.argv.expose_provenance(),
+        envp: raw.envp.expose_provenance(),
+        // SAFETY: the bump's chunks go back to the process-wide pool, which
+        // any thread may free into from a signal handler.
+        scratch: unsafe { Scratch::new(bump) },
+    })
 }
