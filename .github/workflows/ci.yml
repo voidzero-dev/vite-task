@@ -463,9 +463,7 @@ jobs:
       - run: cargo autoinherit && git diff --exit-code
       - run: cargo shear --deny-warnings
       - run: cargo fmt --check
-      # --exclude fspy_benchmark: documenting it would build its musl artifact
-      # dependency, which needs a rust-std this job otherwise has no use for.
-      - run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --exclude fspy_benchmark --no-deps --document-private-items
+      - run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --document-private-items
 
       - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
         with:

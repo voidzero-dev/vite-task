@@ -15,17 +15,9 @@ use crate::{
 };
 
 /// The `PATH` that libc's exec family searches when `PATH` is unset:
-/// glibc's `_CS_PATH`.
-#[cfg(not(any(target_os = "macos", target_env = "musl")))]
-const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin";
-/// The `PATH` that libc's exec family searches when `PATH` is unset:
 /// macOS's `_PATH_DEFPATH`.
 #[cfg(target_os = "macos")]
 const DEFAULT_PATH: &[u8] = b"/usr/bin:/bin";
-/// The `PATH` that libc's exec family searches when `PATH` is unset:
-/// <https://github.com/kraj/musl/blob/1b06420abdf46f7d06ab4067e7c51b8b63731852/src/process/execvp.c#L21>
-#[cfg(target_env = "musl")]
-const DEFAULT_PATH: &[u8] = b"/usr/local/bin:/bin:/usr/bin";
 
 /// How [`Exec::resolve`] finds the program.
 #[derive(Debug, Clone, Copy)]
@@ -36,13 +28,19 @@ pub struct ExecResolveConfig<'a> {
     shebang_options: ParseShebangOptions,
 }
 
-impl<'a> ExecResolveConfig<'a> {
+impl ExecResolveConfig<'_> {
     /// `execve`: runs the program as given.
     #[must_use]
     pub fn search_path_disabled() -> Self {
         Self { search_path: None, shebang_options: ParseShebangOptions::default() }
     }
+}
 
+/// Only the macOS preload intercepts libc's `PATH`-searching exec functions.
+/// On Linux, fspy traps the `execve` system call, after libc has searched
+/// `PATH`.
+#[cfg(target_os = "macos")]
+impl<'a> ExecResolveConfig<'a> {
     /// `execvp`, `execlp`, `execvpe`, `posix_spawnp`: searches `path_env`,
     /// the caller's `PATH`, or libc's default when it is unset (`None`).
     #[must_use]
