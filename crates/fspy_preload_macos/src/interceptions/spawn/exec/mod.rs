@@ -1,11 +1,7 @@
-use std::{
-    ffi::{CStr, VaList},
-    ptr::null,
-};
+use std::{ffi::VaList, ptr::null};
 
 use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_shared::ipc::{IpcStr, TrackingLoss};
 use libc::{c_char, c_int};
 
 use super::caller_path;
@@ -43,45 +39,24 @@ unsafe fn collect_argv<A: Allocator>(
 }
 
 /// Resolves, reports, and performs a tracked exec.
-///
-/// `untracked` performs the interposed call as the caller made it, through
-/// that function's own original: `execvp` keeps its `PATH` search,
-/// `execveat` its `dirfd` and flags, `fexecve` its descriptor. It runs when
-/// the seccomp filter cannot be installed, so the process still execs,
-/// untracked.
 fn handle_exec(
     allocator: impl Allocator,
     config: ExecResolveConfig,
     prog: *const libc::c_char,
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
-    untracked: impl FnOnce() -> libc::c_int,
 ) -> libc::c_int {
     let client =
         global_client().expect("exec unexpectedly called before client initialized in ctor");
     // SAFETY: prog, argv, and envp are valid pointers to C strings/arrays forwarded from the interposed exec function
     let handled = unsafe { client.handle_exec(config, RawExec { prog, argv, envp }, &allocator) };
-    let (raw_command, pre_exec) = match handled {
-        Ok(handled) => handled,
+    let raw_command = match handled {
+        Ok(raw_command) => raw_command,
         Err(errno) => {
             errno.set();
             return -1;
         }
     };
-    if let Some(pre_exec) = pre_exec
-        && let Err(errno) = pre_exec.run()
-    {
-        // The seccomp filter cannot be installed, for example in a sandbox
-        // that denies the `seccomp` syscall. Mark the run's trace incomplete
-        // so it is not cached, then run the interposed call untracked. Its
-        // envp still carries LD_PRELOAD/FSPY_PAYLOAD, so each generation
-        // tries tracking again on its own.
-        // SAFETY: `raw_command.prog` is a valid NUL-terminated C string living
-        // in `allocator` for the duration of this call.
-        let program = IpcStr::from_bytes(unsafe { CStr::from_ptr(raw_command.prog) }.to_bytes());
-        client.report_loss(TrackingLoss::SeccompInstallFailed { program, errno: errno as i32 });
-        return untracked();
-    }
     // SAFETY: raw_command's strings and arrays live in `allocator`, which outlives the call
     unsafe { execve::original()(raw_command.prog, raw_command.argv, raw_command.envp) }
 }
@@ -102,8 +77,6 @@ unsafe extern "C" fn execve(
         prog,
         argv,
         envp,
-        // SAFETY: the interposed execve's own arguments.
-        || unsafe { execve::original()(prog, argv, envp) },
     )
 }
 
@@ -118,17 +91,7 @@ unsafe extern "C" fn execl(path: *const c_char, arg: *const c_char, mut valist: 
     // SAFETY: valist holds execl's NULL-terminated argument list after arg,
     // and environ() returns the valid process environment pointer
     let (argv, envp) = unsafe { (collect_argv(&arena, arg, &mut valist), environ()) };
-    handle_exec(
-        &arena,
-        ExecResolveConfig::search_path_disabled(),
-        path,
-        argv.as_ptr(),
-        envp,
-        // A variadic original cannot be forwarded a collected argv;
-        // execl is execv over the same argv.
-        // SAFETY: argv is the NULL-terminated argument list execl was given.
-        || unsafe { execv::original()(path, argv.as_ptr()) },
-    )
+    handle_exec(&arena, ExecResolveConfig::search_path_disabled(), path, argv.as_ptr(), envp)
 }
 
 intercept!(execlp(64): unsafe extern "C" fn(path: *const c_char, arg0: *const c_char, ...) -> c_int);
@@ -148,9 +111,6 @@ unsafe extern "C" fn execlp(path: *const c_char, arg: *const c_char, mut valist:
         path,
         argv.as_ptr(),
         envp,
-        // execlp is execvp over the same argv, PATH search included.
-        // SAFETY: argv is the NULL-terminated argument list execlp was given.
-        || unsafe { execvp::original()(path, argv.as_ptr()) },
     )
 }
 
@@ -168,21 +128,16 @@ unsafe extern "C" fn execle(path: *const c_char, arg: *const c_char, mut valist:
         let argv = collect_argv(&arena, arg, &mut valist);
         (argv, valist.next_arg::<*const *const c_char>())
     };
-    handle_exec(
-        &arena,
-        ExecResolveConfig::search_path_disabled(),
-        path,
-        argv.as_ptr(),
-        envp,
-        // execle is execve over the same argv and envp.
-        // SAFETY: argv is the NULL-terminated argument list execle was given,
-        // and envp is the environment it was given after the list.
-        || unsafe { execve::original()(path, argv.as_ptr(), envp) },
-    )
+    handle_exec(&arena, ExecResolveConfig::search_path_disabled(), path, argv.as_ptr(), envp)
 }
 
 intercept!(execv(64): unsafe extern "C" fn(path: *const c_char, argv: *const *const c_char) -> c_int);
 unsafe extern "C" fn execv(path: *const c_char, argv: *const *const c_char) -> c_int {
+    #[expect(
+        clippy::no_effect_underscore_binding,
+        reason = "suppresses unused warning on *::original"
+    )]
+    let _unused = execv::original;
     // SAFETY: path, argv are valid pointers forwarded from the interposed function; environ() returns the process environment
     unsafe {
         handle_exec(
@@ -191,7 +146,6 @@ unsafe extern "C" fn execv(path: *const c_char, argv: *const *const c_char) -> c
             path,
             argv,
             environ(),
-            || execv::original()(path, argv),
         )
     }
 }
@@ -201,6 +155,11 @@ intercept!(execvp(64): unsafe extern "C" fn(
     argv: *const *const libc::c_char,
 ) -> c_int);
 unsafe extern "C" fn execvp(prog: *const c_char, argv: *const *const c_char) -> c_int {
+    #[expect(
+        clippy::no_effect_underscore_binding,
+        reason = "suppresses unused warning on *::original"
+    )]
+    let _unused = execvp::original;
     handle_exec(
         fspy_nostd_alloc::pooled_bump(),
         ExecResolveConfig::search_path_enabled(caller_path()),
@@ -208,7 +167,5 @@ unsafe extern "C" fn execvp(prog: *const c_char, argv: *const *const c_char) -> 
         argv,
         // SAFETY: environ() returns the valid process environment pointer
         unsafe { environ() },
-        // SAFETY: the interposed execvp's own arguments.
-        || unsafe { execvp::original()(prog, argv) },
     )
 }
