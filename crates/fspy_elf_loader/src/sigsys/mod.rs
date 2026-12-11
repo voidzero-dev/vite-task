@@ -524,17 +524,23 @@ unsafe fn names_exe(dirfd: usize, path: usize) -> bool {
     if name == b"/proc/self/exe" {
         return true;
     }
-    // The kernel reads `dirfd` as an `int`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "takes the low word"
-    )]
-    let dirfd = dirfd as i32;
-    // SAFETY: `dirfd` is the target's descriptor argument, and the kernel
-    // fails one that is not open with `EBADF`.
-    let Some(dirfd) = (unsafe { BorrowedFd::try_borrow_raw(dirfd) }) else {
-        return false;
+    // The kernel ignores `dirfd` for an absolute path, even an invalid one.
+    let dirfd = if name.starts_with(b"/") {
+        CWD
+    } else {
+        // The kernel reads `dirfd` as an `int`.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "takes the low word"
+        )]
+        let dirfd = dirfd as i32;
+        // SAFETY: `dirfd` is the target's descriptor argument, and the kernel
+        // fails one that is not open with `EBADF`.
+        let Some(dirfd) = (unsafe { BorrowedFd::try_borrow_raw(dirfd) }) else {
+            return false;
+        };
+        dirfd
     };
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let Ok(file) = openat(dirfd, path, flags, Mode::empty()) else {
