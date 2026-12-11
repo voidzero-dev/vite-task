@@ -65,7 +65,13 @@ pub struct SyscallInterceptor {
     pub syscalls: &'static [Sysno],
     /// Runs on the trapping thread, in a signal handler, possibly in a
     /// `vfork` child sharing its parent's memory.
-    pub handle: fn(&Syscall) -> SyscallAction,
+    ///
+    /// # Safety
+    ///
+    /// The handler calls it with the arguments the target passed for the
+    /// syscall, so it may access the memory they point at as the syscall
+    /// would.
+    pub handle: unsafe fn(&Syscall) -> SyscallAction,
 }
 
 struct SyncCell<T>(UnsafeCell<T>);
@@ -267,21 +273,40 @@ extern "C" fn dispatch(info: *const siginfo_t, context: *mut c_void) {
     let context = unsafe { &mut *context.cast::<Ucontext>() };
     let args = context.args();
     let result = match sysno {
-        Sysno::rt_sigaction => sigaction(args),
-        Sysno::rt_sigprocmask => sigprocmask(context, args),
+        // SAFETY: these are the target's `rt_sigaction` arguments.
+        Sysno::rt_sigaction => unsafe { sigaction(args) },
+        // SAFETY: these are the target's `rt_sigprocmask` arguments.
+        Sysno::rt_sigprocmask => unsafe { sigprocmask(context, args) },
+        // SAFETY: the target passed `args[0]` to `readlink` as its path.
         #[cfg(target_arch = "x86_64")]
-        Sysno::readlink if is_proc_self_exe(args[0]) => read_exe_path(args[1], args[2]),
-        Sysno::readlinkat if is_proc_self_exe(args[1]) => read_exe_path(args[2], args[3]),
-        _ => intercept(sysno, nr, args, context.uc_sigmask.sig[0]),
+        Sysno::readlink if unsafe { is_proc_self_exe(args[0]) } => {
+            // SAFETY: the target passed `args[1]` to `readlink` as a buffer
+            // of `args[2]` bytes.
+            unsafe { read_exe_path(args[1], args[2]) }
+        }
+        // SAFETY: the target passed `args[1]` to `readlinkat` as its path.
+        Sysno::readlinkat if unsafe { is_proc_self_exe(args[1]) } => {
+            // SAFETY: the target passed `args[2]` to `readlinkat` as a buffer
+            // of `args[3]` bytes.
+            unsafe { read_exe_path(args[2], args[3]) }
+        }
+        // SAFETY: these are the arguments the target passed for `sysno`.
+        _ => unsafe { intercept(sysno, nr, args, context.uc_sigmask.sig[0]) },
     };
     context.set_result(result);
 }
 
-fn intercept(sysno: Sysno, nr: usize, args: [usize; 6], sigmask: u64) -> isize {
+/// Handles a trapped syscall with the installed interceptor.
+///
+/// # Safety
+///
+/// `args` must be the arguments the target passed for `sysno`, numbered `nr`.
+unsafe fn intercept(sysno: Sysno, nr: usize, args: [usize; 6], sigmask: u64) -> isize {
     // SAFETY: `install` stored a `'static` interceptor before the filter.
     let interceptor = unsafe { &*INTERCEPTOR.load(Ordering::Acquire) };
     let action = if interceptor.syscalls.contains(&sysno) {
-        (interceptor.handle)(&Syscall { sysno, args, sigmask })
+        // SAFETY: the caller passes the target's arguments for `sysno`.
+        unsafe { (interceptor.handle)(&Syscall { sysno, args, sigmask }) }
     } else {
         SyscallAction::Replay
     };
@@ -301,18 +326,23 @@ const fn neg_errno(errno: u32) -> isize {
 
 /// `rt_sigaction(SIGSYS, act, oldact, sigsetsize)` on the virtual
 /// disposition. The filter traps no other signal.
-fn sigaction(args: [usize; 6]) -> isize {
+///
+/// # Safety
+///
+/// `act` must be NULL or a readable kernel `sigaction`, and `oldact` NULL or
+/// a writable one.
+unsafe fn sigaction(args: [usize; 6]) -> isize {
     if args[3] != SIGSET_SIZE {
         return neg_errno(EINVAL);
     }
     let old = SIGSYS_ACTION.load();
     if args[1] != 0 {
-        // SAFETY: the target passed `act` for a kernel `sigaction`.
+        // SAFETY: the caller passes `act` as a readable kernel `sigaction`.
         let new = unsafe { core::ptr::with_exposed_provenance::<kernel_sigaction>(args[1]).read() };
         SIGSYS_ACTION.store(&new);
     }
     if args[2] != 0 {
-        // SAFETY: the target passed `oldact` for a kernel `sigaction`.
+        // SAFETY: the caller passes `oldact` as a writable kernel `sigaction`.
         unsafe { core::ptr::with_exposed_provenance_mut::<kernel_sigaction>(args[2]).write(old) };
     }
     0
@@ -320,7 +350,12 @@ fn sigaction(args: [usize; 6]) -> isize {
 
 /// `rt_sigprocmask(how, set, oldset, sigsetsize)`, applied to the mask the
 /// kernel restores when the handler returns, with `SIGSYS` left unblocked.
-fn sigprocmask(context: &mut Ucontext, args: [usize; 6]) -> isize {
+///
+/// # Safety
+///
+/// `set` must be NULL or a readable kernel `sigset_t`, and `oldset` NULL or
+/// a writable one.
+unsafe fn sigprocmask(context: &mut Ucontext, args: [usize; 6]) -> isize {
     if args[3] != SIGSET_SIZE {
         return neg_errno(EINVAL);
     }
@@ -329,7 +364,7 @@ fn sigprocmask(context: &mut Ucontext, args: [usize; 6]) -> isize {
     let new = if args[1] == 0 {
         old_bits
     } else {
-        // SAFETY: the target passed `set` for a kernel `sigset_t`.
+        // SAFETY: the caller passes `set` as a readable kernel `sigset_t`.
         let [set] = unsafe {
             core::ptr::with_exposed_provenance::<kernel_sigset_t>(args[1]).read_unaligned()
         }
@@ -342,7 +377,7 @@ fn sigprocmask(context: &mut Ucontext, args: [usize; 6]) -> isize {
         }
     };
     if args[2] != 0 {
-        // SAFETY: the target passed `oldset` for a kernel `sigset_t`.
+        // SAFETY: the caller passes `oldset` as a writable kernel `sigset_t`.
         unsafe {
             core::ptr::with_exposed_provenance_mut::<kernel_sigset_t>(args[2]).write_unaligned(old);
         }
@@ -352,23 +387,32 @@ fn sigprocmask(context: &mut Ucontext, args: [usize; 6]) -> isize {
     0
 }
 
-fn is_proc_self_exe(path: usize) -> bool {
+/// Whether `path` is `/proc/self/exe`.
+///
+/// # Safety
+///
+/// `path` must be NULL or a C string.
+unsafe fn is_proc_self_exe(path: usize) -> bool {
     if path == 0 {
         return false;
     }
-    // SAFETY: the target passed `path` for a C string.
+    // SAFETY: the caller passes `path` as a C string.
     let path = unsafe { core::ffi::CStr::from_ptr(core::ptr::with_exposed_provenance(path)) };
     path.to_bytes() == b"/proc/self/exe"
 }
 
 /// Writes the target's path to `readlink`'s buffer, truncated without a NUL
 /// as `readlink` does.
-fn read_exe_path(buffer: usize, size: usize) -> isize {
+///
+/// # Safety
+///
+/// `buffer` must be writable for `size` bytes.
+unsafe fn read_exe_path(buffer: usize, size: usize) -> isize {
     if size.cast_signed() <= 0 {
         return neg_errno(EINVAL);
     }
     let len = EXE_PATH_LEN.load(Ordering::Relaxed).min(size);
-    // SAFETY: the target passed `buffer` for `size` writable bytes, and
+    // SAFETY: the caller passes `buffer` writable for `size` bytes, and
     // `EXE_PATH` holds at least `len` bytes.
     unsafe {
         core::ptr::copy_nonoverlapping(
