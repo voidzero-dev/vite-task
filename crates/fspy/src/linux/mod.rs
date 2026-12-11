@@ -17,10 +17,7 @@ use futures_util::FutureExt as _;
 use tokio_util::sync::CancellationToken;
 use vt_materialized_artifact::{Artifact, artifact};
 
-use crate::{
-    ChildTermination, Command, TrackedChild, arena::PathAccessArena, error::SpawnError,
-    ipc::ChannelAccesses,
-};
+use crate::{ChildTermination, Command, PathAccessIterable, TrackedChild, error::SpawnError};
 
 const LAUNCHER: Artifact = artifact!("fspy_preload", "CARGO_BIN_FILE_FSPY_PRELOAD_LINUX");
 
@@ -67,13 +64,12 @@ impl SpyImpl {
             access_channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
                 .map_err(SpawnError::ChannelCreation)?;
 
+        // Record what resolving the program reads in the run's channel, as
+        // the launcher does for the execs it traps.
+        let sender = ipc_receiver.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
-        let mut exec_resolve_accesses = PathAccessArena::default();
         exec.resolve(
-            |path| {
-                exec_resolve_accesses
-                    .add(PathAccess::Read(Path::new(OsStr::from_bytes(path)).into()));
-            },
+            |path| sender.send(&PathAccess::Read(Path::new(OsStr::from_bytes(path)).into())),
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled(),
         )
@@ -81,7 +77,8 @@ impl SpyImpl {
             SpawnError::Injection(io::Error::from_raw_os_error(errno.raw_os_error()))
         })?;
         let program = Path::new(OsStr::from_bytes(&exec.program));
-        exec_resolve_accesses.add(PathAccess::Read(program.into()));
+        sender.send(&PathAccess::Read(program.into()));
+        drop(sender);
 
         // Fail like `execve` for a file the launcher cannot load.
         let mut header = Vec::with_capacity(64);
@@ -127,31 +124,12 @@ impl SpyImpl {
 
                 // Close the ipc channel after the child has exited.
                 // We are not interested in path accesses from descendants after the main child has exited.
-                let path_accesses = ChannelAccesses::try_from(ipc_receiver)
-                    .map(|ipc_accesses| PathAccessIterable { exec_resolve_accesses, ipc_accesses });
+                let path_accesses = PathAccessIterable::try_from(ipc_receiver);
 
                 io::Result::Ok(ChildTermination { status, path_accesses })
             })
             .map(|f| f?) // flatten JoinError and io::Result
             .boxed(),
         })
-    }
-}
-
-pub struct PathAccessIterable {
-    exec_resolve_accesses: PathAccessArena,
-    ipc_accesses: ChannelAccesses,
-}
-
-impl PathAccessIterable {
-    /// Iterates over the path accesses in the order they were made.
-    ///
-    /// Accesses made at the same time by different threads or processes
-    /// appear in an unspecified order relative to each other.
-    pub fn iter(&self) -> impl Iterator<Item = PathAccess<'_>> {
-        // Resolving the program happens before the child is spawned.
-        let accesses_in_arena = self.exec_resolve_accesses.borrow_accesses().iter().copied();
-        let accesses_in_shm = self.ipc_accesses.iter_path_accesses();
-        accesses_in_arena.chain(accesses_in_shm)
     }
 }
