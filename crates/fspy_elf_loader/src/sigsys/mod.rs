@@ -9,7 +9,9 @@
 //! runtime, so the handler also virtualizes it:
 //!
 //! - The `SIGSYS` disposition. The target sees the one it set, while ours
-//!   stays installed.
+//!   stays installed. A `SIGSYS` this filter didn't raise, from the target's
+//!   own seccomp filter or from `kill`, goes to the disposition the target
+//!   set.
 //! - Blocking `SIGSYS`. The kernel kills a process whose trap raises a
 //!   blocked `SIGSYS`, so neither `rt_sigprocmask` nor the mask of another
 //!   signal's handler blocks it.
@@ -26,7 +28,7 @@ use core::{
     ffi::{c_int, c_void},
     mem::{MaybeUninit, transmute},
     ops::Range,
-    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use allocator_api2::alloc::Allocator;
@@ -38,17 +40,21 @@ use fspy_nostd::{
 };
 use linux_raw_sys::{
     auxvec::{AT_PHDR, AT_PHNUM},
-    errno::{EINVAL, EMFILE, ENFILE},
+    errno::{EINVAL, EMFILE, ENFILE, ENOSYS},
     general::{
         __kernel_sighandler_t, __sigrestore_t, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_ACCMODE, O_CREAT,
-        O_EXCL, O_NOFOLLOW, O_PATH, O_TRUNC, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SIG_BLOCK,
-        SIG_SETMASK, SIG_UNBLOCK, SIGKILL, SIGSTOP, SIGSYS, SYS_SECCOMP, kernel_sigaction,
-        kernel_sigset_t, open_how, siginfo_t,
+        O_EXCL, O_NOFOLLOW, O_PATH, O_TRUNC, SA_ONSTACK, SA_RESETHAND, SA_RESTORER, SA_SIGINFO,
+        SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SIGKILL, SIGSTOP, SIGSYS, SS_DISABLE, SYS_SECCOMP,
+        kernel_sigaction, kernel_sigset_t, open_how, siginfo_t, stack_t,
     },
+    ptrace::{SECCOMP_MODE_FILTER, SECCOMP_SET_MODE_FILTER},
 };
 use syscalls::Sysno;
 
-use self::{arch::Ucontext, filter::AUDIT_ARCH};
+use self::{
+    arch::Ucontext,
+    filter::{AUDIT_ARCH, TRAP_DATA},
+};
 
 /// A trapped syscall.
 pub struct Syscall {
@@ -81,6 +87,14 @@ pub struct SyscallInterceptor {
     /// syscall, so it may access the memory they point at as the syscall
     /// would.
     pub handle: unsafe fn(&Syscall) -> SyscallAction,
+    /// Runs like `handle` for a syscall that both this filter and the
+    /// target's own filter trap. The target's `SIGSYS` handler then decides
+    /// what the syscall does, so this only observes it.
+    ///
+    /// # Safety
+    ///
+    /// As for `handle`.
+    pub observe: unsafe fn(&Syscall),
 }
 
 struct SyncCell<T>(UnsafeCell<T>);
@@ -127,6 +141,12 @@ impl VirtualSigaction {
 }
 
 static INTERCEPTOR: AtomicPtr<SyscallInterceptor> = AtomicPtr::new(core::ptr::null_mut());
+/// Whether the target may have a seccomp filter of its own, which can trap
+/// the handler's syscalls. Set before the target's first filter is
+/// installed, inherited by `fork` and passed on to exec'd launchers.
+static TARGET_FILTER: AtomicBool = AtomicBool::new(false);
+/// The launcher's executable range, whose syscalls the filter lets pass.
+static LAUNCHER_CODE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static EXE_PATH: SyncCell<[u8; fspy_nostd::fs::PATH_MAX]> =
     SyncCell(UnsafeCell::new([0; fspy_nostd::fs::PATH_MAX]));
 static EXE_PATH_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -143,6 +163,14 @@ const SIGSET_SIZE: usize = size_of::<kernel_sigset_t>();
 const fn signal_bit(signal: u32) -> u64 {
     1 << (signal - 1)
 }
+
+/// Signals the kernel never blocks, plus `SIGSYS`, whose traps kill the
+/// process while it is blocked.
+const UNBLOCKABLE: u64 = signal_bit(SIGKILL) | signal_bit(SIGSTOP) | signal_bit(SIGSYS);
+
+/// `sa_handler` values for the default action and for ignoring a signal.
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
 
 /// Installs the handler, and the filter when `install_filter` is true, for a target
 /// whose executable is `exe_path`. The filter is built in `allocator`, which
@@ -179,6 +207,9 @@ pub unsafe fn install<A: Allocator>(
     exe[..exe_path.len()].copy_from_slice(exe_path);
     EXE_PATH_LEN.store(exe_path.len(), Ordering::Relaxed);
     INTERCEPTOR.store(core::ptr::from_ref(interceptor).cast_mut(), Ordering::Release);
+    let code = launcher_code(auxv);
+    LAUNCHER_CODE[0].store(code.start, Ordering::Relaxed);
+    LAUNCHER_CODE[1].store(code.end, Ordering::Relaxed);
 
     let action = kernel_sigaction {
         // SAFETY: with `SA_SIGINFO`, the kernel calls the handler with the
@@ -209,11 +240,29 @@ pub unsafe fn install<A: Allocator>(
     if !install_filter {
         return Ok(());
     }
-    let trapped = [Sysno::rt_sigaction, Sysno::rt_sigprocmask, readlink_sysno(), Sysno::readlinkat];
+    let trapped = [
+        Sysno::rt_sigaction,
+        Sysno::rt_sigprocmask,
+        readlink_sysno(),
+        Sysno::readlinkat,
+        Sysno::seccomp,
+    ];
     let syscalls = trapped
         .into_iter()
         .chain(interceptor.syscalls.iter().copied().filter(|sysno| !trapped.contains(sysno)));
-    filter::install(&filter::build(&launcher_code(auxv), syscalls, allocator))
+    filter::install(&filter::build(&code, syscalls, allocator))
+}
+
+/// Whether the target may have installed a seccomp filter of its own,
+/// which a launcher it execs inherits.
+pub fn target_filter() -> bool {
+    TARGET_FILTER.load(Ordering::Relaxed)
+}
+
+/// Records that the target's process inherited a seccomp filter of its own.
+/// Call before entering the target.
+pub fn set_target_filter() {
+    TARGET_FILTER.store(true, Ordering::Relaxed);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -256,24 +305,51 @@ fn launcher_code(auxv: &[AuxEntry]) -> Range<u64> {
     start..start + code.p_memsz
 }
 
-/// Handles a `SIGSYS` on the handler's private stack.
-extern "C" fn dispatch(info: *const siginfo_t, context: *mut c_void) {
+/// A target `SIGSYS` handler for the entry stub to run, and the signal
+/// mask to run it with. A zero `handler` runs nothing.
+#[repr(C)]
+pub struct Forward {
+    handler: usize,
+    mask: u64,
+}
+
+const DONE: Forward = Forward { handler: 0, mask: 0 };
+
+/// Handles a `SIGSYS` on the handler's private stack. `private_stack` is
+/// non-zero when the entry stub switched to one.
+extern "C" fn dispatch(
+    info: *const siginfo_t,
+    context: *mut c_void,
+    private_stack: usize,
+) -> Forward {
+    // SAFETY: the kernel passes a valid `ucontext_t`, which only this thread
+    // accesses until the handler returns.
+    let context = unsafe { &mut *context.cast::<Ucontext>() };
+    allow_nested_sigsys(context, private_stack != 0);
     // SAFETY: the kernel passes a valid `siginfo_t`.
     let info = unsafe { &(*info).__bindgen_anon_1.__bindgen_anon_1 };
     if info.si_code != SYS_SECCOMP.cast_signed() {
-        return;
+        return forward(context, Origin::Signal);
     }
     // SAFETY: a `SYS_SECCOMP` signal carries `_sigsys`.
     let sigsys = unsafe { info._sifields._sigsys };
     let nr = sigsys._syscall.cast_unsigned() as usize;
     // The filter traps only native syscalls with numbers.
-    let Some(sysno) = Sysno::new(nr).filter(|_| sigsys._arch == AUDIT_ARCH) else {
-        return;
-    };
-    // SAFETY: the kernel passes a valid `ucontext_t`, which only this thread
-    // accesses until the handler returns.
-    let context = unsafe { &mut *context.cast::<Ucontext>() };
+    let sysno = Sysno::new(nr).filter(|_| sigsys._arch == AUDIT_ARCH);
     let args = context.args();
+    if info.si_errno.cast_unsigned() != TRAP_DATA {
+        if is_launcher_code(sigsys._call_addr.expose_provenance()) {
+            return forward(context, Origin::HandlerTrap);
+        }
+        if let Some(sysno) = sysno {
+            // SAFETY: these are the target's arguments for `sysno`.
+            unsafe { observe(sysno, args, context.uc_sigmask.sig[0]) };
+        }
+        return forward(context, Origin::TargetTrap);
+    }
+    let Some(sysno) = sysno else {
+        return DONE;
+    };
     let result = match sysno {
         // SAFETY: these are the target's `rt_sigaction` arguments.
         Sysno::rt_sigaction => unsafe { sigaction(args) },
@@ -292,6 +368,7 @@ extern "C" fn dispatch(info: *const siginfo_t, context: *mut c_void) {
             // of `args[3]` bytes.
             unsafe { read_exe_path(args[2], args[3]) }
         }
+        Sysno::seccomp | Sysno::prctl => install_target_filter(nr, args),
         _ => {
             // SAFETY: these are the arguments the target passed for `sysno`.
             let args = unsafe { follow_exe(sysno, args) };
@@ -301,6 +378,153 @@ extern "C" fn dispatch(info: *const siginfo_t, context: *mut c_void) {
         }
     };
     context.set_result(result);
+    DONE
+}
+
+/// `seccomp(op, flags, args)` or `prctl(PR_SET_SECCOMP, mode, filter)`.
+/// Replays it after noting a filter of the target's own, which may trap the
+/// handler's syscalls from then on.
+fn install_target_filter(nr: usize, args: [usize; 6]) -> isize {
+    let mode =
+        if nr == Sysno::seccomp as usize { SECCOMP_SET_MODE_FILTER } else { SECCOMP_MODE_FILTER };
+    // Both read the operation or mode as an `int`.
+    #[expect(clippy::cast_possible_truncation, reason = "takes the low word")]
+    let op = if nr == Sysno::seccomp as usize { args[0] } else { args[1] } as u32;
+    if op == mode {
+        TARGET_FILTER.store(true, Ordering::Relaxed);
+    }
+    // SAFETY: these are the arguments the target passed.
+    unsafe {
+        syscalls::raw::syscall6(nr, args[0], args[1], args[2], args[3], args[4], args[5])
+            .cast_signed()
+    }
+}
+
+/// Lets the handler's own syscalls trap once the target has a filter of its
+/// own, which may trap them, and keeps the frames of such nested traps off
+/// the alternate stack's top, where the kernel wrote this one: on the
+/// private stack, the alternate stack stays disabled until the kernel
+/// restores it on return, or the entry stub does before running a target
+/// handler.
+fn allow_nested_sigsys(context: &Ucontext, private_stack: bool) {
+    if !TARGET_FILTER.load(Ordering::Relaxed) {
+        return;
+    }
+    if private_stack && context.uc_stack.ss_flags.cast_unsigned() & SS_DISABLE == 0 {
+        let disabled = stack_t {
+            ss_sp: core::ptr::null_mut(),
+            ss_flags: SS_DISABLE.cast_signed(),
+            ss_size: 0,
+        };
+        // SAFETY: `disabled` is a valid `stack_t`; the private stack is not
+        // the alternate stack, so the kernel allows disabling it.
+        let _ = unsafe {
+            syscalls::syscall2(Sysno::sigaltstack, (&raw const disabled).expose_provenance(), 0)
+        };
+    }
+    let sigsys = kernel_sigset_t { sig: [signal_bit(SIGSYS)] };
+    // SAFETY: `sigsys` is a valid kernel `sigset_t`.
+    let _ = unsafe {
+        syscalls::syscall4(
+            Sysno::rt_sigprocmask,
+            SIG_UNBLOCK as usize,
+            (&raw const sigsys).expose_provenance(),
+            0,
+            SIGSET_SIZE,
+        )
+    };
+}
+
+fn is_launcher_code(address: usize) -> bool {
+    let address = address as u64;
+    (LAUNCHER_CODE[0].load(Ordering::Relaxed)..LAUNCHER_CODE[1].load(Ordering::Relaxed))
+        .contains(&address)
+}
+
+/// Lets the interceptor observe a syscall that the target's filter trapped
+/// before this one could, when this filter traps it too.
+///
+/// # Safety
+///
+/// `args` must be the arguments the target passed for `sysno`.
+unsafe fn observe(sysno: Sysno, args: [usize; 6], sigmask: u64) {
+    // SAFETY: `install` stored a `'static` interceptor before the filter.
+    let interceptor = unsafe { &*INTERCEPTOR.load(Ordering::Acquire) };
+    if interceptor.syscalls.contains(&sysno) {
+        // SAFETY: the caller passes the target's arguments for `sysno`.
+        unsafe { (interceptor.observe)(&Syscall { sysno, args, sigmask }) };
+    }
+}
+
+/// Where a `SIGSYS` this filter didn't raise comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// `kill`, `tgkill` or `sigqueue`.
+    Signal,
+    /// The target's filter trapped one of the target's syscalls.
+    TargetTrap,
+    /// The target's filter trapped one of the handler's own syscalls.
+    HandlerTrap,
+}
+
+/// Delivers a `SIGSYS` this filter didn't raise to the target's virtual
+/// disposition, as the kernel would: a trap kills the process unless the
+/// target handles it. A trapped syscall of the handler's own fails instead,
+/// since the target never issued it.
+fn forward(context: &mut Ucontext, origin: Origin) -> Forward {
+    let action = SIGSYS_ACTION.load();
+    match action.sa_handler_kernel.map_or(SIG_DFL, |handler| handler as usize) {
+        SIG_IGN if origin == Origin::Signal => DONE,
+        SIG_DFL | SIG_IGN if origin == Origin::HandlerTrap => {
+            context.set_result(neg_errno(ENOSYS));
+            DONE
+        }
+        SIG_DFL | SIG_IGN => die_of_sigsys(),
+        handler => {
+            if action.sa_flags & u64::from(SA_RESETHAND) != 0 {
+                SIGSYS_ACTION.handler.store(SIG_DFL, Ordering::Relaxed);
+            }
+            // The kernel would block the delivered signal too, unless
+            // `SA_NODEFER`; `SIGSYS` must stay unblocked.
+            let mask = (context.uc_sigmask.sig[0] | action.sa_mask.sig[0]) & !UNBLOCKABLE;
+            Forward { handler, mask }
+        }
+    }
+}
+
+/// Terminates the process by `SIGSYS`'s default action, as the kernel does
+/// for an unhandled trap.
+fn die_of_sigsys() -> ! {
+    let default = kernel_sigaction {
+        sa_handler_kernel: None,
+        sa_flags: 0,
+        sa_restorer: None,
+        sa_mask: kernel_sigset_t { sig: [0] },
+    };
+    let sigsys = kernel_sigset_t { sig: [signal_bit(SIGSYS)] };
+    // SAFETY: `default` and `sigsys` are a valid kernel `sigaction` and
+    // `sigset_t`, and the other calls take no pointers. With `SIGSYS`
+    // unblocked, it is delivered as `tgkill` returns.
+    unsafe {
+        let _ = syscalls::syscall4(
+            Sysno::rt_sigaction,
+            SIGSYS as usize,
+            (&raw const default).expose_provenance(),
+            0,
+            SIGSET_SIZE,
+        );
+        let _ = syscalls::syscall4(
+            Sysno::rt_sigprocmask,
+            SIG_UNBLOCK as usize,
+            (&raw const sigsys).expose_provenance(),
+            0,
+            SIGSET_SIZE,
+        );
+        let pid = syscalls::syscall0(Sysno::getpid).unwrap_or(0);
+        let tid = syscalls::syscall0(Sysno::gettid).unwrap_or(0);
+        let _ = syscalls::syscall3(Sysno::tgkill, pid, tid, SIGSYS as usize);
+    }
+    unreachable!("SIGSYS's default action returned");
 }
 
 /// Handles a trapped syscall with the installed interceptor.
@@ -421,8 +645,7 @@ unsafe fn sigprocmask(context: &mut Ucontext, args: [usize; 6]) -> isize {
             core::ptr::with_exposed_provenance_mut::<kernel_sigset_t>(args[2]).write_unaligned(old);
         }
     }
-    context.uc_sigmask.sig =
-        [new & !(signal_bit(SIGKILL) | signal_bit(SIGSTOP) | signal_bit(SIGSYS))];
+    context.uc_sigmask.sig = [new & !UNBLOCKABLE];
     0
 }
 

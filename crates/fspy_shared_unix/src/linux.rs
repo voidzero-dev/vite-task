@@ -8,10 +8,12 @@
 //!
 //! `MODE` says whether the launcher installs the seccomp filter
 //! ([`MODE_ROOT`]) or inherits it from the tracked process that exec'd it
-//! ([`MODE_NESTED`]). `SIGMASK`, empty or 16 hex digits, is the signal mask
-//! to run the program with: a nested launcher starts with the mask of the
-//! `SIGSYS` handler that exec'd it. `BOOTSTRAP` names the access channel, and
-//! `PROGRAM` is the ELF file to load, with `#!` already resolved.
+//! ([`MODE_NESTED`], or [`MODE_NESTED_TARGET_FILTER`] when that process
+//! installed a seccomp filter of its own). `SIGMASK`, empty or 16 hex digits,
+//! is the signal mask to run the program with: a nested launcher starts with
+//! the mask of the `SIGSYS` handler that exec'd it. `BOOTSTRAP` names the
+//! access channel, and `PROGRAM` is the ELF file to load, with `#!` already
+//! resolved.
 
 use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_shared::ipc::AccessChannelConf;
@@ -24,6 +26,9 @@ pub const LAUNCH_ENV_NAME: &[u8] = b"FSPY_LAUNCH";
 pub const MODE_ROOT: &[u8] = b"root";
 /// The mode of a launcher that a tracked process execs.
 pub const MODE_NESTED: &[u8] = b"nested";
+/// The mode of a launcher that a tracked process with a seccomp filter of
+/// its own execs.
+pub const MODE_NESTED_TARGET_FILTER: &[u8] = b"nested-filtered";
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
