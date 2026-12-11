@@ -40,6 +40,8 @@
 #define SET_RESULT(context, value) ((context)->uc_mcontext.regs[0] = (value))
 #endif
 #define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_FILTER_FLAG_TSYNC 1u
+#define SECCOMP_FILTER_FLAG_TSYNC_ESRCH 16u
 #define SECCOMP_RET_TRAP 0x00030000u
 #define SECCOMP_RET_ERRNO 0x00050000u
 #define SECCOMP_RET_ALLOW 0x7fff0000u
@@ -98,8 +100,9 @@ static int child_status(pid_t pid) {
 
 // The target's own filter, like a browser sandbox's: it traps `getppid`,
 // which the launcher lets pass, and `getegid`, which the launcher traps too,
-// and fails `faccessat`, which the launcher traps, with EROFS.
-static void install_own_filter(void) {
+// and fails `faccessat`, which the launcher traps, with EROFS. Returns what
+// `seccomp` returns for it with `flags`.
+static long try_own_filter(unsigned int flags) {
   struct sock_filter filter[] = {
       LOAD(SECCOMP_DATA_ARCH),
       JEQ(AUDIT_ARCH_NATIVE, 1, 0),
@@ -114,9 +117,12 @@ static void install_own_filter(void) {
       RET(SECCOMP_RET_ALLOW),
   };
   struct sock_fprog program = {sizeof filter / sizeof filter[0], filter};
-  check(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
-            syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0,
-        "install the target's own filter");
+  check(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "set no_new_privs");
+  return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &program);
+}
+
+static void install_own_filter(void) {
+  check(try_own_filter(0) == 0, "install the target's own filter");
 }
 
 static long access_root(void) {
@@ -178,6 +184,29 @@ static int with_own_filter(void) {
   check(pthread_create(&thread, NULL, trap_own_in_thread, NULL) == 0 &&
             pthread_join(thread, &result) == 0 && result,
         "the target's traps work in a thread without an alternate stack");
+  return 0;
+}
+
+// Runs in a child. A filter for every thread could reach one inside the
+// launcher's handler, so it fails as on a kernel without TSYNC, even when
+// probed with no filter.
+static int tsync_unsupported(void) {
+  check(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC,
+                NULL) == -1 &&
+            errno == EINVAL,
+        "a TSYNC probe fails with EINVAL");
+  check(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC_ESRCH, NULL) == -1 &&
+            errno == EINVAL,
+        "a TSYNC_ESRCH probe fails with EINVAL");
+  set_own_handler(0);
+  long parent = syscall(SYS_getppid);
+  check(try_own_filter(SECCOMP_FILTER_FLAG_TSYNC) == -1 && errno == EINVAL,
+        "a TSYNC filter fails with EINVAL");
+  check(syscall(SYS_getppid) == parent, "the failed TSYNC filter isn't installed");
+  install_own_filter();
+  check(syscall(SYS_getppid) == OWN_RESULT,
+        "the same filter installs without TSYNC");
   return 0;
 }
 
@@ -294,6 +323,7 @@ int main(void) {
   check(pid > 0 && child_status(pid) == 0, "traps work in a vfork child");
 
   check(in_child(with_own_filter) == 0, "the target's own filter works");
+  check(in_child(tsync_unsupported) == 0, "TSYNC is unsupported");
   check(in_child(kill_unhandled) == 128 + SIGSYS,
         "an unhandled kill(SIGSYS) kills the target");
   check(in_child(trap_unhandled) == 128 + SIGSYS,

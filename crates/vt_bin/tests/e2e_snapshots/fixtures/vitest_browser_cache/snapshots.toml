@@ -55,3 +55,25 @@ steps = [
     "hello browser bravo",
   ], comment = "the rerun's JSON report contains the modified imported value" },
 ]
+
+[[e2e]]
+name = "vitest_browser_firefox_runs_with_its_sandbox"
+comment = """
+Vitest browser mode runs in headless Firefox with its content sandbox on, as an unmodified Firefox runs. On Linux the sandbox installs seccomp filters of its own, which trap syscalls into Firefox's `SIGSYS` handler, and probes for `SECCOMP_FILTER_FLAG_TSYNC` to install them on every thread at once. The tracker reports that flag as unavailable, so Firefox installs its filter on each thread instead. Playwright's bundled Firefox is unavailable on musl, so this browser-specific case is skipped only there.
+"""
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "--cache",
+    "test-firefox",
+  ], comment = "first Firefox run: cache miss" },
+  { argv = [
+    "vt",
+    "run",
+    "--cache",
+    "test-firefox",
+  ], comment = "unchanged inputs: cache hit" },
+]
