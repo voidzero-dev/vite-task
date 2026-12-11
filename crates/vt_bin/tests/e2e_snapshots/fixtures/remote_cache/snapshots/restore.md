@@ -82,6 +82,7 @@ $ vtt write-file dist/output.txt built ○ cache miss: 'src/a.txt' modified, exe
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

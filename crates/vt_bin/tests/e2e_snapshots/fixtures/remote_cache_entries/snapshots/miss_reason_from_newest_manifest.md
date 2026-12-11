@@ -57,6 +57,7 @@ $ vtt cp src/a.txt output.txt ○ cache miss: 'src/b.txt' modified, executing
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

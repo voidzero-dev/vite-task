@@ -395,7 +395,7 @@ impl Session<'_> {
         let result = reporter.finish();
         if !interrupt_token.is_cancelled() {
             // Last, below the summary, where a CI log ends.
-            self.warn_about_an_old_remote_server(cache);
+            self.warn_about_the_remote_cache(cache);
         }
         self.save_last_summary(cache);
         result

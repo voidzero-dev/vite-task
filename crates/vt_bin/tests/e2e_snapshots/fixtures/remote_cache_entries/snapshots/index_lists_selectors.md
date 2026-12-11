@@ -65,7 +65,6 @@ vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 ```
 
 ## `vtt write-file list.txt parts/a.txt`
@@ -85,7 +84,6 @@ a
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [-, -]
 [remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 ```

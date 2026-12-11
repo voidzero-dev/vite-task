@@ -83,6 +83,7 @@ a
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `MODE=a remote-cache-server run vt run listed`

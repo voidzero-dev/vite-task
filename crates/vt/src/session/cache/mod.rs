@@ -17,7 +17,10 @@ use std::{
     fmt::Display,
     future, mem,
     panic::{self, AssertUnwindSafe},
-    sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex as StdMutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -51,7 +54,7 @@ use self::{
     model::{Digest, Origin},
     remote::{ManifestTask, ReadError, RemoteClients, RemoteUploads, UploadError},
     remote_lookup::{RemoteView, RunManifests},
-    scope::RunScope,
+    scope::{RunScope, Stores},
     store::{Candidate, LastRun, Limits, LocalStore, Record, Used},
 };
 use super::{
@@ -819,6 +822,8 @@ pub struct ExecutionCache {
     views: StdMutex<FxHashMap<Digest, Arc<RemoteView>>>,
     /// What this run's manifests will list, per remote cache.
     manifests: RunManifests,
+    /// See [`Self::wrote_remote_without_branch`].
+    wrote_without_branch: AtomicBool,
 }
 
 impl ExecutionCache {
@@ -881,6 +886,7 @@ impl ExecutionCache {
             used: StdMutex::default(),
             views: StdMutex::default(),
             manifests: RunManifests::default(),
+            wrote_without_branch: AtomicBool::new(false),
         })
     }
 
@@ -1135,7 +1141,7 @@ impl ExecutionCache {
         cache_value.origin = scope.origin();
 
         if let Some(written) = cache_value.output_archive.take() {
-            let name = model::archive_name(&model::result_key(trust, &strong));
+            let name = model::archive_name(trust, &strong);
             let (from, to) = (cache_dir.join(written.as_str()), cache_dir.join(name.as_str()));
             if let Some(folder) = to.parent() {
                 std::fs::create_dir_all(folder.as_path())?;
@@ -1165,7 +1171,7 @@ impl ExecutionCache {
 
         let view = self.views.lock().unwrap_or_else(PoisonError::into_inner).remove(&weak);
         let upload_error = Arc::new(OnceLock::new());
-        let Some(remote_config) = Self::written_remote(cache_metadata, &scope) else {
+        let Some(remote_config) = self.written_remote(cache_metadata, &scope) else {
             return Ok(upload_error);
         };
         let upload = self.prepare_upload(
@@ -1176,7 +1182,7 @@ impl ExecutionCache {
             &selector_bytes,
             view.as_deref(),
             !cache_metadata.input_config.includes_auto && selector.is_empty(),
-            ManifestTask { task, key: key_bytes, selector: selector_digest, trust, strong },
+            ManifestTask { task, key: key_bytes, selector: selector_digest, strong },
         );
         match upload {
             Ok(upload) => self.uploads.spawn(upload, Arc::clone(&upload_error)),
@@ -1190,11 +1196,10 @@ impl ExecutionCache {
 
     /// The remote cache that the run of `scope` writes `cache_metadata`'s
     /// execution to, if it writes to one: the execution has `read-write`
-    /// access, and the remote cache's write policy accepts the run. The
-    /// policy is known for a remote cache that authenticates stores with a
-    /// GitHub Actions token. For any other, `read-write` access says that
-    /// the run may store.
-    const fn written_remote<'a>(
+    /// access, and [`writes_remote`] says the run stores there, going by the
+    /// protocol version that the answers to the run's fetches stated.
+    fn written_remote<'a>(
+        &self,
         cache_metadata: &'a CacheMetadata,
         scope: &RunScope,
     ) -> Option<&'a ResolvedRemoteCacheConfig> {
@@ -1209,10 +1214,24 @@ impl ExecutionCache {
                 return None;
             }
         };
-        match remote_config.auth {
-            RemoteCacheAuth::GithubOidc(_) if !scope.stores => None,
-            RemoteCacheAuth::GithubOidc(_) | RemoteCacheAuth::Anonymous => Some(remote_config),
+        let server_protocol = || {
+            self.remote_clients
+                .endpoint(remote_config)
+                .ok()
+                .and_then(|endpoint| endpoint.server_protocol())
+        };
+        let writes = writes_remote(&remote_config.auth, scope.stores, server_protocol);
+        if writes && scope.lineage.is_none() {
+            self.wrote_without_branch.store(true, Ordering::Relaxed);
         }
+        writes.then_some(remote_config)
+    }
+
+    /// Whether the run wrote to a remote cache without knowing its branch:
+    /// on a tag, a detached commit, or outside a repository. Its index
+    /// entries then sit with those of every other such run.
+    pub fn wrote_remote_without_branch(&self) -> bool {
+        self.wrote_without_branch.load(Ordering::Relaxed)
     }
 
     /// The number of uploads to the remote cache still running.
@@ -1222,8 +1241,8 @@ impl ExecutionCache {
 
     /// The protocol version of the oldest remote cache server that answered
     /// this run, if this client speaks a later one. A server of version 1
-    /// rejects stores from stacked pull requests and merge queue runs, and
-    /// needs the `secondary_key` field that a later client stops sending.
+    /// keeps no partitions, so pull requests and merge queue runs store
+    /// nothing in it.
     pub fn old_remote_server_protocol(&self) -> Option<u32> {
         self.remote_clients.old_server_protocol()
     }
@@ -1311,7 +1330,7 @@ impl ExecutionCache {
             }
         }
         let scope = self.scope();
-        if let Some(remote_config) = Self::written_remote(cache_metadata, &scope) {
+        if let Some(remote_config) = self.written_remote(cache_metadata, &scope) {
             // A lookup tries the empty selector of a task whose inputs aren't
             // inferred without an index.
             let skip_index = !cache_metadata.input_config.includes_auto
@@ -1324,13 +1343,7 @@ impl ExecutionCache {
                 view.as_deref(),
                 skip_index,
                 hit.source == CacheHitSource::Remote,
-                ManifestTask {
-                    task,
-                    key: key_bytes,
-                    selector: used.selector,
-                    trust: used.trust,
-                    strong: used.strong,
-                },
+                ManifestTask { task, key: key_bytes, selector: used.selector, strong: used.strong },
             );
         }
         tracing::debug!(source = ?hit.source, elapsed = ?start.elapsed(), "restored the outputs");
@@ -1383,6 +1396,30 @@ struct LocalLookup {
     /// The selectors it tried, with the strong fingerprints they gave. The
     /// remote phase probes them before it reads any index.
     computed: Vec<Computed>,
+}
+
+/// Whether a run that [`Stores`] `stores` stores in a remote cache that
+/// authenticates with `auth`. `server_protocol` returns the protocol version
+/// that the answers to the run's fetches stated, if any did.
+///
+/// The reference server's write policy decides for stores that carry a
+/// GitHub Actions token. A pull request or a merge queue run stores once the
+/// server has stated version 2: a server of version 1 keeps every run's
+/// entries together, and would hand a pull request's results to the runs that
+/// accept none. With other credentials the server's own policy decides, and
+/// the run tries every store.
+fn writes_remote(
+    auth: &RemoteCacheAuth,
+    stores: Stores,
+    server_protocol: impl FnOnce() -> Option<u32>,
+) -> bool {
+    match (auth, stores) {
+        (RemoteCacheAuth::GithubOidc(_), Stores::No) => false,
+        (RemoteCacheAuth::GithubOidc(_), Stores::Version2) => {
+            server_protocol().is_some_and(|version| version >= 2)
+        }
+        (RemoteCacheAuth::GithubOidc(_), Stores::Any) | (RemoteCacheAuth::Anonymous, _) => true,
+    }
 }
 
 /// The local phase of a lookup: try the selectors the store's index lists
@@ -1612,5 +1649,36 @@ mod tests {
             false,
         );
         assert_eq!(comparison.changes.len(), if cfg!(windows) { 1 } else { 2 });
+    }
+
+    /// A pull request or a merge queue run stores with a GitHub Actions token
+    /// once the server has stated version 2, and with other credentials
+    /// whatever the server.
+    #[test]
+    fn a_run_stores_where_the_server_takes_its_stores() {
+        let github = RemoteCacheAuth::GithubOidc(vt_plan::remote_cache::GithubOidcAuth {
+            request_url: Arc::from("http://127.0.0.1:0/token"),
+            request_token: vt_plan::remote_cache::Secret::new(Arc::from("request-token")),
+            audience: Arc::from("http://127.0.0.1:0/projects/test"),
+        });
+        let anonymous = RemoteCacheAuth::Anonymous;
+        let stated = |version: Option<u32>| move || version;
+        for (auth, stores, version, writes) in [
+            (&github, Stores::No, Some(2), false),
+            (&github, Stores::Version2, None, false),
+            (&github, Stores::Version2, Some(1), false),
+            (&github, Stores::Version2, Some(2), true),
+            (&github, Stores::Version2, Some(3), true),
+            (&github, Stores::Any, None, true),
+            (&github, Stores::Any, Some(1), true),
+            (&anonymous, Stores::No, None, true),
+            (&anonymous, Stores::Version2, Some(1), true),
+        ] {
+            assert_eq!(
+                writes_remote(auth, stores, stated(version)),
+                writes,
+                "{auth:?} {stores:?} {version:?}"
+            );
+        }
     }
 }

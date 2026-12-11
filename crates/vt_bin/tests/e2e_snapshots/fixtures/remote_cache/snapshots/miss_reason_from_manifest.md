@@ -38,6 +38,7 @@ $ vtt write-file dist/output.txt rebuilt ○ cache miss: args changed, executing
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

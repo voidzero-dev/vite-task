@@ -5,12 +5,21 @@
 # branch, or of the run `ACTIONS_ID_TOKEN_REQUEST_TOKEN` names: `pull-request`
 # builds branch `feature` for `main`, `stacked-pull-request` builds `stacked`
 # for `feature`, `merge-queue` builds the merge queue of `main`, and
-# `scheduled-main` is a scheduled run on `main`. A backend started with
-# `--pull-requests` also takes uploads from pull requests for `main`.
+# `scheduled-main` is a scheduled run on `main`, and
+# `pull-request-claiming-push` is a pull request whose variables say it is a
+# push to `main`. A backend started with `--pull-requests` also takes uploads
+# from pull requests, whatever their base.
+#
+# The backend answers as a version 2 server does: it keeps the records of each
+# trust class apart, takes a store's class from its token, and answers a fetch
+# from the classes the fetch names. A backend started with `--old-server`
+# answers as a version 1 server.
+#
 # A request line shows a fetch that finds no record as `miss`, and lists the
-# entries of one that does by blob number, newest first, with `-` for a record
-# without a blob. A lookup sends its fetches in parallel, so each run of fetch
-# lines is sorted.
+# entries of one that does by blob number, newest first within a class, with
+# `-` for a record without a blob and `shared` before a `shared` record. A
+# store line ends with `shared` when the backend stores the record as `shared`.
+# A lookup sends its fetches in parallel, so each run of fetch lines is sorted.
 [[e2e]]
 name = "pull_request_results_are_shared"
 comment = "A pull request stores its results as `shared` and lists them in the index of its own branch."
@@ -68,7 +77,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The index of `feature` lists the selector. The run asks for a `protected` result and a `shared` one, and restores the `shared` one." },
+  ], comment = "The index of `feature` lists the selector. One fetch asks for `protected` and `shared` results, and the run restores the `shared` one. It stores its manifest." },
   { argv = [
     "remote-cache-server",
     "stop",
@@ -132,7 +141,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "A pull request stacked on `feature` reads the index of its own branch `stacked`, of `feature` and of `main`, and restores the result the first pull request stored. The backend takes uploads only from pull requests for `main`, so it rejects the index entry for `stacked`." },
+  ], comment = "A pull request stacked on `feature` reads the index of its own branch `stacked`, of `feature` and of `main`, and restores the result the first pull request stored. It stores an index entry for `stacked`, so a pull request stacked on this one finds the selector, and its manifest." },
   { argv = [
     "remote-cache-server",
     "stop",
@@ -420,7 +429,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "A merge queue run for `main` reads the index of `main` and restores the `protected` result." },
+  ], comment = "A merge queue run for `main` reads the index of `main` and restores the `protected` result. It stores its manifest." },
   { argv = [
     "vtt",
     "write-file",
@@ -447,7 +456,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "Its own results count as `protected`. This backend takes uploads only from pushes, so it rejects them." },
+  ], comment = "The backend takes uploads from the merge queue of `main`, and stores its results as `protected`." },
   { argv = [
     "remote-cache-server",
     "stop",
@@ -502,6 +511,154 @@ steps = [
       "1",
     ],
   ], comment = "The scheduled run's result counts as `shared`, in the local store too. A push to `main` restores only `protected` results, so it runs the task and stores its own." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
+name = "pull_request_claiming_push_stores_shared"
+comment = "The server takes the trust class of a store from the job's token, which a pull request can't forge, and not from what the client says about the run."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "remote-cache-server",
+    "start",
+    "--pull-requests",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request-claiming-push",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The job's variables say it is a push to `main`, so vt stores its result with an index entry for `main`. Its token says it is a pull request, so the backend stores every record as `shared`." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A push to `main` reads `protected` records alone. It finds none of the pull request's, runs the task, and stores its own." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
+name = "pull_request_stores_nothing_on_an_old_server"
+comment = "A version 1 server keeps the records of every run together, so a pull request reads it and stores nothing there, also where the server takes pull request uploads."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "remote-cache-server",
+    "start",
+    "--old-server",
+    "--pull-requests",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The server refuses the first fetch, which names the classes it accepts, with a `400` that states no version. vt sends it again in version 1's shape, and the rest of its requests in that shape. A push to `main` stores its result." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The pull request restores the push's result, and stores no manifest." },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The pull request runs the task for the new content and stores nothing." },
   { argv = [
     "remote-cache-server",
     "stop",

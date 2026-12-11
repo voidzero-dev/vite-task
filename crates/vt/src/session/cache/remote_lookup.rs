@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_path::AbsolutePath;
 use vt_plan::remote_cache::ResolvedRemoteCacheConfig;
-use vt_remote_cache::Entry;
+use vt_remote_cache::{Class, Entry};
 use vt_str::Str;
 
 use super::{
@@ -92,10 +92,11 @@ pub(super) struct IndexWrites {
 impl RemoteView {
     fn new(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)]) -> Self {
         let mut view = Self::default();
+        let own = scope.index_lineage();
         for (lineage, entries) in lists {
             let lineage = Some(lineage);
             for entry in entries {
-                if lineage == scope.lineage.as_ref() {
+                if lineage == Some(&own) {
                     let created = view.own.entry(entry.selector).or_insert(entry.created);
                     *created = (*created).max(entry.created);
                 }
@@ -110,9 +111,8 @@ impl RemoteView {
         view
     }
 
-    /// What a run of `scope` stores for the selector `selector`, which a
-    /// task that ran recorded or a remote hit went through, at the time
-    /// `now`:
+    /// What a run stores for the selector `selector`, which a task that ran
+    /// recorded or a remote hit went through, at the time `now`:
     ///
     /// - An index entry when neither the run's own lineage nor the default
     ///   branch lists the selector. Every run reads the default branch's
@@ -124,17 +124,8 @@ impl RemoteView {
     ///   retention old. The server doesn't extend retention on reads, and an
     ///   entry that expired before the results it leads to would cost a hit.
     ///
-    /// A run without a view, whose index reads failed, stores both. A run
-    /// without a lineage writes no index.
-    pub(super) fn writes(
-        view: Option<&Self>,
-        scope: &RunScope,
-        selector: &Digest,
-        now: i64,
-    ) -> IndexWrites {
-        if scope.lineage.is_none() {
-            return IndexWrites { selector: false, index: false };
-        }
+    /// A run without a view, whose index reads failed, stores both.
+    pub(super) fn writes(view: Option<&Self>, selector: &Digest, now: i64) -> IndexWrites {
         let Some(view) = view else {
             return IndexWrites { selector: true, index: true };
         };
@@ -228,8 +219,9 @@ impl RunManifests {
         fetched
     }
 
-    /// The manifests of `lineage`, newest first. Empty when none is stored
-    /// or the fetch failed.
+    /// The manifests of `lineage` that runs of the classes in `accept`
+    /// stored, newest first within a class. Empty when none is stored or the
+    /// fetch failed.
     ///
     /// The fetch runs in a task of its own. A task that stops waiting for
     /// its miss reason leaves it running, so the run fetches a lineage's
@@ -238,6 +230,7 @@ impl RunManifests {
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lineage: &Str,
+        accept: &'static [Class],
         cancel_token: &CancellationToken,
     ) -> Arc<[Manifest]> {
         let fetched = self.fetched(endpoint, lineage);
@@ -249,7 +242,7 @@ impl RunManifests {
         let fetch = tokio::spawn(async move {
             let manifests = fetched.get_or_init(|| async {
                 let entries = endpoint
-                    .fetch(&model::manifest_key(&lineage), &cancel_token)
+                    .fetch(&model::manifest_key(&lineage), accept, &cancel_token)
                     .await
                     .inspect_err(|err| tracing::debug!(?err, "failed to fetch the run manifests"))
                     .unwrap_or_default();
@@ -264,28 +257,26 @@ impl RunManifests {
     }
 }
 
-/// The result entries stored for one candidate under one trust class.
+/// The result entries stored for one candidate by runs of the classes the
+/// run accepts, `protected` ones first.
 struct Probe {
     candidate: Computed,
-    trust: TrustClass,
     entries: Result<Vec<Entry>, ReadError>,
 }
 
-/// Fetch the results stored for each of `candidates` under each class the
-/// run accepts, in parallel. The probes come back in the order a hit is
-/// picked in: by candidate, `protected` first.
+/// Fetch the results stored for each of `candidates` by runs of the classes
+/// in `accept`, in parallel: one request per candidate. The probes come back
+/// in the order a hit is picked in, by candidate.
 async fn probe(
     endpoint: &RemoteEndpoint,
     candidates: &[Computed],
-    accepted: &[TrustClass],
+    accept: &[Class],
     cancel_token: &CancellationToken,
 ) -> Vec<Probe> {
-    join_all(candidates.iter().flat_map(|candidate| {
-        accepted.iter().map(move |&trust| async move {
-            let key = model::result_key(trust, &candidate.strong);
-            let entries = endpoint.fetch(&key, cancel_token).await;
-            Probe { candidate: candidate.clone(), trust, entries }
-        })
+    join_all(candidates.iter().map(|candidate| async move {
+        let key = model::result_key(&candidate.strong);
+        let entries = endpoint.fetch(&key, accept, cancel_token).await;
+        Probe { candidate: candidate.clone(), entries }
     }))
     .await
 }
@@ -302,8 +293,9 @@ struct Found {
     selector: Arc<[u8]>,
 }
 
-/// The first of `probes`' entries that matches the workspace, newest first
-/// within a probe. An entry that doesn't, or a probe that failed, sets
+/// The first of `probes`' entries that matches the workspace, in the order
+/// the server returned them within a probe. An entry that doesn't, or a
+/// probe that failed, sets
 /// `miss` unless an earlier one did.
 fn check_probes(
     lookup: &Lookup,
@@ -311,7 +303,7 @@ fn check_probes(
     probes: Vec<Probe>,
     miss: &mut Option<CacheMiss>,
 ) -> Option<Found> {
-    for Probe { candidate, trust, entries } in probes {
+    for Probe { candidate, entries } in probes {
         let entries = match entries {
             Ok(entries) => entries,
             Err(err) => {
@@ -320,7 +312,7 @@ fn check_probes(
             }
         };
         for entry in entries {
-            match check_result(lookup, dir, &candidate, trust, entry) {
+            match check_result(lookup, dir, &candidate, entry) {
                 Ok(found) => return Some(found),
                 Err(reason) => {
                     miss.get_or_insert(reason);
@@ -335,20 +327,22 @@ fn check_probes(
 /// It must decode, have a blob exactly when it has an archive, be the value
 /// its key names, and its self-written paths must match the workspace. An
 /// entry that can't be checked is a read failure, so a remote entry never
-/// fails the task.
+/// fails the task. The result keeps the class the server states for the
+/// entry.
 fn check_result(
     lookup: &Lookup,
     dir: &AbsolutePath,
     candidate: &Computed,
-    trust: TrustClass,
-    Entry { value, blob_id }: Entry,
+    Entry { value, blob_id, class }: Entry,
 ) -> Result<Found, CacheMiss> {
+    let trust = TrustClass::of_remote(class);
     let value = decode_value(&value).map_err(|err| ReadError::CorruptValue(err).into_miss())?;
     if value.output_archive.is_some() != blob_id.is_some() {
         return Err(ReadError::MismatchedBlob.into_miss());
     }
-    // Any writer can store any value under a key. One whose recorded inputs
-    // give another fingerprint isn't a result for this state.
+    // A writer can store any value under a key, in the partition of its own
+    // class. One whose recorded inputs give another fingerprint isn't a
+    // result for this state.
     let recorded = value
         .strong_fingerprint(&lookup.weak, &candidate.digest)
         .map_err(|err| ReadError::Encode(err).into_miss())?;
@@ -473,7 +467,7 @@ impl ExecutionCache {
             .remote_clients
             .endpoint(remote_config)
             .map_err(|err| ReadError::Fetch(err).into_miss())?;
-        let accepted = lookup.scope.accepted();
+        let accept = lookup.scope.accepted_remote();
         let mut miss = None;
 
         // A task whose inputs aren't inferred has the empty selector unless
@@ -486,12 +480,12 @@ impl ExecutionCache {
             computed.push(empty.clone());
         }
 
-        let lineages: Vec<Str> = lookup.scope.read_lineages().into_iter().cloned().collect();
+        let lineages: Vec<Str> = lookup.scope.read_lineages();
         let index_keys: Vec<Digest> =
             lineages.iter().map(|lineage| model::index_key(lineage, &lookup.weak)).collect();
         let fetch_index =
-            || join_all(index_keys.iter().map(|key| endpoint.fetch(key, cancel_token)));
-        let probes = probe(&endpoint, &computed, accepted, cancel_token);
+            || join_all(index_keys.iter().map(|key| endpoint.fetch(key, accept, cancel_token)));
+        let probes = probe(&endpoint, &computed, accept, cancel_token);
         // Such a task probes first and reads the index only when the empty
         // selector doesn't hit. Any other reads both in one round trip.
         let (index, mut found) = if let Some(empty) = &empty {
@@ -525,14 +519,15 @@ impl ExecutionCache {
         }
 
         if found.is_none() {
-            let listed = self.listed(&endpoint, &lists, &computed, &mut miss, cancel_token).await;
+            let listed =
+                self.listed(&endpoint, &lists, &computed, accept, &mut miss, cancel_token).await;
             if !listed.is_empty() {
                 let (store, shared) = (Arc::clone(&self.store), Arc::clone(lookup));
                 let computed = self
                     .run_off_thread(cancel_token, move || compute_listed(&store, &shared, listed))
                     .await
                     .ok_or_else(|| ReadError::Cancelled.into_miss())?;
-                let probes = probe(&endpoint, &computed, accepted, cancel_token).await;
+                let probes = probe(&endpoint, &computed, accept, cancel_token).await;
                 found = self.check(lookup, probes, &mut miss, cancel_token).await?;
             }
         }
@@ -554,7 +549,7 @@ impl ExecutionCache {
         }
 
         if let Some(blob_id) = blob_id {
-            let name = model::archive_name(&model::result_key(used.trust, &used.strong));
+            let name = model::archive_name(used.trust, &used.strong);
             let archive_path = self.store.dir().join(name.as_str());
             endpoint
                 .download_archive(&blob_id, &archive_path, cancel_token)
@@ -609,6 +604,7 @@ impl ExecutionCache {
         endpoint: &RemoteEndpoint,
         lists: &[(Str, Vec<IndexEntry>)],
         known: &[Computed],
+        accept: &[Class],
         miss: &mut Option<CacheMiss>,
         cancel_token: &CancellationToken,
     ) -> Vec<Listed> {
@@ -617,7 +613,8 @@ impl ExecutionCache {
             if let Ok(Some(selector)) = self.store.selector(&digest) {
                 return Ok(Some(Listed { digest, selector, fetched: false }));
             }
-            let entries = endpoint.fetch(&model::selector_key(&digest), cancel_token).await?;
+            let entries =
+                endpoint.fetch(&model::selector_key(&digest), accept, cancel_token).await?;
             // The entries of a selector's key all hold the same selector.
             Ok(entries.into_iter().next().map(|entry| Listed {
                 digest,
@@ -672,8 +669,9 @@ impl ExecutionCache {
         lookup: &Arc<Lookup>,
         cancel_token: &CancellationToken,
     ) -> Option<CacheMiss> {
+        let accept = lookup.scope.accepted_remote();
         for lineage in lookup.scope.read_lineages() {
-            let manifests = self.manifests.of(endpoint, lineage, cancel_token).await;
+            let manifests = self.manifests.of(endpoint, &lineage, accept, cancel_token).await;
             let Some(task) = manifests
                 .iter()
                 .find_map(|manifest| manifest.tasks.iter().find(|task| task.task == lookup.task))
@@ -684,8 +682,8 @@ impl ExecutionCache {
                 let old_key: CacheEntryKey = deserialize_cache(&task.key).ok()?;
                 return Some(CacheMiss::Changed(Comparison::of_key(&old_key, &lookup.key)));
             }
-            let key = model::result_key(task.trust, &task.strong);
-            let entries = endpoint.fetch(&key, cancel_token).await.ok()?;
+            let key = model::result_key(&task.strong);
+            let entries = endpoint.fetch(&key, accept, cancel_token).await.ok()?;
             let (store, lookup) = (Arc::clone(&self.store), Arc::clone(lookup));
             return self
                 .run_off_thread(cancel_token, move || {
@@ -746,11 +744,9 @@ impl ExecutionCache {
             small_stores = small.len(),
             "prepared a remote cache upload"
         );
-        let store_failed = scope
-            .lineage
-            .as_ref()
-            .map(|lineage| self.manifests.add(&endpoint, lineage, manifest_task, true));
-        let result_key = model::result_key(used.trust, &used.strong);
+        let store_failed =
+            self.manifests.add(&endpoint, &scope.index_lineage(), manifest_task, true);
+        let result_key = model::result_key(&used.strong);
         Ok(async move {
             let stored = async {
                 endpoint.store(&result_key, &value, archive.as_deref()).await?;
@@ -760,7 +756,7 @@ impl ExecutionCache {
                 Ok(())
             }
             .await;
-            if let (Err(_), Some(store_failed)) = (&stored, store_failed) {
+            if stored.is_err() {
                 store_failed.store(true, Ordering::Relaxed);
             }
             stored
@@ -777,17 +773,18 @@ impl ExecutionCache {
         skip_index: bool,
     ) -> Result<Vec<KeyedRecord>, UploadError> {
         let mut stores = Vec::new();
-        let Some(lineage) = scope.lineage.as_ref().filter(|_| !skip_index) else {
+        if skip_index {
             return Ok(stores);
-        };
+        }
         let now = store::now();
-        let writes = RemoteView::writes(view, scope, &used.selector, now);
+        let writes = RemoteView::writes(view, &used.selector, now);
         if writes.selector {
             stores.push((model::selector_key(&used.selector), Arc::clone(selector)));
         }
         if writes.index {
             let entry = IndexEntry { selector: used.selector, created: now };
-            stores.push((model::index_key(lineage, &used.weak), entry.encode()?.into()));
+            let lineage = scope.index_lineage();
+            stores.push((model::index_key(&lineage, &used.weak), entry.encode()?.into()));
         }
         Ok(stores)
     }
@@ -811,10 +808,8 @@ impl ExecutionCache {
         let Ok(endpoint) = self.remote_clients.endpoint(remote_config) else {
             return;
         };
-        let store_failed = scope
-            .lineage
-            .as_ref()
-            .map(|lineage| self.manifests.add(&endpoint, lineage, manifest_task, remote_hit));
+        let store_failed =
+            self.manifests.add(&endpoint, &scope.index_lineage(), manifest_task, remote_hit);
         let Some(view) = view else {
             return;
         };
@@ -829,9 +824,7 @@ impl ExecutionCache {
         let upload = async move {
             for (key, value) in small {
                 if let Err(err) = endpoint.store(&key, &value, None).await {
-                    if let Some(store_failed) = store_failed {
-                        store_failed.store(true, Ordering::Relaxed);
-                    }
+                    store_failed.store(true, Ordering::Relaxed);
                     return Err(err);
                 }
             }
@@ -916,7 +909,7 @@ mod tests {
 
     fn writes(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)], selector: u8) -> (bool, bool) {
         let view = RemoteView::new(scope, lists);
-        let writes = RemoteView::writes(Some(&view), scope, &digest(selector), NOW);
+        let writes = RemoteView::writes(Some(&view), &digest(selector), NOW);
         (writes.selector, writes.index)
     }
 
@@ -980,16 +973,20 @@ mod tests {
         assert_eq!(writes(&scope, &both, 1), (false, false));
     }
 
+    /// The runs that know no branch write one lineage's index, and read it.
     #[test]
-    fn a_run_without_a_lineage_writes_no_index() {
+    fn a_run_without_a_branch_writes_the_index_such_runs_share() {
         let scope = RunScope { lineage: None, ..scope("main", None) };
-        let writes = RemoteView::writes(None, &scope, &digest(1), NOW);
-        assert_eq!((writes.selector, writes.index), (false, false));
+        let own = scope.index_lineage();
+        assert_eq!(scope.read_lineages(), [own.clone(), Str::from("main")]);
+        let lists = [(own, vec![entry(1, NOW)]), ("main".into(), Vec::new())];
+        assert_eq!(writes(&scope, &lists, 1), (false, false));
+        assert_eq!(writes(&scope, &lists, 2), (true, true));
     }
 
     #[test]
     fn a_run_that_read_no_index_stores_both() {
-        let writes = RemoteView::writes(None, &scope("feat", None), &digest(1), NOW);
+        let writes = RemoteView::writes(None, &digest(1), NOW);
         assert_eq!((writes.selector, writes.index), (true, true));
     }
 

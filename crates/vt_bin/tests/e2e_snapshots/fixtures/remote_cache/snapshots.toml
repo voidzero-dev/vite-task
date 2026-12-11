@@ -10,9 +10,10 @@
 # test it stall the uploads instead, with stalled-remote-cache in front of the
 # backend.
 #
-# The backend predates the `VP-Remote-Cache-Protocol` header, so the tool in
-# front of it states version 2 on each answer, as a current server does. A
-# backend started with `--old-server` states none.
+# The backend implements protocol version 1, so the tool in front of it
+# answers fetches and stores as a version 2 server does, and states version 2
+# on each answer. A backend started with `--old-server` answers as a version 1
+# server, which states no version.
 #
 # A request line shows a fetch that finds no record as `miss`, and lists the
 # entries of one that does by blob number, newest first, with `-` for a record
@@ -326,7 +327,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The server holds no record yet, so each fetch gets a `404`. The answers carry no version, and the run ends with the notice." },
+  ], comment = "The server refuses the first fetch, which names the classes it accepts, with a `400` that states no version. vt sends it again in version 1's shape, and the rest of its requests in that shape. The server holds no record yet, so each fetch gets a `404`, and the run ends with the notice." },
   { argv = [
     "remote-cache-server",
     "run",
@@ -345,7 +346,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "A remote hit gets its answers from the same server, and the run ends with the notice too." },
+  ], comment = "Each run learns the server's version from its first fetch. A remote hit gets its answers from the same server, and the run ends with the notice too." },
   [
     "remote-cache-server",
     "stop",
@@ -750,7 +751,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "Outside GitHub Actions, the upload has no token, so the backend rejects it. The task succeeds." },
+  ], comment = "Outside GitHub Actions, the upload has no token, so the backend rejects it. The task succeeds. The workspace isn't in a repository, so the run reads and writes the index of the runs without a branch, and says so." },
   { argv = [
     "vt",
     "run",

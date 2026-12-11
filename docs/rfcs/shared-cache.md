@@ -7,16 +7,16 @@
 1. A **weak fingerprint**, computed before the task runs, finds the **selectors** that earlier runs recorded: the paths the task read and the env names its tools asked for.
 2. Each selector, applied to the current workspace, gives a **strong fingerprint**. A result stored under that fingerprint is a hit.
 
-A result's key covers the content of every input, so the results of one task's different input states coexist. The client hashes two labels into its keys to keep runs apart:
+A result's key covers the content of every input, so the results of one task's different input states coexist. Two labels keep runs apart:
 
-- **Lineage** is the branch a run belongs to. It decides which selector lists the run reads and writes.
-- **Trust class** is `protected` or `shared`. It decides whose results the run accepts.
+- **Lineage** is the branch a run belongs to. The client hashes it into the keys of selector lists, and it decides which lists the run reads and writes.
+- **Trust class** is `protected` or `shared`. The server derives it from the token of the run that stores a record, and it decides whose records a run accepts.
 
-| Goal                                      | Outcome                                                                                                                       |
-| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| A pull request writes to the remote cache | Its later pushes and the pull requests stacked on it reuse those results. Default-branch runs don't, unless config lets them. |
-| Worktrees share the local cache           | One store per repository, holding the same records as the remote cache.                                                       |
-| The server stays low-level                | It keeps its three endpoints and loses `secondary_key` and the `fallback` response. Keys remain opaque.                       |
+| Goal                                      | Outcome                                                                                                                                                                    |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A pull request writes to the remote cache | Its later pushes and the pull requests stacked on it reuse those results. Default-branch runs don't, unless config lets them.                                              |
+| Worktrees share the local cache           | One store per repository, holding the same records as the remote cache.                                                                                                    |
+| The server stays low-level                | It keeps its three endpoints and loses `secondary_key` and the `fallback` response. Keys remain opaque. It learns one thing about a record: the trust class of its writer. |
 
 Both caches start empty. The cache version goes up and nothing migrates.
 
@@ -66,18 +66,18 @@ Today's post-run fingerprint stores a selector and its observations as one value
 
 ### Records
 
-Each record's key is a digest of a domain tag, the cache version, the OS, the architecture, and the fields below. The server holds four kinds. The local store holds the first three, and its `last_runs` table stands in for the manifest:
+Each record's key is a digest of a domain tag, the cache version, the OS, the architecture, and the fields below. The server holds four kinds, each record in the partition of its writer's [trust class](#trust-class). The local store holds the first three, and its `last_runs` table stands in for the manifest:
 
-| Record       | Key fields                      | Value                                                                                         |
-| ------------ | ------------------------------- | --------------------------------------------------------------------------------------------- |
-| Index entry  | Lineage, weak fingerprint       | A selector's digest and a timestamp. A key keeps its newest N entries.                        |
-| Selector     | The selector's digest           | The compressed selector. It never changes, so a machine fetches it once.                      |
-| Result       | Trust class, strong fingerprint | Observations, the checks for self-written paths, stdout, duration, origin. Blob: the archive. |
-| Run manifest | Lineage                         | For each task of one run: its identity, readable weak-fingerprint fields, selector, result.   |
+| Record       | Key fields                | Value                                                                                         |
+| ------------ | ------------------------- | --------------------------------------------------------------------------------------------- |
+| Index entry  | Lineage, weak fingerprint | A selector's digest and a timestamp. A key keeps its newest N entries.                        |
+| Selector     | The selector's digest     | The compressed selector. It never changes, so a machine fetches it once.                      |
+| Result       | Strong fingerprint        | Observations, the checks for self-written paths, stdout, duration, origin. Blob: the archive. |
+| Run manifest | Lineage                   | For each task of one run: its identity, readable weak-fingerprint fields, selector, result.   |
 
 - **Index entries are a hint.** They answer "which path sets should I try?". A missing entry costs a hit. It can't produce a wrong one, because a result's key covers every observed value.
 - **The client keeps index entries distinct.** It adds an entry to its own lineage when neither that lineage's list nor the default branch's has the selector. Every run reads the default branch's list, so a copy of an entry there would serve no reader. A key's N slots then hold N path sets, which change less often than file contents do. A run whose files predate a task's last N path sets on its base misses that task once.
-- **A result's origin says who produced it:** trust class, branch, commit, and CI run. `vp run -vv` can show it.
+- **A result's origin says who produced it:** branch, commit, and CI run, as the writer's client states them. The trust class comes from the server. `vp run -vv` can show both.
 - **The run manifest is optional.** It serves [miss explanations](#miss-explanations-and-fallback-lookup).
 
 ### Lineage
@@ -85,8 +85,9 @@ Each record's key is a digest of a domain tag, the cache version, the OS, the ar
 A run's lineage is its branch. The run reads the index of its own branch, its base branch, and the default branch, in that order. It writes its own branch's index.
 
 - **One list per branch.** A key keeps N entries. With one list for the repository, the selectors of twenty open pull requests would push out the default branch's, and a default-branch run with unchanged files would miss.
-- **Branch names.** In CI the client takes them from the environment: the head and base branch of a pull request, the pushed branch, or the branch a merge queue targets. On a developer machine it reads the current and default branch from the repository's ref files, without running git, and knows no base. A run with no branch, on a tag or a detached commit, reads the default branch's index and writes none. Config can override the names.
+- **Branch names.** In CI the client takes them from the environment: the head and base branch of a pull request, the pushed branch, or the branch a merge queue targets. On a developer machine it reads the current and default branch from the repository's ref files, without running git, and knows no base. A run with no branch, on a tag, a detached commit or outside a repository, reads and writes one lineage that such runs share, and reads the default branch's. A run that writes there prints a notice that names `cache.sharing.branch`: a CI system other than GitHub Actions sets the branch through it. Config can override the names.
 - **Deep stacks.** A run that uses a selector its base's index lists and the default branch's doesn't adds that selector to its own lineage. For pull requests C on B on A, B's run copies the selectors that A changed, and C finds them in B's index.
+- **The server doesn't check lineage.** A writer can add entries to any lineage's list in its partition. A wrong entry costs a request and can't produce a wrong hit.
 
 ### Trust class
 
@@ -95,33 +96,38 @@ A run's lineage is its branch. The run reads the index of its own branch, its ba
 | Push to the default branch, or its merge queue   | `protected`     | `protected`           |
 | Any other run on the default branch, or on a tag | `shared`        | `protected`           |
 | Pull request, or a run on any other branch       | `shared`        | `protected`, `shared` |
-| Developer machine                                | `shared`        | `protected`, `shared` |
+| Outside GitHub Actions, on a protected branch    | `local`         | `local`, `protected`  |
+| Outside GitHub Actions, on any other branch      | `local`         | every class           |
 
 - **By default, the default branch and tags restore what default-branch pushes built.** What a run accepts follows its ref, whatever started the run. A scheduled or manual run on the default branch and a release run on a tag take no outputs from a pull request's job. This RFC calls the runs in the table's first two rows `protected` runs.
+- **Outside GitHub Actions the branch decides.** Nothing tells the client what started such a run, a developer's build or a job of another CI system, so a run on a protected branch accepts `protected` records alone, as a push there does. Its own results are `local`: the local store keeps them apart from what it fetched, and a run on the same machine accepts them on any branch. A remote cache gives what such a run stores the class of its credentials.
 - **Two kinds of run produce `protected` results:** a push to the default branch and a run of its merge queue. An event such as `pull_request_target` runs on the default branch's ref and can build a pull request's code, so the ref alone doesn't make a result `protected`.
+- **The server assigns the class.** It verifies the token of each store, as it does today to decide whether the run may write, and keeps the record in the partition that token earns: `protected` for a push to a registered branch or a run of its merge queue, `shared` for a pull request. A fetch names the classes it accepts, and the server answers from those partitions alone. A pull request's job can't place a record where a `protected` run reads, whatever its client or its environment claims.
+- **The class covers every record.** A `protected` run reads the index entries, selectors, manifests and results that `protected` writers stored. A key keeps its newest N entries in each partition, so stores from pull requests can't push out the default branch's.
 - **A client stores from the runs the server's write policy accepts.** On the reference server those are pushes to the registered branch, runs of its merge queue, and pull requests. A scheduled or manual run, a run on a tag, a push to another branch and a developer machine read the remote cache and keep their results in the local store. A scheduled run on the default branch hits what the last push built.
 - **Pull requests see each other's results.** A match needs equal inputs, and the repository trusts its own branches. A stack of any depth finds results without knowing its chain.
 - **A pull request from a fork reads and doesn't store.** GitHub gives its job no token, and the reference server serves reads without one.
 - **A merge queue run counts as a push to the branch it targets.** GitHub's `merge_group` run builds the commit that becomes the branch's head. It writes `protected` results and uses that branch as its lineage, so the push after the merge hits them. A group that fails leaves results for a commit that never lands. A later run matches them when its inputs are the same.
-- **Config can let `protected` runs accept `shared` results.** The option is off by default and changes what those runs read. What they produce doesn't change. The client reads it from the `vite.config.*` of the commit it runs, so a pull request can't turn it on for the default branch before its change merges. With it on, a default-branch run after a merge reuses the pull request's results when the merged files equal the ones the pull request built. A task whose selector changed in the pull request, by an added file for example, still runs once on the default branch: the new selector sits in the pull request's lineage, which the default branch doesn't read. The option also restores outputs from toolchains the fingerprint can't see.
-- **The server doesn't enforce the class.** A client that follows this RFC writes `protected` results from default-branch pushes and merge queue runs alone. The class is a convention among writers the repository trusts. [Server changes](#server-changes) shows how two namespaces add enforcement without new server code.
-- **Config can name more protected branches,** such as release branches.
+- **Config can let `protected` runs accept `shared` results.** The option is off by default and adds `shared` to the classes those runs name in a fetch. Their own records stay `protected`. The client reads it from the `vite.config.*` of the commit it runs, so a pull request can't turn it on for the default branch before its change merges. With it on, a default-branch run after a merge reuses the pull request's results when the merged files equal the ones the pull request built. A task whose selector changed in the pull request, by an added file for example, still runs once on the default branch: the new selector sits in the pull request's lineage, which the default branch doesn't read. The option also restores outputs from toolchains the fingerprint can't see.
+- **Config can name more protected branches,** such as release branches. A run on one accepts `protected` records alone. Its pushes store `protected` records once the server registers the branch too.
+- **A server without partitions gets no pull request stores.** Against a version 1 server the client stores from pushes to the registered branch alone, and reads every entry as `protected`. [Compatibility](#compatibility) says what that leaves open.
 
 ### Differences from BuildXL
 
 BuildXL's [two-phase lookup](https://github.com/microsoft/BuildXL/blob/main/Documentation/Wiki/Advanced-Features/Two-Phase-Cache-Lookup.md) uses the same split: weak fingerprint, path set, strong fingerprint. Its `GetSelectors` call returns pairs of a path set and a digest of the observations, one pair per stored state. The client compares digests on its side and asks for one result.
 
-This design lists path sets without observation digests. The server keeps the newest N entries of a key, and a list with one entry per state would reach back N states, as the cache does today. The cost is a request for each candidate selector, and for each trust class the run accepts, that returns `404` when no result exists.
+This design lists path sets without observation digests. The server keeps the newest N entries of a key, and a list with one entry per state would reach back N states, as the cache does today. The cost is a request for each candidate selector that returns `404` when no result exists.
 
 ## Server API
 
 ```text
-POST {endpoint}/fetch    { key: bytes }
-  200  { entries: [{ value: bytes, blob_id: string | null }] }    newest first, at most N
+POST {endpoint}/fetch    { key: bytes, accept: [string] }        the classes to answer from
+  200  { entries: [{ value: bytes, blob_id: string | null, class: string }] }
+       `protected` entries first, newest first within a class, at most N of each
   404
 
 POST {endpoint}/store    multipart: metadata { key: bytes, value: bytes }, optional blob
-  200
+  200                                              the token decides the entry's class
 
 GET  {endpoint}/blob/{blob_id}
   200  raw bytes
@@ -129,10 +135,13 @@ GET  {endpoint}/blob/{blob_id}
 Every response:  VP-Remote-Cache-Protocol: 2
 ```
 
-- **Semantics.** A store adds an entry to its key. A key keeps its newest N entries, and each entry expires after the namespace's retention. Keys, values and blobs are opaque. N is a setting of the namespace, 8 by default on the reference server.
-- **Changes from today.** `secondary_key` leaves both requests, and the `fallback` response leaves fetch. Keys shrink from up to 16 KiB to 32 bytes. Every response gains the `VP-Remote-Cache-Protocol` header.
-- **Protocol version.** The server states the version of this API that it implements, an integer, in `VP-Remote-Cache-Protocol`. This RFC is version 2: these endpoints, with the write policy of [Server changes](#server-changes). A server that sends no header is version 1, today's. A later change to the API raises the number.
-- **Server requirements.** An object store that lists a prefix newest first and expires objects can implement all three endpoints. It needs no second index and no transaction across keys.
+- **Semantics.** A store adds an entry to its key, in the partition of the writer's class. A key keeps its newest N entries in each partition, and each entry expires after the namespace's retention. Keys, values and blobs are opaque. N is a setting of the namespace, 8 by default on the reference server.
+- **Partitions.** A fetch names the classes it accepts in `accept`: `protected`, `shared`, or both. Without the field the server answers from `protected` alone, so a client that knows no classes never reads a pull request's record. A server skips a class name it doesn't know. An entry carries `class` when the request named classes.
+- **Changes from today.** `secondary_key` leaves both requests, and the `fallback` response leaves fetch. Keys shrink from up to 16 KiB to 32 bytes. Fetch gains `accept` in its request and `class` in each entry. Every response gains the `VP-Remote-Cache-Protocol` header.
+- **Protocol version.** The server states the version of this API that it implements, an integer, in `VP-Remote-Cache-Protocol`. This RFC is version 2: these endpoints, with partitions and the write policy of [Server changes](#server-changes). A server that sends no header is version 1, today's. A later change to the API raises the number.
+- **Fields a peer doesn't know.** From version 2 on, a server ignores the request fields it doesn't know, in a fetch and in a store's metadata, and a client ignores the response fields it doesn't know. A later version adds a field without a refused request on either side. Each new field comes with a new version number, so the version in a response says which fields the server acted on: a client that sent a later version's field reads the answer by the rules of the version the server states. A new field is designed so that an answer without it is the cautious one, as a fetch without `accept` reads `protected` alone.
+- **A version 1 server gets version 1 requests.** The client sends a version 2 request first. When the answer is `400` without `VP-Remote-Cache-Protocol`, it sends the request again in version 1's shape: an empty `secondary_key` and no `accept`. An answer to that without the header says the server is version 1, and the client keeps that shape for the rest of the run. The first fetch to an endpoint goes alone and the others follow its answer, so a run spends one request on finding out. `accept` is the last field to cost a repeated request: today's reference server refuses a field it doesn't know, and a version 2 server ignores it.
+- **Server requirements.** An object store that lists a prefix newest first and expires objects can implement all three endpoints, with one prefix per partition. It needs no second index and no transaction across keys. It must tell a `protected` writer from a `shared` one, by token or by credential.
 - **The client can't ask for N or the retention.** It assumes the reference server's defaults, 8 entries and 7 days, unless config names the namespace's values.
 
 ## Client workflow
@@ -140,16 +149,16 @@ Every response:  VP-Remote-Cache-Protocol: 2
 ### Lookup
 
 1. Compute the weak fingerprint and hash the files matching the input globs.
-2. **Local store.** Read the index for the weak fingerprint. For each selector, hash its paths and compute the strong fingerprint. Read the result. On a match, check its origin against the run's trust class and check the self-written paths, then restore the outputs.
+2. **Local store.** Read the index for the weak fingerprint. For each selector, hash its paths and compute the strong fingerprint. Read the result in each class the run accepts. On a match, check the self-written paths, then restore the outputs.
 3. **Remote cache,** after a local miss, when the run reads it:
    - Fetch the index of each lineage, in parallel.
    - In parallel with those, probe the remote results for the strong fingerprints step 2 computed. A developer machine that pulled new commits hits here in one round trip.
    - Fetch the selectors the machine doesn't have, and compute their strong fingerprints.
-   - Probe the results the run's trust class accepts, `protected` first.
+   - Probe the results: one request per strong fingerprint, naming the classes the run accepts. The server puts `protected` entries first.
    - On a match, check the self-written paths, download the blob, restore the outputs, and record the selector and the result in the local store.
 4. With no match, run the task.
 
-A lookup tries at most N selectors in each store. In the local store those are the selector of this worktree's last run of the task and the most recently used. In the remote cache they are the newest across the lineages' lists, duplicates removed. A cold miss then makes at most 3 index fetches, N selector fetches and 2N probes.
+A lookup tries at most N selectors in each store. In the local store those are the selector of this worktree's last run of the task and the most recently used. In the remote cache they are the newest across the lineages' lists, duplicates removed. A cold miss then makes at most 3 index fetches, N selector fetches and 2N probes: N for the selectors the machine holds and N for the ones it fetched.
 
 One run hashes a file once. Candidate selectors of a task overlap, and tasks share dependencies, so the client keeps a path-to-hash table for the run and invalidates the paths each task writes.
 
@@ -187,7 +196,7 @@ With a merge queue, the queue's run does the build in the "`feat` merges" row, a
 - **Archives are immutable.** A second input state adds an archive and leaves the first. [Limits](#limits) says when the store removes them.
 - **`VITE_CACHE_PATH` names the store's folder.** Worktrees that name the same folder share results.
 - **A run that can't write the store runs without a local cache.** It prints one notice, executes its tasks, and still uses the remote cache. It saves no summary for `vp run --last-details`. `vp`'s other caches skip a failed write the same way.
-- **Origin applies here too.** A `protected` run on a self-hosted runner skips local results whose origin is `shared`.
+- **The class applies here too.** The local store keeps a result under the class of its run, `local` outside GitHub Actions, or under the class the server stated for a remote hit. A `protected` run on a self-hosted runner skips local `shared` results.
 
 Records hold paths relative to the workspace root, as today, so one worktree's records fit another's. Outputs that embed absolute paths carry them into the other worktree. Remote hits from CI have the same limit.
 
@@ -275,7 +284,7 @@ Under this RFC a remote miss is a `404` on a strong fingerprint. No entry under 
 
 ### The run manifest
 
-A run that writes to the remote cache stores one manifest at its end, keyed by lineage. The server keeps the newest N per lineage.
+A run that writes to the remote cache stores one manifest at its end, keyed by lineage. The server keeps the newest N per lineage in each partition.
 
 On a cold miss, the client fetches the manifests of its lineages once per run and takes the newest that lists the task. It compares weak-fingerprint fields first. When they match, it fetches that run's result and compares observations.
 
@@ -285,15 +294,15 @@ On a cold miss, the client fetches the manifests of its lineages once per run an
 
 ### Removing fallback without a breaking change
 
-1. The client treats a `fallback` response as a miss and sends an empty `secondary_key`. The server then keeps one association row per namespace.
-2. The server accepts requests without `secondary_key` and stops writing associations.
-3. The server drops the table, and the client drops the field.
+1. Against a version 1 server, the client treats a `fallback` response as a miss and sends an empty `secondary_key`. The server then keeps one association row per namespace.
+2. A version 2 server accepts requests without `secondary_key` and stops writing associations. The client sends it none.
+3. The server drops the table. The client drops version 1's request shape when no version 1 server remains.
 
 An older client against a newer server gets `exact` or `404`, both of which it handles. The cache version changes with this RFC, so old and new clients share no entries at any step.
 
 ## Client HTTP changes
 
-A lookup makes more requests than today's fetch and download: an estimated 6 to 8 for a hit on a cold CI machine in a pull request, and 2 to 4 on a developer machine. A cold miss tries every candidate, at most 3 + 3N requests: 27 at N = 8, against one today. A lookup sends its requests in parallel, and so do the other tasks that start with it. The server's endpoints don't change. The client changes how it connects for one of them and caps how many it sends at once:
+A lookup makes more requests than today's fetch and download. A hit of a task with inferred inputs and one candidate selector takes 4 to 6 on a cold CI machine, and 3 to 4 on a developer machine that holds the selector. A hit of a task that names its inputs takes two, as today. A cold miss tries every candidate, at most 3 + 3N requests: 27 at N = 8, against one today. A lookup sends its requests in parallel, and so do the other tasks that start with it. The server's endpoints don't change. The client changes how it connects for one of them and caps how many it sends at once:
 
 | Requests                  | Today           | With this RFC                                                     |
 | ------------------------- | --------------- | ----------------------------------------------------------------- |
@@ -301,6 +310,7 @@ A lookup makes more requests than today's fetch and download: an estimated 6 to 
 | `store` and blob download | Pooled HTTP/1.1 | Pooled HTTP/1.1                                                   |
 
 - **Fetches share one HTTP/2 connection.** Index, selector and result fetches are small. On HTTP/1.1 each fetch in flight needs its own connection, and a CI job starts with none, so a burst of lookups pays one TLS handshake per connection. Multiplexed, the burst pays one.
+- **The first fetch to an endpoint goes alone.** The others wait for its answer. It opens the connection they share, where a burst that found none open would open one per fetch, and its answer states the server's version.
 - **At most 16 fetches are in flight per endpoint.** Today the client caps uploads alone, and an HTTP/2 connection carries any number of requests at once. The reference server admits 32 reads per isolate and holds the rest for up to 10 seconds, which is also the client's fetch timeout. Four tasks that look up together, the default concurrency, can send that many.
 - **Stores and blob downloads stay on pooled HTTP/1.1 connections.** The client moved every request to HTTP/1.1 in [vite-task#1016](https://github.com/voidzero-dev/vite-task/pull/1016), after a shared HTTP/2 connection stalled for 31 seconds alongside a failing upload and 28 fetches failed at once. Large bodies stay off the connection the fetches use.
 - **The rest of that change stays:** the 10-second fetch timeout, the retries, the cap of 4 concurrent uploads, and the outage breakers. The HTTP/2 connection sends keep-alive pings, so a stalled connection closes and the retry opens another. A fetch that still fails is a miss.
@@ -309,32 +319,35 @@ A lookup makes more requests than today's fetch and download: an estimated 6 to 
 
 ## Server changes
 
-| Change                                                              | Needed for                                              |
-| ------------------------------------------------------------------- | ------------------------------------------------------- |
-| None to the endpoints                                               | The model: keys and values are opaque already           |
-| Accept pull requests from the same repository whatever their base   | Stacked pull requests writing                           |
-| Accept `merge_group` runs whose queue targets the registered branch | Merge queue runs writing `protected` results            |
-| Operators turn on pull request uploads and raise the entry limit    | Pull requests writing. A key now holds one input state. |
-| Make `secondary_key` optional, then remove associations             | Removing fallback                                       |
-| Send `VP-Remote-Cache-Protocol: 2` on every response                | The client's notice about an old server                 |
+| Change                                                                                               | Needed for                                              |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| Keep each entry in the partition of its writer's class, and answer a fetch from the classes it names | Trust class                                             |
+| Accept pull requests from the same repository whatever their base                                    | Stacked pull requests writing                           |
+| Accept `merge_group` runs whose queue targets the registered branch                                  | Merge queue runs writing `protected` results            |
+| Register more than one protected branch                                                              | Pushes to release branches storing `protected` records  |
+| Operators turn on pull request uploads and raise the entry limit                                     | Pull requests writing. A key now holds one input state. |
+| Make `secondary_key` optional, then remove associations                                              | Removing fallback                                       |
+| Ignore the request fields it doesn't know                                                            | Later versions adding fields without a refused request  |
+| Send `VP-Remote-Cache-Protocol: 2` on every response                                                 | The client's notice about an old server                 |
 
-The two acceptance rules are code changes to the write policy. The header ships with them, and with requests that lack `secondary_key` accepted: a server that states version 2 does all three. For `merge_group`, the server checks the token's `event_name` and that `ref` is a queue branch of the registered branch (`refs/heads/gh-readonly-queue/<branch>/*`).
+Partitions and the two acceptance rules are code changes: to where an entry lives, and to the write policy. The header ships with them, with requests that lack `secondary_key` accepted, and with unknown request fields ignored: a server that states version 2 does all five. For `merge_group`, the server checks the token's `event_name` and that `ref` is a queue branch of the registered branch (`refs/heads/gh-readonly-queue/<branch>/*`).
 
-**Two namespaces, optional.** A deployment can register one namespace for `protected` records, with pull request uploads off, and one for `shared` records, with them on. A `shared` run reads both. A `protected` run reads its own, unless config lets it accept `shared` results. Each writes to the one its trust class names. The write policy then rejects a pull request's attempt to write a `protected` result, and the `shared` namespace gets its own retention and limits. The deployment's limits span every namespace, so the `shared` namespace's limits sit below them. Each namespace holds the selectors its index entries point to.
+**Partitions.** The write policy verifies each store's token already, and today it drops what it learned once the store is admitted. The server keeps it: an entry is `protected` when its token comes from a push to a registered branch or from a run of that branch's merge queue, and `shared` otherwise. The class sits beside the key in where an entry lives, so each partition keeps its own newest N entries of a key. A fetch reads the partitions its `accept` field names, and `protected` alone without the field. A server that authenticates stores another way maps each credential to a class. The `shared` partition can take key and byte limits of its own, so pull requests can't fill the namespace and block the default branch's stores.
 
 ## Compatibility
 
 Every key carries the cache version, so old and new clients share no entries and nothing migrates. The endpoints keep their shape, so each pairing of client and server works:
 
-|            | Old server                                                                             | New server                                                          |
-| ---------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| Old client | Today                                                                                  | Hits as today. A cold miss loses the reason that fallback supplied. |
-| New client | Works, with a notice. Stacked pull requests and merge queue runs read and can't write. | This RFC                                                            |
+|            | Old server                                                                                                            | New server                                                                                          |
+| ---------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Old client | Today                                                                                                                 | Hits as today, from `protected` records alone. A cold miss loses the reason that fallback supplied. |
+| New client | Works, with a notice. Pushes to the registered branch store. Pull requests and merge queue runs read and don't store. | This RFC                                                                                            |
 
-- **The default branch upgrades before pull request uploads turn on.** An old client has no trust class. Its default-branch build would restore what a pull request stored, the problem in [vite-plus-remote-cache-cloudflare#42](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/42).
+- **Pull request uploads turn on with the server's upgrade.** A version 2 server answers a client that names no class from `protected` alone. An old client's default-branch build can't restore what a pull request stored, the problem in [vite-plus-remote-cache-cloudflare#42](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/42), so a repository upgrades its clients in any order.
+- **A version 1 server with pull request uploads on stays as exposed as today.** It can't tell a reader who stored an entry, so the client reads every entry as `protected`. The client stores no pull request's result there, and a job that calls the API itself still can.
 - **The server keeps its 16 KiB key limit while old clients remain.** New keys are 32 bytes. Old clients send whole keys.
-- **The client drops `secondary_key` at its first cache version bump after the reference server accepts requests without it,** step 2 of [removing fallback](#removing-fallback-without-a-breaking-change). Until then it sends the field empty, which today's reference server accepts. That server answers `400` to a request that lacks the field, so other servers take that release as their deadline.
-- **A new client says when its server is old.** A version 1 server sends no `VP-Remote-Cache-Protocol`, so its first answer to a fetch or a store gives it away, the `404` of a server that holds nothing included. A run that got such an answer prints a notice below its summary, once: the server's version, the version the client expects, and what the gap costs. An error status without the header can come from a proxy in front of the server, so it doesn't count. A run that sends no request, such as one with only local hits, prints nothing.
+- **The client picks a request's shape by the server's version.** A version 2 server gets requests without `secondary_key`. A version 1 server gets the field empty, which today's reference server accepts, and no `accept`.
+- **A new client says when its server is old.** A version 1 server sends no `VP-Remote-Cache-Protocol`. It refuses the run's first request, and its answer to the repeated one gives it away, the `404` of a server that holds nothing included. A run that got such an answer prints a notice below its summary, once: the server's version, the version the client expects, and what the gap costs. An error status without the header can come from a proxy in front of the server, so it doesn't count. A run that sends no request, such as one with only local hits, prints nothing.
 
 ## Changes to existing behaviour
 
@@ -345,14 +358,16 @@ Every key carries the cache version, so old and new clients share no entries and
 - A local miss no longer deletes the previous state's result.
 - On a cold machine, a miss's reason comes from the run manifest. The task waits up to 300 ms for it, and a later reason appears in the full summary alone.
 - A default-branch run after a merge still runs the tasks the pull request changed, unless a merge queue built that commit or config lets `protected` runs accept `shared` results.
+- A pull request's run stores to the remote cache where the server states version 2. Against today's server it reads and doesn't store, also in a namespace that has pull request uploads on.
 - On a runner that keeps the local store between runs, a scheduled or manual run on the default branch no longer hits the results that earlier scheduled or manual runs produced.
 - The client sends `fetch` requests over one HTTP/2 connection, at most 16 at a time. Stores and blob downloads stay on HTTP/1.1.
 
 ## Costs and risks
 
 - **A miss hashes more.** Today validation stops at the first changed file. A strong fingerprint needs every path of every candidate selector. The per-run hash table lets the post-run fingerprint reuse those hashes, so the expected net cost is small. Nobody has measured it.
-- **A lookup makes more requests.** A cold hit takes an estimated 6 to 8, against two today, and a cold miss takes up to 27, against one. [Client HTTP changes](#client-http-changes) caps the fetches in flight. The reference server reads one object for each entry of a fetched key. A [batch endpoint](#alternatives-considered) can cut the count later.
-- **The key count grows, and a full namespace rejects stores.** Today a namespace holds about one key per task. Here each input state of each task is a key, and so is each selector, each index list and each lineage's manifest. The reference server counts keys against a limit, 20,000 by default, and past it rejects every store that adds a key, the default branch's included. Past the byte limit it rejects every store. Operators raise the limits, shorten the retention, or give `shared` records their own namespace.
+- **A lookup makes more requests.** A [measured sequence of runs](#measured-request-cost) sent 2.3 times the requests it sends today, with 36% fewer metadata bytes and the same blob bytes, from a client that sent one probe per class. A cold hit of a task with inferred inputs takes 4 to 6 requests with one candidate selector, against two today, and a cold miss takes up to 27, against one. [Client HTTP changes](#client-http-changes) caps the fetches in flight. The reference server reads one object for each entry of a fetched key. A [batch endpoint](#alternatives-considered) can cut the count later.
+- **The key count grows, and a full namespace rejects stores.** Today a namespace holds about one key per task. Here each input state of each task is a key, and so is each selector, each index list and each lineage's manifest. The reference server counts keys against a limit, 20,000 by default, and past it rejects every store that adds a key, the default branch's included. Past the byte limit it rejects every store. Operators raise the limits or shorten the retention, and a server can cap the `shared` partition below the namespace's limits.
+- **`shared` readers trust every writer.** A pull request's job can store any result in `shared`, with any archive, and the server takes it. Pull requests and developer machines restore `shared` results, and a restore writes the archive's files into the worktree. The repository gives the code its pull request jobs run, dependencies included, the trust it gives its branches. `protected` runs stand outside that: they read `protected` records alone.
 - **Small stores are costly on the reference server.** A store reserves about 10 MiB whatever its size ([vite-plus-remote-cache-cloudflare#48](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/48)), an isolate admits two at a time, and a run waits for its uploads before it exits. Small stores stay rare: a selector and an index entry when a task's path set is new to its branch and to the default branch, an index entry for a hit in a stack, and one manifest per run.
 - **Parallel jobs store duplicates.** Jobs of one push that run the same task read the same lists before any of them stores, and each adds its entry. With k such jobs, a selector takes k of a key's N slots, and the list reaches back N/k path sets. The jobs also store k results under one key, and a fetch returns every one.
 - **Expiry can cause a miss.** The server doesn't extend retention on reads. An index entry can expire before the results it leads to, so the client stores a fresh index entry and selector when the newest one is older than half the retention. The list holds both until the older one expires. Results expire as they do today: a task whose inputs never change runs once per retention period.
@@ -366,10 +381,47 @@ Every key carries the cache version, so old and new clients share no entries and
 - **A run that can't write the user's cache directory loses its local cache.** A sandbox that keeps the home directory read-only is the common case. Each run there executes its tasks unless the remote cache has them. Letting the sandbox write `<cache>/projects` restores the local cache.
 - **The local store has no size limit.** Age alone bounds it: a week of runs across every worktree, and each worktree's last state until that worktree goes idle. `vp cache clean` empties it sooner.
 
+### Measured request cost
+
+The client on `main` (e0c872c1) and this RFC's client ran the same sequence against the reference server, through a proxy that counted each request, over HTTP/1.1 on loopback. The workspace has 4 packages and 8 tasks. Four tasks name their inputs and write a 48 KB output. Four have inferred inputs and read 101 files each. A row is one `vp run` of all 8 tasks, and a new runner starts with an empty local store. Each cell reads today → this RFC.
+
+| Run                                            | Requests  | Fetches  | Stores  | Metadata KB   | Header KB    |
+| ---------------------------------------------- | --------- | -------- | ------- | ------------- | ------------ |
+| Default branch: first push, empty remote cache | 16 → 30   | 8 → 13   | 8 → 17  | 30.8 → 19.5   | 14.6 → 29.2  |
+| Default branch: re-run, no change, new runner  | 12 → 21   | 8 → 16   | 0 → 1   | 19.7 → 14.9   | 5.0 → 9.6    |
+| Default branch: push 2, one file changed       | 13 → 26   | 8 → 20   | 2 → 3   | 25.2 → 21.1   | 7.3 → 13.7   |
+| Default branch: push 5, one file changed       | 13 → 26   | 8 → 20   | 2 → 3   | 33.4 → 24.6   | 7.3 → 13.7   |
+| Pull request: first run, one file changed      | 13 → 40   | 8 → 34   | 2 → 3   | 36.2 → 27.3   | 7.5 → 19.6   |
+| Pull request: re-run, no change, new runner    | 12 → 33   | 8 → 28   | 0 → 1   | 36.1 → 16.2   | 5.0 → 14.6   |
+| Developer machine: default branch, empty store | 12 → 28   | 8 → 24   | 0 → 0   | 36.1 → 14.3   | 5.0 → 11.5   |
+| Developer machine: one file changed locally    | 2 → 6     | 2 → 6    | 0 → 0   | 4.9 → 0.7     | 0.8 → 2.5    |
+| Developer machine: run again, no change        | 0 → 0     | 0 → 0    | 0 → 0   | 0 → 0         | 0 → 0        |
+| All 12 runs of the sequence                    | 132 → 301 | 82 → 234 | 20 → 37 | 320.1 → 205.6 | 74.5 → 161.0 |
+
+Requests are fetches, stores and blob downloads together. Metadata is every request and response body except blobs. Both clients download the same blobs: 30 downloads and 1,416 KB of blob bytes over the sequence. With blobs and headers, the sequence moves 1,811 KB today and 1,783 KB here.
+
+The measured client predates the server's partitions: it hashed the trust class into each result's key and sent one probe per class. After a local miss, today's client sends one fetch per task. The measured client sent, for a task whose lists name one selector:
+
+| Task                  | Hit       | Miss      |
+| --------------------- | --------- | --------- |
+| Inputs named by globs | T         | T + L     |
+| Inferred inputs       | L + 1 + T | L + 1 + T |
+
+T is the number of trust classes the run accepts: 1 for a push to a protected branch, 2 for a pull request or a developer machine. With partitions a probe names its classes in one request, so T is 1 for every run: the pull request and developer machine runs of the sequence send one fetch less per task, an estimated 200 fetches against the 234 measured. L is the number of lineages it reads: 1 on the default branch, 2 on a branch cut from it, 3 for a stacked pull request. The 1 is the selector, which a machine that already holds it skips. A miss on a machine with no earlier run of the task adds the fetches of [the run manifest](#the-run-manifest): one per lineage per run, and one result per missed task.
+
+- **Bodies shrink.** A fetch request carries a 32-byte key in 54 bytes, against a whole key in 1,117. A fetch response averages 621 bytes, against 2,192: today a key collects every input state of its task and a fetch returns them all, so the default branch's fetch responses grew from 11.1 KB at push 2 to 19.2 KB at push 5. Here a key holds one state.
+- **Headers double in this measurement, and HTTP/2 isn't in it.** A fetch costs about 430 header bytes over HTTP/1.1, and a store about 1,400, most of it the upload token. Over HTTPS the fetches of this RFC share an HTTP/2 connection, which compresses repeated headers. Nobody has measured that.
+- **A run that hits every task still stores.** Its remote hits go into a manifest, so a CI run with no change makes one store and one token request where today it makes none.
+- **A cold hit of a task with inferred inputs takes three round trips in a row,** index, selector and result, where today it takes one. The requests of one round trip go out together.
+- **The mix decides the ratio.** Half of the sample's tasks have inferred inputs. A workspace with more of them, or with more pull request runs, sends more requests per task than this one.
+
 ## Alternatives considered
 
 - **More entries per key.** It keeps one request per lookup. Slots still hold input states, so reach stays at N states for the whole repository.
-- **Per-pull-request scopes on the server** ([vite-plus-remote-cache-cloudflare#16](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/16)). The server would route scopes, merge them on fetch, and expire them. Lineage and trust class give the same separation from the client, and the local cache gains nothing from server scopes.
+- **Per-pull-request scopes on the server** ([vite-plus-remote-cache-cloudflare#16](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/16)). The server would keep a scope per pull request, merge scopes on fetch, and expire them. This RFC takes the part that needs the server: two partitions by the writer's class, which a pull request's job can't choose. Lineage stays in the client. Its lists are hints that nothing needs to enforce, and the local cache uses the same lists.
+- **Trust class hashed into the key by the client.** The server would need no change. A pull request's job holds a valid token, so it could store under a `protected` key by setting two environment variables, and the default branch would restore the result.
+- **Two namespaces, one per class.** Today's write policy would enforce the split: pull request uploads off in one namespace, on in the other. Each repository would configure two endpoints, a wrong pairing would go unnoticed, and each further level of trust would need another namespace.
+- **Signed results.** Runs on a protected branch would sign with a key that pull request jobs can't read, and readers would verify with a public key in the config. It works with any server. Each repository would manage a key pair, and stores from pull requests could still push out the default branch's entries. It can come later for servers that can't tell writers apart.
 - **Index entries that embed the selector.** A cold machine would save a round trip and up to N requests per task, and it downloads every candidate either way. A machine with history would download them again on each remote lookup, and a selector that several lineages list would be stored once in each. Measurements of requests against bytes can reopen the choice.
 - **Lineage from commit ancestry.** It matches "the work a run builds on" better than branch names do. CI checkouts are shallow by default, so the client can't walk history there.
 - **No trust class.** The default branch would reuse a merged pull request's results. It would also restore outputs from unreviewed code and from toolchains the fingerprint can't see. A repository that accepts that trade turns on the option in [Trust class](#trust-class).

@@ -36,6 +36,13 @@ const runs: Record<string, { event_name: string; ref: string; env?: Record<strin
     ref: 'refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef',
   },
   'scheduled-main': { event_name: 'schedule', ref: repository.branch },
+  // A pull request whose job sets the variables of a push to `main`, as a
+  // workflow can. Its token still says it is a pull request.
+  'pull-request-claiming-push': {
+    event_name: 'pull_request',
+    ref: 'refs/pull/3/merge',
+    env: { GITHUB_EVENT_NAME: 'push', GITHUB_REF: repository.branch },
+  },
 };
 
 export const defaultRequestToken = 'main-push';

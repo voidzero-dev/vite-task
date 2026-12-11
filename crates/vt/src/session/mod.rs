@@ -696,19 +696,26 @@ impl<'a> Session<'a> {
         })
     }
 
-    /// Tell the user, once per run, that a remote cache server which
-    /// answered it implements an older protocol version than this client
-    /// speaks.
+    /// Tell the user, once per run, what the run's remote cache lacks: a
+    /// server which answered it implements an older protocol version than
+    /// this client speaks, or the run stored without knowing its branch.
     #[expect(clippy::print_stderr, reason = "the notice is for the user, whatever the reporter")]
-    fn warn_about_an_old_remote_server(&self, cache: &ExecutionCache) {
+    fn warn_about_the_remote_cache(&self, cache: &ExecutionCache) {
         if let Some(server) = cache.old_remote_server_protocol() {
             eprintln!(
                 "{program}: the remote cache server implements protocol version {server}, and \
-                 this {program} expects version {expected}. Upgrade the server: it rejects \
-                 results from stacked pull requests and merge queue runs, and later {program} \
-                 releases need version {expected}.",
+                 this {program} expects version {expected}. Upgrade the server: until then, \
+                 pull requests and merge queue runs read the cache and store nothing.",
                 program = self.program_name,
                 expected = vt_remote_cache::PROTOCOL_VERSION,
+            );
+        }
+        if cache.wrote_remote_without_branch() {
+            eprintln!(
+                "{program}: this run knows no branch, so its remote cache index is shared with \
+                 every other run that knows none. Set `cache.sharing.branch`, for example from \
+                 the CI system's branch variable.",
+                program = self.program_name,
             );
         }
     }
@@ -902,7 +909,7 @@ impl<'a> Session<'a> {
         let uninterrupted = tokio_util::sync::CancellationToken::new();
         cache.finish_run(&uninterrupted).await;
         cache.wait_for_uploads(&uninterrupted).await;
-        self.warn_about_an_old_remote_server(cache);
+        self.warn_about_the_remote_cache(cache);
         match outcome {
             // Cache hit or process exited 0 — success. This is a real run,
             // so nothing is `WouldSpawn`.

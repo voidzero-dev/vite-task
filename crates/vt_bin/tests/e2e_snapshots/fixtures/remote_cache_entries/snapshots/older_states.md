@@ -91,7 +91,6 @@ $ vtt cp src/a.txt output.txt ◉ remote cache hit, replaying
 ---
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [2]
-[remote-cache] POST /fetch miss
 [remote-cache] GET /blob/2 200
 ```
 

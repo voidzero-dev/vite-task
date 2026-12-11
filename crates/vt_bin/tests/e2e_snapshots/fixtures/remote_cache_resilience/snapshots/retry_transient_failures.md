@@ -47,7 +47,6 @@ $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [1]
 [remote-cache] POST /fetch 503
-[remote-cache] POST /fetch miss
 [remote-cache] GET /blob/1 503
 [remote-cache] GET /blob/1 truncate
 [remote-cache] GET /blob/1 200

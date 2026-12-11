@@ -18,10 +18,10 @@ $ vtt print-file src/a.txt
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
-[remote-cache] POST /store 200
-[remote-cache] POST /store 200
-[remote-cache] POST /store 200
+[remote-cache] POST /store 200 shared
+[remote-cache] POST /store 200 shared
+[remote-cache] POST /store 200 shared
+[remote-cache] POST /store 200 shared
 ```
 
 ## `vt cache clean`
@@ -33,20 +33,20 @@ As on another machine: the local store is empty.
 
 ## `VP_REMOTE_CACHE=read-write ACTIONS_ID_TOKEN_REQUEST_TOKEN=stacked-pull-request VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run read`
 
-A pull request stacked on `feature` reads the index of its own branch `stacked`, of `feature` and of `main`, and restores the result the first pull request stored. The backend takes uploads only from pull requests for `main`, so it rejects the index entry for `stacked`.
+A pull request stacked on `feature` reads the index of its own branch `stacked`, of `feature` and of `main`, and restores the result the first pull request stored. It stores an index entry for `stacked`, so a pull request stacked on this one finds the selector, and its manifest.
 
 ```
 $ vtt print-file src/a.txt ◉ remote cache hit, replaying
 1
 ---
 vt run: remote cache hit.
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [shared -]
+[remote-cache] POST /fetch 200 exact [shared -]
+[remote-cache] POST /fetch 200 exact [shared -]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
-[remote-cache] POST /store 403
+[remote-cache] POST /store 200 shared
+[remote-cache] POST /store 200 shared
 ```
 
 ## `remote-cache-server stop`

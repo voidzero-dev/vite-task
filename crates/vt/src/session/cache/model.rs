@@ -2,12 +2,16 @@
 //! remote cache: the digests that key each record, and the two labels a run
 //! hashes into them.
 //!
-//! | Record      | Key fields                      |
-//! | ----------- | ------------------------------- |
-//! | Index entry | Lineage, weak fingerprint       |
-//! | Selector    | The selector's digest           |
-//! | Result      | Trust class, strong fingerprint |
-//! | Manifest    | Lineage                         |
+//! | Record      | Key fields                |
+//! | ----------- | ------------------------- |
+//! | Index entry | Lineage, weak fingerprint |
+//! | Selector    | The selector's digest     |
+//! | Result      | Strong fingerprint        |
+//! | Manifest    | Lineage                   |
+//!
+//! Each record also has the trust class of the run that stored it. The local
+//! store keys results by it, and a remote cache's server keeps the entries
+//! of each class in a partition of their own.
 //!
 //! A weak fingerprint covers what `vp run` knows before a task starts. A
 //! selector, recorded by an earlier run, says what else the task depends on.
@@ -16,9 +20,10 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use vt_path::RelativePathBuf;
+use vt_remote_cache::Class;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite, error::WriteResult};
 
@@ -134,17 +139,23 @@ pub fn strong_fingerprint(
         .finish())
 }
 
-/// Whose results a run accepts, and what its own results count as.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, SchemaWrite, SchemaRead, Serialize, Deserialize,
-)]
-#[serde(rename_all = "kebab-case")]
+/// Whose results a run accepts, and what its own results count as in the
+/// local store.
+///
+/// The remote cache's server assigns `protected` or `shared` to each entry
+/// from the credentials of the run that stored it, and a result fetched from
+/// it keeps that class in the local store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrustClass {
     /// Built by a push to a protected branch, or by its merge queue.
     Protected,
-    /// Built by any other run: a pull request, another branch, a scheduled
-    /// or manual run, or a developer machine.
+    /// Built by any other run in CI: a pull request, another branch, a
+    /// scheduled or manual run.
     Shared,
+    /// Built by this machine outside GitHub Actions. Such a result is in no
+    /// remote cache under this class: the server assigns the class of what
+    /// the machine stores there.
+    Local,
 }
 
 impl TrustClass {
@@ -154,6 +165,7 @@ impl TrustClass {
         match self {
             Self::Protected => 0,
             Self::Shared => 1,
+            Self::Local => 2,
         }
     }
 
@@ -162,6 +174,7 @@ impl TrustClass {
         match column {
             0 => Some(Self::Protected),
             1 => Some(Self::Shared),
+            2 => Some(Self::Local),
             _ => None,
         }
     }
@@ -171,14 +184,26 @@ impl TrustClass {
         match self {
             Self::Protected => "protected",
             Self::Shared => "shared",
+            Self::Local => "local",
+        }
+    }
+
+    /// The class of a remote entry that the server put in the partition
+    /// `class`. An entry without one comes from a server that keeps no
+    /// partitions, and counts as `protected`.
+    #[must_use]
+    pub const fn of_remote(class: Option<Class>) -> Self {
+        match class {
+            Some(Class::Protected) | None => Self::Protected,
+            Some(Class::Shared) => Self::Shared,
         }
     }
 }
 
-/// Who produced a result. `vp run -vv` can show it.
+/// Who produced a result, as the run that stored it states: nothing here is
+/// checked. The trust class of a remote result comes from the server.
 #[derive(Debug, Clone, PartialEq, Eq, SchemaWrite, SchemaRead, Serialize)]
 pub struct Origin {
-    pub trust: TrustClass,
     /// The branch the run belonged to, if it had one.
     pub branch: Option<Str>,
     /// The commit the run built, if the run knew it.
@@ -192,15 +217,22 @@ impl Origin {
     /// builds.
     #[must_use]
     pub const fn unknown() -> Self {
-        Self { trust: TrustClass::Shared, branch: None, commit: None, ci_run: None }
+        Self { branch: None, commit: None, ci_run: None }
     }
 }
 
-/// The key of the result stored for `strong` by runs of the class `trust`.
-/// It also names the result's output archive.
+/// The key the remote cache stores the results for `strong` under. The
+/// server keeps the entries of each trust class apart.
 #[must_use]
-pub fn result_key(trust: TrustClass, strong: &Digest) -> Digest {
-    KeyHasher::new("result").field(trust.as_str().as_bytes()).field(strong.as_bytes()).finish()
+pub fn result_key(strong: &Digest) -> Digest {
+    KeyHasher::new("result").field(strong.as_bytes()).finish()
+}
+
+/// What names the output archive of the result that the local store keeps for
+/// `strong` in the class `trust`.
+#[must_use]
+pub fn archive_key(trust: TrustClass, strong: &Digest) -> Digest {
+    KeyHasher::new("archive").field(trust.as_str().as_bytes()).field(strong.as_bytes()).finish()
 }
 
 /// The key of the list of selectors that the runs of `lineage` recorded for
@@ -225,12 +257,13 @@ pub fn manifest_key(lineage: &str) -> Digest {
 /// The folder of the local store that holds the output archives.
 pub const ARCHIVES_DIR: &str = "archives";
 
-/// Where the output archive of the result `key` sits in the store's folder:
-/// `archives/<aa>/<key>.tar.zst`. A key names one archive, so two input
+/// Where the output archive of the result that the store keeps for `strong`
+/// in the class `trust` sits in the store's folder:
+/// `archives/<aa>/<key>.tar.zst`, with their [`archive_key`]. Two input
 /// states of a task keep two archives.
 #[must_use]
-pub fn archive_name(key: &Digest) -> Str {
-    let hex = key.to_hex();
+pub fn archive_name(trust: TrustClass, strong: &Digest) -> Str {
+    let hex = archive_key(trust, strong).to_hex();
     vt_str::format!("{ARCHIVES_DIR}/{}/{hex}.tar.zst", &hex[..2])
 }
 
@@ -242,8 +275,10 @@ mod tests {
     fn keys_of_different_records_differ() {
         let digest = KeyHasher::new("weak").finish();
         let keys = [
-            result_key(TrustClass::Protected, &digest),
-            result_key(TrustClass::Shared, &digest),
+            result_key(&digest),
+            archive_key(TrustClass::Protected, &digest),
+            archive_key(TrustClass::Shared, &digest),
+            archive_key(TrustClass::Local, &digest),
             index_key("main", &digest),
             index_key("feat", &digest),
             selector_key(&digest),
@@ -266,10 +301,11 @@ mod tests {
 
     #[test]
     fn archive_name_fans_out_by_the_key_prefix() {
-        let key = Digest([0xab; Digest::LEN]);
-        let name = archive_name(&key);
-        assert!(name.starts_with("archives/ab/abab"));
-        assert!(name.ends_with(".tar.zst"));
+        let strong = Digest([0xab; Digest::LEN]);
+        let name = archive_name(TrustClass::Local, &strong);
+        let hex = archive_key(TrustClass::Local, &strong).to_hex();
+        assert_eq!(name, vt_str::format!("archives/{}/{hex}.tar.zst", &hex[..2]));
+        assert_ne!(name, archive_name(TrustClass::Shared, &strong));
     }
 
     #[test]

@@ -32,7 +32,6 @@ $ vtt write-file dist/output.txt built ◉ remote cache hit
 ---
 vt run: remote cache hit, nothing was run.
 [remote-cache] POST /fetch 200 exact [1]
-[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

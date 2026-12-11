@@ -35,7 +35,7 @@ use vt_plan::remote_cache::{
     HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig,
 };
 use vt_remote_cache::{
-    Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
+    Class, Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
     PROTOCOL_VERSION, RetryHint, TlsConfig,
     auth::{Anonymous, Auth, GithubOidc},
 };
@@ -43,8 +43,7 @@ use wincode::{SchemaRead, SchemaReadOwned, SchemaWrite, error::WriteError};
 
 use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableError};
 use super::{
-    CacheEntryValue, CacheMiss, TaskCacheConfig, archive, deserialize_cache,
-    model::{Digest, TrustClass},
+    CacheEntryValue, CacheMiss, TaskCacheConfig, archive, deserialize_cache, model::Digest,
     serialize_cache,
 };
 
@@ -242,11 +241,14 @@ impl RemoteEndpoint {
         })
     }
 
-    /// Fetch the entries stored under `key`, newest first. None when the
-    /// server has no entry for it. Stops when `cancel_token` is cancelled.
+    /// Fetch the entries stored under `key` by runs of the classes in
+    /// `accept`: those of the first class first, newest first within a
+    /// class. None when the server has no such entry. Stops when
+    /// `cancel_token` is cancelled.
     pub(super) async fn fetch(
         &self,
         key: &Digest,
+        accept: &[Class],
         cancel_token: &CancellationToken,
     ) -> Result<Vec<Entry>, ReadError> {
         let permit = cancel_token
@@ -262,7 +264,7 @@ impl RemoteEndpoint {
             cancel_token,
             || async {
                 cancel_token
-                    .run_until_cancelled(self.client.fetch(key.as_bytes()))
+                    .run_until_cancelled(self.client.fetch(key.as_bytes(), accept))
                     .await
                     .ok_or(ReadError::Cancelled)?
                     .map_err(ReadError::Fetch)
@@ -298,8 +300,15 @@ impl RemoteEndpoint {
         .await
     }
 
+    /// The protocol version the server implements, going by its answers so
+    /// far. `None` before the first.
+    pub(super) fn server_protocol(&self) -> Option<u32> {
+        self.client.server_protocol()
+    }
+
     /// Add an entry holding `value`, and the file at `blob` if any, to the
-    /// entries stored under `key`.
+    /// entries stored under `key`. The server puts it in the partition of
+    /// the class it takes from the run's credentials.
     pub(super) async fn store(
         &self,
         key: &Digest,
@@ -389,7 +398,7 @@ impl RemoteClients {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter_map(|endpoint| endpoint.client.server_protocol())
+            .filter_map(|endpoint| endpoint.server_protocol())
             .min()
             .filter(|version| *version < PROTOCOL_VERSION)
     }
@@ -727,7 +736,6 @@ pub(super) struct ManifestTask {
     /// The encoded `CacheEntryKey`: the run's weak-fingerprint fields.
     pub key: Vec<u8>,
     pub selector: Digest,
-    pub trust: TrustClass,
     pub strong: Digest,
 }
 
@@ -821,8 +829,8 @@ mod tests {
     fn index_entries_that_do_not_decode_are_skipped() {
         let entry = IndexEntry { selector: key(), created: 42 };
         let entries = [
-            Entry { value: b"not an entry".to_vec(), blob_id: None },
-            Entry { value: entry.encode().unwrap(), blob_id: None },
+            Entry { value: b"not an entry".to_vec(), blob_id: None, class: None },
+            Entry { value: entry.encode().unwrap(), blob_id: None, class: None },
         ];
         assert_eq!(IndexEntry::decode_all(&entries), [entry]);
     }
@@ -835,7 +843,6 @@ mod tests {
                 task: b"task".to_vec(),
                 key: b"key".to_vec(),
                 selector: key(),
-                trust: TrustClass::Protected,
                 strong: key(),
             }],
         };
@@ -906,7 +913,7 @@ mod tests {
         let key = key();
 
         let endpoint = RemoteClients::default().endpoint(&remote_config).unwrap();
-        let fetch = endpoint.fetch(&key, &cancel_token);
+        let fetch = endpoint.fetch(&key, BOTH, &cancel_token);
         let (fetched, ()) = tokio::join!(fetch, async {
             requested.await.unwrap();
             cancel_token.cancel();
@@ -1059,36 +1066,48 @@ mod tests {
         encoder.finish().unwrap()
     }
 
-    /// A server that still associates a task's identity with the key it
-    /// stored last gets an empty `secondary_key`, and its `fallback` answer
-    /// is a miss.
+    /// The classes of a run that accepts every entry.
+    const BOTH: &[Class] = &[Class::Protected, Class::Shared];
+
+    /// A version 1 server refuses a fetch that names classes. It gets the
+    /// fetch again with an empty `secondary_key` and no classes, without a
+    /// retry's backoff. Its `fallback` answer is a miss, and its entries
+    /// state no class.
     #[tokio::test]
-    async fn fetch_sends_an_empty_secondary_key_and_reads_a_fallback_as_a_miss() {
+    async fn a_version_1_server_gets_an_empty_secondary_key_and_its_fallback_is_a_miss() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote_config =
             anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
         let server = std::thread::spawn(move || {
+            let refused = serve_once(&listener, "HTTP/1.1 400 Bad Request", b"Invalid CBOR body");
             // {"kind": "fallback", "key": h'6b'}
             let fallback =
                 serve_once(&listener, "HTTP/1.1 200 OK", b"\xa2\x64kind\x68fallback\x63key\x41k");
             // {"kind": "exact", "entries": [{"value": h'76', "blob_id": null}]}
-            serve_once(
+            let exact = serve_once(
                 &listener,
                 "HTTP/1.1 200 OK",
                 b"\xa2\x64kind\x65exact\x67entries\x81\xa2\x65value\x41v\x67blob_id\xf6",
             );
-            fallback
+            (refused, fallback, exact)
         });
 
         let endpoint = RemoteClients::with_retry(NO_RETRY).endpoint(&remote_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.server_protocol(), Some(1));
         assert_eq!(
-            endpoint.fetch(&key(), &CancellationToken::new()).await.unwrap(),
-            [Entry { value: b"v".to_vec(), blob_id: None }]
+            endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(),
+            [Entry { value: b"v".to_vec(), blob_id: None, class: None }]
         );
-        let request = server.join().unwrap();
-        assert!(contains(&request, &[b"\x63key\x58\x20".as_slice(), key().as_bytes()].concat()));
-        assert!(request.ends_with(b"\x6dsecondary_key\x40"));
+        let (refused, fallback, exact) = server.join().unwrap();
+        assert!(refused.ends_with(b"\x66accept\x82\x69protected\x66shared"));
+        for request in [fallback, exact] {
+            assert!(contains(
+                &request,
+                &[b"\x63key\x58\x20".as_slice(), key().as_bytes()].concat()
+            ));
+            assert!(request.ends_with(b"\x6dsecondary_key\x40"));
+        }
     }
 
     /// A run knows a server as old from the first answer without a protocol
@@ -1113,10 +1132,10 @@ mod tests {
         let clients = RemoteClients::with_retry(NO_RETRY);
         assert_eq!(clients.old_server_protocol(), None);
         let endpoint = clients.endpoint(&current_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
         assert_eq!(clients.old_server_protocol(), None);
         let endpoint = clients.endpoint(&old_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
         assert_eq!(clients.old_server_protocol(), Some(1));
         server.join().unwrap();
     }
@@ -1142,7 +1161,7 @@ mod tests {
         let fetched = RemoteClients::with_retry(FAST_RETRY)
             .endpoint(&remote_config)
             .unwrap()
-            .fetch(&key(), &CancellationToken::new())
+            .fetch(&key(), BOTH, &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(fetched, []);
@@ -1238,14 +1257,18 @@ mod tests {
         assert!(contains(&third, blob_part));
     }
 
+    /// A 400 that states no protocol version may be a version 1 server
+    /// refusing the request's shape, so the request goes out once more in
+    /// version 1's. That isn't a retry: the same answer to it fails the
+    /// request.
     #[tokio::test]
     async fn non_retryable_statuses_fail_without_retrying() {
-        for status_line in [
-            "HTTP/1.1 400 Bad Request",
-            "HTTP/1.1 401 Unauthorized",
-            "HTTP/1.1 403 Forbidden",
-            "HTTP/1.1 413 Payload Too Large",
-            "HTTP/1.1 501 Not Implemented",
+        for (status_line, requests) in [
+            ("HTTP/1.1 400 Bad Request", 2),
+            ("HTTP/1.1 401 Unauthorized", 1),
+            ("HTTP/1.1 403 Forbidden", 1),
+            ("HTTP/1.1 413 Payload Too Large", 1),
+            ("HTTP/1.1 501 Not Implemented", 1),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let remote_config = anonymous(&vt_str::format!(
@@ -1254,7 +1277,11 @@ mod tests {
             ));
             let server = {
                 let listener = listener.try_clone().unwrap();
-                std::thread::spawn(move || serve_once(&listener, status_line, b"nope"))
+                std::thread::spawn(move || {
+                    for _ in 0..requests {
+                        serve_once(&listener, status_line, b"nope");
+                    }
+                })
             };
 
             let clients = RemoteClients::with_retry(FAST_RETRY);
@@ -1325,7 +1352,7 @@ mod tests {
         );
 
         let endpoint = clients.endpoint(&remote_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
         // Fetch must complete well before the store's 200 ms cooldown elapses.
         assert!(
             rate_limited_at.elapsed() < Duration::from_millis(150),
@@ -1370,7 +1397,7 @@ mod tests {
 
         let clients = RemoteClients::with_retry(retry);
         let endpoint = clients.endpoint(&remote_config).unwrap();
-        let fetch = || async { endpoint.fetch(&key(), &CancellationToken::new()).await };
+        let fetch = || async { endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await };
 
         let err = store_record(&clients, &remote_config).await.unwrap_err();
         assert!(

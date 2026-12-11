@@ -55,6 +55,7 @@ $ vtt cp src/a.txt output.txt
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `vtt write-file src/a.txt 1`
@@ -72,7 +73,6 @@ $ vtt cp src/a.txt output.txt ◉ remote cache hit, replaying
 ---
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [1]
-[remote-cache] POST /fetch miss
 [remote-cache] GET /blob/1 200
 ```
 
@@ -94,6 +94,7 @@ The result for 1 has expired too, so the run misses.
 $ vtt cp src/a.txt output.txt
 
 [remote-cache] POST /fetch 200 exact [-, -]
+[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss

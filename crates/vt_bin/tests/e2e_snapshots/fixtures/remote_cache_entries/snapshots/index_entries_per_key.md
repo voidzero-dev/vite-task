@@ -111,8 +111,6 @@ vt run: remote cache hit.
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`
