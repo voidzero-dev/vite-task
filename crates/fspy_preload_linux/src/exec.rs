@@ -35,7 +35,12 @@ const fn error(error: Error) -> SyscallAction {
 ///
 /// Calls the kernel would reject before reading the program are replayed,
 /// so they fail as they would untraced.
-pub fn handle(
+///
+/// # Safety
+///
+/// `path` must be NULL or a C string, and `argv` and `envp` NULL or
+/// NULL-terminated arrays of C strings.
+pub unsafe fn handle(
     dirfd: i32,
     path: usize,
     argv: usize,
@@ -47,7 +52,7 @@ pub fn handle(
         return SyscallAction::Replay;
     }
     let bump = pooled_bump();
-    // SAFETY: the traced program passed `path` to the kernel as a C string.
+    // SAFETY: the caller passes `path` as a C string.
     let c_path = unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(path)) };
     let path = c_path.count().as_units();
     // Under `AT_SYMLINK_NOFOLLOW` the kernel fails with `ELOOP` for a symlink,
@@ -83,8 +88,8 @@ pub fn handle(
         argv: pointer_array(argv),
         envp: pointer_array(envp),
     };
-    // SAFETY: the traced program passed `argv` and `envp` to the kernel as
-    // NULL-terminated arrays of C strings.
+    // SAFETY: the caller passes `argv` and `envp` as NULL-terminated arrays
+    // of C strings.
     let mut exec = unsafe { raw.to_exec(&bump) };
     exec.program = program;
     if let Err(errno) = exec.resolve(

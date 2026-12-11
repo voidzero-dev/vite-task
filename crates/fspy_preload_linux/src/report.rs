@@ -67,11 +67,16 @@ pub fn path_bytes_at(dirfd: i32, path: &[u8], mode: AccessMode) {
     }
 }
 
-fn path_at(dirfd: i32, path: usize, mode: AccessMode) {
+/// Reports the path at `path`, resolved against `dirfd` if relative.
+///
+/// # Safety
+///
+/// `path` must be NULL or a C string.
+unsafe fn path_at(dirfd: i32, path: usize, mode: AccessMode) {
     if path == 0 {
         return;
     }
-    // SAFETY: the traced program passed `path` to the kernel as a C string.
+    // SAFETY: the caller passes `path` as a C string.
     let path = unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(path)) }.count();
     path_bytes_at(dirfd, path.as_units(), mode);
 }
@@ -94,49 +99,60 @@ const fn open_mode(flags: u32) -> AccessMode {
 }
 
 /// Reports the access of a trapped file-system syscall other than exec.
-pub fn syscall(sysno: Sysno, args: [usize; 6]) {
+///
+/// # Safety
+///
+/// `args` must be the arguments the traced program passed for `sysno`.
+pub unsafe fn syscall(sysno: Sysno, args: [usize; 6]) {
     let dirfd = |index: usize| arg_i32(args[index]);
-    match sysno {
+    let (dir, path, mode) = match sysno {
         #[cfg(target_arch = "x86_64")]
-        Sysno::open => path_at(AT_FDCWD, args[0], open_mode(arg_u32(args[1]))),
-        Sysno::openat => path_at(dirfd(0), args[1], open_mode(arg_u32(args[2]))),
+        Sysno::open => (AT_FDCWD, args[0], open_mode(arg_u32(args[1]))),
+        Sysno::openat => (dirfd(0), args[1], open_mode(arg_u32(args[2]))),
         Sysno::openat2 => {
             let flags = if args[2] == 0 {
                 0
             } else {
                 let how = with_exposed_provenance::<open_how>(args[2]);
-                // SAFETY: the traced program passed `open_how` to the kernel.
+                // SAFETY: the caller passes `openat2`'s `open_how`.
                 unsafe { (&raw const (*how).flags).read_unaligned() }
             };
             let flags = u32::try_from(flags).unwrap_or(O_RDWR);
-            path_at(dirfd(0), args[1], open_mode(flags));
+            (dirfd(0), args[1], open_mode(flags))
         }
         #[cfg(target_arch = "x86_64")]
-        Sysno::creat => path_at(AT_FDCWD, args[0], AccessMode::Write),
+        Sysno::creat => (AT_FDCWD, args[0], AccessMode::Write),
         #[cfg(target_arch = "x86_64")]
-        Sysno::getdents => path_bytes_at(dirfd(0), b"", AccessMode::ReadDir),
-        Sysno::getdents64 => path_bytes_at(dirfd(0), b"", AccessMode::ReadDir),
+        Sysno::getdents => {
+            path_bytes_at(dirfd(0), b"", AccessMode::ReadDir);
+            return;
+        }
+        Sysno::getdents64 => {
+            path_bytes_at(dirfd(0), b"", AccessMode::ReadDir);
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
-        Sysno::stat | Sysno::lstat | Sysno::access => path_at(AT_FDCWD, args[0], AccessMode::Read),
+        Sysno::stat | Sysno::lstat | Sysno::access => (AT_FDCWD, args[0], AccessMode::Read),
         #[cfg(target_arch = "x86_64")]
-        Sysno::newfstatat => path_at(dirfd(0), args[1], AccessMode::Read),
+        Sysno::newfstatat => (dirfd(0), args[1], AccessMode::Read),
         #[cfg(target_arch = "aarch64")]
-        Sysno::fstatat => path_at(dirfd(0), args[1], AccessMode::Read),
+        Sysno::fstatat => (dirfd(0), args[1], AccessMode::Read),
         Sysno::statx | Sysno::faccessat | Sysno::faccessat2 => {
-            path_at(dirfd(0), args[1], AccessMode::Read);
+            (dirfd(0), args[1], AccessMode::Read)
         }
         #[cfg(target_arch = "x86_64")]
-        Sysno::mkdir => path_at(AT_FDCWD, args[0], AccessMode::Mkdir),
-        Sysno::mkdirat => path_at(dirfd(0), args[1], AccessMode::Mkdir),
+        Sysno::mkdir => (AT_FDCWD, args[0], AccessMode::Mkdir),
+        Sysno::mkdirat => (dirfd(0), args[1], AccessMode::Mkdir),
         #[cfg(target_arch = "x86_64")]
-        Sysno::rename => path_at(AT_FDCWD, args[1], AccessMode::RenameTarget),
-        Sysno::renameat | Sysno::renameat2 => {
-            path_at(dirfd(2), args[3], AccessMode::RenameTarget);
-        }
+        Sysno::rename => (AT_FDCWD, args[1], AccessMode::RenameTarget),
+        Sysno::renameat | Sysno::renameat2 => (dirfd(2), args[3], AccessMode::RenameTarget),
         #[cfg(target_arch = "x86_64")]
-        Sysno::link | Sysno::symlink => path_at(AT_FDCWD, args[1], AccessMode::Write),
-        Sysno::linkat => path_at(dirfd(2), args[3], AccessMode::Write),
-        Sysno::symlinkat => path_at(dirfd(1), args[2], AccessMode::Write),
-        _ => {}
-    }
+        Sysno::link | Sysno::symlink => (AT_FDCWD, args[1], AccessMode::Write),
+        Sysno::linkat => (dirfd(2), args[3], AccessMode::Write),
+        Sysno::symlinkat => (dirfd(1), args[2], AccessMode::Write),
+        _ => return,
+    };
+    // SAFETY: the caller passes the traced program's arguments, so `path` is
+    // NULL or a C string.
+    unsafe { path_at(dir, path, mode) };
 }
