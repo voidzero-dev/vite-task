@@ -13,8 +13,9 @@
 //! - Blocking `SIGSYS`. The kernel kills a process whose trap raises a
 //!   blocked `SIGSYS`, so neither `rt_sigprocmask` nor the mask of another
 //!   signal's handler blocks it.
-//! - `readlink` of `/proc/self/exe`, which names the target instead of the
-//!   launcher.
+//! - This process's `exe` link, such as `/proc/self/exe`, which names the
+//!   launcher. `readlink` returns the target's path, and trapped syscalls
+//!   that follow the link get the target's path instead.
 
 mod arch;
 mod filter;
@@ -23,21 +24,22 @@ mod stack;
 use core::{
     cell::UnsafeCell,
     ffi::{c_int, c_void},
-    mem::transmute,
+    mem::{MaybeUninit, transmute},
     ops::Range,
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use allocator_api2::alloc::Allocator;
 use elf::abi::{PF_X, PT_LOAD, PT_PHDR};
-use fspy_nostd::{CStr, Result, Thin, env::AuxEntry};
+use fspy_nostd::{CStr, CWD, Result, Thin, env::AuxEntry, fs::readlinkat};
 use linux_raw_sys::{
     auxvec::{AT_PHDR, AT_PHNUM},
     errno::EINVAL,
     general::{
-        __kernel_sighandler_t, __sigrestore_t, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SIG_BLOCK,
-        SIG_SETMASK, SIG_UNBLOCK, SIGKILL, SIGSTOP, SIGSYS, SYS_SECCOMP, kernel_sigaction,
-        kernel_sigset_t, siginfo_t,
+        __kernel_sighandler_t, __sigrestore_t, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_ACCMODE, O_CLOEXEC,
+        O_NOFOLLOW, O_PATH, O_TRUNC, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_SETMASK,
+        SIG_UNBLOCK, SIGKILL, SIGSTOP, SIGSYS, SYS_SECCOMP, kernel_sigaction, kernel_sigset_t,
+        open_how, siginfo_t,
     },
 };
 use syscalls::Sysno;
@@ -47,6 +49,8 @@ use self::{arch::Ucontext, filter::AUDIT_ARCH};
 /// A trapped syscall.
 pub struct Syscall {
     pub sysno: Sysno,
+    /// The arguments, with a path that follows this process's `exe` link
+    /// replaced by the target's path.
     pub args: [usize; 6],
     /// The calling thread's signal mask, which the handler's own mask
     /// replaces until it returns.
@@ -202,13 +206,6 @@ pub unsafe fn install<A: Allocator>(
     filter::install(&filter::build(&launcher_code(auxv), syscalls, allocator))
 }
 
-/// The absolute path of the target executable, which `/proc/self/exe` names.
-pub fn exe_path() -> CStr<'static, Thin> {
-    // SAFETY: `install` wrote the path, and `PATH_MAX` leaves room for a NUL
-    // that `EXE_PATH` was zero-initialized with.
-    unsafe { CStr::from_ptr((*EXE_PATH.0.get()).as_ptr()) }
-}
-
 #[cfg(target_arch = "x86_64")]
 const fn readlink_sysno() -> Sysno {
     Sysno::readlink
@@ -271,9 +268,9 @@ extern "C" fn dispatch(info: *const siginfo_t, context: *mut c_void) {
         Sysno::rt_sigaction => sigaction(args),
         Sysno::rt_sigprocmask => sigprocmask(context, args),
         #[cfg(target_arch = "x86_64")]
-        Sysno::readlink if is_proc_self_exe(args[0]) => read_exe_path(args[1], args[2]),
-        Sysno::readlinkat if is_proc_self_exe(args[1]) => read_exe_path(args[2], args[3]),
-        _ => intercept(sysno, nr, args, context.uc_sigmask.sig[0]),
+        Sysno::readlink if names_exe(CWD_ARG, args[0]) => read_exe_path(args[1], args[2]),
+        Sysno::readlinkat if names_exe(args[0], args[1]) => read_exe_path(args[2], args[3]),
+        _ => intercept(sysno, nr, follow_exe(sysno, args), context.uc_sigmask.sig[0]),
     };
     context.set_result(result);
 }
@@ -379,13 +376,98 @@ fn sigprocmask(context: &mut Ucontext, args: [usize; 6]) -> isize {
     0
 }
 
-fn is_proc_self_exe(path: usize) -> bool {
+/// `AT_FDCWD` as a syscall argument.
+const CWD_ARG: usize = AT_FDCWD.cast_unsigned() as usize;
+
+/// Open flags under which an open keeps this process's `exe` link: opening
+/// the link itself, or a write. The kernel fails a write with `ETXTBSY` for
+/// a running executable such as the launcher, but not for the target, which
+/// it did not exec.
+const OPEN_KEEPS_LINK: u32 = O_NOFOLLOW | O_ACCMODE | O_TRUNC;
+
+/// Replaces the path of a syscall that follows a symlink at the end of its
+/// path with the target's path, if the path names this process's `exe` link.
+/// Calls that do not follow it, such as `lstat`, keep the link.
+fn follow_exe(sysno: Sysno, mut args: [usize; 6]) -> [usize; 6] {
+    let unset = |index: usize, flag: u32| args[index] & flag as usize == 0;
+    let (dirfd, path) = match sysno {
+        #[cfg(target_arch = "x86_64")]
+        Sysno::open if unset(1, OPEN_KEEPS_LINK) => (CWD_ARG, 0),
+        #[cfg(target_arch = "x86_64")]
+        Sysno::stat | Sysno::access => (CWD_ARG, 0),
+        Sysno::execve => (CWD_ARG, 0),
+        Sysno::openat if unset(2, OPEN_KEEPS_LINK) => (args[0], 1),
+        Sysno::openat2 if open_how_follows(args[2], args[3]) => (args[0], 1),
+        Sysno::faccessat => (args[0], 1),
+        Sysno::statx if unset(2, AT_SYMLINK_NOFOLLOW) => (args[0], 1),
+        #[cfg(target_arch = "x86_64")]
+        Sysno::newfstatat if unset(3, AT_SYMLINK_NOFOLLOW) => (args[0], 1),
+        #[cfg(target_arch = "aarch64")]
+        Sysno::fstatat if unset(3, AT_SYMLINK_NOFOLLOW) => (args[0], 1),
+        Sysno::faccessat2 if unset(3, AT_SYMLINK_NOFOLLOW) => (args[0], 1),
+        Sysno::execveat if unset(4, AT_SYMLINK_NOFOLLOW) => (args[0], 1),
+        _ => return args,
+    };
+    if names_exe(dirfd, args[path]) {
+        // SAFETY: `install` wrote the NUL-terminated path before the filter.
+        args[path] = unsafe { (*EXE_PATH.0.get()).as_ptr() }.expose_provenance();
+    }
+    args
+}
+
+/// Whether `openat2` with the `open_how` at `how`, of `size` bytes, follows
+/// this process's `exe` link. The kernel follows no `/proc` magic link under
+/// a `RESOLVE_*` flag, so the call is replayed as it is.
+fn open_how_follows(how: usize, size: usize) -> bool {
+    if how == 0 || size < size_of::<open_how>() {
+        return false;
+    }
+    // SAFETY: the target passed `how` for an `open_how` of `size` bytes.
+    let how = unsafe { core::ptr::with_exposed_provenance::<open_how>(how).read_unaligned() };
+    how.flags & u64::from(OPEN_KEEPS_LINK) == 0 && how.resolve == 0
+}
+
+/// Whether `path` at `dirfd` names this process's `exe` link, such as
+/// `/proc/self/exe`, `/proc/<pid>/exe`, `/proc/thread-self/exe`, or `exe` at
+/// a `/proc/self` descriptor. The kernel opens the link itself, and the
+/// descriptor's `/proc/self/fd` entry names it under `/proc/<pid>/`.
+fn names_exe(dirfd: usize, path: usize) -> bool {
     if path == 0 {
         return false;
     }
     // SAFETY: the target passed `path` for a C string.
-    let path = unsafe { core::ffi::CStr::from_ptr(core::ptr::with_exposed_provenance(path)) };
-    path.to_bytes() == b"/proc/self/exe"
+    let name = unsafe { core::ffi::CStr::from_ptr(core::ptr::with_exposed_provenance(path)) };
+    let name = name.to_bytes();
+    if name != b"exe" && !name.ends_with(b"/exe") {
+        return false;
+    }
+    // SAFETY: the target passed `path` for a C string.
+    let Ok(fd) = (unsafe {
+        syscalls::syscall!(Sysno::openat, dirfd, path, O_PATH | O_NOFOLLOW | O_CLOEXEC)
+    }) else {
+        return false;
+    };
+    // `/proc/self/fd/<fd>` and a NUL.
+    let mut fd_link = *b"/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0";
+    let digits = fd.checked_ilog10().unwrap_or(0) as usize + 1;
+    let mut rest = fd;
+    for digit in fd_link[14..14 + digits].iter_mut().rev() {
+        *digit = b"0123456789"[rest % 10];
+        rest /= 10;
+    }
+    let mut link = [MaybeUninit::uninit(); 64];
+    // SAFETY: the zeroed tail NUL-terminates `fd_link`.
+    let link = readlinkat(CWD, unsafe { CStr::<Thin>::from_ptr(fd_link.as_ptr()) }, &mut link);
+    // SAFETY: closes the descriptor opened above.
+    let _ = unsafe { syscalls::syscall!(Sysno::close, fd) };
+    let mut pid = [MaybeUninit::uninit(); 16];
+    let pid = readlinkat(CWD, CStr::from(c"/proc/self"), &mut pid);
+    let (Ok(link), Ok(pid)) = (link, pid) else {
+        return false;
+    };
+    link.strip_prefix(b"/proc/")
+        .and_then(|rest| rest.strip_prefix(pid))
+        .is_some_and(|rest| rest.starts_with(b"/"))
 }
 
 /// Writes the target's path to `readlink`'s buffer, truncated without a NUL

@@ -4,10 +4,7 @@
 use core::ptr::with_exposed_provenance;
 
 use allocator_api2::SliceExt;
-use fspy_elf_loader::{
-    is_native_executable,
-    sigsys::{self, SyscallAction},
-};
+use fspy_elf_loader::{is_native_executable, sigsys::SyscallAction};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_nostd::{
     CStr, CWD, Error, Fat, Thin,
@@ -17,7 +14,10 @@ use fspy_nostd::{
 use fspy_nostd_alloc::{CString, pooled_bump};
 use fspy_shared::ipc::AccessMode;
 use fspy_shared_unix::linux::{LAUNCH_ENV_NAME, Launch, MODE_NESTED};
-use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use linux_raw_sys::{
+    errno::ELOOP,
+    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
+};
 use syscalls::Sysno;
 
 use crate::{launcher::runtime, report};
@@ -50,13 +50,30 @@ pub fn handle(
     // SAFETY: the traced program passed `path` to the kernel as a C string.
     let c_path = unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(path)) };
     let path = c_path.count().as_units();
+    // Under `AT_SYMLINK_NOFOLLOW` the kernel fails with `ELOOP` for a symlink,
+    // such as `/proc/self/exe`. Only a symlink has a target to read.
+    if flags & AT_SYMLINK_NOFOLLOW != 0 && !path.is_empty() {
+        let mut target = 0_u8;
+        // SAFETY: `c_path` is the traced program's C string, and `target` is
+        // one writable byte.
+        let read = unsafe {
+            syscalls::syscall4(
+                Sysno::readlinkat,
+                dirfd.cast_unsigned() as usize,
+                c_path.as_ptr().expose_provenance(),
+                (&raw mut target).expose_provenance(),
+                1,
+            )
+        };
+        if read.is_ok() {
+            return error(Error::from_raw_os_error(ELOOP.cast_signed()));
+        }
+    }
     let program = if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return SyscallAction::Replay;
         }
         report::fd_path(&bump, dirfd)
-    } else if path == b"/proc/self/exe" {
-        Some(SliceExt::to_vec_in(sigsys::exe_path().count().as_units(), &bump))
     } else if path.starts_with(b"/") || dirfd == AT_FDCWD {
         Some(SliceExt::to_vec_in(path, &bump))
     } else {
