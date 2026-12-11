@@ -1,0 +1,12 @@
+// run --no-bail --bail build
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "build"
+      ]
+    }
+  ],
+  "concurrency_limit": 4
+}

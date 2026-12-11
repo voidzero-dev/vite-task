@@ -804,6 +804,26 @@ pub async fn plan_query_request(
         remote_cache::resolve(&context.resolved_global_cache().remote, context.envs())?;
     context.set_resolved_remote_cache(resolved_remote_cache);
 
+    // Resolve `--bail` / `--no-bail` for this level the same way: write the
+    // result to `VP_RUN_BAIL`, so nested levels inherit it, whether they're
+    // expanded here or run by a `vp run` that a task spawns. The flag wins
+    // over `VP_RUN_BAIL`, even an invalid one, which wins over `bail` in the
+    // root config. Each level decides for itself: a level that bails may sit
+    // inside one that doesn't, and the other way around.
+    let env_bail = bail_from_env(context.envs());
+    let inherited_bail =
+        if plan_options.bail.is_some() { env_bail.ok().flatten() } else { env_bail? };
+    let config_bail = context.indexed_task_graph().bail();
+    let bail = plan_options.bail.or(inherited_bail).or(config_bail).unwrap_or(true);
+    // Write it when it replaces an inherited value, including an invalid one,
+    // and when it's `false` or overrides `bail: false` in the config, which a
+    // nested level would otherwise fall back to.
+    let replaces_env = inherited_bail != Some(bail)
+        && context.envs().contains_key(EnvName::from_ref(OsStr::new(BAIL_ENV_NAME)));
+    if replaces_env || !bail || config_bail == Some(false) {
+        context.add_envs(std::iter::once((BAIL_ENV_NAME, if bail { "true" } else { "false" })));
+    }
+
     // Resolve effective concurrency for this level.
     //
     // Priority (highest to lowest):
@@ -940,8 +960,8 @@ pub async fn plan_query_request(
     // Validate the graph is acyclic.
     // `try_from_graph` performs a DFS; if a cycle is found, it returns
     // `CycleError` containing the full cycle path as node indices.
-    let graph =
-        ExecutionGraph::try_from_graph(inner_graph, effective_concurrency).map_err(|cycle| {
+    let graph = ExecutionGraph::try_from_graph(inner_graph, effective_concurrency, bail).map_err(
+        |cycle| {
             // Map each execution node index in the cycle path to its human-readable TaskDisplay.
             // Every node in the cycle was added via `inner_graph.add_node()` above,
             // with a corresponding entry in `execution_node_indices_by_task_id`.
@@ -959,7 +979,8 @@ pub async fn plan_query_request(
                 })
                 .collect();
             Error::CycleDependencyDetected(displays)
-        })?;
+        },
+    )?;
 
     Ok(crate::PlanResult { graph, no_packages_matched })
 }
@@ -977,6 +998,27 @@ fn concurrency_limit_from_env(
     let s = value.to_str().ok_or_else(|| Error::InvalidConcurrencyLimitEnv(Arc::clone(value)))?;
     let n: usize = s.parse().map_err(|_| Error::InvalidConcurrencyLimitEnv(Arc::clone(value)))?;
     Ok(Some(n.max(1)))
+}
+
+/// `true` or `false`: whether a failed task cancels the run. Set by the user
+/// or, for nested levels, by the level above. It reaches a `vp run` that a
+/// task spawns as a separate process only if the task isn't cached: cached
+/// tasks don't get `VP_*` variables by default.
+const BAIL_ENV_NAME: &str = "VP_RUN_BAIL";
+
+/// Parses `VP_RUN_BAIL` from the environment variables.
+///
+/// Returns `Ok(None)` if the variable is not set.
+/// Returns `Err` if the variable is set to anything but `true` or `false`.
+fn bail_from_env(envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>) -> Result<Option<bool>, Error> {
+    let Some(value) = envs.get(EnvName::from_ref(OsStr::new(BAIL_ENV_NAME))) else {
+        return Ok(None);
+    };
+    match value.to_str() {
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        _ => Err(Error::InvalidBailEnv(Arc::clone(value))),
+    }
 }
 
 #[cfg(test)]

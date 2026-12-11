@@ -1,0 +1,12 @@
+// run build
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "build"
+      ]
+    }
+  ],
+  "bail": false
+}

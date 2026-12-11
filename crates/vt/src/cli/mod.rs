@@ -62,6 +62,22 @@ pub struct RunFlags {
     #[clap(default_value = "false", long)]
     pub if_present: bool,
 
+    /// Keep running other tasks after a task fails.
+    ///
+    /// Tasks that depend on a failed task don't run, and the run still exits
+    /// with a non-zero code. Without this flag or `--bail`, `VP_RUN_BAIL`
+    /// decides, then `bail` in the workspace root config, and runs bail by
+    /// default.
+    // Named as in pnpm, which has the same behavior.
+    #[clap(long, overrides_with = "bail")]
+    pub no_bail: bool,
+
+    /// Stop the run after the first task fails. This is the default; use it to
+    /// override `VP_RUN_BAIL=false`, `bail: false` in the config, or an
+    /// earlier `--no-bail`.
+    #[clap(long, overrides_with = "no_bail")]
+    pub bail: bool,
+
     /// Show full detailed summary after execution. A cache miss checks every
     /// input, so the summary lists every change. Twice (`-vv`), it also lists
     /// everything each cached run depends on, and its outputs.
@@ -98,6 +114,19 @@ pub struct RunFlags {
 }
 
 impl RunFlags {
+    /// `Some(true)` for `--bail`, `Some(false)` for `--no-bail`, and `None`
+    /// for neither. Of the two, the last one passed wins.
+    #[must_use]
+    pub const fn bail(&self) -> Option<bool> {
+        if self.bail {
+            Some(true)
+        } else if self.no_bail {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     #[must_use]
     pub const fn cache_override(&self) -> CacheOverride {
         if self.cache {
@@ -129,7 +158,7 @@ impl RunFlags {
 #[derive(Debug, clap::Parser)]
 #[command(
     trailing_var_arg = true,
-    after_long_help = "Environment Variables:\n  VP_REMOTE_CACHE                Remote cache mode: off, read, or read-write\n  VP_REMOTE_CACHE_URL            Remote cache endpoint URL (overrides cache.remote.url)\n  VP_REMOTE_CACHE_HEADER_<NAME>  Extra HTTP header for remote cache requests (_ maps to -)"
+    after_long_help = "Environment Variables:\n  VP_REMOTE_CACHE                Remote cache mode: off, read, or read-write\n  VP_REMOTE_CACHE_URL            Remote cache endpoint URL (overrides cache.remote.url)\n  VP_REMOTE_CACHE_HEADER_<NAME>  Extra HTTP header for remote cache requests (_ maps to -)\n  VP_RUN_BAIL                    Whether a failed task stops the run: true or false"
 )]
 pub struct RunCommand {
     #[clap(flatten)]
@@ -147,6 +176,19 @@ pub struct RunCommand {
     /// Display the detailed summary of the last run.
     #[clap(long, exclusive = true)]
     pub(crate) last_details: bool,
+
+    /// Rejected with a pointer to `--no-bail`. Turborepo users and agents may
+    /// try `--continue`, but `vp run` names it as pnpm does, and unlike
+    /// Turborepo's bare `--continue`, the dependents of a failed task don't run.
+    #[clap(
+        long = "continue",
+        hide = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        overrides_with = "continue_"
+    )]
+    pub(crate) continue_: Option<Str>,
 
     /// Print JSON instead of text. Without a task, print every package and task
     /// in the workspace, and run nothing. With a task, print what the run would
@@ -273,7 +315,11 @@ impl RunCommand {
     pub fn is_task_graph_json(&self) -> bool {
         let bare = Self::try_parse_from::<_, &str>([])
             .expect("parsing hardcoded bare command should never fail");
-        self.json && !self.dry_run && self.task_and_args.is_empty() && self.flags == bare.flags
+        self.json
+            && !self.dry_run
+            && self.continue_.is_none()
+            && self.task_and_args.is_empty()
+            && self.flags == bare.flags
     }
 
     /// Resolve the parsed arguments into what the command line asks for,
@@ -290,6 +336,13 @@ impl RunCommand {
     pub(crate) fn resolve(self, program_name: &str) -> Result<ResolvedCommand, clap::Error> {
         use clap::error::ErrorKind;
 
+        if self.continue_.is_some() {
+            return Err(run_usage_error(
+                program_name,
+                ErrorKind::UnknownArgument,
+                "unexpected argument '--continue' found\n\n  tip: use '--no-bail' to keep running other tasks after a task fails (tasks that depend on a failed task still don't run)",
+            ));
+        }
         if self.last_details {
             return Ok(ResolvedCommand::RunLastDetails);
         }
@@ -369,6 +422,7 @@ impl ResolvedRunCommand {
         let concurrency_limit = self.flags.concurrency_limit.map(|n| n.max(1));
         let parallel = self.flags.parallel;
         let if_present = self.flags.if_present;
+        let bail = self.flags.bail();
         // Read before `into_package_query` consumes the args.
         let fail_if_no_match = self.flags.package_query.fail_if_no_match;
 
@@ -388,6 +442,7 @@ impl ResolvedRunCommand {
                     remote_cache_mode: self.flags.remote_cache.map(Into::into),
                     concurrency_limit,
                     parallel,
+                    bail,
                     fail_if_no_match,
                     if_present,
                 },
@@ -410,5 +465,14 @@ mod tests {
         assert!(help.contains("VP_REMOTE_CACHE"), "{help}");
         assert!(help.contains("VP_REMOTE_CACHE_URL"), "{help}");
         assert!(help.contains("VP_REMOTE_CACHE_HEADER_<NAME>"), "{help}");
+    }
+
+    #[test]
+    fn run_help_documents_bail_flags_and_hides_continue() {
+        let help = RunCommand::command().render_long_help().to_string();
+        assert!(help.contains("--no-bail"), "{help}");
+        assert!(help.contains("--bail"), "{help}");
+        assert!(help.contains("VP_RUN_BAIL"), "{help}");
+        assert!(!help.contains("--continue"), "{help}");
     }
 }
