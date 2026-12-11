@@ -397,29 +397,15 @@ impl<'a> Session<'a> {
                     }
                     SetConsoleCtrlHandler(None, 0);
                 }
-                let fast_fail_token = tokio_util::sync::CancellationToken::new();
-                let cancel_token = fast_fail_token.child_token();
                 let interrupt_token = tokio_util::sync::CancellationToken::new();
-                let ct = cancel_token.clone();
                 let it = interrupt_token.clone();
-                ctrlc::set_handler(move || {
-                    ct.cancel();
-                    it.cancel();
-                })?;
+                ctrlc::set_handler(move || it.cancel())?;
 
                 // `-v` lists every change, so the file check checks every file.
                 let file_check = FileCheck::from_verbosity(run_command.flags.verbose);
-                self.execute_graph(
-                    graph,
-                    builder,
-                    run_kind,
-                    file_check,
-                    fast_fail_token,
-                    cancel_token,
-                    interrupt_token,
-                )
-                .await
-                .map_err(SessionError::EarlyExit)
+                self.execute_graph(graph, builder, run_kind, file_check, interrupt_token)
+                    .await
+                    .map_err(SessionError::EarlyExit)
             }
         }
     }
@@ -794,8 +780,8 @@ impl<'a> Session<'a> {
         );
 
         // Execute the spawn directly using the free function, bypassing the graph pipeline
-        let fast_fail_token = tokio_util::sync::CancellationToken::new();
-        let cancel_token = fast_fail_token.child_token();
+        // Nothing cancels it: there is no Ctrl-C handler, and no other task.
+        let scope = execute::cancel::CancelScope::root(&tokio_util::sync::CancellationToken::new());
         let outcome = execute::execute_spawn(
             Box::new(plain_reporter),
             &spawn_execution,
@@ -805,8 +791,8 @@ impl<'a> Session<'a> {
             self.program_name.as_str(),
             RunKind::Real,
             FileCheck::First,
-            fast_fail_token,
-            cancel_token,
+            scope.spawn_kill_token(),
+            scope.stop_token(),
         )
         .await;
         // Nothing interrupts the upload, if any. The plain reporter has no
