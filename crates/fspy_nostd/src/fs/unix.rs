@@ -28,6 +28,13 @@ bitflags! {
         const EXCL = imp::O_EXCL;
         /// Close the descriptor across `exec`.
         const CLOEXEC = imp::O_CLOEXEC;
+        /// Open a symlink at the end of the path itself instead of its
+        /// target.
+        const NOFOLLOW = imp::O_NOFOLLOW;
+        /// Open a location in the file tree without opening the file for
+        /// reading or writing.
+        #[cfg(any(target_os = "linux", target_os = "none"))]
+        const PATH = imp::O_PATH;
     }
 
     /// Permission bits used when creating a file.

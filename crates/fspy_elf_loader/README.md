@@ -60,7 +60,7 @@ Do not try to close these in this crate unless a real target requires it:
   still works via mmap; leave brk alone.
 - **`/proc` identity.** Parent-visible `/proc/<pid>/exe` still names the
   launcher. It is not a JS/Chromium identity gate. The SIGSYS runtime
-  virtualizes `readlink("/proc/self/exe")`, which is.
+  virtualizes the process's own view, which is.
 - GNU properties, executable stacks, ELF32, other arches, growable stack
   (fixed 8 MiB + guard), fd/signal/personality cleanup.
 
@@ -80,6 +80,8 @@ working under the target:
   signals' handlers are installed with `SIGSYS` left out of their masks.
 - `rt_sigprocmask` is applied to the interrupted context's mask with `SIGSYS`
   left unblocked, since a trap with `SIGSYS` blocked kills the process.
-- `readlink` of `/proc/self/exe` returns the target's path.
+- The process's own `exe` link, such as `/proc/self/exe` or
+  `/proc/<pid>/exe`, names the target: `readlink` returns the target's path,
+  and trapped syscalls that follow the link get the target's path instead.
 - `clone3` and `io_uring_setup` fail with `ENOSYS`, so callers fall back to
   `clone` (which cannot clear signal handlers) and plain syscalls.
