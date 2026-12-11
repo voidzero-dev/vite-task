@@ -6,16 +6,16 @@ pub mod remote;
 mod validation;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt::Display,
     fs::File,
     future,
     io::Write,
+    mem,
     panic::{self, AssertUnwindSafe},
-    pin::Pin,
     sync::{Arc, OnceLock},
-    task::Poll,
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -132,6 +132,7 @@ pub struct ExecutionCache {
     dir: AbsolutePathBuf,
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
+    finish_order: Arc<FinishOrder>,
 }
 
 /// What `vp run -vv` shows of a cached run: everything it depends on, changed
@@ -502,35 +503,43 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Run `work` on rayon's global thread pool, in the current span, and wait for
-/// it until `cancel_token` is cancelled.
-///
-/// The scheduler polls every task's future on one thread, so file and CPU work
-/// done there, such as hashing a task's inputs or checking a cache entry,
-/// holds up every other task until it's done. Run there, the cache lookups of
-/// tasks that become ready together would run one after another.
-///
-/// The pool is rayon's rather than tokio's blocking threads because checking
-/// an entry already hashes its inferred inputs in parallel on it, and a pool
-/// thread takes part in that work instead of waiting for it. With one thread
-/// (`RAYON_NUM_THREADS=1`, as in the e2e tests), work also finishes in the
-/// order it's submitted. Each result wakes its task when it arrives, so the
-/// scheduler resumes the tasks in that order too, and tasks that become ready
-/// together start in the same order every run.
-///
-/// Returns `None` if `cancel_token` is cancelled first. Work that hasn't
-/// started then doesn't run, and work that's already running finishes in the
-/// background with its result dropped, so it must have no effects that
-/// outlive it. If `work` panics, the panic is resumed here.
-pub async fn run_off_thread<T: Send + 'static>(
-    cancel_token: &CancellationToken,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    run_off_thread_with(cancel_token, work, rayon::spawn_fifo).await
+impl ExecutionCache {
+    /// Run `work` on rayon's global thread pool, in the current span, and wait
+    /// for it until `cancel_token` is cancelled.
+    ///
+    /// The scheduler polls every task's future on one thread, so file and CPU
+    /// work done there, such as hashing a task's inputs or checking a cache
+    /// entry, holds up every other task until it's done. Run there, the cache
+    /// lookups of tasks that become ready together would run one after
+    /// another.
+    ///
+    /// The pool is rayon's rather than tokio's blocking threads because
+    /// checking an entry already hashes its inferred inputs in parallel on it,
+    /// and a pool thread takes part in that work instead of waiting for it.
+    ///
+    /// Results are taken in the order their work finished, whichever task the
+    /// scheduler polls first (see [`FinishOrder`]). With one thread
+    /// (`RAYON_NUM_THREADS=1`, as in the e2e tests), work finishes in the order
+    /// it's submitted, so tasks that become ready together start in the same
+    /// order every run.
+    ///
+    /// Returns `None` if `cancel_token` is cancelled first. Work that hasn't
+    /// started then doesn't run, and work that's already running finishes in
+    /// the background with its result dropped, so it must have no effects that
+    /// outlive it. If `work` panics, the panic is resumed here.
+    pub async fn run_off_thread<T: Send + 'static>(
+        &self,
+        cancel_token: &CancellationToken,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        run_off_thread(&self.finish_order, cancel_token, work, rayon::spawn_fifo).await
+    }
 }
 
-/// [`run_off_thread`], with `submit` starting the job that runs `work`.
-async fn run_off_thread_with<T: Send + 'static>(
+/// [`ExecutionCache::run_off_thread`], with `submit` starting the job that
+/// runs `work`.
+async fn run_off_thread<T: Send + 'static>(
+    order: &Arc<FinishOrder>,
     cancel_token: &CancellationToken,
     work: impl FnOnce() -> T + Send + 'static,
     submit: impl FnOnce(Box<dyn FnOnce() + Send>),
@@ -540,36 +549,113 @@ async fn run_off_thread_with<T: Send + 'static>(
     }
     let span = tracing::Span::current();
     let (sender, receiver) = oneshot::channel();
-    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+    let order = Arc::clone(order);
+    submit(Box::new(move || {
         if sender.is_closed() {
             return;
         }
         // A panic in a job would abort the process, so it's sent to the
         // waiting task instead.
-        let _ = sender.send(panic::catch_unwind(AssertUnwindSafe(|| span.in_scope(work))));
-    });
-    // The result has to come back through a wake-up, even when the job
-    // finishes before the poll that started it returns. Taken in that poll,
-    // it would let this task go ahead of one whose result arrived earlier
-    // and is waiting in the scheduler's queue. So the first poll registers
-    // the waker before the job starts, and returns without looking for the
-    // result. `unconstrained` keeps tokio's task budget from skipping the
-    // registration.
-    let mut receiver = tokio::task::coop::unconstrained(receiver);
-    let mut unsubmitted = Some((submit, job));
-    let result = future::poll_fn(|cx| {
-        let polled = Pin::new(&mut receiver).poll(cx);
-        if let Some((submit, job)) = unsubmitted.take() {
-            submit(job);
-            return Poll::Pending;
+        let result = panic::catch_unwind(AssertUnwindSafe(|| span.in_scope(work)));
+        let _ = sender.send(Finished::new(order, result));
+    }));
+    // The job sends a result unless the receiver is dropped first.
+    let mut finished = cancel_token.run_until_cancelled(receiver).await?.ok()?;
+    cancel_token.run_until_cancelled(future::poll_fn(|cx| finished.take_turn(cx))).await?;
+    match finished.result.take()? {
+        Ok(output) => Some(output),
+        Err(panic) => panic::resume_unwind(panic),
+    }
+}
+
+/// The order in which off-thread work finished.
+///
+/// The scheduler can poll a task before another one whose work finished
+/// first: a graph nested in a task polls itself again right after polling
+/// all of its tasks, and so goes ahead of the tasks around it in the queue.
+/// So each finished job takes a ticket, and a result is taken only once the
+/// results with earlier tickets have been taken or dropped. A task only waits
+/// for results that already exist, and each of those is taken by its task,
+/// which its arrival woke, or dropped with it.
+#[derive(Debug, Default)]
+struct FinishOrder(std::sync::Mutex<FinishOrderState>);
+
+#[derive(Debug, Default)]
+struct FinishOrderState {
+    /// How many tickets finished jobs have taken.
+    tickets: u64,
+    /// The ticket whose result is taken next.
+    next: u64,
+    /// Tickets after `next` whose results were dropped before their turn.
+    dropped: BTreeSet<u64>,
+    /// The tasks holding a result whose turn hasn't come.
+    waiting: Vec<Waker>,
+}
+
+impl FinishOrder {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FinishOrderState> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ends the current turn and wakes the waiting tasks to check whether
+    /// theirs has come.
+    fn end_turn(mut guard: std::sync::MutexGuard<'_, FinishOrderState>) {
+        let state = &mut *guard;
+        state.next += 1;
+        while state.dropped.remove(&state.next) {
+            state.next += 1;
         }
-        polled
-    });
-    match cancel_token.run_until_cancelled(result).await? {
-        Ok(Ok(output)) => Some(output),
-        Ok(Err(panic)) => panic::resume_unwind(panic),
-        // The job sends a result unless the receiver is dropped first.
-        Err(oneshot::error::RecvError { .. }) => None,
+        let waiting = mem::take(&mut state.waiting);
+        drop(guard);
+        for waker in waiting {
+            waker.wake();
+        }
+    }
+}
+
+/// The result of a finished job, with its ticket in [`FinishOrder`].
+struct Finished<T> {
+    order: Arc<FinishOrder>,
+    ticket: u64,
+    /// `None` once taken.
+    result: Option<T>,
+}
+
+impl<T> Finished<T> {
+    fn new(order: Arc<FinishOrder>, result: T) -> Self {
+        let ticket = {
+            let mut state = order.lock();
+            state.tickets += 1;
+            state.tickets - 1
+        };
+        Self { order, ticket, result: Some(result) }
+    }
+
+    /// Ready once this result's turn has come, which ends it.
+    fn take_turn(&self, cx: &Context<'_>) -> Poll<()> {
+        let mut state = self.order.lock();
+        if state.next == self.ticket {
+            FinishOrder::end_turn(state);
+            return Poll::Ready(());
+        }
+        state.waiting.push(cx.waker().clone());
+        drop(state);
+        Poll::Pending
+    }
+}
+
+impl<T> Drop for Finished<T> {
+    /// A result dropped before its turn gives the turn up.
+    fn drop(&mut self) {
+        if self.result.is_none() {
+            return;
+        }
+        let mut state = self.order.lock();
+        if state.next == self.ticket {
+            FinishOrder::end_turn(state);
+        } else {
+            state.dropped.insert(self.ticket);
+        }
     }
 }
 
@@ -646,6 +732,7 @@ impl ExecutionCache {
             dir: path.to_absolute_path_buf(),
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
+            finish_order: Arc::default(),
         })
     }
 
@@ -666,8 +753,8 @@ impl ExecutionCache {
     /// Otherwise the reason comes from the remote cache.
     ///
     /// Entries are decoded and validated on rayon's pool, as
-    /// [`run_off_thread`] describes, so other tasks' lookups don't wait for
-    /// them. The lookup stops when `cancel_token` is cancelled. A cancelled
+    /// [`Self::run_off_thread`] describes, so other tasks' lookups don't wait
+    /// for them. The lookup stops when `cancel_token` is cancelled. A cancelled
     /// remote request or check is a [`ReadError::Cancelled`] miss, and a
     /// cancelled check of the local entry returns `Ok(None)`. Either way the
     /// task doesn't start, so nothing is reported.
@@ -781,19 +868,20 @@ impl ExecutionCache {
         // Try to find the cache entry by key (spawn fingerprint + input config)
         if let Some(value_blob) = self.get_cache_entry_blob(cache_key).await? {
             let (validation, key, dir) = (validation.clone(), cache_key.clone(), self.dir.clone());
-            let Some(checked) = run_off_thread(cancel_token, move || {
-                let cache_value: CacheEntryValue = deserialize_cache(&value_blob)?;
-                let checked = validation.validate(&cache_value)?;
-                let baseline = Self::describe(
-                    validation.file_check,
-                    &key,
-                    &cache_value,
-                    CacheHitSource::Local,
-                    &dir,
-                );
-                anyhow::Ok((cache_value, checked, baseline))
-            })
-            .await
+            let Some(checked) = self
+                .run_off_thread(cancel_token, move || {
+                    let cache_value: CacheEntryValue = deserialize_cache(&value_blob)?;
+                    let checked = validation.validate(&cache_value)?;
+                    let baseline = Self::describe(
+                        validation.file_check,
+                        &key,
+                        &cache_value,
+                        CacheHitSource::Local,
+                        &dir,
+                    );
+                    anyhow::Ok((cache_value, checked, baseline))
+                })
+                .await
             else {
                 return Ok(None);
             };
@@ -884,7 +972,7 @@ impl ExecutionCache {
                 },
             )
         };
-        let resolved = run_off_thread(cancel_token, check).await;
+        let resolved = self.run_off_thread(cancel_token, check).await;
         let Restore { value: cache_value, blob_id, baseline } = match resolved {
             Some(Ok(restore)) => restore,
             Some(Err(miss)) => return Ok(Err(miss)),
@@ -919,7 +1007,8 @@ impl ExecutionCache {
         let baseline = match (baseline, &output_archive) {
             (Some(details), Some(archive)) => {
                 let archive_path = cache_dir.join(archive.as_str());
-                let outputs = run_off_thread(cancel_token, move || list_outputs(&archive_path))
+                let outputs = self
+                    .run_off_thread(cancel_token, move || list_outputs(&archive_path))
                     .await
                     .flatten();
                 Some(Arc::new(BaselineDetails { outputs, ..BaselineDetails::clone(&details) }))
@@ -1276,9 +1365,9 @@ impl ExecutionCache {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::RefCell,
         pin::pin,
         sync::atomic::{AtomicUsize, Ordering},
-        task::{Context, Waker},
     };
 
     use rusqlite::Connection;
@@ -1287,27 +1376,37 @@ mod tests {
 
     use super::*;
 
-    /// A job's result reaches its task through a wake-up, even when the job
-    /// finishes before the poll that starts it returns (here, it runs
-    /// inline). The scheduler then resumes tasks in the order their jobs
-    /// finish, so tasks that become ready together start in a stable order.
+    /// Results of off-thread work are taken in the order the work finished,
+    /// even when the scheduler polls the later task first, as it does when
+    /// that task is in a graph nested in another task.
     #[test]
-    fn off_thread_result_comes_through_a_wake_up() {
+    fn off_thread_results_are_taken_in_the_order_the_work_finished() {
         struct CountWakes(AtomicUsize);
         impl std::task::Wake for CountWakes {
             fn wake(self: Arc<Self>) {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
+        let order = Arc::default();
+        let token = CancellationToken::new();
+        let jobs = RefCell::new(Vec::new());
+        let submit = |job| jobs.borrow_mut().push(job);
+        let mut first = pin!(run_off_thread(&order, &token, || 1, submit));
+        let mut second = pin!(run_off_thread(&order, &token, || 2, submit));
         let wake_count = Arc::new(CountWakes(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wake_count));
         let mut cx = Context::from_waker(&waker);
-        let token = CancellationToken::new();
-        let mut result = pin!(run_off_thread_with(&token, || 42, |job| job()));
 
-        assert!(result.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(wake_count.0.load(Ordering::Relaxed), 1);
-        assert_eq!(result.as_mut().poll(&mut cx), Poll::Ready(Some(42)));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        for job in jobs.take() {
+            job();
+        }
+        let woken = wake_count.0.load(Ordering::Relaxed);
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(Some(1)));
+        assert_eq!(wake_count.0.load(Ordering::Relaxed), woken + 1);
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Some(2)));
     }
 
     fn temp_dir() -> (TempDir, AbsolutePathBuf) {
