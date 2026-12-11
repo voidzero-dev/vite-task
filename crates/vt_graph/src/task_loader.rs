@@ -36,17 +36,11 @@ impl Keyed for TaskNode {
 pub struct RootSettings {
     pub global_cache: ResolvedGlobalCacheConfig,
     pub pre_post_scripts_enabled: bool,
-    /// Whether a failure leaves other tasks running (`continue` in the root config).
-    pub continue_on_failure: bool,
 }
 
 impl Default for RootSettings {
     fn default() -> Self {
-        Self {
-            global_cache: ResolvedGlobalCacheConfig::default(),
-            pre_post_scripts_enabled: true,
-            continue_on_failure: false,
-        }
+        Self { global_cache: ResolvedGlobalCacheConfig::default(), pre_post_scripts_enabled: true }
     }
 }
 
@@ -101,7 +95,6 @@ impl<'l> TaskLoader<'l> {
             self.root_settings.get_or_init(|| RootSettings {
                 global_cache,
                 pre_post_scripts_enabled: user_config.enable_pre_post_scripts.unwrap_or(true),
-                continue_on_failure: user_config.continue_on_failure.unwrap_or(false),
             });
         } else {
             if user_config.cache.is_some() {
@@ -111,11 +104,6 @@ impl<'l> TaskLoader<'l> {
             }
             if user_config.enable_pre_post_scripts.is_some() {
                 return Err(TaskGraphLoadError::PrePostScriptsInNonRootPackage {
-                    package_path: Arc::clone(package_dir),
-                });
-            }
-            if user_config.continue_on_failure.is_some() {
-                return Err(TaskGraphLoadError::ContinueInNonRootPackage {
                     package_path: Arc::clone(package_dir),
                 });
             }

@@ -74,10 +74,10 @@ impl ExecutionContext<'_> {
     ///
     /// Fast-fail: when a node fails, this acts on it through `scope`, which
     /// kills the in-flight child processes and stops the run, unless the
-    /// graph has `continue_on_failure` (`--continue`). Once `scope` has
+    /// graph doesn't `bail` (`--no-bail`). Once `scope` has
     /// stopped, by a failure or by Ctrl-C, this closes the semaphore, drains
     /// the remaining futures, and returns. A failed node doesn't release its
-    /// dependents, so with `--continue` they never start, and every other
+    /// dependents, so with `--no-bail` they never start, and every other
     /// node still runs.
     ///
     /// `path` is where `graph` is: empty for the root graph, and the path of
@@ -215,7 +215,7 @@ impl ExecutionContext<'_> {
                         .await
                 }
                 ExecutionItemKind::Expanded(nested_graph) => {
-                    let nested_scope = scope.child(!nested_graph.continue_on_failure);
+                    let nested_scope = scope.child(nested_graph.bail);
                     self.execute_expanded_graph(nested_graph, &item_path, &nested_scope)
                         .boxed_local()
                         .await
@@ -360,7 +360,7 @@ impl Session<'_> {
         // are skipped. Leaf-level errors are reported through the reporter,
         // which also decides the exit status, so whether a task failed isn't
         // needed here.
-        let scope = CancelScope::root(&interrupt_token, !execution_graph.continue_on_failure);
+        let scope = CancelScope::root(&interrupt_token, execution_graph.bail);
         execution_context.execute_expanded_graph(&execution_graph, &[], &scope).await;
 
         // Nested graphs share the cache, so this waits for their uploads too.

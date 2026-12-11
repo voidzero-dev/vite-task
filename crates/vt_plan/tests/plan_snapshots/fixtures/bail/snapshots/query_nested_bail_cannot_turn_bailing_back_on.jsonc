@@ -1,0 +1,33 @@
+// run --no-bail nested-bail
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "nested-bail"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Expanded": {
+                "graph": [
+                  {
+                    "key": [
+                      "<workspace>/",
+                      "build"
+                    ]
+                  }
+                ],
+                "concurrency_limit": 4,
+                "bail": false
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "concurrency_limit": 4,
+  "bail": false
+}

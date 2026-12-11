@@ -1,0 +1,60 @@
+# How `--bail`, `--no-bail` and `VP_RUN_BAIL` decide whether a failure cancels
+# the run. Each graph level shows `bail: false` when it doesn't bail; `bail` is
+# omitted when it does.
+
+[fields]
+key = true
+concurrency_limit = true
+bail = true
+
+[[plan]]
+name = "bails_by_default"
+args = ["run", "build"]
+
+[[plan]]
+name = "no_bail_flag_turns_bailing_off"
+args = ["run", "--no-bail", "build"]
+
+# Of `--bail` and `--no-bail`, the last one passed wins.
+[[plan]]
+name = "last_of_no_bail_and_bail_wins"
+args = ["run", "--no-bail", "--bail", "build"]
+
+[[plan]]
+name = "env_false_turns_bailing_off"
+args = ["run", "build"]
+env = { VP_RUN_BAIL = "false" }
+
+# The flag takes priority over `VP_RUN_BAIL`.
+[[plan]]
+name = "bail_flag_overrides_env"
+args = ["run", "--bail", "build"]
+env = { VP_RUN_BAIL = "false" }
+
+# Only `true` and `false` are accepted.
+[[plan]]
+name = "invalid_env_value"
+args = ["run", "build"]
+env = { VP_RUN_BAIL = "1" }
+
+# `--continue` is rejected with a pointer to `--no-bail`.
+[[plan]]
+name = "continue_is_rejected"
+args = ["run", "--continue", "build"]
+
+# A nested `vt run --no-bail` applies to its own level only.
+[[plan]]
+name = "nested_no_bail_applies_to_nested_level"
+args = ["run", "nested-no-bail"]
+
+# A nested level can't turn bailing back on.
+[[plan]]
+name = "nested_bail_cannot_turn_bailing_back_on"
+args = ["run", "--no-bail", "nested-bail"]
+
+# Nor can a `vt run` that a task spawns as a separate process, which sees
+# `VP_RUN` and the `VP_RUN_BAIL=false` written by the level above.
+[[plan]]
+name = "bail_flag_ignored_in_spawned_run_under_no_bail"
+args = ["run", "--bail", "build"]
+env = { VP_RUN = "1", VP_RUN_BAIL = "false" }

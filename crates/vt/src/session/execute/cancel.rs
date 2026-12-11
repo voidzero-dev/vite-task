@@ -33,7 +33,7 @@ impl Tokens {
 ///   is a child of, and leaves `kill` alone: the running processes have
 ///   received the interrupt themselves and may exit gracefully.
 /// - A failing task cancels both tokens of its scope's `fail_target`, if it
-///   has one. A scope that doesn't bail (`--continue`) has none, so the
+///   has one. A scope that doesn't bail (`--no-bail`) has none, so the
 ///   failure only keeps the failed node's dependents from starting. A
 ///   bailing scope targets its parent's target if the parent bails too, and
 ///   itself otherwise, so a failure stops the outermost run of bailing

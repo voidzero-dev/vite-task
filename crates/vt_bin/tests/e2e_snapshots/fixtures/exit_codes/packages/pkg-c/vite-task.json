@@ -37,8 +37,8 @@
       "command": "vtt print should not run",
       "dependsOn": ["nested"]
     },
-    "nested-continue": {
-      "command": "vt run --continue --concurrency-limit 1 two-failures"
+    "nested-no-bail": {
+      "command": "vt run --no-bail --concurrency-limit 1 two-failures"
     },
     "nested-plain": {
       "command": "vt run --concurrency-limit 1 two-failures"
@@ -49,10 +49,10 @@
     },
     "nested-failure-stops-outer": {
       "command": "vtt print should not run",
-      "dependsOn": ["nested-continue-fails", "hangs-beside-nested"]
+      "dependsOn": ["nested-no-bail-fails", "hangs-beside-nested"]
     },
-    "nested-continue-fails": {
-      "command": "vt run --continue fails-after-barrier"
+    "nested-no-bail-fails": {
+      "command": "vt run --no-bail fails-after-barrier"
     },
     "fails-after-barrier": {
       "command": "vtt barrier ../../.barrier nested 2 --exit=3"
@@ -60,15 +60,15 @@
     "hangs-beside-nested": {
       "command": "vtt barrier ../../.barrier nested 2 --hang"
     },
-    "failure-stops-nested-continue": {
+    "failure-stops-nested-no-bail": {
       "command": "vtt print should not run",
-      "dependsOn": ["fails-beside-nested", "nested-continue-hangs"]
+      "dependsOn": ["fails-beside-nested", "nested-no-bail-hangs"]
     },
     "fails-beside-nested": {
       "command": "vtt barrier ../../.barrier outer 2 --exit=4"
     },
-    "nested-continue-hangs": {
-      "command": "vt run --continue hangs-after-barrier"
+    "nested-no-bail-hangs": {
+      "command": "vt run --no-bail hangs-after-barrier"
     },
     "hangs-after-barrier": {
       "command": "vtt barrier ../../.barrier outer 2 --hang"

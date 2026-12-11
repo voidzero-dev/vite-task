@@ -1,6 +1,0 @@
-{
-  "name": "@test/continue-config-error-non-root",
-  "scripts": {
-    "build": "echo building"
-  }
-}

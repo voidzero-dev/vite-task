@@ -178,11 +178,17 @@ pub struct ExecutionGraph {
     /// Maximum number of tasks that can execute concurrently within this graph level.
     pub concurrency_limit: usize,
 
-    /// Set by `--continue` at this level or an outer one. A failed task at
-    /// this level doesn't cancel the run; only its dependents are skipped.
-    /// Omitted from the serialized plan when `false`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub continue_on_failure: bool,
+    /// Whether a failed task at this level cancels the run. `false` with
+    /// `--no-bail` or `VP_RUN_BAIL=false` at this level or an outer one: then
+    /// only the failed task's dependents are skipped. Omitted from the
+    /// serialized plan when `true`.
+    #[serde(skip_serializing_if = "is_true")]
+    pub bail: bool,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes fields by reference")]
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl ExecutionGraph {
@@ -195,13 +201,9 @@ impl ExecutionGraph {
     pub fn try_from_graph(
         graph: InnerExecutionGraph,
         concurrency_limit: usize,
-        continue_on_failure: bool,
+        bail: bool,
     ) -> Result<Self, CycleError<ExecutionIx>> {
-        Ok(Self {
-            graph: AcyclicGraph::try_from_graph(graph)?,
-            concurrency_limit,
-            continue_on_failure,
-        })
+        Ok(Self { graph: AcyclicGraph::try_from_graph(graph)?, concurrency_limit, bail })
     }
 }
 

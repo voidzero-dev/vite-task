@@ -1,8 +1,8 @@
-# continue_exits_1_when_several_tasks_fail
+# no_bail_exits_1_when_several_tasks_fail
 
-With `--continue`, independent failing tasks all run. With more than one failure, the run exits 1 instead of a task's exit code.
+With `--no-bail`, independent failing tasks all run. With more than one failure, the run exits 1 instead of a task's exit code.
 
-## `vt run --continue two-failures`
+## `vt run --no-bail two-failures`
 
 fail-3 and fail-5 both run
 

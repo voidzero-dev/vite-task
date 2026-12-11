@@ -1,8 +1,8 @@
-# continue_applies_to_task_picked_in_selector
+# no_bail_applies_to_task_picked_in_selector
 
-When the task name doesn't match and the task selector opens, `--continue` applies to the task picked there. `VP_RUN_CONCURRENCY_LIMIT=1` runs fail-3 and fail-5 one after the other, so the second only runs if the first failure doesn't cancel the run.
+When the task name doesn't match and the task selector opens, `--no-bail` applies to the task picked there. `VP_RUN_CONCURRENCY_LIMIT=1` runs fail-3 and fail-5 one after the other, so the second only runs if the first failure doesn't cancel the run.
 
-## `VP_RUN_CONCURRENCY_LIMIT=1 vt run --continue two-failure`
+## `VP_RUN_CONCURRENCY_LIMIT=1 vt run --no-bail two-failure`
 
 pick two-failures: fail-3 and fail-5 both run
 
