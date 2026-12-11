@@ -91,6 +91,15 @@ int main(void) {
   raise(SIGUSR1);
   check(trapped_in_handler, "traps work in another signal's handler");
 
+  struct sigaction blocking = {0};
+  blocking.sa_handler = on_usr1;
+  sigfillset(&blocking.sa_mask);
+  check(sigaction(SIGUSR2, &blocking, NULL) == 0,
+        "set a handler that blocks every signal");
+  trapped_in_handler = 0;
+  raise(SIGUSR2);
+  check(trapped_in_handler, "traps work in a handler that blocks every signal");
+
   pthread_t threads[8];
   for (int i = 0; i < 8; i++) {
     check(pthread_create(&threads[i], NULL, trap_repeatedly, NULL) == 0,
