@@ -10,9 +10,12 @@ use std::{
     ffi::OsStr,
     fmt::Display,
     fs::File,
+    future,
     io::Write,
     panic::{self, AssertUnwindSafe},
+    pin::Pin,
     sync::{Arc, OnceLock},
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -511,8 +514,9 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
 /// an entry already hashes its inferred inputs in parallel on it, and a pool
 /// thread takes part in that work instead of waiting for it. With one thread
 /// (`RAYON_NUM_THREADS=1`, as in the e2e tests), work also finishes in the
-/// order it's submitted, so tasks that become ready together start in the
-/// same order every run.
+/// order it's submitted. Each result wakes its task when it arrives, so the
+/// scheduler resumes the tasks in that order too, and tasks that become ready
+/// together start in the same order every run.
 ///
 /// Returns `None` if `cancel_token` is cancelled first. Work that hasn't
 /// started then doesn't run, and work that's already running finishes in the
@@ -522,12 +526,21 @@ pub async fn run_off_thread<T: Send + 'static>(
     cancel_token: &CancellationToken,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
+    run_off_thread_with(cancel_token, work, rayon::spawn_fifo).await
+}
+
+/// [`run_off_thread`], with `submit` starting the job that runs `work`.
+async fn run_off_thread_with<T: Send + 'static>(
+    cancel_token: &CancellationToken,
+    work: impl FnOnce() -> T + Send + 'static,
+    submit: impl FnOnce(Box<dyn FnOnce() + Send>),
+) -> Option<T> {
     if cancel_token.is_cancelled() {
         return None;
     }
     let span = tracing::Span::current();
     let (sender, receiver) = oneshot::channel();
-    rayon::spawn_fifo(move || {
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
         if sender.is_closed() {
             return;
         }
@@ -535,7 +548,24 @@ pub async fn run_off_thread<T: Send + 'static>(
         // waiting task instead.
         let _ = sender.send(panic::catch_unwind(AssertUnwindSafe(|| span.in_scope(work))));
     });
-    match cancel_token.run_until_cancelled(receiver).await? {
+    // The result has to come back through a wake-up, even when the job
+    // finishes before the poll that started it returns. Taken in that poll,
+    // it would let this task go ahead of one whose result arrived earlier
+    // and is waiting in the scheduler's queue. So the first poll registers
+    // the waker before the job starts, and returns without looking for the
+    // result. `unconstrained` keeps tokio's task budget from skipping the
+    // registration.
+    let mut receiver = tokio::task::coop::unconstrained(receiver);
+    let mut unsubmitted = Some((submit, job));
+    let result = future::poll_fn(|cx| {
+        let polled = Pin::new(&mut receiver).poll(cx);
+        if let Some((submit, job)) = unsubmitted.take() {
+            submit(job);
+            return Poll::Pending;
+        }
+        polled
+    });
+    match cancel_token.run_until_cancelled(result).await? {
         Ok(Ok(output)) => Some(output),
         Ok(Err(panic)) => panic::resume_unwind(panic),
         // The job sends a result unless the receiver is dropped first.
@@ -1245,11 +1275,40 @@ impl ExecutionCache {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        pin::pin,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Waker},
+    };
+
     use rusqlite::Connection;
     use tempfile::TempDir;
     use vt_path::AbsolutePathBuf;
 
     use super::*;
+
+    /// A job's result reaches its task through a wake-up, even when the job
+    /// finishes before the poll that starts it returns (here, it runs
+    /// inline). The scheduler then resumes tasks in the order their jobs
+    /// finish, so tasks that become ready together start in a stable order.
+    #[test]
+    fn off_thread_result_comes_through_a_wake_up() {
+        struct CountWakes(AtomicUsize);
+        impl std::task::Wake for CountWakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let wake_count = Arc::new(CountWakes(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_count));
+        let mut cx = Context::from_waker(&waker);
+        let token = CancellationToken::new();
+        let mut result = pin!(run_off_thread_with(&token, || 42, |job| job()));
+
+        assert!(result.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wake_count.0.load(Ordering::Relaxed), 1);
+        assert_eq!(result.as_mut().poll(&mut cx), Poll::Ready(Some(42)));
+    }
 
     fn temp_dir() -> (TempDir, AbsolutePathBuf) {
         let tmp = TempDir::new().unwrap();
