@@ -15,6 +15,9 @@ catalogs:
     '@playwright/browser-chromium':
       specifier: 1.63.0
       version: 1.63.0
+    '@playwright/browser-firefox':
+      specifier: 1.63.0
+      version: 1.63.0
     '@tsconfig/strictest':
       specifier: ^2.0.8
       version: 2.0.9
@@ -123,6 +126,9 @@ importers:
         specifier: 'catalog:'
         version: 0.160.0
       '@playwright/browser-chromium':
+        specifier: 'catalog:'
+        version: 1.63.0
+      '@playwright/browser-firefox':
         specifier: 'catalog:'
         version: 1.63.0
       '@vitest/browser-playwright':
@@ -1720,6 +1726,10 @@ packages:
 
   '@playwright/browser-chromium@1.63.0':
     resolution: {integrity: sha512-m2daAx2QmBFeO8iqVjeCrYlihlhw1FchLQayCCZsZ2IdvA7Uk7sFsjNm7RleAt2rDARH/ZEtXQi7e65WB1VGPQ==}
+    engines: {node: '>=20'}
+
+  '@playwright/browser-firefox@1.63.0':
+    resolution: {integrity: sha512-Up3c2co2UVd3vF8I0Gdjpi7FzHMs0K1SQHmWnCruD2xs4ZcWHPBkcNsMMttcm1/d6q7Fa6Fkrq/kGeaSNGr1pg==}
     engines: {node: '>=20'}
 
   '@polka/url@1.0.0-next.29':
@@ -4632,6 +4642,10 @@ snapshots:
   '@oxlint/plugins@1.79.0': {}
 
   '@playwright/browser-chromium@1.63.0':
+    dependencies:
+      playwright-core: 1.63.0
+
+  '@playwright/browser-firefox@1.63.0':
     dependencies:
       playwright-core: 1.63.0
 
