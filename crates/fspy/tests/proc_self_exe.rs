@@ -120,6 +120,8 @@ fn view(dirfd: c_int, path: &CStr) -> Vec<Result<String, c_int>> {
         openat(dirfd, path, libc::O_RDONLY),
         openat(dirfd, path, libc::O_RDONLY | libc::O_NOFOLLOW),
         openat(dirfd, path, libc::O_PATH | libc::O_NOFOLLOW),
+        // `O_PATH` drops the access mode, so this follows the link.
+        openat(dirfd, path, libc::O_PATH | libc::O_WRONLY | libc::O_TRUNC),
         openat2(dirfd, path, 0),
         openat2(dirfd, path, libc::RESOLVE_NO_MAGICLINKS),
     ]

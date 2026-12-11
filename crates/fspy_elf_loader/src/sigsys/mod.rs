@@ -385,6 +385,14 @@ const CWD_ARG: usize = AT_FDCWD.cast_unsigned() as usize;
 /// it did not exec.
 const OPEN_KEEPS_LINK: u32 = O_NOFOLLOW | O_ACCMODE | O_TRUNC;
 
+/// Whether `open` or `openat` with `flags` follows this process's `exe`
+/// link. Under `O_PATH` the kernel drops the access mode and `O_TRUNC`, so
+/// only `O_NOFOLLOW` keeps the link.
+const fn open_follows(flags: usize) -> bool {
+    let keeps = if flags & O_PATH as usize == 0 { OPEN_KEEPS_LINK } else { O_NOFOLLOW };
+    flags & keeps as usize == 0
+}
+
 /// Replaces the path of a syscall that follows a symlink at the end of its
 /// path with the target's path, if the path names this process's `exe` link.
 /// Calls that do not follow it, such as `lstat`, keep the link.
@@ -392,11 +400,11 @@ fn follow_exe(sysno: Sysno, mut args: [usize; 6]) -> [usize; 6] {
     let unset = |index: usize, flag: u32| args[index] & flag as usize == 0;
     let (dirfd, path) = match sysno {
         #[cfg(target_arch = "x86_64")]
-        Sysno::open if unset(1, OPEN_KEEPS_LINK) => (CWD_ARG, 0),
+        Sysno::open if open_follows(args[1]) => (CWD_ARG, 0),
         #[cfg(target_arch = "x86_64")]
         Sysno::stat | Sysno::access => (CWD_ARG, 0),
         Sysno::execve => (CWD_ARG, 0),
-        Sysno::openat if unset(2, OPEN_KEEPS_LINK) => (args[0], 1),
+        Sysno::openat if open_follows(args[2]) => (args[0], 1),
         Sysno::openat2 if open_how_follows(args[2], args[3]) => (args[0], 1),
         Sysno::faccessat => (args[0], 1),
         Sysno::statx if unset(2, AT_SYMLINK_NOFOLLOW) => (args[0], 1),
