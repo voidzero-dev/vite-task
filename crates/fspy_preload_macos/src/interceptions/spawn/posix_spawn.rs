@@ -1,7 +1,4 @@
-use std::{ffi::CStr, thread};
-
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_shared::ipc::{IpcStr, TrackingLoss};
 use libc::{c_char, c_int};
 
 use super::caller_path;
@@ -30,14 +27,6 @@ unsafe fn handle_posix_spawn(
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> c_int {
-    struct AssertSend<T>(T);
-    #[expect(
-        clippy::non_send_fields_in_send_ty,
-        reason = "the closure captures raw pointers that are valid for the duration of the thread::scope call, so sending them to the scoped thread is safe"
-    )]
-    // SAFETY: the raw pointers captured inside T are valid for the duration of the thread::scope call, so sending them to the scoped thread is safe
-    unsafe impl<T> Send for AssertSend<T> {}
-
     let client = global_client()
         .expect("posix_spawn(p) unexpectedly called before client initialized in ctor");
 
@@ -50,51 +39,22 @@ unsafe fn handle_posix_spawn(
             &arena,
         )
     };
-    let (raw_command, pre_exec) = match handled {
-        Ok(handled) => handled,
+    let raw_command = match handled {
+        Ok(raw_command) => raw_command,
         Err(errno) => return errno as _,
     };
-    let resolved_prog = raw_command.prog;
-    let call_original = move || {
-        // SAFETY: the caller's pointers are forwarded unchanged, and raw_command's
-        // strings and arrays live in `arena`, which outlives the call
-        unsafe {
-            original(
-                pid,
-                raw_command.prog,
-                file_actions,
-                attrp,
-                raw_command.argv.cast(),
-                raw_command.envp.cast(),
-            )
-        }
-    };
-    let Some(pre_exec) = pre_exec else {
-        return call_original();
-    };
-    thread::scope(move |s| {
-        let call_original = AssertSend(call_original);
-        s.spawn(move || {
-            let call_original = call_original;
-            pre_exec.run()?;
-
-            nix::Result::Ok((call_original.0)())
-        })
-        .join()
-        .unwrap()
-    })
-    .unwrap_or_else(|errno| {
-        // The seccomp filter cannot be installed, so the spawn never
-        // happened. Mark the run's trace incomplete so it is not cached,
-        // then spawn untracked with the caller's own arguments.
-        // SAFETY: `resolved_prog` is a valid NUL-terminated C string living in
-        // `arena` for the duration of this call.
-        let program = IpcStr::from_bytes(unsafe { CStr::from_ptr(resolved_prog) }.to_bytes());
-        client.report_loss(TrackingLoss::SeccompInstallFailed { program, errno: errno as i32 });
-        // SAFETY: all arguments are the interposed posix_spawn(p) function's
-        // own valid arguments.
-        unsafe { original(pid, file, file_actions, attrp, argv, envp) }
-    })
+    // SAFETY: the caller's pointers are forwarded unchanged, and raw_command's
+    // strings and arrays live in `arena`, which outlives the call
+    unsafe {
+        original(
+            pid,
+            raw_command.prog,
+            file_actions,
+            attrp,
+            raw_command.argv.cast(),
+            raw_command.envp.cast(),
+        )
+    }
 }
 
 intercept!(posix_spawnp(64): PosixSpawnFn);
