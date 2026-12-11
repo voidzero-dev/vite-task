@@ -164,6 +164,56 @@ async fn exe_link_names_the_program() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `readlink("/proc/self/exe")` names the program even when the process can
+/// open no more descriptors.
+#[test(tokio::test)]
+async fn exe_link_names_the_program_without_descriptors() -> anyhow::Result<()> {
+    let program = std::fs::read_link("/proc/self/exe")?.into_os_string().into_string().unwrap();
+    track_fn!(program, |program: String| {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `limit` is writable storage for an `rlimit`.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) }, 0);
+        let soft = limit.rlim_cur;
+        limit.rlim_cur = 0;
+        // SAFETY: `limit` is an `rlimit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+        let link = std::fs::read_link("/proc/self/exe");
+        limit.rlim_cur = soft;
+        // SAFETY: `limit` is an `rlimit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+        assert_eq!(link.unwrap().into_os_string().into_string().unwrap(), program);
+    })
+    .await?;
+    Ok(())
+}
+
+/// `O_CREAT | O_EXCL` fails with `EEXIST` on the link itself instead of
+/// following it, so it creates nothing even after the program file is gone.
+#[test(tokio::test)]
+async fn exclusive_create_keeps_exe_link() -> anyhow::Result<()> {
+    track_fn!((), |(): ()| {
+        let copy = std::env::temp_dir().join(format!("proc_self_exe-{}", std::process::id()));
+        std::fs::copy("/proc/self/exe", &copy).unwrap();
+        let path = CString::new(copy.as_os_str().as_bytes()).unwrap();
+        let copy = copy.into_os_string().into_string().unwrap();
+        let create = command_for_fn!(copy, |copy: String| {
+            std::fs::remove_file(&copy).unwrap();
+            let flags = libc::O_RDONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+            // SAFETY: the path is a valid C string.
+            let fd = unsafe { libc::open(c"/proc/self/exe".as_ptr(), flags, 0o600) };
+            assert_eq!((fd, errno()), (-1, libc::EEXIST));
+            assert!(!std::path::Path::new(&copy).exists());
+        });
+        // SAFETY: `path` is a valid C string, and `exec_with` passes
+        // NULL-terminated arrays of valid C strings.
+        exec_with(&create.args, |argv, envp| unsafe {
+            libc::execve(path.as_ptr(), argv, envp).into()
+        });
+    })
+    .await?;
+    Ok(())
+}
+
 /// Execs the test binary with `args`, from `command_for_fn!`, by calling
 /// `exec` with `argv` and `envp`.
 fn exec_with(
