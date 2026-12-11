@@ -76,9 +76,10 @@ executable segment pass, so the handler can issue them. The handler runs on
 private stacks with other signals blocked, and the runtime keeps itself
 working under the target:
 
-- `rt_sigaction(SIGSYS)` reads and writes a virtual disposition.
+- `rt_sigaction(SIGSYS)` reads and writes a virtual disposition, and other
+  signals' handlers are installed with `SIGSYS` left out of their masks.
 - `rt_sigprocmask` is applied to the interrupted context's mask with `SIGSYS`
-  left unblocked, since a trap with `SIGSYS` blocked kills the thread.
+  left unblocked, since a trap with `SIGSYS` blocked kills the process.
 - `readlink` of `/proc/self/exe` returns the target's path.
 - `clone3` and `io_uring_setup` fail with `ENOSYS`, so callers fall back to
   `clone` (which cannot clear signal handlers) and plain syscalls.

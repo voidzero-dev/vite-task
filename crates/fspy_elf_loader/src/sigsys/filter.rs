@@ -13,7 +13,6 @@ use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_nostd::{Error, Result};
 use linux_raw_sys::{
     errno::ENOSYS,
-    general::SIGSYS,
     prctl::PR_SET_NO_NEW_PRIVS,
     ptrace::{
         BPF_ABS, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_ALLOW,
@@ -45,8 +44,6 @@ const ARCH: u32 = offset_of!(seccomp_data, arch) as u32;
 #[expect(clippy::cast_possible_truncation, reason = "seccomp_data offsets fit in u32")]
 const IP_LO: u32 = offset_of!(seccomp_data, instruction_pointer) as u32;
 const IP_HI: u32 = IP_LO + 4;
-#[expect(clippy::cast_possible_truncation, reason = "seccomp_data offsets fit in u32")]
-const ARG0_LO: u32 = offset_of!(seccomp_data, args) as u32;
 
 pub struct Filter<A: Allocator> {
     instructions: Vec<sock_filter, A>,
@@ -69,8 +66,8 @@ impl<A: Allocator> Filter<A> {
     }
 }
 
-/// Builds the filter in `allocator`. It traps `trapped` and `rt_sigaction` on
-/// `SIGSYS` unless issued from `code`, the launcher's executable range.
+/// Builds the filter in `allocator`. It traps `trapped` unless issued from
+/// `code`, the launcher's executable range.
 pub fn build<A: Allocator>(
     code: &Range<u64>,
     trapped: impl Iterator<Item = Sysno>,
@@ -90,15 +87,12 @@ pub fn build<A: Allocator>(
     filter.push(LD, NR);
     let clone3 = filter.push(JEQ, Sysno::clone3 as u32);
     let io_uring = filter.push(JEQ, Sysno::io_uring_setup as u32);
-    let sigaction = filter.push(JEQ, Sysno::rt_sigaction as u32);
     for sysno in trapped {
         filter.push(JEQ, sysno as u32);
     }
-    // The trapped syscalls' jumps lie between `sigaction` and this return.
-    let traps = sigaction + 1..filter.push(RET, SECCOMP_RET_ALLOW);
+    // The trapped syscalls' jumps lie between `io_uring` and this return.
+    let traps = io_uring + 1..filter.push(RET, SECCOMP_RET_ALLOW);
 
-    let sigaction_check = filter.push(LD, ARG0_LO);
-    let sigsys = filter.push(JEQ, SIGSYS);
     let ip_check = filter.push(LD, IP_HI);
     let same_hi = filter.push(JEQ, hi(code.start));
     filter.push(LD, IP_LO);
@@ -113,11 +107,9 @@ pub fn build<A: Allocator>(
     filter.jf(native, allow);
     filter.jt(clone3, enosys);
     filter.jt(io_uring, enosys);
-    filter.jt(sigaction, sigaction_check);
     for jump in traps {
         filter.jt(jump, ip_check);
     }
-    filter.jf(sigsys, allow);
     filter.jf(same_hi, trap);
     filter.jf(above_start, trap);
     match below_end {
@@ -157,13 +149,9 @@ mod tests {
 
     use super::*;
 
-    fn run(filter: &Filter<Global>, nr: Sysno, ip: u64, arg0: u64) -> u32 {
-        let data = seccomp_data {
-            nr: nr as i32,
-            arch: AUDIT_ARCH,
-            instruction_pointer: ip,
-            args: [arg0, 0, 0, 0, 0, 0],
-        };
+    fn run(filter: &Filter<Global>, nr: Sysno, ip: u64) -> u32 {
+        let data =
+            seccomp_data { nr: nr as i32, arch: AUDIT_ARCH, instruction_pointer: ip, args: [0; 6] };
         // SAFETY: `seccomp_data` is plain old data.
         let bytes = unsafe {
             core::slice::from_raw_parts((&raw const data).cast::<u8>(), size_of::<seccomp_data>())
@@ -197,23 +185,21 @@ mod tests {
         let code = 0x5500_0000_1000..0x5500_0000_9000;
         let filter = build(&code, [Sysno::openat].into_iter(), Global);
         let target = 0x7f00_0000_0000;
-        assert_eq!(run(&filter, Sysno::openat, target, 0), SECCOMP_RET_TRAP);
-        assert_eq!(run(&filter, Sysno::openat, code.start, 0), SECCOMP_RET_ALLOW);
-        assert_eq!(run(&filter, Sysno::openat, code.end - 1, 0), SECCOMP_RET_ALLOW);
-        assert_eq!(run(&filter, Sysno::openat, code.end, 0), SECCOMP_RET_TRAP);
-        assert_eq!(run(&filter, Sysno::openat, code.start - 1, 0), SECCOMP_RET_TRAP);
-        assert_eq!(run(&filter, Sysno::read, target, 0), SECCOMP_RET_ALLOW);
-        assert_eq!(run(&filter, Sysno::rt_sigaction, target, SIGSYS.into()), SECCOMP_RET_TRAP);
-        assert_eq!(run(&filter, Sysno::rt_sigaction, target, 2), SECCOMP_RET_ALLOW);
-        assert_eq!(run(&filter, Sysno::clone3, target, 0), SECCOMP_RET_ERRNO | ENOSYS);
+        assert_eq!(run(&filter, Sysno::openat, target), SECCOMP_RET_TRAP);
+        assert_eq!(run(&filter, Sysno::openat, code.start), SECCOMP_RET_ALLOW);
+        assert_eq!(run(&filter, Sysno::openat, code.end - 1), SECCOMP_RET_ALLOW);
+        assert_eq!(run(&filter, Sysno::openat, code.end), SECCOMP_RET_TRAP);
+        assert_eq!(run(&filter, Sysno::openat, code.start - 1), SECCOMP_RET_TRAP);
+        assert_eq!(run(&filter, Sysno::read, target), SECCOMP_RET_ALLOW);
+        assert_eq!(run(&filter, Sysno::clone3, target), SECCOMP_RET_ERRNO | ENOSYS);
     }
 
     #[test]
     fn handles_code_ending_at_a_4_gib_boundary() {
         let code = 0x2_ffff_0000..0x3_0000_0000;
         let filter = build(&code, [Sysno::openat].into_iter(), Global);
-        assert_eq!(run(&filter, Sysno::openat, code.end - 1, 0), SECCOMP_RET_ALLOW);
-        assert_eq!(run(&filter, Sysno::openat, code.end, 0), SECCOMP_RET_TRAP);
-        assert_eq!(run(&filter, Sysno::openat, code.start - 1, 0), SECCOMP_RET_TRAP);
+        assert_eq!(run(&filter, Sysno::openat, code.end - 1), SECCOMP_RET_ALLOW);
+        assert_eq!(run(&filter, Sysno::openat, code.end), SECCOMP_RET_TRAP);
+        assert_eq!(run(&filter, Sysno::openat, code.start - 1), SECCOMP_RET_TRAP);
     }
 }
