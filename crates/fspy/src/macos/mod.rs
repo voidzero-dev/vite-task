@@ -93,7 +93,7 @@ impl SpyImpl {
 
         let mut exec = command.get_exec();
         let mut exec_resolve_accesses = PathAccessArena::default();
-        let pre_exec = handle_exec(
+        handle_exec(
             &mut exec,
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled(),
@@ -108,18 +108,9 @@ impl SpyImpl {
 
         let mut tokio_command = command.into_tokio_command();
 
-        // SAFETY: the pre_exec closure only calls pre_exec.run() which is safe to call in a fork context
-        unsafe {
-            tokio_command.pre_exec(move || {
-                if let Some(pre_exec) = pre_exec.as_ref() {
-                    pre_exec.run()?;
-                }
-                Ok(())
-            });
-        }
-
-        // tokio_command.spawn blocks while executing the `pre_exec` closure.
-        // Run it inside spawn_blocking to avoid blocking the tokio runtime.
+        // tokio_command.spawn blocks while executing the caller's `pre_exec`
+        // closures. Run it inside spawn_blocking to avoid blocking the tokio
+        // runtime.
         let mut child = spawn_blocking(move || tokio_command.spawn())
             .await
             .map_err(|err| SpawnError::OsSpawn(err.into()))?
