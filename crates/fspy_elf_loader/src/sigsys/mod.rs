@@ -52,7 +52,7 @@ use linux_raw_sys::{
 use syscalls::Sysno;
 
 use self::{
-    arch::Ucontext,
+    arch::{RED_ZONE, Ucontext},
     filter::{AUDIT_ARCH, TRAP_DATA},
 };
 
@@ -305,23 +305,33 @@ fn launcher_code(auxv: &[AuxEntry]) -> Range<u64> {
     start..start + code.p_memsz
 }
 
-/// A target `SIGSYS` handler for the entry stub to run, and the signal
-/// mask to run it with. A zero `handler` runs nothing.
+/// A target `SIGSYS` handler for the entry stub to run.
+///
+/// It runs with `mask` on `stack`. A zero `handler` runs nothing, and a zero
+/// `stack` keeps the stack the kernel delivered to.
 #[repr(C)]
 pub struct Forward {
     handler: usize,
     mask: u64,
+    stack: usize,
 }
 
-const DONE: Forward = Forward { handler: 0, mask: 0 };
+const DONE: Forward = Forward { handler: 0, mask: 0, stack: 0 };
 
-/// Handles a `SIGSYS` on the handler's private stack. `private_stack` is
-/// non-zero when the entry stub switched to one.
+/// Handles a `SIGSYS` on the handler's private stack, and stores what the
+/// entry stub runs next in `forward`. `private_stack` is non-zero when the
+/// entry stub switched to one.
 extern "C" fn dispatch(
     info: *const siginfo_t,
     context: *mut c_void,
     private_stack: usize,
-) -> Forward {
+    forward: *mut Forward,
+) {
+    // SAFETY: the entry stub passes its slot for a `Forward`.
+    unsafe { forward.write(handle_sigsys(info, context, private_stack)) };
+}
+
+fn handle_sigsys(info: *const siginfo_t, context: *mut c_void, private_stack: usize) -> Forward {
     // SAFETY: the kernel passes a valid `ucontext_t`, which only this thread
     // accesses until the handler returns.
     let context = unsafe { &mut *context.cast::<Ucontext>() };
@@ -411,16 +421,9 @@ fn allow_nested_sigsys(context: &Ucontext, private_stack: bool) {
         return;
     }
     if private_stack && context.uc_stack.ss_flags.cast_unsigned() & SS_DISABLE == 0 {
-        let disabled = stack_t {
-            ss_sp: core::ptr::null_mut(),
-            ss_flags: SS_DISABLE.cast_signed(),
-            ss_size: 0,
-        };
-        // SAFETY: `disabled` is a valid `stack_t`; the private stack is not
-        // the alternate stack, so the kernel allows disabling it.
-        let _ = unsafe {
-            syscalls::syscall2(Sysno::sigaltstack, (&raw const disabled).expose_provenance(), 0)
-        };
+        // The private stack is not the alternate stack, so the kernel allows
+        // disabling it.
+        disable_altstack();
     }
     let sigsys = kernel_sigset_t { sig: [signal_bit(SIGSYS)] };
     // SAFETY: `sigsys` is a valid kernel `sigset_t`.
@@ -433,6 +436,15 @@ fn allow_nested_sigsys(context: &Ucontext, private_stack: bool) {
             SIGSET_SIZE,
         )
     };
+}
+
+/// Disables the alternate stack, which fails while running on it.
+fn disable_altstack() -> bool {
+    let disabled =
+        stack_t { ss_sp: core::ptr::null_mut(), ss_flags: SS_DISABLE.cast_signed(), ss_size: 0 };
+    // SAFETY: `disabled` is a valid `stack_t`.
+    unsafe { syscalls::syscall2(Sysno::sigaltstack, (&raw const disabled).expose_provenance(), 0) }
+        .is_ok()
 }
 
 fn is_launcher_code(address: usize) -> bool {
@@ -487,9 +499,41 @@ fn forward(context: &mut Ucontext, origin: Origin) -> Forward {
             // The kernel would block the delivered signal too, unless
             // `SA_NODEFER`; `SIGSYS` must stay unblocked.
             let mask = (context.uc_sigmask.sig[0] | action.sa_mask.sig[0]) & !UNBLOCKABLE;
-            Forward { handler, mask }
+            let stack = if action.sa_flags & u64::from(SA_ONSTACK) == 0 {
+                interrupted_stack(context)
+            } else {
+                0
+            };
+            Forward { handler, mask, stack }
         }
     }
+}
+
+/// The stack to run a target handler without `SA_ONSTACK` on, which the
+/// kernel runs on the interrupted stack, when the kernel delivered this
+/// handler to the alternate stack instead. The alternate stack stays
+/// disabled until the kernel restores it on return, so that signals arriving
+/// meanwhile can't overwrite the frame on it.
+///
+/// Returns zero, to keep the stack the kernel delivered to, when the
+/// interrupted code ran on the alternate stack too, or when this code does,
+/// without a private stack, and so cannot disable it.
+fn interrupted_stack(context: &Ucontext) -> usize {
+    let altstack = &context.uc_stack;
+    if altstack.ss_flags.cast_unsigned() & SS_DISABLE != 0 {
+        return 0;
+    }
+    let start = altstack.ss_sp.expose_provenance();
+    #[expect(clippy::cast_possible_truncation, reason = "64-bit targets")]
+    let size = altstack.ss_size as usize;
+    // As the kernel's `on_sig_stack`.
+    let on_altstack = |sp: usize| sp > start && sp - start <= size;
+    let interrupted = context.stack_pointer();
+    let here = 0_u8;
+    if on_altstack(interrupted) || on_altstack((&raw const here).addr()) || !disable_altstack() {
+        return 0;
+    }
+    (interrupted - RED_ZONE) & !15
 }
 
 /// Terminates the process by `SIGSYS`'s default action, as the kernel does

@@ -123,13 +123,26 @@ static long access_root(void) {
   return syscall(SYS_faccessat, AT_FDCWD, "/", F_OK);
 }
 
-static volatile sig_atomic_t kill_handled, mask_in_handler, trap_in_handler;
+// The target's own alternate stack, like a crash reporter's.
+#define OWN_ALTSTACK_SIZE 65536
+static char *own_altstack;
+static void set_own_altstack(void) {
+  own_altstack = malloc(OWN_ALTSTACK_SIZE);
+  stack_t altstack = {.ss_sp = own_altstack, .ss_size = OWN_ALTSTACK_SIZE};
+  check(sigaltstack(&altstack, NULL) == 0, "set the target's alternate stack");
+}
+
+static volatile sig_atomic_t kill_handled, mask_in_handler, trap_in_handler,
+    on_altstack_in_handler;
 static void on_own_sigsys(int signal, siginfo_t *info, void *context) {
   (void)signal;
   if (info->si_code != SYS_SECCOMP) {
     kill_handled = 1;
     return;
   }
+  char here;
+  on_altstack_in_handler =
+      own_altstack && &here >= own_altstack && &here < own_altstack + OWN_ALTSTACK_SIZE;
   int saved_errno = errno;
   sigset_t mask;
   sigprocmask(SIG_SETMASK, NULL, &mask);
@@ -155,9 +168,7 @@ static void *trap_own_in_thread(void *arg) {
 
 // Runs in a child, which keeps its filter to itself.
 static int with_own_filter(void) {
-  // The target's own alternate stack, like a crash reporter's.
-  stack_t altstack = {.ss_sp = malloc(65536), .ss_size = 65536};
-  check(sigaltstack(&altstack, NULL) == 0, "set the target's alternate stack");
+  set_own_altstack();
   set_own_handler(SA_NODEFER | SA_ONSTACK);
   kill(getpid(), SIGSYS);
   check(kill_handled, "kill(SIGSYS) reaches the target's handler");
@@ -165,6 +176,8 @@ static int with_own_filter(void) {
   install_own_filter();
   check(syscall(SYS_getppid) == OWN_RESULT,
         "the target's trap reaches its handler");
+  check(on_altstack_in_handler,
+        "the target's handler with SA_ONSTACK runs on the alternate stack");
   check(mask_in_handler, "the target's handler runs with its mask");
   check(trap_in_handler, "traps work in the target's handler");
   check(trapped() == OWN_RESULT,
@@ -178,6 +191,24 @@ static int with_own_filter(void) {
   check(pthread_create(&thread, NULL, trap_own_in_thread, NULL) == 0 &&
             pthread_join(thread, &result) == 0 && result,
         "the target's traps work in a thread without an alternate stack");
+  return 0;
+}
+
+// Runs in a child, with a handler that runs on the interrupted stack, as
+// Chromium's and Firefox's do.
+static int without_onstack(void) {
+  set_own_altstack();
+  set_own_handler(0);
+  install_own_filter();
+  check(syscall(SYS_getppid) == OWN_RESULT,
+        "the target's trap reaches its handler");
+  check(!on_altstack_in_handler,
+        "the target's handler without SA_ONSTACK runs off the alternate stack");
+  check(trap_in_handler, "traps work in the target's handler");
+  stack_t altstack;
+  check(sigaltstack(NULL, &altstack) == 0 && altstack.ss_sp == own_altstack &&
+            !(altstack.ss_flags & SS_DISABLE),
+        "the alternate stack is back after the handler");
   return 0;
 }
 
@@ -294,6 +325,8 @@ int main(void) {
   check(pid > 0 && child_status(pid) == 0, "traps work in a vfork child");
 
   check(in_child(with_own_filter) == 0, "the target's own filter works");
+  check(in_child(without_onstack) == 0,
+        "the target's handler without SA_ONSTACK works");
   check(in_child(kill_unhandled) == 128 + SIGSYS,
         "an unhandled kill(SIGSYS) kills the target");
   check(in_child(trap_unhandled) == 128 + SIGSYS,

@@ -1,5 +1,12 @@
 //! Kernel signal-frame layouts and entry stubs for x86-64 and `AArch64`.
 
+/// Offsets of the [`Forward`](super::Forward) fields the entry stubs read.
+const FORWARD_HANDLER: usize = core::mem::offset_of!(super::Forward, handler);
+const FORWARD_MASK: usize = core::mem::offset_of!(super::Forward, mask);
+const FORWARD_STACK: usize = core::mem::offset_of!(super::Forward, stack);
+// The entry stubs reserve 32 bytes for it.
+const _: () = assert!(size_of::<super::Forward>() <= 32);
+
 #[cfg(target_arch = "x86_64")]
 mod imp {
     use core::arch::naked_asm;
@@ -16,6 +23,11 @@ mod imp {
     const REG_RSI: usize = 9;
     const REG_RDX: usize = 12;
     const REG_RAX: usize = 13;
+    const REG_RSP: usize = 15;
+
+    /// The bytes below the stack pointer that signal handlers must leave
+    /// alone.
+    pub const RED_ZONE: usize = 128;
 
     #[repr(C)]
     struct Mcontext {
@@ -62,6 +74,12 @@ mod imp {
         pub const fn set_result(&mut self, result: isize) {
             self.uc_mcontext.gregs[REG_RAX] = result.cast_unsigned() as u64;
         }
+
+        /// The interrupted code's stack pointer.
+        #[expect(clippy::cast_possible_truncation, reason = "64-bit registers")]
+        pub const fn stack_pointer(&self) -> usize {
+            self.uc_mcontext.gregs[REG_RSP] as usize
+        }
     }
 
     /// `SA_RESTORER` target: the handler returns here to restore the
@@ -75,11 +93,11 @@ mod imp {
     /// trapping code may run on a tiny one (musl's `posix_spawn` child has
     /// about 5 KiB), calls `dispatch`, and switches back.
     ///
-    /// When `dispatch` returns a target handler, it runs here, on the stack
-    /// the kernel delivered to, after the private stack is released: with
-    /// the alternate stack the kernel saved, the mask `dispatch` computed,
-    /// and the trapping thread's registers, as the kernel would run it.
-    /// `SIGSYS` is left out of the mask the kernel restores on return.
+    /// When `dispatch` returns a target handler, it runs here, after the
+    /// private stack is released: on the stack `dispatch` chose, with the
+    /// alternate stack the kernel saved, the mask `dispatch` computed, and
+    /// the trapping thread's registers, as the kernel would run it. `SIGSYS`
+    /// is left out of the mask the kernel restores on return.
     #[unsafe(naked)]
     pub unsafe extern "C" fn handler() {
         // Entry: RDI = signo, RSI = siginfo, RDX = ucontext, RSP % 16 == 8.
@@ -89,8 +107,8 @@ mod imp {
             "push r13",
             "push r14",
             "push r15",
-            // [rsp]: the target handler's mask.
-            "sub rsp, 16",
+            // [rsp]: the `Forward` that `dispatch` stores.
+            "sub rsp, 32",
             "mov rbx, rsi",
             "mov r12, rdx",
             "call {acquire}",
@@ -103,24 +121,27 @@ mod imp {
             "mov rdi, rbx",
             "mov rsi, r12",
             "mov rdx, r14",
+            "mov rcx, r13",
             "call {dispatch}",
             "mov rsp, r13",
-            "mov r15, rax",
-            "mov [rsp], rdx",
             "test r14, r14",
             "jz 3f",
             "mov rdi, r14",
             "call {release}",
             "3:",
+            "mov r15, [rsp + {forward_handler}]",
             "test r15, r15",
             "jz 5f",
             // Restore the alternate stack the kernel saved, which `dispatch`
             // disables on the private stack once the target has a filter.
             // Otherwise it is unchanged and the call fails, harmlessly, since
             // the handler runs on it. The kernel leaves an `SS_AUTODISARM`
-            // one disabled while the handler runs.
+            // one disabled while the handler runs, and `dispatch` keeps it
+            // disabled for a handler it moves off it.
             "test r14, r14",
             "jz 4f",
+            "cmp qword ptr [rsp + {forward_stack}], 0",
+            "jne 4f",
             "test dword ptr [r12 + {uc_stack_flags}], {ss_kept_off}",
             "jnz 4f",
             "mov eax, {sys_sigaltstack}",
@@ -130,17 +151,23 @@ mod imp {
             "4:",
             "mov eax, {sys_rt_sigprocmask}",
             "mov edi, {sig_setmask}",
-            "mov rsi, rsp",
+            "lea rsi, [rsp + {forward_mask}]",
             "xor edx, edx",
             "mov r10d, 8",
             "syscall",
             "mov edi, {sigsys}",
             "mov rsi, rbx",
             "mov rdx, r12",
+            "mov rax, [rsp + {forward_stack}]",
+            "test rax, rax",
+            "jz 6f",
+            "mov rsp, rax",
+            "6:",
             "call r15",
+            "mov rsp, r13",
             "btr qword ptr [r12 + {uc_sigmask}], {sigsys} - 1",
             "5:",
-            "add rsp, 16",
+            "add rsp, 32",
             "pop r15",
             "pop r14",
             "pop r13",
@@ -150,6 +177,9 @@ mod imp {
             acquire = sym crate::sigsys::stack::acquire,
             dispatch = sym crate::sigsys::dispatch,
             release = sym crate::sigsys::stack::release,
+            forward_handler = const super::FORWARD_HANDLER,
+            forward_mask = const super::FORWARD_MASK,
+            forward_stack = const super::FORWARD_STACK,
             uc_stack = const UC_STACK,
             uc_stack_flags = const UC_STACK_FLAGS,
             uc_sigmask = const UC_SIGMASK,
@@ -170,6 +200,9 @@ mod imp {
         SIG_SETMASK, SIGSYS, SS_AUTODISARM, SS_DISABLE, kernel_sigset_t, stack_t,
     };
     use syscalls::Sysno;
+
+    /// The `AArch64` ABI has no red zone.
+    pub const RED_ZONE: usize = 0;
 
     #[repr(C, align(16))]
     struct Sigcontext {
@@ -221,6 +254,12 @@ mod imp {
         pub const fn set_result(&mut self, result: isize) {
             self.uc_mcontext.regs[0] = result.cast_unsigned() as u64;
         }
+
+        /// The interrupted code's stack pointer.
+        #[expect(clippy::cast_possible_truncation, reason = "64-bit registers")]
+        pub const fn stack_pointer(&self) -> usize {
+            self.uc_mcontext.sp as usize
+        }
     }
 
     /// `SA_RESTORER` target: the handler returns here to restore the
@@ -234,21 +273,20 @@ mod imp {
     /// trapping code may run on a tiny one (musl's `posix_spawn` child has
     /// about 5 KiB), calls `dispatch`, and switches back.
     ///
-    /// When `dispatch` returns a target handler, it runs here, on the stack
-    /// the kernel delivered to, after the private stack is released: with
-    /// the alternate stack the kernel saved, the mask `dispatch` computed,
-    /// and the trapping thread's registers, including X28 (Go's `g`), as
-    /// the kernel would run it. `SIGSYS` is left out of the mask the kernel
+    /// When `dispatch` returns a target handler, it runs here, after the
+    /// private stack is released: on the stack `dispatch` chose, with the
+    /// alternate stack the kernel saved, the mask `dispatch` computed, and
+    /// the trapping thread's registers, including X28 (Go's `g`), as the
+    /// kernel would run it. `SIGSYS` is left out of the mask the kernel
     /// restores on return.
     #[unsafe(naked)]
     pub unsafe extern "C" fn handler() {
         // Entry: X0 = signo, X1 = siginfo, X2 = ucontext, X30 = restorer.
         naked_asm!(
-            "stp x29, x30, [sp, #-64]!",
+            "stp x29, x30, [sp, #-96]!",
             "mov x29, sp",
             "stp x19, x20, [sp, #16]",
             "stp x21, x22, [sp, #32]",
-            // [sp, #56]: the target handler's mask.
             "str x23, [sp, #48]",
             "mov x19, x1",
             "mov x20, x2",
@@ -261,21 +299,25 @@ mod imp {
             "mov x0, x19",
             "mov x1, x20",
             "mov x2, x21",
+            // [sp, #{frame_forward}]: the `Forward` that `dispatch` stores.
+            "add x3, x22, #{frame_forward}",
             "bl {dispatch}",
             "mov sp, x22",
-            "mov x23, x0",
-            "str x1, [sp, #56]",
             "cbz x21, 3f",
             "mov x0, x21",
             "bl {release}",
             "3:",
+            "ldr x23, [sp, #{frame_forward} + {forward_handler}]",
             "cbz x23, 5f",
             // Restore the alternate stack the kernel saved, which `dispatch`
             // disables on the private stack once the target has a filter.
             // Otherwise it is unchanged and the call fails, harmlessly, since
             // the handler runs on it. The kernel leaves an `SS_AUTODISARM`
-            // one disabled while the handler runs.
+            // one disabled while the handler runs, and `dispatch` keeps it
+            // disabled for a handler it moves off it.
             "cbz x21, 4f",
+            "ldr x9, [sp, #{frame_forward} + {forward_stack}]",
+            "cbnz x9, 4f",
             "ldr w9, [x20, #{uc_stack_flags}]",
             "tst w9, #{ss_disable}",
             "b.ne 4f",
@@ -287,7 +329,7 @@ mod imp {
             "svc #0",
             "4:",
             "mov x0, #{sig_setmask}",
-            "add x1, sp, #56",
+            "add x1, sp, #{frame_forward} + {forward_mask}",
             "mov x2, xzr",
             "mov x3, #8",
             "mov x8, #{sys_rt_sigprocmask}",
@@ -295,7 +337,12 @@ mod imp {
             "mov x0, #{sigsys}",
             "mov x1, x19",
             "mov x2, x20",
+            "ldr x9, [sp, #{frame_forward} + {forward_stack}]",
+            "cbz x9, 6f",
+            "mov sp, x9",
+            "6:",
             "blr x23",
+            "mov sp, x22",
             "ldr x9, [x20, #{uc_sigmask}]",
             "and x9, x9, #~(1 << ({sigsys} - 1))",
             "str x9, [x20, #{uc_sigmask}]",
@@ -303,11 +350,15 @@ mod imp {
             "ldr x23, [sp, #48]",
             "ldp x21, x22, [sp, #32]",
             "ldp x19, x20, [sp, #16]",
-            "ldp x29, x30, [sp], #64",
+            "ldp x29, x30, [sp], #96",
             "ret",
             acquire = sym crate::sigsys::stack::acquire,
             dispatch = sym crate::sigsys::dispatch,
             release = sym crate::sigsys::stack::release,
+            frame_forward = const 64,
+            forward_handler = const super::FORWARD_HANDLER,
+            forward_mask = const super::FORWARD_MASK,
+            forward_stack = const super::FORWARD_STACK,
             uc_stack = const UC_STACK,
             uc_stack_flags = const UC_STACK_FLAGS,
             uc_sigmask = const UC_SIGMASK,
@@ -321,4 +372,4 @@ mod imp {
     }
 }
 
-pub use imp::{Ucontext, handler, restorer};
+pub use imp::{RED_ZONE, Ucontext, handler, restorer};
