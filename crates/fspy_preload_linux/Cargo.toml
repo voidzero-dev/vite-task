@@ -14,7 +14,7 @@ fspy_nostd_alloc = { workspace = true }
 fspy_shared = { workspace = true }
 fspy_shared_unix = { workspace = true }
 itoa = { workspace = true }
-linux-raw-sys = { workspace = true, features = ["general", "no_std"] }
+linux-raw-sys = { workspace = true, features = ["errno", "general", "no_std"] }
 syscalls = { workspace = true }
 
 [[bin]]

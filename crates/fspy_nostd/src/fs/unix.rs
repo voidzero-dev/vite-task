@@ -28,8 +28,8 @@ bitflags! {
         const EXCL = imp::O_EXCL;
         /// Close the descriptor across `exec`.
         const CLOEXEC = imp::O_CLOEXEC;
-        /// Open a symlink at the end of the path itself instead of its
-        /// target.
+        /// Fail with `ELOOP` instead of following a symlink at the end of
+        /// the path. With `PATH` on Linux, open the symlink itself.
         const NOFOLLOW = imp::O_NOFOLLOW;
         /// Open a location in the file tree without opening the file for
         /// reading or writing.
