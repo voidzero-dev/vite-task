@@ -20,7 +20,19 @@ Only same-architecture processes can be injected with the preload DLL. When a tr
 
 ## Unified interface
 
-The unified interface of `Command` is in `src/command.rs`.
+`Command`, in `src/command.rs`, is configured like `std::process::Command`, except that it inherits no environment variables. `Command::spawn` returns a `tokio::process::Child` and a `Tracker`. Wait for the child, or kill it to cancel the run, then call `Tracker::finish` for the accesses the child and its descendants made until then:
+
+```rust
+let mut command = fspy::Command::new(program);
+command.args(args);
+let (mut child, tracker) = command.spawn()?;
+let status = child.wait().await?;
+for access in tracker.finish()?.iter() {
+    // ...
+}
+```
+
+`finish` returns `TrackingIncomplete` instead when a tracked process could not record something it went on to do.
 
 ## Preload Libraries
 

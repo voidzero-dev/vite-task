@@ -18,8 +18,9 @@ async fn main() -> anyhow::Result<()> {
     let mut command = fspy::Command::new(program);
     command.envs(std::env::vars_os()).args(args);
 
-    let child = command.spawn(tokio_util::sync::CancellationToken::new()).await?;
-    let termination = child.wait_handle.await?;
+    let (mut child, tracker) = command.spawn()?;
+    let status = child.wait().await?;
+    let accesses = tracker.finish()?;
 
     let mut access_count = 0usize;
     let out_file: Pin<Box<dyn AsyncWrite>> =
@@ -27,11 +28,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut csv_writer = csv_async::AsyncWriter::from_writer(out_file);
 
-    for acc in termination
-        .path_accesses
-        .expect("the tracking region holds every record this run makes")
-        .iter()
-    {
+    for acc in accesses.iter() {
         access_count += 1;
         let access_str = format!("{acc:?}");
         csv_writer.write_record(&[access_str.as_bytes()]).await?;
@@ -43,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
         reason = "CLI example: stderr output is intentional for user feedback"
     )]
     {
-        eprintln!("\nfspy: {access_count} accesses. status: {}", termination.status);
+        eprintln!("\nfspy: {access_count} accesses. status: {status}");
     }
     Ok(())
 }

@@ -41,16 +41,9 @@ fn track_script(
         command.arg("-e").arg(script).args(args);
     }
 
-    // `ntest::test_case` generates synchronous `#[test]` functions, so drive
-    // fspy's asynchronous process tracking from this shared helper.
-    tokio::runtime::Runtime::new()?.block_on(async {
-        let child = command.spawn(tokio_util::sync::CancellationToken::new()).await?;
-        let termination = child.wait_handle.await?;
-        assert!(termination.status.success());
-        Ok(termination
-            .path_accesses
-            .expect("the tracking region holds every record this run makes"))
-    })
+    // `ntest::test_case` generates synchronous `#[test]` functions, so wait
+    // for the tracked child from this shared helper.
+    tokio::runtime::Runtime::new()?.block_on(test_utils::track(command))
 }
 
 // Deno does not distribute a musl runtime. Node and Bun run on every target.
