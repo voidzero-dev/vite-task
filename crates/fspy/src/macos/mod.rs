@@ -13,10 +13,7 @@ use futures_util::FutureExt;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    ChildTermination, Command, TrackedChild, arena::PathAccessArena, error::SpawnError,
-    ipc::ChannelAccesses,
-};
+use crate::{ChildTermination, Command, PathAccessIterable, TrackedChild, error::SpawnError};
 
 /// Returns whether the current process is already traced by an outer fspy
 /// session (via `DYLD_INSERT_LIBRARIES`).
@@ -91,18 +88,19 @@ impl SpyImpl {
         let payload_bump = bumpalo::Bump::new();
         let encoded_payload = encode_payload(payload, &payload_bump);
 
+        // Record what resolving the program reads in the run's channel, as
+        // the preload library does for the execs it intercepts.
+        let sender = ipc_receiver.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
-        let mut exec_resolve_accesses = PathAccessArena::default();
         handle_exec(
             &mut exec,
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled(),
             &encoded_payload,
-            |path| {
-                exec_resolve_accesses.add(PathAccess::Read(path.into()));
-            },
+            |path| sender.send(&PathAccess::Read(path.into())),
         )
         .map_err(|err| SpawnError::Injection(err.into()))?;
+        drop(sender);
         command.set_exec(exec);
         command.env("FSPY", "1");
 
@@ -133,31 +131,12 @@ impl SpyImpl {
 
                 // Close the ipc channel after the child has exited.
                 // We are not interested in path accesses from descendants after the main child has exited.
-                let path_accesses = ChannelAccesses::try_from(ipc_receiver)
-                    .map(|ipc_accesses| PathAccessIterable { exec_resolve_accesses, ipc_accesses });
+                let path_accesses = PathAccessIterable::try_from(ipc_receiver);
 
                 io::Result::Ok(ChildTermination { status, path_accesses })
             })
             .map(|f| f?) // flatten JoinError and io::Result
             .boxed(),
         })
-    }
-}
-
-pub struct PathAccessIterable {
-    exec_resolve_accesses: PathAccessArena,
-    ipc_accesses: ChannelAccesses,
-}
-
-impl PathAccessIterable {
-    /// Iterates over the path accesses in the order they were made.
-    ///
-    /// Accesses made at the same time by different threads or processes
-    /// appear in an unspecified order relative to each other.
-    pub fn iter(&self) -> impl Iterator<Item = PathAccess<'_>> {
-        // Resolving the program happens before the child is spawned.
-        let accesses_in_arena = self.exec_resolve_accesses.borrow_accesses().iter().copied();
-        let accesses_in_shm = self.ipc_accesses.iter_path_accesses();
-        accesses_in_arena.chain(accesses_in_shm)
     }
 }

@@ -14,8 +14,6 @@ mod os_impl;
 #[path = "./windows/mod.rs"]
 mod os_impl;
 
-#[cfg(unix)]
-mod arena;
 mod command;
 
 use std::{io, process::ExitStatus, sync::LazyLock};
@@ -24,7 +22,7 @@ pub use command::Command;
 pub use error::TrackingIncomplete;
 pub use fspy_shared::ipc::{IpcPath, PathAccess};
 use futures_util::future::BoxFuture;
-pub use os_impl::PathAccessIterable;
+pub use ipc::PathAccessIterable;
 use os_impl::SpyImpl;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 

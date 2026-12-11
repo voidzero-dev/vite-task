@@ -7,13 +7,12 @@ publish = false
 
 [dependencies]
 allocator-api2 = { workspace = true, features = ["alloc"] }
-bumpalo = { workspace = true, features = ["allocator-api2", "collections"] }
+bumpalo = { workspace = true, features = ["allocator-api2"] }
 derive_more = { workspace = true, features = ["debug"] }
 vt_materialized_artifact = { workspace = true }
 fspy_shared = { workspace = true }
 futures-util = { workspace = true }
 libc = { workspace = true }
-ouroboros = { workspace = true }
 rustc-hash = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
