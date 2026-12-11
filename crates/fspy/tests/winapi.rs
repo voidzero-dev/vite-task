@@ -241,15 +241,8 @@ async fn spawn_32bit_child_via_create_process_w_reports_loss() -> anyhow::Result
         assert!(stdout.contains("from-32bit-w"), "unexpected stdout: {stdout:?}");
     });
 
-    let termination = fspy::Command::from(cmd)
-        .spawn(tokio_util::sync::CancellationToken::new())
-        .await?
-        .wait_handle
-        .await?;
-    assert!(termination.status.success());
-
     let Err(fspy::TrackingIncomplete::UnsupportedProcessArchitecture { program, machine }) =
-        termination.path_accesses
+        test_utils::run_tracked(fspy::Command::from(cmd)).await?
     else {
         panic!("expected UnsupportedProcessArchitecture tracking loss");
     };
@@ -314,15 +307,8 @@ async fn spawn_32bit_child_via_create_process_a_reports_loss() -> anyhow::Result
         }
     });
 
-    let termination = fspy::Command::from(cmd)
-        .spawn(tokio_util::sync::CancellationToken::new())
-        .await?
-        .wait_handle
-        .await?;
-    assert!(termination.status.success());
-
     let Err(fspy::TrackingIncomplete::UnsupportedProcessArchitecture { program, machine }) =
-        termination.path_accesses
+        test_utils::run_tracked(fspy::Command::from(cmd)).await?
     else {
         panic!("expected UnsupportedProcessArchitecture tracking loss");
     };
@@ -340,12 +326,8 @@ async fn spawn_32bit_root_process_directly_reports_loss() -> anyhow::Result<()> 
 
     let mut cmd = fspy::Command::new(cmd32);
     cmd.args(["/c", "exit 0"]);
-    let termination =
-        cmd.spawn(tokio_util::sync::CancellationToken::new()).await?.wait_handle.await?;
-    assert!(termination.status.success());
-
     let Err(fspy::TrackingIncomplete::UnsupportedProcessArchitecture { program, machine }) =
-        termination.path_accesses
+        test_utils::run_tracked(cmd).await?
     else {
         panic!("expected UnsupportedProcessArchitecture tracking loss");
     };
@@ -490,15 +472,8 @@ async fn create_process_w_suspended_32bit_child_stays_suspended_and_reports_loss
         }
     });
 
-    let termination = fspy::Command::from(cmd)
-        .spawn(tokio_util::sync::CancellationToken::new())
-        .await?
-        .wait_handle
-        .await?;
-    assert!(termination.status.success());
-
     let Err(fspy::TrackingIncomplete::UnsupportedProcessArchitecture { program, machine }) =
-        termination.path_accesses
+        test_utils::run_tracked(fspy::Command::from(cmd)).await?
     else {
         panic!("expected UnsupportedProcessArchitecture tracking loss");
     };

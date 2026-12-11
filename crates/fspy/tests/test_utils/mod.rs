@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use fspy::{IpcPath, PathAccess, PathAccessIterable};
+use fspy::{IpcPath, PathAccess, PathAccessIterable, TrackingIncomplete};
 // Used by the track_child! macro; not all test files use this macro
 #[doc(hidden)]
 #[expect(
@@ -135,25 +135,42 @@ pub fn assert_not_contains(accesses: &PathAccessIterable, unexpected_path: &Path
 macro_rules! track_fn {
     ($arg: expr, $body: expr) => {{
         let cmd = $crate::test_utils::command_for_fn!($arg, $body);
-        $crate::test_utils::spawn_command(cmd)
+        $crate::test_utils::track(fspy::Command::from(cmd))
     }};
 }
 
-// Used by the track_child! macro; not all test files use this macro
-#[doc(hidden)]
+/// Runs `command` with file access tracking until it exits, asserts that it
+/// succeeded, and returns what fspy recorded.
+///
+/// # Panics
+///
+/// Panics if the command exits unsuccessfully.
 #[expect(
     clippy::allow_attributes,
     reason = "allow attribute required for conditionally-used helper"
 )]
-#[allow(dead_code, reason = "used by track_fn! macro; not all test files use this macro")]
-pub async fn spawn_command(cmd: vt_subprocess_test::Command) -> anyhow::Result<PathAccessIterable> {
-    let termination = fspy::Command::from(cmd)
-        .spawn(tokio_util::sync::CancellationToken::new())
-        .await?
-        .wait_handle
-        .await?;
-    assert!(termination.status.success());
-    Ok(termination.path_accesses.expect("the test region holds every record"))
+#[allow(dead_code, reason = "not all test files use this helper")]
+pub async fn run_tracked(
+    command: fspy::Command,
+) -> anyhow::Result<Result<PathAccessIterable, TrackingIncomplete>> {
+    let (mut child, tracker) = command.spawn()?;
+    let status = child.wait().await?;
+    assert!(status.success(), "the tracked command failed: {status}");
+    Ok(tracker.finish())
+}
+
+/// Like [`run_tracked`], for a run whose accesses must all be recorded.
+///
+/// # Panics
+///
+/// Panics if the command exits unsuccessfully.
+#[expect(
+    clippy::allow_attributes,
+    reason = "allow attribute required for conditionally-used helper"
+)]
+#[allow(dead_code, reason = "used by track_fn! macro; not all test files use this helper")]
+pub async fn track(command: fspy::Command) -> anyhow::Result<PathAccessIterable> {
+    Ok(run_tracked(command).await??)
 }
 
 /// Writes the static test binary to a file named after the current test

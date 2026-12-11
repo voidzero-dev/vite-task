@@ -8,7 +8,7 @@ use std::path::Path;
 use fspy::PathAccessIterable;
 use test_log::test;
 
-use crate::test_utils::{assert_contains, test_bin_path};
+use crate::test_utils::{assert_contains, test_bin_path, track};
 
 mod test_utils;
 
@@ -18,12 +18,7 @@ async fn track_test_bin(args: &[&str], cwd: Option<&str>) -> PathAccessIterable 
         cmd.current_dir(cwd);
     }
     cmd.args(args);
-    let tracked_child = cmd.spawn(tokio_util::sync::CancellationToken::new()).await.unwrap();
-
-    let termination = tracked_child.wait_handle.await.unwrap();
-    assert!(termination.status.success());
-
-    termination.path_accesses.expect("the tracking region holds every record this run makes")
+    track(cmd).await.unwrap()
 }
 
 #[test(tokio::test)]

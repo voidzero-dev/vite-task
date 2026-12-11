@@ -9,13 +9,14 @@ use allocator_api2::{SliceExt, alloc::Global};
 #[cfg(unix)]
 use fspy_exec::Exec;
 use rustc_hash::FxHashMap;
-use tokio::process::Command as TokioCommand;
-use tokio_util::sync::CancellationToken;
+use tokio::process::{Child, Command as TokioCommand};
 use vt_casefold::EnvName;
 
-use crate::{SPY_IMPL, TrackedChild, error::SpawnError};
+use crate::{SPY_IMPL, Tracker, error::SpawnError};
 
-#[derive(derive_more::Debug)]
+/// A program to run with file access tracking, configured like
+/// [`std::process::Command`].
+#[derive(Debug)]
 pub struct Command {
     program: OsString,
     args: Vec<OsString>,
@@ -27,10 +28,6 @@ pub struct Command {
     stderr: Option<Stdio>,
     stdout: Option<Stdio>,
     stdin: Option<Stdio>,
-
-    #[cfg(unix)]
-    #[debug("({} pre_exec closures)", pre_exec_closures.len())]
-    pre_exec_closures: Vec<Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>>,
 }
 
 impl Command {
@@ -48,8 +45,6 @@ impl Command {
             stderr: None,
             stdout: None,
             stdin: None,
-            #[cfg(unix)]
-            pre_exec_closures: Vec::new(),
         }
     }
 
@@ -158,43 +153,33 @@ impl Command {
         self
     }
 
-    #[cfg(unix)]
-    pub fn arg0<S>(&mut self, arg: S) -> &mut Self
-    where
-        S: AsRef<OsStr>,
-    {
-        self.arg0 = Some(arg.as_ref().to_os_string());
-        self
-    }
-
-    /// Spawn the command with file system access tracking.
+    /// Spawns the program with file access tracking.
+    ///
+    /// Returns the child and the [`Tracker`] collecting the file accesses of
+    /// the child and its descendants. Wait for the child with
+    /// [`Child::wait`], and kill it with [`Child::start_kill`] to cancel the
+    /// run, then call [`Tracker::finish`] for the accesses.
     ///
     /// # Errors
     ///
     /// Returns [`SpawnError::AlreadyTraced`] if the current process is already
     /// tracked by an outer fspy session, or another [`SpawnError`] if program
     /// resolution fails or the process cannot be spawned.
-    pub async fn spawn(
-        mut self,
-        cancellation_token: CancellationToken,
-    ) -> Result<TrackedChild, SpawnError> {
-        if crate::os_impl::is_traced_by_outer_fspy() {
-            return Err(SpawnError::AlreadyTraced);
-        }
-        self.resolve_program()?;
-        SPY_IMPL.spawn(self, cancellation_token).await
-    }
-
-    /// Resolve program name to full path using `PATH` and cwd.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SpawnError::Which`] if the program cannot be found in `PATH`.
     ///
     /// # Panics
     ///
     /// Panics if no `cwd` is set and `std::env::current_dir()` fails.
-    pub fn resolve_program(&mut self) -> Result<(), SpawnError> {
+    pub fn spawn(mut self) -> Result<(Child, Tracker), SpawnError> {
+        if crate::os_impl::is_traced_by_outer_fspy() {
+            return Err(SpawnError::AlreadyTraced);
+        }
+        self.resolve_program()?;
+        SPY_IMPL.spawn(self)
+    }
+
+    /// Resolves the program name to a full path using `PATH` and the
+    /// working directory.
+    fn resolve_program(&mut self) -> Result<(), SpawnError> {
         let path_env =
             self.envs.get(EnvName::from_ref(OsStr::new("PATH"))).map(OsString::as_os_str);
 
@@ -211,20 +196,6 @@ impl Command {
             })?
             .into_os_string();
         Ok(())
-    }
-
-    /// Schedules a closure to be run just before the exec function is invoked.
-    ///
-    /// # Safety
-    ///
-    /// <https://doc.rust-lang.org/1.91.1/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec>
-    #[cfg(unix)]
-    pub unsafe fn pre_exec<F>(&mut self, f: F) -> &mut Self
-    where
-        F: FnMut() -> std::io::Result<()> + Send + Sync + 'static,
-    {
-        self.pre_exec_closures.push(Box::new(f));
-        self
     }
 
     /// Convert to a `tokio::process::Command` without tracking.
@@ -253,12 +224,6 @@ impl Command {
 
         if let Some(stderr) = self.stderr {
             tokio_cmd.stderr(stderr);
-        }
-
-        #[cfg(unix)]
-        for pre_exec in self.pre_exec_closures {
-            // Safety: The caller of `pre_exec` is responsible for ensuring safety.
-            unsafe { tokio_cmd.pre_exec(pre_exec) };
         }
 
         tokio_cmd

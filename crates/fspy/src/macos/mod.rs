@@ -3,17 +3,15 @@ mod macos_artifacts;
 use std::io;
 
 use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::{IpcStr, PathAccess, access_channel};
+use fspy_shared::ipc::{IpcStr, PathAccess};
 use fspy_shared_unix::{
     payload::{Payload, encode_payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
     spawn::handle_exec,
 };
-use futures_util::FutureExt;
-use tokio::task::spawn_blocking;
-use tokio_util::sync::CancellationToken;
+use tokio::process::Child;
 
-use crate::{ChildTermination, Command, PathAccessIterable, TrackedChild, error::SpawnError};
+use crate::{Command, Tracker, error::SpawnError};
 
 /// Returns whether the current process is already traced by an outer fspy
 /// session (via `DYLD_INSERT_LIBRARIES`).
@@ -65,17 +63,11 @@ impl SpyImpl {
         })
     }
 
-    pub(crate) async fn spawn(
-        &self,
-        mut command: Command,
-        cancellation_token: CancellationToken,
-    ) -> Result<TrackedChild, SpawnError> {
-        let ipc_receiver =
-            access_channel(crate::ipc::shm_capacity(), allocator_api2::alloc::Global)
-                .map_err(SpawnError::ChannelCreation)?;
+    pub(crate) fn spawn(&self, mut command: Command) -> Result<(Child, Tracker), SpawnError> {
+        let tracker = Tracker::new().map_err(SpawnError::ChannelCreation)?;
 
         let payload = Payload {
-            ipc_channel_conf: ipc_receiver.conf(),
+            ipc_channel_conf: tracker.conf(),
             preload_path: &self.preload_path,
             artifacts: fspy_shared_unix::payload::Artifacts {
                 bash_path: &self.bash_path,
@@ -90,7 +82,7 @@ impl SpyImpl {
 
         // Record what resolving the program reads in the run's channel, as
         // the preload library does for the execs it intercepts.
-        let sender = ipc_receiver.sender().map_err(SpawnError::ChannelCreation)?;
+        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
         handle_exec(
             &mut exec,
@@ -104,39 +96,7 @@ impl SpyImpl {
         command.set_exec(exec);
         command.env("FSPY", "1");
 
-        let mut tokio_command = command.into_tokio_command();
-
-        // tokio_command.spawn blocks while executing the caller's `pre_exec`
-        // closures. Run it inside spawn_blocking to avoid blocking the tokio
-        // runtime.
-        let mut child = spawn_blocking(move || tokio_command.spawn())
-            .await
-            .map_err(|err| SpawnError::OsSpawn(err.into()))?
-            .map_err(SpawnError::OsSpawn)?;
-
-        Ok(TrackedChild {
-            stdin: child.stdin.take(),
-            stdout: child.stdout.take(),
-            stderr: child.stderr.take(),
-            // Keep polling for the child to exit in the background even if `wait_handle` is not awaited,
-            // because we need to close the channel as soon as the child exits.
-            wait_handle: tokio::spawn(async move {
-                let status = tokio::select! {
-                    status = child.wait() => status?,
-                    () = cancellation_token.cancelled() => {
-                        child.start_kill()?;
-                        child.wait().await?
-                    }
-                };
-
-                // Close the ipc channel after the child has exited.
-                // We are not interested in path accesses from descendants after the main child has exited.
-                let path_accesses = PathAccessIterable::try_from(ipc_receiver);
-
-                io::Result::Ok(ChildTermination { status, path_accesses })
-            })
-            .map(|f| f?) // flatten JoinError and io::Result
-            .boxed(),
-        })
+        let child = command.into_tokio_command().spawn().map_err(SpawnError::OsSpawn)?;
+        Ok((child, tracker))
     }
 }
