@@ -202,7 +202,9 @@ async fn metadata() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+// Skipped on statically linked musl, whose `dlopen` fails without opening
+// the FIFO, so the writers below would wait for a reader forever.
+#[cfg(all(target_os = "linux", not(all(target_env = "musl", target_feature = "crt-static"))))]
 #[test(tokio::test)]
 async fn syscall_during_dlopen() {
     let tmp_dir = tempfile::tempdir().unwrap();
