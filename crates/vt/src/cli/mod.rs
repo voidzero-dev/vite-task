@@ -57,6 +57,11 @@ pub struct RunFlags {
     #[clap(default_value = "false", long)]
     pub ignore_depends_on: bool,
 
+    /// Exit successfully without running anything when no selected package
+    /// has the task, instead of failing with "Task not found".
+    #[clap(default_value = "false", long)]
+    pub if_present: bool,
+
     /// Show full detailed summary after execution. A cache miss checks every
     /// input, so the summary lists every change. Twice (`-vv`), it also lists
     /// everything each cached run depends on, and its outputs.
@@ -363,6 +368,7 @@ impl ResolvedRunCommand {
         let include_explicit_deps = !self.flags.ignore_depends_on;
         let concurrency_limit = self.flags.concurrency_limit.map(|n| n.max(1));
         let parallel = self.flags.parallel;
+        let if_present = self.flags.if_present;
         // Read before `into_package_query` consumes the args.
         let fail_if_no_match = self.flags.package_query.fail_if_no_match;
 
@@ -383,6 +389,7 @@ impl ResolvedRunCommand {
                     concurrency_limit,
                     parallel,
                     fail_if_no_match,
+                    if_present,
                 },
             },
             is_cwd_only,

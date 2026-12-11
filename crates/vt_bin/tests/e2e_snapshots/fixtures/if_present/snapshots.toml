@@ -1,0 +1,147 @@
+[[e2e]]
+name = "missing_task_without_if_present_errors"
+comment = """
+Without `--if-present`, a task that no selected package has still fails with `Task not found`. Stdout is captured so the task list is printed instead of the interactive selector.
+"""
+cwd = "packages/lib"
+steps = [["vtt", "pipe-stdout", "--", "vt", "run", "missing"]]
+
+[[e2e]]
+name = "missing_task_with_if_present_exits_zero"
+comment = """
+With `--if-present`, a task that the current package doesn't have runs nothing and exits 0, like `pnpm run --if-present`.
+"""
+cwd = "packages/lib"
+steps = [["vt", "run", "--if-present", "missing"]]
+
+[[e2e]]
+name = "recursive_missing_task_with_if_present_exits_zero"
+comment = """
+With `-r`, packages without the task are skipped as before; when none has it, `--if-present` exits 0 instead of failing.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "-r",
+    "missing",
+  ], comment = "fails without the flag" },
+  { argv = [
+    "vt",
+    "run",
+    "-r",
+    "--if-present",
+    "missing",
+  ], comment = "exits 0 with the flag" },
+]
+
+[[e2e]]
+name = "filter_missing_task_with_if_present_exits_zero"
+comment = """
+A `--filter` that selects packages without the task exits 0 with `--if-present`.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "--filter",
+    "@test/lib",
+    "fail",
+  ], comment = "fails without the flag" },
+  { argv = [
+    "vt",
+    "run",
+    "--filter",
+    "@test/lib",
+    "--if-present",
+    "fail",
+  ], comment = "exits 0 with the flag" },
+]
+
+[[e2e]]
+name = "package_task_specifier_missing_task_with_if_present_exits_zero"
+comment = """
+A `package#task` specifier whose package lacks the task exits 0 with `--if-present`.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "@test/lib#fail",
+  ], comment = "fails without the flag" },
+  { argv = [
+    "vt",
+    "run",
+    "--if-present",
+    "@test/lib#fail",
+  ], comment = "exits 0 with the flag" },
+]
+
+[[e2e]]
+name = "unknown_package_with_if_present_errors"
+comment = """
+`--if-present` only covers a missing task: a `package#task` specifier naming a package that doesn't exist still fails.
+"""
+steps = [["vt", "run", "--if-present", "nonexistent#build"]]
+
+[[e2e]]
+name = "existing_task_with_if_present_runs"
+comment = """
+With `--if-present`, a task that exists runs as usual, and under `-r` packages that have it run while the others are skipped.
+"""
+steps = [
+  [
+    "vt",
+    "run",
+    "--if-present",
+    "@test/app#build",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "-r",
+    "--if-present",
+    "fail",
+  ], comment = "only @test/app has `fail`" },
+]
+
+[[e2e]]
+name = "failing_task_with_if_present_fails"
+comment = """
+`--if-present` doesn't hide failures: a task that exists and fails still fails the run with its exit code.
+"""
+steps = [["vt", "run", "--if-present", "@test/app#fail"]]
+
+[[e2e]]
+name = "nested_missing_task_with_if_present_succeeds"
+comment = """
+A task whose command is `vt run --if-present missing` runs nothing for the nested run instead of failing the outer task.
+"""
+steps = [["vt", "run", "nested-if-present"]]
+
+[[e2e]]
+name = "fail_if_no_match_with_if_present_errors"
+comment = """
+`--if-present` doesn't override `--fail-if-no-match`: a `--filter` that matches no packages still fails the run.
+"""
+steps = [["vt", "run", "--if-present", "--fail-if-no-match", "--filter", "nope", "build"]]
+
+[[e2e]]
+name = "dry_run_json_missing_task_with_if_present_prints_empty_plan"
+comment = """
+With `--dry-run --json`, a task no selected package has prints a plan with no tasks and exits 0. Stdout is captured so the JSON is on one line.
+"""
+cwd = "packages/lib"
+steps = [
+  { argv = [
+    "vtt",
+    "pipe-stdout",
+    "--",
+    "vt",
+    "run",
+    "--dry-run",
+    "--json",
+    "--if-present",
+    "missing",
+  ], redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"' } },
+]
