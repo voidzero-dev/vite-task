@@ -173,9 +173,9 @@ jobs:
             pnpm --filter vite-task-tools rebuild --pending
           fi
 
-      - name: Install Chromium system dependencies
+      - name: Install browser system dependencies
         if: env.TEST_TARGET == 'x86_64-unknown-linux-gnu'
-        run: pnpm --filter vite-task-tools exec playwright install-deps chromium
+        run: pnpm --filter vite-task-tools exec playwright install-deps chromium firefox
 
       - name: Run ignored tests
         run: $TEST_CARGO_CMD test --target $TEST_BUILD_TARGET -- --ignored
@@ -347,10 +347,10 @@ jobs:
         if: matrix.mode == 'ignored'
         run: |
           if [[ "$WINDOWS_ARCH" == "arm64" ]]; then
-            # Playwright has no Windows ARM64 Chromium build (it would download
-            # x64); `vitest_browser_cache` uses pre-installed native ARM64
-            # Microsoft Edge on Windows ARM64, so skip downloading an unusable
-            # browser binary.
+            # Playwright has no Windows ARM64 Chromium or Firefox build (it
+            # would download x64); `vitest_browser_cache` uses pre-installed
+            # native ARM64 Microsoft Edge and Firefox on Windows ARM64, so skip
+            # downloading unusable browser binaries.
             export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
           fi
           pnpm --filter vite-task-tools rebuild --pending
@@ -404,8 +404,9 @@ jobs:
       # On musl, concurrent PTY operations can trigger SIGSEGV in musl internals.
       # Run test threads sequentially to avoid the race.
       RUST_TEST_THREADS: 1
-      # Playwright's bundled Chromium does not support musl. The browser fixture
-      # is filtered out there, so avoid downloading an unusable glibc binary.
+      # Playwright's bundled Chromium and Firefox do not support musl. The
+      # browser cases are filtered out there, so avoid downloading unusable
+      # glibc binaries.
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
     steps:
       - name: Install Alpine dependencies

@@ -6,20 +6,34 @@ class NoTestSummaryReporter extends DefaultReporter {
   reportTestSummary() {}
 }
 
-// Playwright launches Chromium with `--no-sandbox` unless `chromiumSandbox`
-// is set. Keep the browser's own sandbox on, as an unmodified browser runs:
-// on Linux it adds a seccomp filter of its own, which traps syscalls into
-// Chromium's `SIGSYS` handler.
+// Keep each browser's own sandbox on, as an unmodified browser runs: on Linux
+// each adds seccomp filters of its own, which trap syscalls into the
+// browser's `SIGSYS` handlers.
 //
-// Playwright does not ship a Windows ARM64 Chromium build (it downloads x64
-// `chrome-headless-shell-win64`), which a native ARM64 preload DLL cannot
-// inject into. Use pre-installed native ARM64 Microsoft Edge instead.
-const playwrightOptions = {
+// Playwright launches Chromium with `--no-sandbox` unless `chromiumSandbox`
+// is set. Firefox's content sandbox is on by default; set its level anyway,
+// to Firefox's default on each platform.
+//
+// Playwright has no Windows ARM64 build of Chromium or Firefox (it downloads
+// x64 ones), which a native ARM64 preload DLL cannot inject into. Use the
+// pre-installed native ARM64 Microsoft Edge and Firefox instead; Playwright
+// drives an installed Firefox over WebDriver BiDi.
+const windowsArm64 = process.platform === 'win32' && process.arch === 'arm64';
+
+const chromium = playwright({
   launchOptions: {
     chromiumSandbox: true,
-    ...(process.platform === 'win32' && process.arch === 'arm64' ? { channel: 'msedge' } : {}),
+    ...(windowsArm64 ? { channel: 'msedge' } : {}),
   },
-};
+});
+
+const firefoxSandboxLevel = { linux: 6, darwin: 3, win32: 9 }[process.platform];
+const firefox = playwright({
+  launchOptions: {
+    firefoxUserPrefs: { 'security.sandbox.content.level': firefoxSandboxLevel },
+    ...(windowsArm64 ? { channel: 'moz-firefox' } : {}),
+  },
+});
 
 export default defineConfig({
   plugins: [
@@ -49,8 +63,11 @@ export default defineConfig({
     browser: {
       enabled: true,
       headless: true,
-      provider: playwright(playwrightOptions),
-      instances: [{ browser: 'chromium' }],
+      // Each task picks one instance with `--browser`.
+      instances: [
+        { browser: 'chromium', provider: chromium },
+        { browser: 'firefox', provider: firefox },
+      ],
     },
   },
 });
