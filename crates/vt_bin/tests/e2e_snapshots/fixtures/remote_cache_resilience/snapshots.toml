@@ -44,7 +44,7 @@ steps = [
       "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
       "1",
     ],
-  ], comment = "Fetch recovers from 503 and connection drop to receive 404. Store retries 503, 429, and connection drop, re-streaming the output archive until 200." },
+  ], comment = "The lookup's first fetch recovers from 503 and a connection drop. The result's store retries 503, 429, and a connection drop, re-streaming the output archive until 200. The manifest's store follows." },
   [
     "vt",
     "cache",
@@ -73,7 +73,7 @@ steps = [
       "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
       "1",
     ],
-  ], comment = "Fetch retries 503 and hits the stored entry. Blob download retries 503 and a mid-stream truncation, then restores the output." },
+  ], comment = "One of the lookup's fetches retries 503, and the lookup hits the stored result. Blob download retries 503 and a mid-stream truncation, then restores the output." },
   { argv = [
     "vtt",
     "print-file",
@@ -126,12 +126,12 @@ steps = [
       "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
       "1",
     ],
-  ], comment = "step1..step3 exhaust 3 fetch attempts each (9 total) and open the read breaker. step4 skips the fetch request, while all 4 stores succeed." },
+  ], comment = "A lookup fetches the task's result and then its index. step1's two fetches and step2's first exhaust 3 attempts each (9 total) and open the read breaker, so step3 and step4 send none. The 4 results and the run's manifest are stored." },
   { argv = [
     "vt",
     "run",
     "--last-details",
-  ], comment = "step1..step3 report HTTP status 503; step4 reports remote cache temporarily unavailable; no upload warnings." },
+  ], comment = "step1 and step2 report HTTP status 503; step3 and step4 report remote cache temporarily unavailable; no upload warnings." },
   [
     "remote-cache-server",
     "stop",
@@ -155,7 +155,7 @@ steps = [
     "--hold-stores",
     "4",
     "--release-after-fetches",
-    "7",
+    "15",
     "--summary",
     "vt",
     "run",
@@ -173,7 +173,7 @@ steps = [
       "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
       "1",
     ],
-  ], comment = "The tap holds stores until 4 are concurrently in flight and all 7 fetches have arrived, proving reads are unblocked and max_concurrent_stores stays capped at 4." },
+  ], comment = "The tap holds stores until 4 are concurrently in flight and all 15 fetches have arrived: two per task and one for the run manifests. That proves reads are unblocked and max_concurrent_stores stays capped at 4. The 7 results and the run's manifest are stored." },
   [
     "remote-cache-server",
     "stop",

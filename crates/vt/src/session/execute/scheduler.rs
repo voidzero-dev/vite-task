@@ -322,13 +322,19 @@ impl Session<'_> {
             }
         };
 
+        // The workspace's config names branches and trust settings. A plan
+        // comes from the task graph, so it's loaded by now.
+        if let Some(task_graph) = self.loaded_task_graph() {
+            cache.configure_sharing(&task_graph.global_cache_config().sharing);
+        }
+
         let reporter = RefCell::new(builder.build());
 
         let execution_context = ExecutionContext {
             reporter: &reporter,
             cache,
             workspace_root: &self.workspace_path,
-            cache_dir: &self.cache_path,
+            cache_dir: cache.dir(),
             program_name: self.program_name.as_str(),
             run_kind,
             file_check,
@@ -339,6 +345,12 @@ impl Session<'_> {
         // Execute the graph with fast-fail: if any task fails, remaining tasks
         // are skipped. Leaf-level errors are reported through the reporter.
         execution_context.execute_expanded_graph(&execution_graph, &[]).await;
+
+        // A real run that wasn't interrupted leaves its manifests to upload
+        // and tidies the store.
+        if run_kind == RunKind::Real && !interrupt_token.is_cancelled() {
+            cache.finish_run(&interrupt_token).await;
+        }
 
         // Nested graphs share the cache, so this waits for their uploads too.
         // After Ctrl-C, the uploads are cancelled without a message.
@@ -357,6 +369,8 @@ impl Session<'_> {
 
         // Leaf-level errors, non-zero exit statuses, and failed uploads are
         // tracked internally by the reporter.
-        reporter.finish()
+        let result = reporter.finish();
+        self.save_last_summary(cache);
+        result
     }
 }

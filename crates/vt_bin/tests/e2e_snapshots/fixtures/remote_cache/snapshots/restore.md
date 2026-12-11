@@ -10,7 +10,10 @@
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -26,7 +29,7 @@ $ vtt write-file dist/output.txt built
 
 ## `VP_REMOTE_CACHE=read-write remote-cache-server run --github-actions vt run build`
 
-A remote hit downloads the output archive. Hits never upload.
+A remote hit downloads the output archive. The run stores no result, only its manifest.
 
 ```
 $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
@@ -35,6 +38,7 @@ $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [1]
 [remote-cache] GET /blob/1 200
+[remote-cache] POST /store 200
 ```
 
 ## `vtt print-file dist/output.txt`
@@ -68,12 +72,16 @@ vt run: cache hit.
 
 ## `remote-cache-server run vt run build`
 
-The exact entry fails validation, so the archive isn't downloaded.
+No result is stored for the changed input. The newest run manifest names the result of the last run on the main branch, which is fetched and compared for the miss reason. No archive is downloaded.
 
 ```
 $ vtt write-file dist/output.txt built ○ cache miss: 'src/a.txt' modified, executing
 
+[remote-cache] POST /fetch 200 exact [-, -]
 [remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

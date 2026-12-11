@@ -59,9 +59,18 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// within the caller's read retry budget instead of stalling for `READ_TIMEOUT`.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Idle timeout for pooled HTTP/1.1 keep-alive connections, kept below typical
-/// NAT and edge proxy idle cutoffs to reduce stale-socket resets on reuse.
+/// Idle timeout for pooled connections, kept below typical NAT and edge proxy
+/// idle cutoffs to reduce stale-socket resets on reuse.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often an HTTP/2 connection with fetches in flight pings the server.
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long an HTTP/2 connection waits for a ping's answer before it closes.
+/// With [`HTTP2_KEEP_ALIVE_INTERVAL`], a stalled connection closes within
+/// [`FETCH_TIMEOUT`], so the retry of a fetch that timed out on it opens
+/// another connection.
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A failed remote cache operation. The messages name only the kind of
 /// failure, so they are the same on every platform. The details, if any, are
@@ -194,17 +203,20 @@ impl Download {
 struct StoreMetadata<'a> {
     #[serde(with = "serde_bytes")]
     key: &'a [u8],
+    /// Always empty. Servers that still associate a task's identity with the
+    /// key it stored last require the field.
     #[serde(with = "serde_bytes")]
     secondary_key: &'a [u8],
     #[serde(with = "serde_bytes")]
     value: &'a [u8],
 }
 
-/// The keys a fetch looks up.
+/// The key a fetch looks up.
 #[derive(Serialize)]
 struct FetchRequest<'a> {
     #[serde(with = "serde_bytes")]
     key: &'a [u8],
+    /// Always empty, as in [`StoreMetadata`].
     #[serde(with = "serde_bytes")]
     secondary_key: &'a [u8],
 }
@@ -231,9 +243,9 @@ pub enum Fetched {
         #[serde(deserialize_with = "non_empty")]
         entries: Vec<Entry>,
     },
-    /// No entry is stored under the requested key, but the secondary key is
-    /// associated with the entries stored under `key`. Their values and blob
-    /// IDs aren't decoded.
+    /// No entry is stored under the requested key. A server that associates
+    /// a secondary key with the key it stored last answers with that key.
+    /// The client sends an empty secondary key and reads this as a miss.
     Fallback {
         /// The key the fallback entry is stored under.
         #[serde(with = "serde_bytes")]
@@ -276,11 +288,20 @@ impl Default for TlsRoots {
 
 /// A client for one remote cache endpoint.
 ///
-/// Each method sends a single HTTP/1.1 request and leaves retry, rate-limit,
+/// Each method sends a single request and leaves retry, rate-limit,
 /// circuit-breaker, and concurrency policies to the caller.
+///
+/// Fetches are small and come in bursts, so they share one HTTP/2 connection
+/// where the server offers HTTP/2, and use pooled HTTP/1.1 connections where
+/// it doesn't. Stores and blob downloads carry large bodies and always use
+/// pooled HTTP/1.1 connections: an upload that stalls or fails then takes no
+/// fetch with it.
 #[derive(Debug)]
 pub struct Client {
+    /// Sends stores, blob downloads and `auth`'s own requests, over HTTP/1.1.
     http: reqwest::Client,
+    /// Sends fetches, over HTTP/2 where the server offers it.
+    fetch_http: reqwest::Client,
     auth: Arc<dyn Auth>,
     /// Custom headers sent on every remote cache request, with every value
     /// marked sensitive. Kept off `http`'s `default_headers` so `auth` token
@@ -340,30 +361,50 @@ impl Client {
         #[cfg(not(windows))]
         let _ = crypto_provider().install_default();
         // A redirect fails like any other status. Following one could turn a
-        // store into a GET of a login page that responds with 200. Force
-        // HTTP/1.1 connection pooling (even if another crate enables reqwest's
-        // `http2` feature) so concurrent uploads and fetches get independent
-        // sockets instead of sharing fate on one multiplexed H2 connection.
-        // reqwest's default 15s TCP keep-alive stays enabled.
-        let builder = reqwest::Client::builder()
-            .http1_only()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs);
-        let builder = match &tls.roots {
-            TlsRoots::System { extra } => builder.tls_certs_merge(extra.iter().cloned()),
-            TlsRoots::Only(roots) => builder.tls_certs_only(roots.iter().cloned()),
+        // store into a GET of a login page that responds with 200. reqwest's
+        // default 15s TCP keep-alive stays enabled.
+        let builder = || {
+            let builder = reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs);
+            let builder = match &tls.roots {
+                TlsRoots::System { extra } => builder.tls_certs_merge(extra.iter().cloned()),
+                TlsRoots::Only(roots) => builder.tls_certs_only(roots.iter().cloned()),
+            };
+            // reqwest picks native-tls whenever another crate in the build
+            // enables it, so name the backend this crate configures.
+            #[cfg(windows)]
+            let builder = builder.tls_backend_native();
+            #[cfg(not(windows))]
+            let builder = builder.tls_backend_rustls();
+            builder
         };
-        // reqwest picks native-tls whenever another crate in the build enables
-        // it, so name the backend this crate configures.
-        #[cfg(windows)]
-        let builder = builder.tls_backend_native();
-        #[cfg(not(windows))]
-        let builder = builder.tls_backend_rustls();
-        let http = builder.build().map_err(Error::HttpClient)?;
-        Ok(Self { http, auth, headers: sanitized_headers, fetch_url, store_url, blob_url })
+        // Uploads and downloads get a socket each, so one that stalls or
+        // fails takes no other request with it.
+        let http = builder().http1_only().build().map_err(Error::HttpClient)?;
+        // This client offers HTTP/2 in its TLS handshake and falls back to
+        // HTTP/1.1. Fetches that start before any connection is open each
+        // open one. The first that turns out to be HTTP/2 then carries every
+        // fetch, and the others close. Pings stop while no fetch is in
+        // flight, and the idle timeout closes the connection.
+        let fetch_http = builder()
+            .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+            .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(false)
+            .build()
+            .map_err(Error::HttpClient)?;
+        Ok(Self {
+            http,
+            fetch_http,
+            auth,
+            headers: sanitized_headers,
+            fetch_url,
+            store_url,
+            blob_url,
+        })
     }
 
     async fn request_headers(&self, operation: Operation) -> Result<HeaderMap, Error> {
@@ -381,9 +422,9 @@ impl Client {
         Ok(headers)
     }
 
-    /// Fetch the entries stored under `key` with `POST {endpoint}/fetch`,
-    /// falling back to the key associated with `secondary_key`. Returns
-    /// `None` for a 404 response, which means neither key matched.
+    /// Fetch the entries stored under `key` with `POST {endpoint}/fetch`.
+    /// Returns `None` for a 404 response, which means no entry is stored
+    /// under it.
     ///
     /// # Errors
     ///
@@ -391,12 +432,12 @@ impl Client {
     /// fails, the server responds with a status other than 200 or 404, or the
     /// body of a 200 response isn't an exact or fallback match.
     #[tracing::instrument(level = "debug", skip_all)]
-    pub async fn fetch(&self, key: &[u8], secondary_key: &[u8]) -> Result<Option<Fetched>, Error> {
+    pub async fn fetch(&self, key: &[u8]) -> Result<Option<Fetched>, Error> {
         let start = Instant::now();
         let headers = self.request_headers(Operation::Fetch).await?;
-        let body = encode_cbor(&FetchRequest { key, secondary_key });
+        let body = encode_cbor(&FetchRequest { key, secondary_key: &[] });
         let response = self
-            .http
+            .fetch_http
             .post(self.fetch_url.clone())
             .headers(headers)
             .header(CONTENT_TYPE, "application/cbor")
@@ -441,8 +482,7 @@ impl Client {
     }
 
     /// Store `value` under `key` with `POST {endpoint}/store`, uploading the
-    /// file at `blob` as its blob. Fetches that match no key fall back to this
-    /// entry through `secondary_key`.
+    /// file at `blob` as its blob.
     ///
     /// # Errors
     ///
@@ -453,14 +493,13 @@ impl Client {
     pub async fn store(
         &self,
         key: &[u8],
-        secondary_key: &[u8],
         value: &[u8],
         blob: Option<&AbsolutePath>,
     ) -> Result<(), Error> {
         let start = Instant::now();
         let headers = self.request_headers(Operation::Store).await?;
         let auth = start.elapsed();
-        let metadata = encode_cbor(&StoreMetadata { key, secondary_key, value });
+        let metadata = encode_cbor(&StoreMetadata { key, secondary_key: &[], value });
         let mut form = Form::new().part("metadata", metadata_part(metadata));
         let blob_bytes = if let Some(blob) = blob {
             let (part, length) = blob_part(blob).await?;
@@ -813,7 +852,7 @@ mod tests {
     /// The `metadata` part of a store request for key `k`, secondary key `s`,
     /// and value `v`.
     fn metadata_part_bytes() -> Vec<u8> {
-        let metadata = StoreMetadata { key: b"k", secondary_key: b"s", value: b"v" };
+        let metadata = StoreMetadata { key: b"k", secondary_key: b"", value: b"v" };
         [
             b"name=\"metadata\"\r\nContent-Type: application/cbor\r\n\r\n".as_slice(),
             &encode_cbor(&metadata),
@@ -833,14 +872,14 @@ mod tests {
         let server = std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 200 OK", &body));
 
         assert_eq!(
-            client.fetch(b"k", b"s").await.unwrap(),
+            client.fetch(b"k").await.unwrap(),
             Some(Fetched::Exact { entries: vec![Entry { value: b"v".to_vec(), blob_id: None }] })
         );
 
         let request = server.join().unwrap();
         assert!(request.starts_with(b"POST /projects/test/fetch HTTP/1.1\r\n"));
         assert!(contains(&request, b"content-type: application/cbor\r\n"));
-        let keys = encode_cbor(&FetchRequest { key: b"k", secondary_key: b"s" });
+        let keys = encode_cbor(&FetchRequest { key: b"k", secondary_key: b"" });
         assert!(request.ends_with(&[b"\r\n\r\n".as_slice(), &keys].concat()));
     }
 
@@ -852,7 +891,7 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"Not found")
         });
 
-        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(client.fetch(b"k").await.unwrap(), None);
         server.join().unwrap();
     }
 
@@ -865,7 +904,7 @@ mod tests {
             serve_raw_once(&listener, b"HTTP/1.1 404 Not Found\r\ncontent-length: 100\r\n\r\nNot")
         });
 
-        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(client.fetch(b"k").await.unwrap(), None);
         server.join().unwrap();
     }
 
@@ -880,7 +919,7 @@ mod tests {
             )
         });
 
-        let error = client.fetch(b"k", b"s").await.unwrap_err();
+        let error = client.fetch(b"k").await.unwrap_err();
         assert!(
             matches!(
                 error,
@@ -958,7 +997,7 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 500 Internal Server Error", b"storage failed\n")
         });
 
-        let err = client.store(b"k", b"s", b"v", Some(&blob)).await.unwrap_err();
+        let err = client.store(b"k", b"v", Some(&blob)).await.unwrap_err();
         assert!(matches!(err, Error::Status { status: StatusCode::INTERNAL_SERVER_ERROR, .. }));
         assert_eq!(err.to_string(), "HTTP status 500");
         assert_eq!(std::error::Error::source(&err).unwrap().to_string(), "storage failed");
@@ -980,7 +1019,7 @@ mod tests {
         let server =
             std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 200 OK", b"\xffnot cbor"));
 
-        client.store(b"k", b"s", b"v", None).await.unwrap();
+        client.store(b"k", b"v", None).await.unwrap();
 
         let request = server.join().unwrap();
         assert!(request.starts_with(b"POST /projects/test/store HTTP/1.1\r\n"));
@@ -999,7 +1038,7 @@ mod tests {
             )
         });
 
-        let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
+        let error = client.store(b"k", b"v", None).await.unwrap_err();
         assert!(
             matches!(error, Error::Status { status: StatusCode::FOUND, message: None, .. }),
             "{error:?}"
@@ -1044,7 +1083,7 @@ mod tests {
     async fn each_request_carries_the_auth_headers_for_its_operation() {
         let auth: Arc<dyn Auth> = Arc::new(NamesOperation);
         let fetch = request_with_auth(Arc::clone(&auth), |client| async move {
-            assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+            assert_eq!(client.fetch(b"k").await.unwrap(), None);
         })
         .await;
         assert!(contains(&fetch, b"x-operation: fetch\r\n"));
@@ -1056,7 +1095,7 @@ mod tests {
         assert!(contains(&download, b"x-operation: download\r\n"));
 
         let store = request_with_auth(auth, |client| async move {
-            client.store(b"k", b"s", b"v", None).await.unwrap_err();
+            client.store(b"k", b"v", None).await.unwrap_err();
         })
         .await;
         assert!(contains(&store, b"x-operation: store\r\n"));
@@ -1079,9 +1118,9 @@ mod tests {
         let client = client_with_auth(&listener, Arc::new(Unavailable));
 
         let errors = [
-            client.fetch(b"k", b"s").await.unwrap_err(),
+            client.fetch(b"k").await.unwrap_err(),
             client.download("7").await.unwrap_err(),
-            client.store(b"k", b"s", b"v", None).await.unwrap_err(),
+            client.store(b"k", b"v", None).await.unwrap_err(),
         ];
         for error in errors {
             assert!(matches!(error, Error::Auth(_)), "{error:?}");
@@ -1104,31 +1143,89 @@ mod tests {
         record
     }
 
+    /// A client for an HTTPS endpoint on `listener`'s port, which verifies
+    /// certificates as `tls` configures.
+    fn https_client(listener: &TcpListener, tls: &TlsConfig) -> Client {
+        let port = listener.local_addr().unwrap().port();
+        Client::new(
+            &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
+            Arc::new(Anonymous),
+            HeaderMap::new(),
+            tls,
+        )
+        .unwrap()
+    }
+
     /// The `ClientHello` record that a fetch from an HTTPS endpoint starts
     /// its connection with.
     async fn client_hello_of_a_fetch() -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let client = Client::new(
-            &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
-            Arc::new(Anonymous),
-            HeaderMap::new(),
-            &TlsConfig::default(),
-        )
-        .unwrap();
+        let client = https_client(&listener, &TlsConfig::default());
         let server = std::thread::spawn(move || read_client_hello(&listener));
 
-        let error = client.fetch(b"k", b"s").await.unwrap_err();
+        let error = client.fetch(b"k").await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
         server.join().unwrap()
     }
 
+    /// The ALPN extension of a fetch's `ClientHello` offers HTTP/2, and
+    /// HTTP/1.1 for servers without it.
     #[tokio::test]
-    async fn uses_http1_only_over_tls() {
-        // HTTP/1.1 only: the ALPN extension lists http/1.1 and must not offer h2.
+    async fn fetch_offers_http2_and_http1_over_tls() {
         let client_hello = client_hello_of_a_fetch().await;
+        assert!(contains(&client_hello, b"\x02h2"));
         assert!(contains(&client_hello, b"\x08http/1.1"));
-        assert!(!contains(&client_hello, b"\x02h2"));
+    }
+
+    /// Stores and downloads carry large bodies, and each gets its own
+    /// HTTP/1.1 connection: their `ClientHello` must not offer HTTP/2.
+    #[tokio::test]
+    async fn store_and_download_use_http1_only_over_tls() {
+        for download in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = https_client(&listener, &TlsConfig::default());
+            let server = std::thread::spawn(move || read_client_hello(&listener));
+
+            let error = if download {
+                client.download("blob").await.map(|_| ()).unwrap_err()
+            } else {
+                client.store(b"k", b"v", None).await.unwrap_err()
+            };
+            assert!(matches!(error, Error::Network(_)), "{error:?}");
+            let client_hello = server.join().unwrap();
+            assert!(contains(&client_hello, b"\x08http/1.1"));
+            assert!(!contains(&client_hello, b"\x02h2"));
+        }
+    }
+
+    /// A fetch from a server that offers HTTP/2 starts an HTTP/2 connection.
+    #[tokio::test]
+    async fn fetch_uses_http2_where_the_server_offers_it() {
+        /// What an HTTP/2 client sends first.
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+        let ca = TestCa::new("vp test root");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls =
+            TlsConfig { roots: TlsRoots::Only(vec![ca.certificate()]), ..TlsConfig::default() };
+        let client = https_client(&listener, &tls);
+        let mut config = (*ca.server_config()).clone();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        // The server reads the start of the connection and closes it.
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut tls = rustls::StreamOwned::new(connection, stream);
+            let mut preface = vec![0; PREFACE.len()];
+            tls.read_exact(&mut preface).unwrap();
+            (tls.conn.alpn_protocol().map(<[u8]>::to_vec), preface)
+        });
+
+        let error = client.fetch(b"k").await.unwrap_err();
+        assert!(matches!(error, Error::Network(_)), "{error:?}");
+        let (protocol, preface) = server.join().unwrap();
+        assert_eq!(protocol.as_deref(), Some(b"h2".as_slice()));
+        assert_eq!(preface, PREFACE);
     }
 
     /// A server whose certificate has an ECDSA P-521 key, such as a
@@ -1174,20 +1271,13 @@ mod tests {
         tls: &TlsConfig,
     ) -> (Result<Option<Fetched>, Error>, bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let client = Client::new(
-            &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
-            Arc::new(Anonymous),
-            HeaderMap::new(),
-            tls,
-        )
-        .unwrap();
+        let client = https_client(&listener, tls);
         let config = ca.server_config();
         let server = std::thread::spawn(move || {
             serve_tls_once(&listener, config, "HTTP/1.1 404 Not Found").is_some()
         });
 
-        let fetched = client.fetch(b"k", b"s").await;
+        let fetched = client.fetch(b"k").await;
         (fetched, server.join().unwrap())
     }
 
@@ -1285,7 +1375,7 @@ mod tests {
             Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default())
                 .unwrap();
 
-        let error = client.fetch(b"k", b"s").await.unwrap_err();
+        let error = client.fetch(b"k").await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
         let messages =
             std::iter::successors(Some(&error as &dyn std::error::Error), |err| err.source())
@@ -1347,9 +1437,9 @@ mod tests {
             ]
         });
 
-        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(client.fetch(b"k").await.unwrap(), None);
         client.download("7").await.unwrap_err();
-        client.store(b"k", b"s", b"v", None).await.unwrap();
+        client.store(b"k", b"v", None).await.unwrap();
 
         for request in server.join().unwrap() {
             assert!(contains(&request, b"cf-access-client-id: client-id-value\r\n"));
@@ -1400,7 +1490,7 @@ mod tests {
         let cache_server =
             std::thread::spawn(move || serve_once(&cache_listener, "HTTP/1.1 200 OK", b""));
 
-        client.store(b"k", b"s", b"v", None).await.unwrap();
+        client.store(b"k", b"v", None).await.unwrap();
 
         let token_request = token_server.join().unwrap();
         assert!(!contains(&token_request, b"cf-access-client-id"));
@@ -1437,7 +1527,7 @@ mod tests {
         let server =
             std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 404 Not Found", b""));
 
-        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(client.fetch(b"k").await.unwrap(), None);
         let request = server.join().unwrap();
         assert!(contains(&request, b"x-keep: kept\r\n"));
         assert!(!contains(&request, b"custom-old"));

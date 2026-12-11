@@ -19,7 +19,7 @@ use owo_colors::Style;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use vt_casefold::EnvName;
-use vt_path::{AbsolutePath, RelativePath};
+use vt_path::RelativePath;
 use vt_str::Str;
 
 use super::{CACHE_MISS_STYLE, COMMAND_STYLE, ColorizeExt};
@@ -468,47 +468,25 @@ fn format_summary_duration(d: Duration) -> Str {
 impl LastRunSummary {
     // ── Persistence ──────────────────────────────────────────────────────
 
-    /// Write the summary as JSON atomically (write to `.tmp`, then rename).
-    ///
-    /// Errors are returned to the caller (the reporter logs them without propagating).
-    #[expect(
-        clippy::disallowed_types,
-        reason = "PathBuf is needed to construct a temporary path by appending .tmp suffix; \
-                  AbsolutePathBuf cannot be constructed without validation"
-    )]
-    pub fn write_atomic(&self, path: &AbsolutePath) -> std::io::Result<()> {
-        let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-
-        let mut tmp_os = path.as_path().as_os_str().to_owned();
-        tmp_os.push(".tmp");
-        let tmp_path = std::path::PathBuf::from(tmp_os);
-        std::fs::write(&tmp_path, &json)?;
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
+    /// Encode the summary as the store keeps it for `vp run --last-details`.
+    pub fn to_json(&self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(self)
     }
 
-    /// Read a summary from a JSON file.
+    /// Decode a summary that [`Self::to_json`] encoded.
     ///
-    /// Returns `Ok(None)` if the file does not exist.
-    /// Returns `Err` on parse or IO errors (caller provides version mismatch message).
-    pub fn read_from_path(path: &AbsolutePath) -> Result<Option<Self>, ReadSummaryError> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(ReadSummaryError::Io(err)),
-        };
-        let summary =
-            serde_json::from_slice(&bytes).map_err(|_| ReadSummaryError::IncompatibleVersion)?;
-        Ok(Some(summary))
+    /// # Errors
+    ///
+    /// Returns [`IncompatibleSummary`] for a summary that another version
+    /// saved in a shape this one doesn't read.
+    pub fn from_json(json: &[u8]) -> Result<Self, IncompatibleSummary> {
+        serde_json::from_slice(json).map_err(|_| IncompatibleSummary)
     }
 }
 
-/// Error type for [`LastRunSummary::read_from_path`].
-pub enum ReadSummaryError {
-    Io(std::io::Error),
-    /// The JSON could not be parsed — likely saved by a different version.
-    IncompatibleVersion,
-}
+/// A saved summary that doesn't decode, likely saved by a different version.
+#[derive(Debug)]
+pub struct IncompatibleSummary;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Display helpers for TaskResult
@@ -1621,12 +1599,10 @@ mod tests {
         );
     }
 
-    /// Older `last-summary.json` files that used the flat `SpawnOutcome::Success`
-    /// fields fail cleanly with `ReadSummaryError::IncompatibleVersion`.
+    /// Older summaries that used the flat `SpawnOutcome::Success` fields fail
+    /// cleanly with [`IncompatibleSummary`].
     #[test]
     fn legacy_spawn_outcome_success_reads_as_incompatible_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = vt_path::AbsolutePathBuf::new(dir.path().join("last-summary.json")).unwrap();
         let legacy_json = r#"{
             "tasks": [{
                 "package_name": "pkg",
@@ -1651,17 +1627,14 @@ mod tests {
             }],
             "exit_code": 0
         }"#;
-        std::fs::write(&path, legacy_json).unwrap();
         assert!(matches!(
-            LastRunSummary::read_from_path(&path),
-            Err(ReadSummaryError::IncompatibleVersion)
+            LastRunSummary::from_json(legacy_json.as_bytes()),
+            Err(IncompatibleSummary)
         ));
     }
 
     #[test]
     fn last_run_summary_round_trips_new_spawn_and_cache_outcomes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = vt_path::AbsolutePathBuf::new(dir.path().join("last-summary.json")).unwrap();
         let original = LastRunSummary {
             tasks: vec![
                 cache_miss_task("updated-ok"),
@@ -1708,11 +1681,8 @@ mod tests {
             exit_code: 1,
         };
 
-        let json = serde_json::to_string(&original).unwrap();
-        std::fs::write(&path, &json).unwrap();
-        let Ok(Some(loaded)) = LastRunSummary::read_from_path(&path) else {
-            panic!("expected saved summary to deserialize");
-        };
+        let loaded = LastRunSummary::from_json(&original.to_json().unwrap())
+            .expect("expected saved summary to deserialize");
 
         assert_eq!(loaded.exit_code, 1);
         assert_eq!(loaded.tasks.len(), original.tasks.len());

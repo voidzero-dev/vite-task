@@ -10,7 +10,10 @@
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -26,7 +29,9 @@ An endpoint without a mode selects read. The task reruns without uploading.
 ```
 $ vtt write-file dist/output.txt built ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

@@ -7,6 +7,7 @@ pub mod pipe;
 mod rebuildable;
 mod redact;
 mod scheduler;
+pub mod selector;
 pub mod spawn;
 #[cfg(fspy)]
 pub mod tracked_accesses;
@@ -509,14 +510,13 @@ async fn run(
             }
             return Ok(replay_cache_hit(
                 &mut stdio_config,
-                hit,
+                *hit,
                 cache,
                 metadata,
                 workspace_root,
                 cache_dir,
                 program_name,
-            )
-            .await);
+            ));
         }
         CacheLookup::Miss { miss, globbed_inputs } => {
             let stdio_config = reporter.start(&CacheStatus::Miss(miss.clone()));
@@ -626,7 +626,7 @@ async fn run(
 enum CacheLookup<'a> {
     /// Cache hit — the cached entry to replay, where it came from, and the
     /// metadata that looked it up.
-    Hit { hit: CacheHit, metadata: &'a CacheMetadata },
+    Hit { hit: Box<CacheHit>, metadata: &'a CacheMetadata },
     /// Cache miss — the detailed reason (`NotFound`, `Changed`, or a failed
     /// remote read).
     Miss { miss: CacheMiss, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
@@ -690,7 +690,7 @@ async fn lookup_cache<'a>(
         )
         .await
     {
-        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit, metadata: cache_metadata }),
+        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit: Box::new(hit), metadata: cache_metadata }),
         // Unless the lookup was cancelled, its checks have finished and
         // dropped their references, so the inputs aren't copied.
         Ok(Some(Err(miss))) => {
@@ -706,7 +706,7 @@ async fn lookup_cache<'a>(
 
 /// Phase 3 (cache hit): replay the captured stdout/stderr and restore the
 /// output files.
-async fn replay_cache_hit(
+fn replay_cache_hit(
     stdio_config: &mut StdioConfig,
     hit: CacheHit,
     cache: &ExecutionCache,
@@ -727,7 +727,7 @@ async fn replay_cache_hit(
     // Failure here means the archive is missing or unreadable, or its files
     // can't be written. The task fails because the cache promised the
     // outputs would be restored.
-    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root, cache_dir).await {
+    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root, cache_dir) {
         let error = match hit.source {
             CacheHitSource::Local => {
                 ExecutionError::LocalCacheRestore { program_name: program_name.into(), source: err }

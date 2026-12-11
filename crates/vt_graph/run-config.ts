@@ -6,6 +6,40 @@ export type AutoTracking = {
  */
 auto: boolean, };
 
+export type CacheSharingConfig = {
+/**
+ * The branch this run belongs to. Defaults to the pull request's head
+ * branch or the pushed branch in GitHub Actions, and to the checked-out
+ * branch elsewhere. Set it in CI systems `vp` doesn't detect, for
+ * example from an environment variable.
+ */
+branch?: string,
+/**
+ * The branch this run's pull request targets. Defaults to the pull
+ * request's base branch in GitHub Actions, and to none elsewhere.
+ */
+baseBranch?: string,
+/**
+ * The repository's default branch. Defaults to the one GitHub Actions
+ * reports, then to the branch `origin/HEAD` names in the checkout, then
+ * to `main`.
+ */
+defaultBranch?: string,
+/**
+ * More branches whose pushes produce `protected` results, as pushes to
+ * the default branch do, such as release branches.
+ */
+protectedBranches?: Array<string>,
+/**
+ * Let runs on the default branch, protected branches and tags restore
+ * results that pull requests and other branches produced. Without it
+ * they restore only what pushes to protected branches and their merge
+ * queues built.
+ *
+ * Default: `false`
+ */
+acceptSharedResults?: boolean, };
+
 export type Command = string | Array<string>;
 
 export type DependencyType = "dependencies" | "devDependencies" | "peerDependencies";
@@ -155,7 +189,12 @@ tasks?: boolean,
 /**
  * Remote cache shared by tasks in the workspace.
  */
-remote?: RemoteCacheConfig, };
+remote?: RemoteCacheConfig,
+/**
+ * Which branch a run belongs to, and whose cached results it
+ * restores.
+ */
+sharing?: CacheSharingConfig, };
 
 export type UserPackageDependency = {
 /**

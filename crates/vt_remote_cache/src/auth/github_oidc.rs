@@ -283,7 +283,7 @@ mod tests {
         }
 
         async fn store(&self) -> Result<(), Error> {
-            self.client.store(b"k", b"s", b"v", None).await
+            self.client.store(b"k", b"v", None).await
         }
     }
 
@@ -339,7 +339,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(endpoints.client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(endpoints.client.fetch(b"k").await.unwrap(), None);
         endpoints.client.download("7").await.unwrap_err();
 
         for request in server.join().unwrap() {
@@ -463,7 +463,7 @@ mod tests {
             Client::new(&endpoint, Arc::new(auth), HeaderMap::new(), &TlsConfig::default())
                 .unwrap();
 
-        let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
+        let error = client.store(b"k", b"v", None).await.unwrap_err();
         let messages = messages(&error);
         assert_eq!(
             messages[..2],
@@ -496,12 +496,12 @@ mod tests {
                 Client::new(&endpoint, Arc::new(auth), HeaderMap::new(), &TlsConfig::default())
                     .unwrap();
 
-            let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
+            let error = client.store(b"k", b"v", None).await.unwrap_err();
             assert_eq!(messages(&error)[..2], ["failed to authenticate", message]);
             assert!(no_request_waiting(&cache));
 
             let server = serve(&cache, vec![("HTTP/1.1 404 Not Found", Vec::new())]);
-            assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+            assert_eq!(client.fetch(b"k").await.unwrap(), None);
             server.join().unwrap();
         }
     }

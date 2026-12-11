@@ -25,7 +25,9 @@ $ vtt write-file dist/output.txt built
 Waiting for 1 remote cache upload to finish...
 ---
 vt run: remote-cache#build not uploaded to the remote cache: interrupted. (Run `vt run --last-details` for full details)
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `vt run --last-details`

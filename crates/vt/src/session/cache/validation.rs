@@ -58,6 +58,33 @@ impl CacheEntryValue {
             && changes.iter().any(|change| matches!(change, Change::File { .. }));
         Ok(Checked { changes, partial })
     }
+
+    /// Check the paths the task wrote and then read against the workspace.
+    /// A selector leaves them out, because a later run may find them missing,
+    /// so a result found under its strong fingerprint matches only if they
+    /// also do. Returns what changed, as [`Self::validate`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a path can't be checked and no other changed.
+    pub(crate) fn check_self_written(
+        &self,
+        input_negative_globs: &PathGlobSet<'_>,
+        workspace_root: &AbsolutePath,
+        cache_root: Option<&RelativePath>,
+        file_check: FileCheck,
+    ) -> anyhow::Result<Checked> {
+        let mut changes = Vec::new();
+        let input_changes = self.post_run_fingerprint.self_written_changes(
+            workspace_root,
+            input_negative_globs,
+            cache_root,
+            file_check,
+        );
+        let mut partial = add_checked(&mut changes, input_changes, "self-written inputs")?;
+        partial |= file_check == FileCheck::First && !changes.is_empty();
+        Ok(Checked { changes, partial })
+    }
 }
 
 /// Add to `changes` what a later check of `what` found, one result per change
@@ -192,7 +219,7 @@ mod tests {
     use vt_str::Str;
 
     use super::*;
-    use crate::session::execute::fingerprint::PostRunFingerprint;
+    use crate::session::{cache::model::Origin, execute::fingerprint::PostRunFingerprint};
 
     #[cfg(unix)]
     fn non_utf8_os_string() -> OsString {
@@ -222,6 +249,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::from([(path.clone(), 1)]),
             output_archive: None,
+            origin: Origin::unknown(),
         };
         let unfiltered_envs = FxHashMap::from_iter([(
             EnvName::new(Arc::<OsStr>::from(OsStr::new("PROBE_ENV"))),
@@ -264,6 +292,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
+            origin: Origin::unknown(),
         };
         let env = |name: &str, value: OsString| {
             (EnvName::new(Arc::<OsStr>::from(OsStr::new(name))), Arc::<OsStr>::from(value))
@@ -304,6 +333,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::from([(rel("a.txt"), 1), (rel("b.txt"), 1)]),
             output_archive: None,
+            origin: Origin::unknown(),
         };
         let current = BTreeMap::from([(rel("a.txt"), 2), (rel("c.txt"), 1)]);
         let workspace_root = vt_path::current_dir().unwrap();
@@ -369,6 +399,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
+            origin: Origin::unknown(),
         };
         let validate = |file_check| {
             value.validate(

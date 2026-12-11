@@ -10,7 +10,10 @@
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -41,6 +44,7 @@ checked
 ---
 vt run: 2/2 cache hit (100%, 1 remote), 2/2 successful. (Run `vt run --last-details` for full details)
 [remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
 [remote-cache] GET /blob/1 200
 ```
 

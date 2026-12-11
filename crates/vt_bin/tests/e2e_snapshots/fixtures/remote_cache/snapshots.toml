@@ -9,6 +9,11 @@
 # steps that upload hide the message about pending uploads. The cases that
 # test it stall the uploads instead, with stalled-remote-cache in front of the
 # backend.
+#
+# A request line shows a fetch that finds no record as `miss`, and lists the
+# entries of one that does by blob number, newest first, with `-` for a record
+# without a blob. A lookup sends its fetches in parallel, so each run of fetch
+# lines is sorted.
 [[e2e]]
 name = "read_write"
 cfg = 'not(target_env = "musl")'
@@ -34,7 +39,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The fetch finds no entry. The new execution is uploaded with one store request, and vt run waits for it after the task finishes." },
+  ], comment = "The lookup finds no result and no index entry, and no run manifest explains the miss. The run stores the result, and then its manifest. vt run waits for both after the task finishes." },
   { argv = [
     "remote-cache-server",
     "run",
@@ -148,7 +153,7 @@ steps = [
       "VP_REMOTE_CACHE",
       "read-write",
     ],
-  ], comment = "A remote hit downloads the output archive. Hits never upload." },
+  ], comment = "A remote hit downloads the output archive. The run stores no result, only its manifest." },
   { argv = [
     "vtt",
     "print-file",
@@ -178,7 +183,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The exact entry fails validation, so the archive isn't downloaded." },
+  ], comment = "No result is stored for the changed input. The newest run manifest names the result of the last run on the main branch, which is fetched and compared for the miss reason. No archive is downloaded." },
   [
     "remote-cache-server",
     "stop",
@@ -240,7 +245,7 @@ steps = [
 ]
 
 [[e2e]]
-name = "fallback"
+name = "miss_reason_from_manifest"
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -283,7 +288,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The entry stored for this task has a different key. The miss reason compares it with the current key." },
+  ], comment = "No result is stored for the changed command. The newest run manifest lists the task with its earlier command, and the miss reason compares the two." },
   [
     "remote-cache-server",
     "stop",
@@ -592,6 +597,18 @@ steps = [
       "http://127.0.0.1:0/projects/test",
     ],
     [
+      "GITHUB_ACTIONS",
+      "true",
+    ],
+    [
+      "GITHUB_EVENT_NAME",
+      "push",
+    ],
+    [
+      "GITHUB_REF",
+      "refs/heads/main",
+    ],
+    [
       "ACTIONS_ID_TOKEN_REQUEST_URL",
       "http://127.0.0.1:0/token?api-version=2.0",
     ],
@@ -603,7 +620,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The job can request GitHub Actions OIDC tokens, so the upload needs one first. Nothing can listen on port 0, so the token request fails, and the upload fails without being sent. The task succeeds." },
+  ], comment = "The job runs for a push to the main branch and can request GitHub Actions OIDC tokens, so the upload needs one first. Nothing can listen on port 0, so the token request fails, and the upload fails without being sent. The task succeeds." },
   { argv = [
     "vt",
     "run",

@@ -394,6 +394,10 @@ pub enum UserGlobalCacheConfig {
 
         /// Remote cache shared by tasks in the workspace.
         remote: Option<UserRemoteCacheConfig>,
+
+        /// Which branch a run belongs to, and whose cached results it
+        /// restores.
+        sharing: Option<UserCacheSharingConfig>,
     },
 }
 
@@ -406,14 +410,16 @@ impl<'de> Deserialize<'de> for UserGlobalCacheConfig {
             scripts: Option<bool>,
             tasks: Option<bool>,
             remote: Option<UserRemoteCacheConfig>,
+            sharing: Option<UserCacheSharingConfig>,
         }
 
         UntaggedEnumVisitor::new()
             .expecting("a boolean or an object of global cache settings")
             .bool(|enabled| Ok(Self::Bool(enabled)))
             .map(|map| {
-                let DetailedGlobalCacheConfig { scripts, tasks, remote } = map.deserialize()?;
-                Ok(Self::Detailed { scripts, tasks, remote })
+                let DetailedGlobalCacheConfig { scripts, tasks, remote, sharing } =
+                    map.deserialize()?;
+                Ok(Self::Detailed { scripts, tasks, remote, sharing })
             })
             .deserialize(deserializer)
     }
@@ -426,11 +432,18 @@ pub struct ResolvedGlobalCacheConfig {
     pub tasks: bool,
     /// Remote cache configuration from `cache.remote`.
     pub remote: ResolvedGlobalRemoteCacheConfig,
+    /// Branch names and trust settings from `cache.sharing`.
+    pub sharing: Arc<CacheSharingConfig>,
 }
 
 impl Default for ResolvedGlobalCacheConfig {
     fn default() -> Self {
-        Self { scripts: false, tasks: true, remote: ResolvedGlobalRemoteCacheConfig::default() }
+        Self {
+            scripts: false,
+            tasks: true,
+            remote: ResolvedGlobalRemoteCacheConfig::default(),
+            sharing: Arc::default(),
+        }
     }
 }
 
@@ -447,24 +460,91 @@ impl ResolvedGlobalCacheConfig {
     ) -> Result<Self, ResolveGlobalCacheConfigError> {
         match config {
             None => Ok(Self::default()),
-            Some(UserGlobalCacheConfig::Bool(true)) => Ok(Self {
-                scripts: true,
-                tasks: true,
-                remote: ResolvedGlobalRemoteCacheConfig::default(),
-            }),
-            Some(UserGlobalCacheConfig::Bool(false)) => Ok(Self {
-                scripts: false,
-                tasks: false,
-                remote: ResolvedGlobalRemoteCacheConfig::default(),
-            }),
-            Some(UserGlobalCacheConfig::Detailed { scripts, tasks, remote }) => Ok(Self {
+            Some(UserGlobalCacheConfig::Bool(true)) => {
+                Ok(Self { scripts: true, tasks: true, ..Self::default() })
+            }
+            Some(UserGlobalCacheConfig::Bool(false)) => {
+                Ok(Self { scripts: false, tasks: false, ..Self::default() })
+            }
+            Some(UserGlobalCacheConfig::Detailed { scripts, tasks, remote, sharing }) => Ok(Self {
                 scripts: scripts.unwrap_or(false),
                 tasks: tasks.unwrap_or(true),
                 remote: match remote {
                     Some(remote) => ResolvedGlobalRemoteCacheConfig::resolve_from(remote)?,
                     None => ResolvedGlobalRemoteCacheConfig::default(),
                 },
+                sharing: Arc::new(
+                    sharing.as_ref().map(CacheSharingConfig::from).unwrap_or_default(),
+                ),
             }),
+        }
+    }
+}
+
+/// Cache sharing settings in the workspace root's `cache` config.
+///
+/// A run reads the cached results of its own branch, the branch its pull
+/// request targets, and the default branch. `vp` finds the three names from
+/// the CI environment or the checkout, and these settings override them.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+// TS derive macro generates code using std types that clippy disallows; skip derive during linting
+#[cfg_attr(all(test, not(clippy)), derive(TS), ts(optional_fields, rename = "CacheSharingConfig"))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct UserCacheSharingConfig {
+    /// The branch this run belongs to. Defaults to the pull request's head
+    /// branch or the pushed branch in GitHub Actions, and to the checked-out
+    /// branch elsewhere. Set it in CI systems `vp` doesn't detect, for
+    /// example from an environment variable.
+    pub branch: Option<Str>,
+
+    /// The branch this run's pull request targets. Defaults to the pull
+    /// request's base branch in GitHub Actions, and to none elsewhere.
+    pub base_branch: Option<Str>,
+
+    /// The repository's default branch. Defaults to the one GitHub Actions
+    /// reports, then to the branch `origin/HEAD` names in the checkout, then
+    /// to `main`.
+    pub default_branch: Option<Str>,
+
+    /// More branches whose pushes produce `protected` results, as pushes to
+    /// the default branch do, such as release branches.
+    pub protected_branches: Option<Vec<Str>>,
+
+    /// Let runs on the default branch, protected branches and tags restore
+    /// results that pull requests and other branches produced. Without it
+    /// they restore only what pushes to protected branches and their merge
+    /// queues built.
+    ///
+    /// Default: `false`
+    pub accept_shared_results: Option<bool>,
+}
+
+/// [`UserCacheSharingConfig`] with its defaults applied. An empty name counts
+/// as unset, as an unset environment variable gives in `vite.config.*`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheSharingConfig {
+    pub branch: Option<Str>,
+    pub base_branch: Option<Str>,
+    pub default_branch: Option<Str>,
+    pub protected_branches: Vec<Str>,
+    pub accept_shared_results: bool,
+}
+
+impl From<&UserCacheSharingConfig> for CacheSharingConfig {
+    fn from(config: &UserCacheSharingConfig) -> Self {
+        let named = |name: &Option<Str>| name.clone().filter(|name| !name.is_empty());
+        Self {
+            branch: named(&config.branch),
+            base_branch: named(&config.base_branch),
+            default_branch: named(&config.default_branch),
+            protected_branches: config
+                .protected_branches
+                .iter()
+                .flatten()
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .collect(),
+            accept_shared_results: config.accept_shared_results.unwrap_or(false),
         }
     }
 }
@@ -1124,6 +1204,54 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_value::<UserRunConfig>(json!({ "remoteCache": {} })).is_err());
+    }
+
+    #[test]
+    fn test_global_cache_sharing() {
+        let config: UserGlobalCacheConfig = serde_json::from_value(json!({
+            "sharing": {
+                "branch": "feature",
+                "baseBranch": "release",
+                "defaultBranch": "trunk",
+                "protectedBranches": ["release", ""],
+                "acceptSharedResults": true,
+            },
+        }))
+        .unwrap();
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
+        assert_eq!(
+            *resolved.sharing,
+            CacheSharingConfig {
+                branch: Some("feature".into()),
+                base_branch: Some("release".into()),
+                default_branch: Some("trunk".into()),
+                protected_branches: vec!["release".into()],
+                accept_shared_results: true,
+            }
+        );
+        // Sharing settings don't change which commands are cached.
+        assert!(!resolved.scripts);
+        assert!(resolved.tasks);
+
+        assert!(
+            serde_json::from_value::<UserGlobalCacheConfig>(json!({ "sharing": { "foo": 42 } }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_global_cache_sharing_unset_names() {
+        // In JS/TS configs, `{ sharing: { branch: process.env.BRANCH } }`
+        // serializes as `{ sharing: {} }` when the env var is undefined, and
+        // an env var that's set and empty gives an empty name.
+        for sharing in [json!({}), json!({ "branch": "", "baseBranch": "", "defaultBranch": "" })] {
+            let config: UserGlobalCacheConfig =
+                serde_json::from_value(json!({ "sharing": sharing })).unwrap();
+            let resolved = ResolvedGlobalCacheConfig::resolve_from(Some(&config)).unwrap();
+            assert_eq!(*resolved.sharing, CacheSharingConfig::default());
+        }
+        let resolved = ResolvedGlobalCacheConfig::resolve_from(None).unwrap();
+        assert_eq!(*resolved.sharing, CacheSharingConfig::default());
     }
 
     #[test]

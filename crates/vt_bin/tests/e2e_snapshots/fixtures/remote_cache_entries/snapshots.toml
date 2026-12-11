@@ -3,10 +3,13 @@
 # require glibc. Each starts its own backend first and stops it last. Steps
 # that upload run with `--github-actions`, as a job of a push to the main
 # branch, and hide the message about pending uploads, whose timing varies.
-# Request lines list an exact fetch's entries by blob number, newest first.
+# A request line shows a fetch that finds no record as `miss`, and lists the
+# entries of one that does by blob number, newest first, with `-` for a record
+# without a blob. A lookup sends its fetches in parallel, so each run of fetch
+# lines is sorted.
 [[e2e]]
-name = "older_entries"
-comment = "A key keeps its newest entries. A lookup checks them newest first and restores the first one that matches."
+name = "older_states"
+comment = "Each input state of a task has its own result, in the local store and in the remote cache. A run that returns to an earlier state hits."
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -30,7 +33,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The first entry, for `src/a.txt` with 1, has blob 1." },
+  ], comment = "The result for `src/a.txt` with 1 has blob 1." },
   [
     "vtt",
     "write-file",
@@ -53,7 +56,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The fetch returns the key's only entry, which doesn't match. The entry for 2 is added." },
+  ], comment = "The result for 2 gets a key of its own. The miss reason comes from the local store, which holds the run for 1." },
   [
     "vtt",
     "write-file",
@@ -76,7 +79,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The entries come newest first." },
+  ] },
   [
     "vtt",
     "write-file",
@@ -89,12 +92,30 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The local entry is for 3. Of the remote entries, only the oldest matches, so its blob is downloaded." },
+  ], comment = "The local store still holds the result for 1, so this is a local hit with no requests." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "build",
+  ], comment = "The remote cache holds the three results. The one for 2 is found by its key, and its blob is downloaded." },
   { argv = [
     "vtt",
     "print-file",
     "output.txt",
-  ], comment = "The outputs of the run for 1 are restored." },
+  ], comment = "The outputs of the run for 2 are restored." },
   [
     "remote-cache-server",
     "stop",
@@ -102,7 +123,7 @@ steps = [
 ]
 
 [[e2e]]
-name = "newest_entry_explains_miss"
+name = "miss_reason_from_newest_manifest"
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -149,7 +170,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The entry for `src/b.txt` with x is added." },
+  ], comment = "The result for `src/b.txt` with x is stored, and the run's manifest names it." },
   [
     "vtt",
     "write-file",
@@ -167,7 +188,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "No entry matches. The miss is explained against the newest entry, in which `src/b.txt` had other contents. The older entry had no `src/b.txt`." },
+  ], comment = "No result matches. The miss is explained against the result that the newest run manifest names, in which `src/b.txt` had other contents. The older run had no `src/b.txt`." },
   [
     "remote-cache-server",
     "stop",
@@ -175,8 +196,89 @@ steps = [
 ]
 
 [[e2e]]
-name = "entries_per_key"
-comment = "The namespace keeps two entries per key."
+name = "index_lists_selectors"
+comment = "The files that `listed` reads depend on `list.txt`, so each list gives the task another selector. The index of the main branch lists them, and a machine without a selector finds the result through it."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "listed",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The run stores the result, its selector, an index entry for the main branch, and its manifest." },
+  [
+    "vtt",
+    "write-file",
+    "list.txt",
+    "parts/b.txt",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "listed",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The list names another file, so this run has another selector. The index now lists both." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "listed",
+  ], comment = "The index lists two selectors. Both are fetched and observed here, and the result under the one that matches is a hit." },
+  [
+    "vtt",
+    "write-file",
+    "list.txt",
+    "parts/a.txt",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "listed",
+  ], comment = "Both selectors are in the local store now, so the results they name are fetched together with the index. The result of the first run hits." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "index_entries_per_key"
+comment = "The namespace keeps two entries per key, so the index of a task lists its two newest selectors."
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -192,7 +294,7 @@ steps = [
     "--github-actions",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "VP_REMOTE_CACHE",
@@ -206,8 +308,8 @@ steps = [
   [
     "vtt",
     "write-file",
-    "src/a.txt",
-    "2",
+    "list.txt",
+    "parts/b.txt",
   ],
   { argv = [
     "remote-cache-server",
@@ -215,7 +317,7 @@ steps = [
     "--github-actions",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "VP_REMOTE_CACHE",
@@ -229,8 +331,8 @@ steps = [
   [
     "vtt",
     "write-file",
-    "src/a.txt",
-    "3",
+    "list.txt",
+    "parts/c.txt",
   ],
   { argv = [
     "remote-cache-server",
@@ -238,7 +340,7 @@ steps = [
     "--github-actions",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "VP_REMOTE_CACHE",
@@ -248,12 +350,12 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The third entry retires the oldest one." },
+  ], comment = "The third index entry retires the oldest one." },
   [
     "vtt",
     "write-file",
-    "src/a.txt",
-    "1",
+    "list.txt",
+    "parts/a.txt",
   ],
   [
     "vt",
@@ -265,21 +367,21 @@ steps = [
     "run",
     "vt",
     "run",
-    "build",
-  ], comment = "The entry for 1 was retired, so the run misses." },
+    "listed",
+  ], comment = "The index no longer lists the selector of the first run, so its result isn't found, although it's still stored. The miss is explained against the newest run." },
   [
     "vtt",
     "write-file",
-    "src/a.txt",
-    "2",
+    "list.txt",
+    "parts/b.txt",
   ],
   { argv = [
     "remote-cache-server",
     "run",
     "vt",
     "run",
-    "build",
-  ], comment = "The entry for 2 is still kept." },
+    "listed",
+  ], comment = "The selector of the second run is still listed." },
   [
     "remote-cache-server",
     "stop",
@@ -287,8 +389,8 @@ steps = [
 ]
 
 [[e2e]]
-name = "entries_per_key_isolation"
-comment = "The namespace keeps one entry per key. Tasks with other values of `MODE` have other keys."
+name = "index_entries_per_key_isolation"
+comment = "The namespace keeps one entry per key. Tasks with other values of `MODE` have other index keys."
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -304,7 +406,7 @@ steps = [
     "--github-actions",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "VP_REMOTE_CACHE",
@@ -318,14 +420,14 @@ steps = [
       "MODE",
       "a",
     ],
-  ], comment = "The entry for `MODE` a and `src/a.txt` with 1 has blob 1." },
+  ], comment = "The index for `MODE` a lists the selector for `parts/a.txt`." },
   { argv = [
     "remote-cache-server",
     "run",
     "--github-actions",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "VP_REMOTE_CACHE",
@@ -339,12 +441,12 @@ steps = [
       "MODE",
       "b",
     ],
-  ], comment = "Key b has no entry yet, so the fetch falls back to key a." },
+  ], comment = "`MODE` b has an index of its own, which gets the same selector." },
   [
     "vtt",
     "write-file",
-    "src/a.txt",
-    "2",
+    "list.txt",
+    "parts/b.txt",
   ],
   { argv = [
     "remote-cache-server",
@@ -352,7 +454,7 @@ steps = [
     "--github-actions",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "VP_REMOTE_CACHE",
@@ -366,12 +468,12 @@ steps = [
       "MODE",
       "b",
     ],
-  ], comment = "The entry for 2 replaces key b's entry for 1." },
+  ], comment = "The entry for `parts/b.txt` replaces the one for `parts/a.txt` in the index for `MODE` b." },
   [
     "vtt",
     "write-file",
-    "src/a.txt",
-    "1",
+    "list.txt",
+    "parts/a.txt",
   ],
   [
     "vt",
@@ -383,25 +485,25 @@ steps = [
     "run",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "MODE",
       "b",
     ],
-  ], comment = "Key b only has its entry for 2, so the run misses." },
+  ], comment = "The index for `MODE` b only lists the selector for `parts/b.txt`, so the run misses." },
   { argv = [
     "remote-cache-server",
     "run",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "MODE",
       "a",
     ],
-  ], comment = "Key a still has its entry for 1: entries of other keys don't take its place." },
+  ], comment = "The index for `MODE` a still lists its selector: entries of other keys don't take its place." },
   [
     "remote-cache-server",
     "stop",
@@ -409,7 +511,7 @@ steps = [
 ]
 
 [[e2e]]
-name = "expired_entries"
+name = "expired_results"
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -473,7 +575,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The expired entry isn't fetched, and the miss is explained against the newest entry that hasn't expired." },
+  ], comment = "The result for 2 has expired, so the lookup finds nothing. The newest run manifest names that result, so the miss has no entry to compare with." },
   [
     "vtt",
     "write-file",
@@ -486,7 +588,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The entry for 1 hasn't expired." },
+  ], comment = "The result for 1 hasn't expired." },
   [
     "remote-cache-server",
     "expire-entry",
@@ -503,106 +605,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "Once every entry of the key has expired, the fetch finds nothing, not even a fallback." },
-  [
-    "remote-cache-server",
-    "stop",
-  ],
-]
-
-[[e2e]]
-name = "expired_entry_takes_no_slot"
-comment = "The namespace keeps two entries per key."
-cfg = 'not(target_env = "musl")'
-ignore = true
-steps = [
-  [
-    "remote-cache-server",
-    "start",
-    "--entries-per-key",
-    "2",
-  ],
-  { argv = [
-    "remote-cache-server",
-    "run",
-    "--github-actions",
-    "vt",
-    "run",
-    "build",
-  ], envs = [
-    [
-      "VP_REMOTE_CACHE",
-      "read-write",
-    ],
-    [
-      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
-      "1",
-    ],
-  ] },
-  [
-    "vtt",
-    "write-file",
-    "src/a.txt",
-    "2",
-  ],
-  { argv = [
-    "remote-cache-server",
-    "run",
-    "--github-actions",
-    "vt",
-    "run",
-    "build",
-  ], envs = [
-    [
-      "VP_REMOTE_CACHE",
-      "read-write",
-    ],
-    [
-      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
-      "1",
-    ],
-  ] },
-  [
-    "remote-cache-server",
-    "expire-entry",
-    "2",
-  ],
-  [
-    "vtt",
-    "write-file",
-    "src/a.txt",
-    "3",
-  ],
-  { argv = [
-    "remote-cache-server",
-    "run",
-    "--github-actions",
-    "vt",
-    "run",
-    "build",
-  ], envs = [
-    [
-      "VP_REMOTE_CACHE",
-      "read-write",
-    ],
-    [
-      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
-      "1",
-    ],
-  ], comment = "Only the entry for 1 hasn't expired, so the entry for 3 retires nothing, although the key has two entries." },
-  [
-    "vtt",
-    "write-file",
-    "src/a.txt",
-    "1",
-  ],
-  { argv = [
-    "remote-cache-server",
-    "run",
-    "vt",
-    "run",
-    "build",
-  ], comment = "The entry for 1 is still kept." },
+  ], comment = "The result for 1 has expired too, so the run misses." },
   [
     "remote-cache-server",
     "stop",

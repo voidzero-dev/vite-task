@@ -12,7 +12,10 @@ With `-vv`, a remote hit's outputs are listed once its archive is downloaded. A 
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -22,7 +25,10 @@ $ vtt write-file dist/output.txt built
 $ vtt print checked
 checked
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -53,6 +59,7 @@ Task Details:
         Outputs:   (not downloaded)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 [remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server run vtt pipe-stdout -- vt run --dry-run --json -vv build`
@@ -63,6 +70,7 @@ In the JSON, they're `notDownloaded`. Hashes depend on file contents, so they're
 --- stdout ---
 {"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"build":{"package":".","name":"build","steps":[{"program":"<vtt>","args":["write-file","dist/output.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>,"fingerprint":{"inputs":{"src/a.txt":{"type":"file","hash":"<hash>"}}},"outputs":"notDownloaded"}}}]}}}
 [remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server run vtt pipe-stdout -- vt run --dry-run --json -vv check`
@@ -73,6 +81,7 @@ In the JSON, they're `notDownloaded`. Hashes depend on file contents, so they're
 --- stdout ---
 {"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"check":{"package":".","name":"check","steps":[{"program":"<vtt>","args":["print","checked"],"cache":{"status":"hit","baseline":{"durationMs":<ms>,"fingerprint":{"inputs":{"src/a.txt":{"type":"file","hash":"<hash>"}}}}}}]}}}
 [remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server run vt run -vv build`
@@ -98,6 +107,7 @@ Task Details:
         Outputs:   'dist/output.txt'
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 [remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
 [remote-cache] GET /blob/1 200
 ```
 

@@ -44,6 +44,8 @@ impl From<RemoteCacheMode> for vt_plan::remote_cache::RemoteCacheMode {
 pub enum CacheSubcommand {
     /// Clean up all the cache
     Clean,
+    /// Print the folder that holds the task cache
+    Dir,
 }
 
 /// Flags that control how a `run` command selects tasks.

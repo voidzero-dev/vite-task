@@ -31,7 +31,12 @@ import {
 
 const directory = process.argv[2]!;
 /** The number of entries the namespace keeps per key, if not the Worker's default. */
-const entriesPerKey = process.argv[3] === undefined ? undefined : Number(process.argv[3]);
+const entriesPerKey =
+  process.argv[3] === undefined || process.argv[3] === 'default'
+    ? undefined
+    : Number(process.argv[3]);
+/** Whether the namespace also takes uploads from pull requests that target the main branch. */
+const pullRequests = process.argv[4] === 'pull-requests';
 /** Stop after this long without requests, e.g. when a case timed out before its stop step. */
 const idleTimeout = 10 * 60 * 1000;
 /** Headers about a single connection. Node sets them for each hop itself. */
@@ -125,6 +130,25 @@ function summarizeRequests(taken: string[], maxConcurrentStores: number | undefi
     .map(([line, count]) => `${line} x${count}`);
   if (maxConcurrentStores !== undefined) {
     lines.push(`max_concurrent_stores=${maxConcurrentStores}`);
+  }
+  return lines;
+}
+
+/**
+ * `taken` with each run of consecutive fetch lines sorted. A lookup sends its
+ * fetches in parallel, so the order they finish in varies between runs.
+ */
+function orderFetches(taken: string[]): string[] {
+  const lines: string[] = [];
+  let fetches: string[] = [];
+  for (const line of [...taken, '']) {
+    if (line.startsWith('POST /fetch ')) {
+      fetches.push(line);
+      continue;
+    }
+    lines.push(...fetches.sort());
+    fetches = [];
+    if (line !== '') lines.push(line);
   }
   return lines;
 }
@@ -335,8 +359,16 @@ function pass(
           if (route === '/store' && typeof blobId === 'string') blobs.push(blobId);
           const kind = route === '/fetch' ? fields['kind'] : undefined;
           const entries = route === '/fetch' ? entryBlobs(fields['entries']) : undefined;
+          // A key without entries gets a 404 while the namespace holds no
+          // record that shares its empty secondary key, and the name of such a
+          // record afterwards. vp reads both as a miss. Which of them a fetch
+          // gets depends on the stores that finished before it, so both show
+          // as `miss`.
+          const missed = route === '/fetch' && (status === 404 || kind === 'fallback');
           requests.push(
-            [label, status, kind, entries].filter((part) => part !== undefined).join(' '),
+            missed
+              ? `${label} miss`
+              : [label, status, kind, entries].filter((part) => part !== undefined).join(' '),
           );
         });
       },
@@ -419,7 +451,7 @@ const control = createServer((request, response) => {
   const [, change, number] =
     /^\/(corrupt-blob|expire-entry|expire-before-download)\/(\d+)$/.exec(request.url ?? '') ?? [];
   if (request.method === 'POST' && request.url === '/take') {
-    const taken = requests.splice(0);
+    const taken = orderFetches(requests.splice(0));
     const lines = summaryMode ? summarizeRequests(taken, storeGate?.maxInFlight) : taken;
     resetRunConfig();
     reply(lines);
@@ -447,7 +479,7 @@ const control = createServer((request, response) => {
     );
   } else if (request.method === 'POST' && request.url === '/stop') {
     response.on('finish', () => void stop());
-    reply({ requests: requests.splice(0), anomalies });
+    reply({ requests: orderFetches(requests.splice(0)), anomalies });
   } else {
     response.writeHead(404).end();
   }
@@ -487,6 +519,7 @@ const backend = await startBackend({
   directory,
   endpoint: info.url,
   entriesPerKey,
+  pullRequests,
   key: signingKey,
   registered: repository,
 });

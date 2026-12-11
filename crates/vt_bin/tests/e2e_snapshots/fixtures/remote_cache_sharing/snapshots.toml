@@ -1,0 +1,509 @@
+# These cases use the remote cache backend, so they are ignored because it
+# runs on Node.js, and skipped on musl because workerd's prebuilt binaries
+# require glibc. Each starts its own backend first and stops it last. Steps
+# that upload run with `--github-actions`, as a job of a push to the main
+# branch, or of the run `ACTIONS_ID_TOKEN_REQUEST_TOKEN` names: `pull-request`
+# builds branch `feature` for `main`, `stacked-pull-request` builds `stacked`
+# for `feature`, `merge-queue` builds the merge queue of `main`, and
+# `scheduled-main` is a scheduled run on `main`. A backend started with
+# `--pull-requests` also takes uploads from pull requests for `main`.
+# A request line shows a fetch that finds no record as `miss`, and lists the
+# entries of one that does by blob number, newest first, with `-` for a record
+# without a blob. A lookup sends its fetches in parallel, so each run of fetch
+# lines is sorted.
+[[e2e]]
+name = "pull_request_results_are_shared"
+comment = "A pull request stores its results as `shared` and lists them in the index of its own branch."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "remote-cache-server",
+    "start",
+    "--pull-requests",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The pull request builds branch `feature` for `main`. Its lookup reads the index of both branches. Its result is stored as `shared`, with the selector and an index entry for `feature`." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The index of `feature` lists the selector. The run asks for a `protected` result and a `shared` one, and restores the `shared` one." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
+name = "stacked_pull_request_reads_its_base_branch"
+comment = "A pull request reads the index of the branch it targets, so one stacked on another pull request reuses that one's results."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "remote-cache-server",
+    "start",
+    "--pull-requests",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A pull request for `main` stores its result and an index entry for its branch `feature`." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "stacked-pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A pull request stacked on `feature` reads the index of its own branch `stacked`, of `feature` and of `main`, and restores the result the first pull request stored. The backend takes uploads only from pull requests for `main`, so it rejects the index entry for `stacked`." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
+name = "developer_reads_ci_results_of_the_branch"
+comment = "A run on a developer machine reads the index of the checked-out branch and of the default branch."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    ".git/HEAD",
+    "ref: refs/heads/feature",
+  ], comment = "The checkout is on branch `feature`." },
+  { argv = [
+    "remote-cache-server",
+    "start",
+    "--pull-requests",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "CI builds the pull request of `feature` and stores its result." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "read",
+  ], comment = "Outside CI, the branch comes from the checkout. The run reads the index of `feature` and of `main`, and restores the result from CI." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
+name = "protected_branch_ignores_shared_results"
+comment = "A run on a protected branch restores only what pushes to protected branches built."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "remote-cache-server",
+    "start",
+    "--pull-requests",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A push to `main` stores a `protected` result and an index entry for `main`." },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The pull request changes the input. The index of `main` lists the selector, and no result matches the new content. The run stores a `shared` result." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The push to `main` with the same content asks for a `protected` result only, so it runs the task and stores its own." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
+name = "accept_shared_results"
+comment = "`cache.sharing.acceptSharedResults` lets runs on protected branches restore results from pull requests."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "vite-task.json",
+    "\"acceptSharedResults\": false",
+    "\"acceptSharedResults\": true",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "start",
+    "--pull-requests",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A push to `main` stores a `protected` result and an index entry for `main`." },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The pull request stores a `shared` result for the new content." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "With `cache.sharing.acceptSharedResults`, the push to `main` also asks for a `shared` result, and restores the one from the pull request." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
+name = "merge_queue_reads_protected_results"
+comment = "A merge queue builds the commit that becomes the head of its target branch, so its runs read and write as pushes to that branch do."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "remote-cache-server",
+    "start",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A push to `main` stores a `protected` result." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "merge-queue",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A merge queue run for `main` reads the index of `main` and restores the `protected` result." },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "merge-queue",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "Its own results count as `protected`. This backend takes uploads only from pushes, so it rejects them." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
+name = "scheduled_run_stores_nothing"
+comment = "Only pushes and merge queue runs store results for a protected branch in the remote cache. Any other run on it reads the remote cache and stores nothing there."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "remote-cache-server",
+    "start",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "scheduled-main",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A scheduled run on `main` looks for a `protected` result. It finds none, runs the task, and stores nothing." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The scheduled run's result counts as `shared`, in the local store too. A push to `main` restores only `protected` results, so it runs the task and stores its own." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]

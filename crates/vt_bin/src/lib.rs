@@ -146,6 +146,12 @@ impl vt::loader::UserConfigLoader for JsonUserConfigLoader {
     }
 }
 
+/// Names a cache directory, as `vp` passes its own: each repository's task
+/// cache takes one directory under it. A relative path names a folder in the
+/// current directory. Unset, the task cache stays in the workspace. For tests
+/// of the per-repository layout.
+const CACHE_DIR_ENV: &str = "VT_CACHE_DIR";
+
 #[derive(Default)]
 pub struct OwnedSessionConfig {
     command_handler: CommandHandler,
@@ -162,6 +168,11 @@ impl OwnedSessionConfig {
             // This binary trusts the system store only. vp passes the
             // certificates it trusts for its other requests.
             remote_cache_tls: Arc::new(vt::remote_cache::TlsConfig::default),
+            // The task cache stays in the workspace, unless a test names a
+            // cache directory to exercise the per-repository layout.
+            cache_dir: std::env::var_os(CACHE_DIR_ENV)
+                .filter(|dir| !dir.is_empty())
+                .and_then(|dir| Some(vt_path::current_dir().ok()?.join(&dir).clean())),
         }
     }
 }

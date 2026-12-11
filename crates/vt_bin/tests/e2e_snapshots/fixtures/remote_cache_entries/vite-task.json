@@ -7,6 +7,12 @@
         "input": ["src/**"],
         "output": ["output.txt"]
       }
+    },
+    "listed": {
+      "command": "vtt print-listed list.txt",
+      "cache": {
+        "env": ["MODE"]
+      }
     }
   }
 }

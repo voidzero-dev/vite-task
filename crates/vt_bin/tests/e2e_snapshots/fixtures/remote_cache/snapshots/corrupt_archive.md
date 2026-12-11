@@ -10,7 +10,10 @@
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -34,6 +37,7 @@ The downloaded archive doesn't decode, so the task reruns.
 $ vtt write-file dist/output.txt built ○ cache miss: downloaded archive is corrupt, executing
 
 [remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
 [remote-cache] GET /blob/1 200
 ```
 

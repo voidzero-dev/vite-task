@@ -233,6 +233,37 @@ impl PostRunFingerprint {
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
     ) -> Vec<anyhow::Result<Change>> {
+        self.changes_of(base_dir, input_negative_globs, cache_root, file_check, |_| true)
+    }
+
+    /// As [`Self::input_changes`], for the inputs the task wrote and then
+    /// read alone. A selector leaves them out, so a result found through one
+    /// still has to pass this check.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub fn self_written_changes(
+        &self,
+        base_dir: &AbsolutePath,
+        input_negative_globs: &PathGlobSet<'_>,
+        cache_root: Option<&RelativePath>,
+        file_check: FileCheck,
+    ) -> Vec<anyhow::Result<Change>> {
+        if !self.inferred_inputs.values().any(|input| input.may_be_missing) {
+            return Vec::new();
+        }
+        self.changes_of(base_dir, input_negative_globs, cache_root, file_check, |input| {
+            input.may_be_missing
+        })
+    }
+
+    /// The changes of the inferred inputs that `checks` selects.
+    fn changes_of(
+        &self,
+        base_dir: &AbsolutePath,
+        input_negative_globs: &PathGlobSet<'_>,
+        cache_root: Option<&RelativePath>,
+        file_check: FileCheck,
+        checks: impl Fn(&InferredInput) -> bool + Sync,
+    ) -> Vec<anyhow::Result<Change>> {
         let start = Instant::now();
         // As in `create`, the per-input events name this span as their parent.
         let span = tracing::Span::current();
@@ -240,6 +271,9 @@ impl PostRunFingerprint {
         let check_input = |(input_relative_path, input): (&RelativePathBuf, &InferredInput),
                            limit: usize|
          -> Vec<anyhow::Result<Change>> {
+            if !checks(input) {
+                return Vec::new();
+            }
             let InferredInput { fingerprint: path_fingerprint, may_be_missing } = input;
             let input_full_path = Arc::<AbsolutePath>::from(base_dir.join(input_relative_path));
             let path_read = PathRead {
@@ -366,7 +400,7 @@ impl PostRunFingerprint {
 
 /// Build the current match-set for `query` by enumerating the given env
 /// snapshot and keeping matching UTF-8 names.
-fn match_env_query(
+pub(super) fn match_env_query(
     query: &TrackedEnvQuery,
     envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
 ) -> anyhow::Result<EnvQueryMatches> {
@@ -404,13 +438,13 @@ fn collect_matching_envs(
 
 /// The envs a tracked query matches now.
 #[derive(Default)]
-struct EnvQueryMatches {
+pub(super) struct EnvQueryMatches {
     /// The matched envs with UTF-8 values.
-    values: BTreeMap<Str, EnvValueHash>,
+    pub(super) values: BTreeMap<Str, EnvValueHash>,
     /// The matched envs whose values aren't UTF-8. The JS client errors when
     /// it queries such a value, so each one is a change, which keeps a stale
     /// cache entry from being replayed.
-    non_utf8_values: BTreeSet<Str>,
+    pub(super) non_utf8_values: BTreeSet<Str>,
 }
 
 /// Every difference between the stored match-set of a tracked env query and
@@ -532,7 +566,7 @@ fn ignored_input_names<'a>(
 /// folder itself, since `**` matches zero or more components, so it leaves out
 /// the entry, while `build/*` or `build/**/*.js` exclude only what is in the
 /// folder and leave the entry in.
-fn leave_out_excluded_entries(
+pub(super) fn leave_out_excluded_entries(
     listing: &mut DirListing,
     dir: &RelativePath,
     input_negative_globs: &PathGlobSet<'_>,

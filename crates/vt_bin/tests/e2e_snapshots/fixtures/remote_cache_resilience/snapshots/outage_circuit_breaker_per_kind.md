@@ -9,7 +9,7 @@ Three consecutive exhausted read failures open the read circuit breaker without 
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF=1 remote-cache-server run --github-actions --always-fail /fetch=503 --summary vt run step4`
 
-step1..step3 exhaust 3 fetch attempts each (9 total) and open the read breaker. step4 skips the fetch request, while all 4 stores succeed.
+A lookup fetches the task's result and then its index. step1's two fetches and step2's first exhaust 3 attempts each (9 total) and open the read breaker, so step3 and step4 send none. The 4 results and the run's manifest are stored.
 
 ```
 $ vtt print step1 ○ cache miss: remote cache fetch failed, executing
@@ -18,7 +18,7 @@ step1
 $ vtt print step2 ○ cache miss: remote cache fetch failed, executing
 step2
 
-$ vtt print step3 ○ cache miss: remote cache fetch failed, executing
+$ vtt print step3 ○ cache miss: remote cache temporarily unavailable, executing
 step3
 
 $ vtt print step4 ○ cache miss: remote cache temporarily unavailable, executing
@@ -27,12 +27,12 @@ step4
 ---
 vt run: 0/4 cache hit (0%), 4/4 successful. (Run `vt run --last-details` for full details)
 [remote-cache] POST /fetch 503 x9
-[remote-cache] POST /store 200 x4
+[remote-cache] POST /store 200 x5
 ```
 
 ## `vt run --last-details`
 
-step1..step3 report HTTP status 503; step4 reports remote cache temporarily unavailable; no upload warnings.
+step1 and step2 report HTTP status 503; step3 and step4 report remote cache temporarily unavailable; no upload warnings.
 
 ```
 
@@ -56,9 +56,7 @@ Task Details:
         ↳ busy
   ·······················································
   [3] remote-cache-resilience#step3: $ vtt print step3 ✓
-      → Cache miss: remote cache fetch failed
-        ↳ HTTP status 503
-        ↳ busy
+      → Cache miss: remote cache temporarily unavailable
   ·······················································
   [4] remote-cache-resilience#step4: $ vtt print step4 ✓
       → Cache miss: remote cache temporarily unavailable

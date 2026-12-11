@@ -14,7 +14,11 @@ As after a local hit, the steps after a remote hit are `unknown` only if it rest
 ```
 $ vtt write-file dist/out.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
+[remote-cache] POST /store 200
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -28,7 +32,11 @@ checked
 
 ---
 vt run: 1/2 cache hit (50%), 2/2 successful. (Run `vt run --last-details` for full details)
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
+[remote-cache] POST /store 200
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -41,7 +49,11 @@ $ vtt print-file a.txt b.txt
 a
 b
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch 200 exact [-, -]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
+[remote-cache] POST /store 200
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -73,8 +85,14 @@ vt run: 2/2 cache hit (100%), 2/2 successful. (Run `vt run --last-details` for f
 ```
 --- stdout ---
 {"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"after-emit":{"package":".","name":"after-emit","dependsOn":["emit"],"steps":[{"program":"<vtt>","args":["print","checked"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>}}}]},"emit":{"package":".","name":"emit","steps":[{"program":"<vtt>","args":["write-file","dist/out.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]}}}
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch 200 exact [-, -]
+[remote-cache] POST /fetch 200 exact [-, -]
 [remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server run vtt pipe-stdout -- vt run --dry-run --json after-build`
@@ -84,8 +102,14 @@ vt run: 2/2 cache hit (100%), 2/2 successful. (Run `vt run --last-details` for f
 ```
 --- stdout ---
 {"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"after-build":{"package":".","name":"after-build","dependsOn":["build"],"steps":[{"program":"<vtt>","args":["print","checked"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]},"build":{"package":".","name":"build","steps":[{"program":"<vtt>","args":["print-file","a.txt","b.txt"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]}}}
+[remote-cache] POST /fetch 200 exact [-, -]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

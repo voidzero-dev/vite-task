@@ -14,7 +14,10 @@ Configured headers reach `/fetch` and `/store`, compose with GitHub OIDC on `/st
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -38,6 +41,7 @@ $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
 ---
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch miss
 [remote-cache] GET /blob/1 200
 ```
 

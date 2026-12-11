@@ -27,7 +27,10 @@ use super::{
 use crate::{
     collections::HashMap,
     session::{
-        cache::{CacheEntryValue, ExecutionCache, archive},
+        cache::{
+            CacheEntryValue, ExecutionCache, archive,
+            model::{self, Origin},
+        },
         event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
     },
 };
@@ -195,6 +198,8 @@ pub(super) async fn update_cache(
         duration,
         globbed_inputs,
         output_archive,
+        // Set when the result is recorded.
+        origin: Origin::unknown(),
     };
     match cache.update(metadata, new_cache_value, cache_dir).await {
         Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error },
@@ -462,8 +467,14 @@ fn collect_and_archive_outputs(
     sorted_files.sort();
     output_folders.sort();
 
-    let archive_name: Str = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
+    // The archive takes the name of its result's key once the result is
+    // recorded. Until then it has a name no result refers to, which trimming
+    // removes if the run stops before it's renamed.
+    let archive_name: Str = vt_str::format!("{}/{}.tmp", model::ARCHIVES_DIR, uuid::Uuid::new_v4());
     let archive_path = cache_dir.join(archive_name.as_str());
+    if let Some(folder) = archive_path.parent() {
+        std::fs::create_dir_all(folder.as_path())?;
+    }
 
     let start = Instant::now();
     archive::create_output_archive(workspace_root, &sorted_files, &output_folders, &archive_path)?;

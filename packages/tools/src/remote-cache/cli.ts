@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crossSpawn from 'cross-spawn';
-import { defaultRequestToken } from './github.ts';
+import { defaultRequestToken, runEnvironment } from './github.ts';
 import {
   logFile,
   serverFile,
@@ -21,7 +21,7 @@ import {
 } from './state.ts';
 
 const usage =
-  'Usage: remote-cache-server start [--entries-per-key N] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
+  'Usage: remote-cache-server start [--entries-per-key N] [--pull-requests] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
 const directory = resolve(stateDirectory);
 
 function fail(message: string): never {
@@ -78,15 +78,23 @@ function printRequests(lines: string[]): void {
 }
 
 async function start(argv: string[]): Promise<void> {
-  // The daemon takes the number of entries per key after the directory.
-  const [option, entriesPerKey] = argv;
-  if (
-    argv.length > 0 &&
-    (argv.length !== 2 || option !== '--entries-per-key' || !/^[1-9]\d*$/.test(entriesPerKey!))
-  ) {
-    fail(usage);
+  let entriesPerKey: string | undefined;
+  let pullRequests = false;
+  let index = 0;
+  while (index < argv.length) {
+    const value = argv[index + 1];
+    if (argv[index] === '--entries-per-key' && value !== undefined && /^[1-9]\d*$/.test(value)) {
+      entriesPerKey = value;
+      index += 2;
+    } else if (argv[index] === '--pull-requests') {
+      pullRequests = true;
+      index += 1;
+    } else {
+      fail(usage);
+    }
   }
-  const options = argv.length > 0 ? [entriesPerKey!] : [];
+  // The daemon takes both after the directory.
+  const options = [entriesPerKey ?? 'default', pullRequests ? 'pull-requests' : 'pushes'];
   if (existsSync(serverFile(directory))) fail('a backend is already running here.');
   mkdirSync(directory, { recursive: true });
   const log = openSync(logFile(directory), 'a');
@@ -202,11 +210,18 @@ async function run(argv: string[]): Promise<void> {
     };
     await control(info, '/configure', 'unknown request', config);
   }
-  const env: NodeJS.ProcessEnv = { ...process.env, VP_REMOTE_CACHE_URL: info.url };
+  const env: NodeJS.ProcessEnv = {
+    // A task waits for its miss reason however long this machine takes, so
+    // the reason a snapshot shows doesn't depend on its speed.
+    VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_MISS_REASON: '1',
+    ...process.env,
+    VP_REMOTE_CACHE_URL: info.url,
+  };
   if (githubActions) {
     // As in a GitHub Actions job with `id-token: write`.
     env['ACTIONS_ID_TOKEN_REQUEST_URL'] = info.tokenRequestUrl;
     env['ACTIONS_ID_TOKEN_REQUEST_TOKEN'] ??= defaultRequestToken;
+    Object.assign(env, runEnvironment(env['ACTIONS_ID_TOKEN_REQUEST_TOKEN']));
   }
   // Ctrl-C is left to the command.
   process.on('SIGINT', () => {});

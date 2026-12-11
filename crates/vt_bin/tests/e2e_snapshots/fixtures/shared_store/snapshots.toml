@@ -1,0 +1,225 @@
+[[e2e]]
+name = "worktrees_share_one_store"
+comment = "With a cache directory from the program that embeds the task runner, the worktrees of a repository share one store. `VT_CACHE_DIR` stands in for the directory that `vp` passes."
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    "main/.git/HEAD",
+    "ref: refs/heads/main",
+  ] },
+  { argv = [
+    "vtt",
+    "write-file",
+    "main/.git/worktrees/linked/HEAD",
+    "ref: refs/heads/feature",
+  ] },
+  { argv = [
+    "vtt",
+    "write-file",
+    "main/.git/worktrees/linked/commondir",
+    "../..",
+  ] },
+  { argv = [
+    "vtt",
+    "write-file",
+    "linked/.git",
+    "gitdir: ../main/.git/worktrees/linked",
+  ], comment = "`main` is a checkout with a `.git` folder, and `linked` a worktree of the same repository." },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "The first run in the main checkout stores its result." },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "linked", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "The worktree has the same inputs, so it hits the result the main checkout stored." },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ], cwd = "linked" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "linked", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "The miss is explained against the worktree's own last run." },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "The store holds both states, so the main checkout still hits." },
+  { argv = [
+    "vt",
+    "cache",
+    "dir",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "The repository has one directory in the cache directory, named after the folder of its main checkout.", redact = { 'main-[0-9a-f]{16}' = 'main-<id>' } },
+  { argv = [
+    "vt",
+    "cache",
+    "dir",
+  ], cwd = "linked", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "The worktree names the same one.", redact = { 'main-[0-9a-f]{16}' = 'main-<id>' } },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "cache-home/projects",
+  ], redact = { 'main-[0-9a-f]{16}' = 'main-<id>' } },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "cache-home/projects",
+    "--recursive",
+    "--ext",
+    ".TAG",
+  ], comment = "The directory is tagged as a cache, so backup tools skip it." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], cwd = "linked", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "One clean empties the store for every worktree." },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "cache miss after clean" },
+]
+
+[[e2e]]
+name = "store_outside_the_workspace_leaves_the_old_folder_to_clean"
+comment = "A store in the cache directory leaves behind the folder that earlier versions kept in the workspace. `vt cache clean` removes both."
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    "main/.git/HEAD",
+    "ref: refs/heads/main",
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "main", comment = "Without a cache directory, the store is in the workspace." },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite",
+  ], cwd = "main" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "With one, the run uses the repository's store and doesn't read the folder in the workspace, so it misses." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "Cleaning removes the repository's store and the folder in the workspace." },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite",
+  ], cwd = "main", comment = "The folder in the workspace is gone." },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "cache-home/projects",
+    "--recursive",
+    "--ext",
+    ".db",
+  ], comment = "So is the repository's database." },
+]
+
+[[e2e]]
+name = "unwritable_store_runs_without_cache"
+comment = "A run that can't write its store goes on without a local cache."
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    "main/blocked",
+    "x",
+  ], comment = "A file where the store goes makes the store unusable." },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "main", envs = [
+    [
+      "VITE_CACHE_PATH",
+      "blocked",
+    ],
+  ], comment = "The run says once that it keeps no local cache, and the task runs." },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], cwd = "main", envs = [
+    [
+      "VITE_CACHE_PATH",
+      "blocked",
+    ],
+  ], comment = "Nothing was kept, so the task runs again." },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], cwd = "main", envs = [
+    [
+      "VITE_CACHE_PATH",
+      "blocked",
+    ],
+  ], comment = "No summary was saved either." },
+]

@@ -1,0 +1,1012 @@
+//! The remote phase of a lookup, and what a run writes to the remote cache.
+//!
+//! A lookup reads the index of each of its lineages, fetches the selectors
+//! this machine doesn't have, and probes the results their strong
+//! fingerprints name. In parallel with the index it probes the fingerprints
+//! the local phase already computed, so a machine that knows the task's
+//! selector hits in one round trip. A task whose inputs aren't inferred
+//! probes before it reads any index: its selector is nearly always the empty
+//! one.
+
+use std::{
+    ffi::OsStr,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use futures_util::future::{join, join_all};
+use rustc_hash::{FxHashMap, FxHashSet};
+use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
+use vt_casefold::EnvName;
+use vt_path::AbsolutePath;
+use vt_plan::remote_cache::ResolvedRemoteCacheConfig;
+use vt_remote_cache::Entry;
+use vt_str::Str;
+
+use super::{
+    BaselineDetails, CacheEntryKey, CacheEntryValue, CacheHit, CacheHitSource, CacheMiss,
+    Comparison, Computed, ExecutionCache, Located, Lookup, MAX_CANDIDATES, deserialize_cache,
+    list_outputs,
+    model::{self, Digest, TrustClass},
+    remote::{
+        self, IndexEntry, Manifest, ManifestTask, ReadError, RemoteEndpoint, UploadError,
+        decode_value, encode_value,
+    },
+    run_off_thread,
+    scope::RunScope,
+    store::{self, LocalStore, Used},
+};
+use crate::session::{event::RunKind, execute::selector::Selector};
+
+/// How long the remote cache keeps an entry, unless config says otherwise:
+/// the reference server's default.
+const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How long a task that misses both stores waits for the reason before it
+/// starts.
+const MANIFEST_WAIT: Duration = Duration::from_millis(300);
+
+/// If set, a task waits for its miss reason for as long as the fetches take,
+/// past [`MANIFEST_WAIT`]. Internal: tests set this so that the reason they
+/// show doesn't depend on the machine's speed.
+const AWAIT_MISS_REASON_ENV: &str = "VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_MISS_REASON";
+
+/// `future`'s output, or `None` once `limit` has passed without one.
+async fn within<T>(limit: Option<Duration>, future: impl Future<Output = T>) -> Option<T> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
+/// How long a run waits for its manifests to be stored once its results
+/// are. A manifest explains later misses and leads to no hit, so the run
+/// doesn't retry it or report it.
+const MANIFEST_STORE_WAIT: Duration = Duration::from_secs(5);
+
+/// What a lookup read of the remote index: which selectors each lineage
+/// lists for the task. The run decides from it what to store afterwards.
+#[derive(Debug, Default)]
+pub(super) struct RemoteView {
+    /// The selectors the run's own lineage lists, with the time the newest
+    /// entry of each was stored.
+    own: FxHashMap<Digest, i64>,
+    /// The selectors the base branch lists.
+    base: FxHashSet<Digest>,
+    /// The selectors the default branch lists.
+    default_branch: FxHashSet<Digest>,
+}
+
+/// The small records a run stores next to a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IndexWrites {
+    /// The selector itself.
+    pub selector: bool,
+    /// An index entry in the run's own lineage.
+    pub index: bool,
+}
+
+impl RemoteView {
+    fn new(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)]) -> Self {
+        let mut view = Self::default();
+        for (lineage, entries) in lists {
+            let lineage = Some(lineage);
+            for entry in entries {
+                if lineage == scope.lineage.as_ref() {
+                    let created = view.own.entry(entry.selector).or_insert(entry.created);
+                    *created = (*created).max(entry.created);
+                }
+                if lineage == scope.base.as_ref() {
+                    view.base.insert(entry.selector);
+                }
+                if lineage == scope.default_branch.as_ref() {
+                    view.default_branch.insert(entry.selector);
+                }
+            }
+        }
+        view
+    }
+
+    /// What a run of `scope` stores for the selector `selector`, which a
+    /// task that ran recorded or a remote hit went through, at the time
+    /// `now`:
+    ///
+    /// - An index entry when neither the run's own lineage nor the default
+    ///   branch lists the selector. Every run reads the default branch's
+    ///   list, so a copy of an entry there would serve no reader. A hit
+    ///   through a selector the base alone lists stores one, which is how a
+    ///   pull request stacked on this one finds it.
+    /// - The selector when no list the run read names it.
+    /// - Both again once the own lineage's newest entry is half the
+    ///   retention old. The server doesn't extend retention on reads, and an
+    ///   entry that expired before the results it leads to would cost a hit.
+    ///
+    /// A run without a view, whose index reads failed, stores both. A run
+    /// without a lineage writes no index.
+    pub(super) fn writes(
+        view: Option<&Self>,
+        scope: &RunScope,
+        selector: &Digest,
+        now: i64,
+    ) -> IndexWrites {
+        if scope.lineage.is_none() {
+            return IndexWrites { selector: false, index: false };
+        }
+        let Some(view) = view else {
+            return IndexWrites { selector: true, index: true };
+        };
+        let half_retention = i64::try_from(RETENTION.as_secs() / 2).unwrap_or(i64::MAX);
+        let own = view.own.get(selector);
+        // The time comes from the remote cache, so the subtraction mustn't
+        // overflow on a value no run would store.
+        let stale = own.is_some_and(|created| now.saturating_sub(*created) > half_retention);
+        let listed = own.is_some() || view.default_branch.contains(selector);
+        IndexWrites {
+            selector: stale || !(listed || view.base.contains(selector)),
+            index: stale || !listed,
+        }
+    }
+}
+
+/// A record to store, with its key.
+type KeyedRecord = (Digest, Arc<[u8]>);
+
+/// The manifest a run will store for one lineage in one remote cache.
+#[derive(Debug)]
+struct PendingManifest {
+    endpoint: Arc<RemoteEndpoint>,
+    lineage: Str,
+    tasks: Vec<ManifestTask>,
+    /// Whether a task ran or was restored from the remote cache. A run whose
+    /// tasks all hit locally found the states an earlier manifest lists, so
+    /// it stores none.
+    new_states: bool,
+    /// Set when one of the run's stores fails: the remote cache rejects the
+    /// run's writes or is down, and would answer the manifest the same way.
+    store_failed: Arc<AtomicBool>,
+}
+
+/// What a run's manifests will list, and the manifests it fetched.
+#[derive(Debug, Default)]
+pub(super) struct RunManifests {
+    /// The manifests this run will store.
+    pending: Mutex<Vec<PendingManifest>>,
+    /// The manifests of each lineage, fetched once per run.
+    lists: Mutex<Vec<(Arc<RemoteEndpoint>, Str, FetchedManifests)>>,
+}
+
+type FetchedManifests = Arc<OnceCell<Arc<[Manifest]>>>;
+
+impl RunManifests {
+    /// List `task` in the manifest that the run stores for `lineage`.
+    /// `new_state` says that the task ran or was restored from the remote
+    /// cache. Returns the flag to set when a store of the task fails.
+    fn add(
+        &self,
+        endpoint: &Arc<RemoteEndpoint>,
+        lineage: &Str,
+        task: ManifestTask,
+        new_state: bool,
+    ) -> Arc<AtomicBool> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let manifest = pending.iter_mut().find(|manifest| {
+            Arc::ptr_eq(&manifest.endpoint, endpoint) && manifest.lineage == *lineage
+        });
+        if let Some(manifest) = manifest {
+            manifest.tasks.push(task);
+            manifest.new_states |= new_state;
+            return Arc::clone(&manifest.store_failed);
+        }
+        let store_failed = Arc::default();
+        pending.push(PendingManifest {
+            endpoint: Arc::clone(endpoint),
+            lineage: lineage.clone(),
+            tasks: vec![task],
+            new_states: new_state,
+            store_failed: Arc::clone(&store_failed),
+        });
+        store_failed
+    }
+
+    /// Where the run keeps the manifests of `lineage` in `endpoint`, once
+    /// fetched.
+    fn fetched(&self, endpoint: &Arc<RemoteEndpoint>, lineage: &Str) -> FetchedManifests {
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = lists
+            .iter()
+            .find(|(target, name, _)| Arc::ptr_eq(target, endpoint) && name == lineage)
+            .map(|(_, _, fetched)| Arc::clone(fetched));
+        if let Some(known) = known {
+            return known;
+        }
+        let fetched = FetchedManifests::default();
+        lists.push((Arc::clone(endpoint), lineage.clone(), Arc::clone(&fetched)));
+        drop(lists);
+        fetched
+    }
+
+    /// The manifests of `lineage`, newest first. Empty when none is stored
+    /// or the fetch failed.
+    ///
+    /// The fetch runs in a task of its own. A task that stops waiting for
+    /// its miss reason leaves it running, so the run fetches a lineage's
+    /// manifests once and its later misses find them.
+    async fn of(
+        &self,
+        endpoint: &Arc<RemoteEndpoint>,
+        lineage: &Str,
+        cancel_token: &CancellationToken,
+    ) -> Arc<[Manifest]> {
+        let fetched = self.fetched(endpoint, lineage);
+        if let Some(manifests) = fetched.get() {
+            return Arc::clone(manifests);
+        }
+        let (endpoint, lineage, cancel_token) =
+            (Arc::clone(endpoint), lineage.clone(), cancel_token.clone());
+        let fetch = tokio::spawn(async move {
+            let manifests = fetched.get_or_init(|| async {
+                let entries = endpoint
+                    .fetch(&model::manifest_key(&lineage), &cancel_token)
+                    .await
+                    .inspect_err(|err| tracing::debug!(?err, "failed to fetch the run manifests"))
+                    .unwrap_or_default();
+                entries
+                    .iter()
+                    .filter_map(|entry| remote::decompress_record::<Manifest>(&entry.value).ok())
+                    .collect()
+            });
+            Arc::clone(manifests.await)
+        });
+        fetch.await.unwrap_or_default()
+    }
+}
+
+/// The result entries stored for one candidate under one trust class.
+struct Probe {
+    candidate: Computed,
+    trust: TrustClass,
+    entries: Result<Vec<Entry>, ReadError>,
+}
+
+/// Fetch the results stored for each of `candidates` under each class the
+/// run accepts, in parallel. The probes come back in the order a hit is
+/// picked in: by candidate, `protected` first.
+async fn probe(
+    endpoint: &RemoteEndpoint,
+    candidates: &[Computed],
+    accepted: &[TrustClass],
+    cancel_token: &CancellationToken,
+) -> Vec<Probe> {
+    join_all(candidates.iter().flat_map(|candidate| {
+        accepted.iter().map(move |&trust| async move {
+            let key = model::result_key(trust, &candidate.strong);
+            let entries = endpoint.fetch(&key, cancel_token).await;
+            Probe { candidate: candidate.clone(), trust, entries }
+        })
+    }))
+    .await
+}
+
+/// A remote result that matches the workspace. It's a hit once its blob, if
+/// any, is downloaded.
+struct Found {
+    value: CacheEntryValue,
+    blob_id: Option<Str>,
+    /// With `vp run -vv`, what the result depends on.
+    baseline: Option<Arc<BaselineDetails>>,
+    used: Used,
+    /// The compressed selector the result was found through.
+    selector: Arc<[u8]>,
+}
+
+/// The first of `probes`' entries that matches the workspace, newest first
+/// within a probe. An entry that doesn't, or a probe that failed, sets
+/// `miss` unless an earlier one did.
+fn check_probes(
+    lookup: &Lookup,
+    dir: &AbsolutePath,
+    probes: Vec<Probe>,
+    miss: &mut Option<CacheMiss>,
+) -> Option<Found> {
+    for Probe { candidate, trust, entries } in probes {
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(err) => {
+                miss.get_or_insert_with(|| err.into_miss());
+                continue;
+            }
+        };
+        for entry in entries {
+            match check_result(lookup, dir, &candidate, trust, entry) {
+                Ok(found) => return Some(found),
+                Err(reason) => {
+                    miss.get_or_insert(reason);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Check one result entry found under the strong fingerprint of `candidate`.
+/// It must decode, have a blob exactly when it has an archive, be the value
+/// its key names, and its self-written paths must match the workspace. An
+/// entry that can't be checked is a read failure, so a remote entry never
+/// fails the task.
+fn check_result(
+    lookup: &Lookup,
+    dir: &AbsolutePath,
+    candidate: &Computed,
+    trust: TrustClass,
+    Entry { value, blob_id }: Entry,
+) -> Result<Found, CacheMiss> {
+    let value = decode_value(&value).map_err(|err| ReadError::CorruptValue(err).into_miss())?;
+    if value.output_archive.is_some() != blob_id.is_some() {
+        return Err(ReadError::MismatchedBlob.into_miss());
+    }
+    // Any writer can store any value under a key. One whose recorded inputs
+    // give another fingerprint isn't a result for this state.
+    let recorded = value
+        .strong_fingerprint(&lookup.weak, &candidate.digest)
+        .map_err(|err| ReadError::Encode(err).into_miss())?;
+    if recorded != candidate.strong {
+        return Err(ReadError::MismatchedKey.into_miss());
+    }
+    let describe = |value: &CacheEntryValue| {
+        ExecutionCache::describe(
+            lookup.validation.file_check,
+            &lookup.key,
+            value,
+            CacheHitSource::Remote,
+            dir,
+        )
+    };
+    match lookup.validation.check_self_written(&value) {
+        Ok(checked) if checked.changes.is_empty() => {
+            let baseline = describe(&value);
+            let used = Used {
+                weak: lookup.weak,
+                selector: candidate.digest,
+                trust,
+                strong: candidate.strong,
+            };
+            Ok(Found { value, blob_id, baseline, used, selector: Arc::clone(&candidate.selector) })
+        }
+        Ok(checked) => {
+            let baseline = describe(&value);
+            Err(CacheMiss::Changed(Comparison::of_value(&value, checked).with_baseline(baseline)))
+        }
+        Err(err) => Err(ReadError::Validate(err).into_miss()),
+    }
+}
+
+/// The selectors that `lists` name, newest first across the lineages, each
+/// once, without those in `known`: at most [`MAX_CANDIDATES`].
+fn listed_selectors(lists: &[(Str, Vec<IndexEntry>)], known: &[Computed]) -> Vec<Digest> {
+    let mut entries: Vec<IndexEntry> =
+        lists.iter().flat_map(|(_, entries)| entries.iter().copied()).collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.created));
+    let mut selectors: Vec<Digest> = Vec::new();
+    for entry in entries {
+        if selectors.len() == MAX_CANDIDATES {
+            break;
+        }
+        if !selectors.contains(&entry.selector)
+            && !known.iter().any(|known| known.digest == entry.selector)
+        {
+            selectors.push(entry.selector);
+        }
+    }
+    selectors
+}
+
+/// A selector the remote index names, with its compressed form.
+struct Listed {
+    digest: Digest,
+    selector: Vec<u8>,
+    /// Fetched from the remote cache, so not yet checked against its digest.
+    fetched: bool,
+}
+
+/// Decode `listed` and compute the strong fingerprint each gives in the
+/// current workspace. A real run keeps each in the local store, so a later
+/// lookup tries it without fetching it. A selector that doesn't decode, has
+/// another digest than its key names, names a path outside the workspace, or
+/// can't be observed is skipped and not kept: a lookup of the local store
+/// fails on a selector it can't observe.
+fn compute_listed(store: &LocalStore, lookup: &Lookup, listed: Vec<Listed>) -> Vec<Computed> {
+    let mut computed = Vec::with_capacity(listed.len());
+    for Listed { digest, selector: selector_bytes, fetched } in listed {
+        let Ok(selector) = remote::decompress_record::<Selector>(&selector_bytes) else {
+            tracing::debug!(%digest, "a selector doesn't decode");
+            continue;
+        };
+        if fetched && model::selector_digest(&selector).ok() != Some(digest) {
+            tracing::debug!(%digest, "a fetched selector doesn't match its key");
+            continue;
+        }
+        if fetched && !selector.is_confined() {
+            tracing::debug!(%digest, "a fetched selector names a path outside the workspace");
+            continue;
+        }
+        let strong = match lookup.strong(&digest, &selector) {
+            Ok(Some(strong)) => strong,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::debug!(?err, "failed to observe a listed selector");
+                continue;
+            }
+        };
+        if lookup.run_kind == RunKind::Real
+            && let Err(err) =
+                store.record_selector(&lookup.weak, &digest, &selector_bytes, store::now())
+        {
+            tracing::debug!(?err, "failed to keep a fetched selector");
+        }
+        computed.push(Computed { digest, selector: selector_bytes.into(), strong });
+    }
+    computed
+}
+
+impl ExecutionCache {
+    /// The remote phase of a lookup, in the remote cache that `remote_config`
+    /// configures. `computed` holds the selectors the local phase tried.
+    ///
+    /// A result that matches is a hit once its output archive is downloaded
+    /// into the local store, or right away in a dry run. A failed read, or a
+    /// result that can't be checked, is a miss, so the remote cache never
+    /// fails the task. When nothing matches and this worktree has no run of
+    /// its own to compare with (`explain`), the miss's reason comes from the
+    /// run manifests of the lookup's lineages, if it arrives in time.
+    pub(super) async fn try_hit_remote(
+        &self,
+        remote_config: &ResolvedRemoteCacheConfig,
+        lookup: &Arc<Lookup>,
+        mut computed: Vec<Computed>,
+        explain: bool,
+        cancel_token: &CancellationToken,
+    ) -> Result<CacheHit, CacheMiss> {
+        let endpoint = self
+            .remote_clients
+            .endpoint(remote_config)
+            .map_err(|err| ReadError::Fetch(err).into_miss())?;
+        let accepted = lookup.scope.accepted();
+        let mut miss = None;
+
+        // A task whose inputs aren't inferred has the empty selector unless
+        // a tool asked for a tracked env. Its results need no index to find,
+        // and a run stores none for it.
+        let empty = if lookup.includes_auto { None } else { empty_selector(lookup) };
+        if let Some(empty) = &empty
+            && !computed.iter().any(|known| known.digest == empty.digest)
+        {
+            computed.push(empty.clone());
+        }
+
+        let lineages: Vec<Str> = lookup.scope.read_lineages().into_iter().cloned().collect();
+        let index_keys: Vec<Digest> =
+            lineages.iter().map(|lineage| model::index_key(lineage, &lookup.weak)).collect();
+        let fetch_index =
+            || join_all(index_keys.iter().map(|key| endpoint.fetch(key, cancel_token)));
+        let probes = probe(&endpoint, &computed, accepted, cancel_token);
+        // Such a task probes first and reads the index only when the empty
+        // selector doesn't hit. Any other reads both in one round trip.
+        let (index, mut found) = if let Some(empty) = &empty {
+            let found = self.check(lookup, probes.await, &mut miss, cancel_token).await?;
+            let through_empty =
+                found.as_ref().is_some_and(|found| found.used.selector == empty.digest);
+            (if through_empty { None } else { Some(fetch_index().await) }, found)
+        } else {
+            let (index, probes) = join(fetch_index(), probes).await;
+            (Some(index), self.check(lookup, probes, &mut miss, cancel_token).await?)
+        };
+        let mut lists = Vec::with_capacity(lineages.len());
+        let mut index_read = index.is_some();
+        for (lineage, entries) in lineages.into_iter().zip(index.unwrap_or_default()) {
+            match entries {
+                Ok(entries) => lists.push((lineage, IndexEntry::decode_all(&entries))),
+                Err(err) => {
+                    index_read = false;
+                    miss.get_or_insert_with(|| err.into_miss());
+                }
+            }
+        }
+        // A list that couldn't be read says nothing about what it names, so
+        // the run then stores as if it had read none.
+        let view = index_read.then(|| Arc::new(RemoteView::new(&lookup.scope, &lists)));
+        if let Some(view) = &view {
+            self.views
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(lookup.weak, Arc::clone(view));
+        }
+
+        if found.is_none() {
+            let listed = self.listed(&endpoint, &lists, &computed, &mut miss, cancel_token).await;
+            if !listed.is_empty() {
+                let (store, shared) = (Arc::clone(&self.store), Arc::clone(lookup));
+                let computed =
+                    run_off_thread(cancel_token, move || compute_listed(&store, &shared, listed))
+                        .await
+                        .ok_or_else(|| ReadError::Cancelled.into_miss())?;
+                let probes = probe(&endpoint, &computed, accepted, cancel_token).await;
+                found = self.check(lookup, probes, &mut miss, cancel_token).await?;
+            }
+        }
+        if cancel_token.is_cancelled() {
+            return Err(ReadError::Cancelled.into_miss());
+        }
+        let Some(Found { mut value, blob_id, mut baseline, used, selector }) = found else {
+            return Err(match miss {
+                Some(miss) => miss,
+                None if explain => self.explain_remote(&endpoint, lookup, cancel_token).await,
+                None => CacheMiss::NotFound,
+            });
+        };
+        let located = Located { used, selector, view };
+        // A result has an archive exactly when it has a blob to download, so
+        // the hit a dry run shows says whether it restores outputs.
+        if lookup.run_kind == RunKind::Dry {
+            return Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located });
+        }
+
+        if let Some(blob_id) = blob_id {
+            let name = model::archive_name(&model::result_key(used.trust, &used.strong));
+            let archive_path = self.store.dir().join(name.as_str());
+            endpoint
+                .download_archive(&blob_id, &archive_path, cancel_token)
+                .await
+                .map_err(ReadError::into_miss)?;
+            value.output_archive = Some(name);
+            // Now that the archive is here, `-vv` lists its files, as for a
+            // local hit. If the run is cancelled meanwhile, it isn't reported.
+            if let Some(details) = baseline {
+                let outputs = run_off_thread(cancel_token, move || list_outputs(&archive_path))
+                    .await
+                    .flatten();
+                baseline =
+                    Some(Arc::new(BaselineDetails { outputs, ..BaselineDetails::clone(&details) }));
+            }
+        }
+        Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located })
+    }
+
+    /// Check `probes` off the scheduler's thread, as [`check_probes`] does.
+    async fn check(
+        &self,
+        lookup: &Arc<Lookup>,
+        probes: Vec<Probe>,
+        miss: &mut Option<CacheMiss>,
+        cancel_token: &CancellationToken,
+    ) -> Result<Option<Found>, CacheMiss> {
+        if probes.iter().all(|probe| matches!(&probe.entries, Ok(entries) if entries.is_empty())) {
+            return Ok(None);
+        }
+        let (store, lookup) = (Arc::clone(&self.store), Arc::clone(lookup));
+        let (found, reason) = run_off_thread(cancel_token, move || {
+            let mut reason = None;
+            let found = check_probes(&lookup, store.dir(), probes, &mut reason);
+            (found, reason)
+        })
+        .await
+        .ok_or_else(|| ReadError::Cancelled.into_miss())?;
+        if let Some(reason) = reason {
+            miss.get_or_insert(reason);
+        }
+        Ok(found)
+    }
+
+    /// The selectors that `lists` name and the local phase didn't try, each
+    /// with its compressed form: from the local store, or else fetched from
+    /// the remote cache, in parallel.
+    async fn listed(
+        &self,
+        endpoint: &RemoteEndpoint,
+        lists: &[(Str, Vec<IndexEntry>)],
+        known: &[Computed],
+        miss: &mut Option<CacheMiss>,
+        cancel_token: &CancellationToken,
+    ) -> Vec<Listed> {
+        let fetches = listed_selectors(lists, known).into_iter().map(|digest| async move {
+            // A read that fails here only costs a fetch.
+            if let Ok(Some(selector)) = self.store.selector(&digest) {
+                return Ok(Some(Listed { digest, selector, fetched: false }));
+            }
+            let entries = endpoint.fetch(&model::selector_key(&digest), cancel_token).await?;
+            // The entries of a selector's key all hold the same selector.
+            Ok(entries.into_iter().next().map(|entry| Listed {
+                digest,
+                selector: entry.value,
+                fetched: true,
+            }))
+        });
+        let mut listed = Vec::new();
+        for fetched in join_all(fetches).await {
+            match fetched {
+                Ok(Some(selector)) => listed.push(selector),
+                Ok(None) => {}
+                Err(err) => {
+                    miss.get_or_insert_with(|| ReadError::into_miss(err));
+                }
+            }
+        }
+        listed
+    }
+
+    /// Why a lookup that found no result anywhere misses, from the newest
+    /// run manifest of its lineages that lists the task: its own branch's,
+    /// then its base's, then the default branch's. The manifest's
+    /// weak-fingerprint fields are compared first. When they match, that
+    /// run's result is fetched and compared with the workspace.
+    ///
+    /// The task waits for the reason up to [`MANIFEST_WAIT`]. Without one in
+    /// time, the miss has no entry to compare with.
+    async fn explain_remote(
+        &self,
+        endpoint: &Arc<RemoteEndpoint>,
+        lookup: &Arc<Lookup>,
+        cancel_token: &CancellationToken,
+    ) -> CacheMiss {
+        let limit = (!self.envs.contains_key(EnvName::from_ref(OsStr::new(AWAIT_MISS_REASON_ENV))))
+            .then_some(MANIFEST_WAIT);
+        let explained =
+            within(limit, self.explain_from_manifests(endpoint, lookup, cancel_token)).await;
+        match explained {
+            Some(Some(miss)) => miss,
+            Some(None) => CacheMiss::NotFound,
+            None => {
+                tracing::debug!("the miss reason didn't arrive in time");
+                CacheMiss::NotFound
+            }
+        }
+    }
+
+    async fn explain_from_manifests(
+        &self,
+        endpoint: &Arc<RemoteEndpoint>,
+        lookup: &Arc<Lookup>,
+        cancel_token: &CancellationToken,
+    ) -> Option<CacheMiss> {
+        for lineage in lookup.scope.read_lineages() {
+            let manifests = self.manifests.of(endpoint, lineage, cancel_token).await;
+            let Some(task) = manifests
+                .iter()
+                .find_map(|manifest| manifest.tasks.iter().find(|task| task.task == lookup.task))
+            else {
+                continue;
+            };
+            if task.key != lookup.key_bytes {
+                let old_key: CacheEntryKey = deserialize_cache(&task.key).ok()?;
+                return Some(CacheMiss::Changed(Comparison::of_key(&old_key, &lookup.key)));
+            }
+            let key = model::result_key(task.trust, &task.strong);
+            let entries = endpoint.fetch(&key, cancel_token).await.ok()?;
+            let (store, lookup) = (Arc::clone(&self.store), Arc::clone(lookup));
+            return run_off_thread(cancel_token, move || {
+                let value = entries.iter().find_map(|entry| decode_value(&entry.value).ok())?;
+                let checked = lookup.validation.validate(&value).ok()?;
+                if checked.changes.is_empty() {
+                    return None;
+                }
+                let baseline = Self::describe(
+                    lookup.validation.file_check,
+                    &lookup.key,
+                    &value,
+                    CacheHitSource::Remote,
+                    store.dir(),
+                );
+                Some(CacheMiss::Changed(
+                    Comparison::of_value(&value, checked).with_baseline(baseline),
+                ))
+            })
+            .await
+            .flatten();
+        }
+        None
+    }
+
+    /// Prepare to upload a result that was just recorded locally, with its
+    /// output archive, to the remote cache that `remote_config` configures:
+    /// get its client and encode the records. Nothing is sent until the
+    /// returned future is polled, so an invalid endpoint or a result that
+    /// doesn't encode fails here. The future owns everything the upload
+    /// needs, so it can run in a spawned task.
+    ///
+    /// The result goes first. Its selector and an index entry follow when
+    /// [`RemoteView::writes`] says the lists the lookup read lack them, so
+    /// an index entry never names a selector or a state that isn't stored
+    /// yet. `skip_index` leaves both out, for the empty selector of a task
+    /// whose inputs aren't inferred: a lookup tries it without an index.
+    #[expect(clippy::too_many_arguments, reason = "everything one upload stores")]
+    pub(super) fn prepare_upload(
+        &self,
+        remote_config: &ResolvedRemoteCacheConfig,
+        scope: &RunScope,
+        cache_value: &CacheEntryValue,
+        used: &Used,
+        selector: &Arc<[u8]>,
+        view: Option<&RemoteView>,
+        skip_index: bool,
+        manifest_task: ManifestTask,
+    ) -> Result<impl Future<Output = Result<(), UploadError>> + Send + use<>, UploadError> {
+        let endpoint = self.remote_clients.endpoint(remote_config)?;
+        let value = encode_value(cache_value)?;
+        let archive =
+            cache_value.output_archive.as_ref().map(|name| self.store.dir().join(name.as_str()));
+        let small = Self::index_stores(scope, used, selector, view, skip_index)?;
+        tracing::debug!(
+            value_bytes = value.len(),
+            archive = archive.is_some(),
+            small_stores = small.len(),
+            "prepared a remote cache upload"
+        );
+        let store_failed = scope
+            .lineage
+            .as_ref()
+            .map(|lineage| self.manifests.add(&endpoint, lineage, manifest_task, true));
+        let result_key = model::result_key(used.trust, &used.strong);
+        Ok(async move {
+            let stored = async {
+                endpoint.store(&result_key, &value, archive.as_deref()).await?;
+                for (key, value) in small {
+                    endpoint.store(&key, &value, None).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let (Err(_), Some(store_failed)) = (&stored, store_failed) {
+                store_failed.store(true, Ordering::Relaxed);
+            }
+            stored
+        })
+    }
+
+    /// The selector and the index entry to store for `used`, each with its
+    /// key, as [`RemoteView::writes`] decides.
+    fn index_stores(
+        scope: &RunScope,
+        used: &Used,
+        selector: &Arc<[u8]>,
+        view: Option<&RemoteView>,
+        skip_index: bool,
+    ) -> Result<Vec<KeyedRecord>, UploadError> {
+        let mut stores = Vec::new();
+        let Some(lineage) = scope.lineage.as_ref().filter(|_| !skip_index) else {
+            return Ok(stores);
+        };
+        let now = store::now();
+        let writes = RemoteView::writes(view, scope, &used.selector, now);
+        if writes.selector {
+            stores.push((model::selector_key(&used.selector), Arc::clone(selector)));
+        }
+        if writes.index {
+            let entry = IndexEntry { selector: used.selector, created: now };
+            stores.push((model::index_key(lineage, &used.weak), entry.encode()?.into()));
+        }
+        Ok(stores)
+    }
+
+    /// What a run that writes to the remote cache does after a hit: list the
+    /// task in the run's manifest, and after a remote hit store the index
+    /// entry and the selector its own lineage lacks, in the background.
+    /// A local hit read no index, so it stores neither.
+    #[expect(clippy::too_many_arguments, reason = "everything one hit may store")]
+    pub(super) fn after_hit(
+        &self,
+        remote_config: &ResolvedRemoteCacheConfig,
+        scope: &RunScope,
+        used: &Used,
+        selector: &Arc<[u8]>,
+        view: Option<&RemoteView>,
+        skip_index: bool,
+        remote_hit: bool,
+        manifest_task: ManifestTask,
+    ) {
+        let Ok(endpoint) = self.remote_clients.endpoint(remote_config) else {
+            return;
+        };
+        let store_failed = scope
+            .lineage
+            .as_ref()
+            .map(|lineage| self.manifests.add(&endpoint, lineage, manifest_task, remote_hit));
+        let Some(view) = view else {
+            return;
+        };
+        let small = match Self::index_stores(scope, used, selector, Some(view), skip_index) {
+            Ok(small) if small.is_empty() => return,
+            Ok(small) => small,
+            Err(err) => {
+                tracing::debug!(?err, "failed to encode an index entry");
+                return;
+            }
+        };
+        let upload = async move {
+            for (key, value) in small {
+                if let Err(err) = endpoint.store(&key, &value, None).await {
+                    if let Some(store_failed) = store_failed {
+                        store_failed.store(true, Ordering::Relaxed);
+                    }
+                    return Err(err);
+                }
+            }
+            Ok(())
+        };
+        // The task hit, so no summary line waits for this upload's error.
+        self.uploads.spawn(upload, Arc::default());
+    }
+
+    /// Store one manifest per remote cache and lineage this run wrote to,
+    /// listing the tasks it ran or hit. Call it once the run's other stores
+    /// are done: a manifest goes to a remote cache that took them. The run
+    /// waits for the manifests up to [`MANIFEST_STORE_WAIT`], or until
+    /// `interrupt_token` is cancelled, and a manifest that isn't stored by
+    /// then is dropped.
+    pub(super) async fn store_manifests(&self, interrupt_token: &CancellationToken) {
+        let pending = std::mem::take(
+            &mut *self.manifests.pending.lock().unwrap_or_else(PoisonError::into_inner),
+        );
+        if interrupt_token.is_cancelled() {
+            return;
+        }
+        let stores = pending.into_iter().filter_map(|manifest| {
+            let PendingManifest { endpoint, lineage, tasks, new_states, store_failed } = manifest;
+            if !new_states || store_failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            // A manifest past the size limit isn't stored. That loses the
+            // reason for a later miss, and no hit.
+            let value = remote::compress_record(&Manifest { created: store::now(), tasks })
+                .inspect_err(|err| tracing::debug!(?err, "failed to encode the run manifest"))
+                .ok()?;
+            let key = model::manifest_key(&lineage);
+            Some(async move {
+                if let Err(err) = endpoint.store(&key, &value, None).await {
+                    tracing::debug!(?err, "failed to store the run manifest");
+                }
+            })
+        });
+        let stores: Vec<_> = stores.collect();
+        if stores.is_empty() {
+            return;
+        }
+        let in_time = tokio::time::timeout(MANIFEST_STORE_WAIT, join_all(stores));
+        if !matches!(interrupt_token.run_until_cancelled(in_time).await, Some(Ok(_))) {
+            tracing::debug!("the run manifests weren't stored in time");
+        }
+    }
+}
+
+/// The empty selector, with the strong fingerprint it gives: that of a task
+/// which depends on nothing but its input globs.
+fn empty_selector(lookup: &Lookup) -> Option<Computed> {
+    let selector = Selector::default();
+    let digest = model::selector_digest(&selector).ok()?;
+    let strong = lookup.strong(&digest, &selector).ok()??;
+    Some(Computed { digest, selector: remote::compress_record(&selector).ok()?.into(), strong })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(byte: u8) -> Digest {
+        Digest::from_slice(&[byte; Digest::LEN]).unwrap()
+    }
+
+    fn entry(selector: u8, created: i64) -> IndexEntry {
+        IndexEntry { selector: digest(selector), created }
+    }
+
+    fn scope(lineage: &str, base: Option<&str>) -> RunScope {
+        RunScope {
+            lineage: Some(lineage.into()),
+            base: base.map(Str::from),
+            default_branch: Some("main".into()),
+            ..RunScope::developer()
+        }
+    }
+
+    const NOW: i64 = 1_000_000;
+
+    fn writes(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)], selector: u8) -> (bool, bool) {
+        let view = RemoteView::new(scope, lists);
+        let writes = RemoteView::writes(Some(&view), scope, &digest(selector), NOW);
+        (writes.selector, writes.index)
+    }
+
+    /// A task stops waiting for its miss reason at the limit, and waits
+    /// without one for as long as the reason takes.
+    #[tokio::test]
+    async fn a_wait_ends_at_its_limit() {
+        let limit = Some(Duration::from_millis(1));
+        assert_eq!(within(limit, std::future::pending::<u8>()).await, None);
+        assert_eq!(within(limit, std::future::ready(1)).await, Some(1));
+        assert_eq!(within(None, std::future::ready(1)).await, Some(1));
+    }
+
+    /// An entry's time comes from the remote cache. One that no run would
+    /// store counts as old.
+    #[test]
+    fn an_entry_with_an_impossible_time_is_refreshed() {
+        let scope = scope("feat", None);
+        let lists = [("feat".into(), vec![entry(1, i64::MIN)])];
+        assert_eq!(writes(&scope, &lists, 1), (true, true));
+    }
+
+    /// A path set that's new to the branch and to the default branch costs a
+    /// selector and an index entry. One that either lists costs neither.
+    #[test]
+    fn a_new_selector_is_stored_with_an_index_entry() {
+        let scope = scope("feat", None);
+        let lists = [("feat".into(), vec![entry(1, NOW)]), ("main".into(), vec![entry(2, NOW)])];
+        assert_eq!(writes(&scope, &lists, 3), (true, true));
+        assert_eq!(writes(&scope, &lists, 1), (false, false));
+        assert_eq!(writes(&scope, &lists, 2), (false, false));
+    }
+
+    /// A stacked pull request copies the entry its base alone lists into its
+    /// own lineage, so the pull request stacked on it finds the selector.
+    /// The selector itself is already stored.
+    #[test]
+    fn an_entry_the_base_alone_lists_is_copied() {
+        let scope = scope("feat-b", Some("feat-a"));
+        let lists = [
+            ("feat-b".into(), Vec::new()),
+            ("feat-a".into(), vec![entry(1, NOW)]),
+            ("main".into(), vec![entry(2, NOW)]),
+        ];
+        assert_eq!(writes(&scope, &lists, 1), (false, true));
+        assert_eq!(writes(&scope, &lists, 2), (false, false));
+    }
+
+    /// An entry half the retention old is stored again with its selector, so
+    /// neither expires before the results it leads to.
+    #[test]
+    fn an_old_entry_of_the_own_lineage_is_refreshed() {
+        let scope = scope("main", None);
+        let half = i64::try_from(RETENTION.as_secs() / 2).unwrap();
+        let fresh = [("main".into(), vec![entry(1, NOW - half)])];
+        assert_eq!(writes(&scope, &fresh, 1), (false, false));
+        let old = [("main".into(), vec![entry(1, NOW - half - 1)])];
+        assert_eq!(writes(&scope, &old, 1), (true, true));
+        // The newest entry of a selector counts.
+        let both = [("main".into(), vec![entry(1, NOW), entry(1, NOW - half - 1)])];
+        assert_eq!(writes(&scope, &both, 1), (false, false));
+    }
+
+    #[test]
+    fn a_run_without_a_lineage_writes_no_index() {
+        let scope = RunScope { lineage: None, ..scope("main", None) };
+        let writes = RemoteView::writes(None, &scope, &digest(1), NOW);
+        assert_eq!((writes.selector, writes.index), (false, false));
+    }
+
+    #[test]
+    fn a_run_that_read_no_index_stores_both() {
+        let writes = RemoteView::writes(None, &scope("feat", None), &digest(1), NOW);
+        assert_eq!((writes.selector, writes.index), (true, true));
+    }
+
+    fn computed(byte: u8) -> Computed {
+        Computed { digest: digest(byte), selector: Arc::from(Vec::new()), strong: digest(byte) }
+    }
+
+    /// Candidates are the newest entries across the lineages' lists, each
+    /// selector once, without those the local phase already tried.
+    #[test]
+    fn listed_selectors_are_newest_first_and_distinct() {
+        let lists = [
+            ("feat".into(), vec![entry(1, 30), entry(2, 10)]),
+            ("main".into(), vec![entry(3, 40), entry(1, 20), entry(4, 5)]),
+        ];
+        assert_eq!(listed_selectors(&lists, &[computed(4)]), [digest(3), digest(1), digest(2)]);
+
+        let many: Vec<IndexEntry> = (0..20).map(|byte| entry(byte, i64::from(byte))).collect();
+        let lists = [("main".into(), many)];
+        assert_eq!(listed_selectors(&lists, &[]).len(), MAX_CANDIDATES);
+    }
+}
