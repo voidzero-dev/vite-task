@@ -25,13 +25,12 @@ name = "env_overrides_config"
 args = ["run", "build"]
 env = { VP_RUN_BAIL = "true" }
 
-# The config isn't written to `VP_RUN_BAIL`: nested levels in this workspace
-# read it anyway, and a `vp run` in another workspace follows that one's.
+# Tasks see the resolved setting in `VP_RUN_BAIL`, also when it comes from
+# the config.
 [[plan]]
-name = "config_isnt_passed_to_tasks"
+name = "config_is_passed_to_tasks"
 args = ["run", "print-bail"]
 
-# A flag is, so that it carries over to every nested `vp run`.
 [[plan]]
 name = "no_bail_flag_is_passed_to_tasks"
 args = ["run", "--no-bail", "print-bail"]

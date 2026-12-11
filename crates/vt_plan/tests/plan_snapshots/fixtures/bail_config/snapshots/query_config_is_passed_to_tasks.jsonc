@@ -13,7 +13,9 @@
               "Leaf": {
                 "Spawn": {
                   "spawn_command": {
-                    "spawn_envs": {}
+                    "spawn_envs": {
+                      "VP_RUN_BAIL": "false"
+                    }
                   }
                 }
               }
