@@ -231,6 +231,23 @@ steps = [
 ]
 
 [[e2e]]
+name = "nested_bail_fast_fails_inside_no_bail_run"
+comment = """
+A `vt run --bail` in a task's script fast-fails its own tasks even inside an outer `vt run --no-bail`, and the outer run keeps going. In the nested run, `fails-in-pair` and `hangs-in-pair` share a 2-way barrier, so the hanging task is running when the other fails. Completing without a timeout shows the nested run killed it. With a concurrency limit of 1, `runs-after-nested-bail` starts only after the nested run has failed, so it shows the outer run didn't fast-fail.
+"""
+cwd = "packages/pkg-c"
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "--no-bail",
+    "--concurrency-limit",
+    "1",
+    "nested-bail-then-more",
+  ], comment = "the nested run kills hangs-in-pair, and runs-after-nested-bail still runs" },
+]
+
+[[e2e]]
 name = "no_bail_applies_to_task_picked_in_selector"
 comment = """
 When the task name doesn't match and the task selector opens, `--no-bail` applies to the task picked there. `VP_RUN_CONCURRENCY_LIMIT=1` runs fail-3 and fail-5 one after the other, so the second only runs if the first failure doesn't cancel the run.

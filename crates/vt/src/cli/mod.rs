@@ -158,7 +158,7 @@ impl RunFlags {
 #[derive(Debug, clap::Parser)]
 #[command(
     trailing_var_arg = true,
-    after_long_help = "Environment Variables:\n  VP_REMOTE_CACHE                Remote cache mode: off, read, or read-write\n  VP_REMOTE_CACHE_URL            Remote cache endpoint URL (overrides cache.remote.url)\n  VP_REMOTE_CACHE_HEADER_<NAME>  Extra HTTP header for remote cache requests (_ maps to -)"
+    after_long_help = "Environment Variables:\n  VP_REMOTE_CACHE                Remote cache mode: off, read, or read-write\n  VP_REMOTE_CACHE_URL            Remote cache endpoint URL (overrides cache.remote.url)\n  VP_REMOTE_CACHE_HEADER_<NAME>  Extra HTTP header for remote cache requests (_ maps to -)\n  VP_RUN_BAIL                    Whether a failed task stops the run: true or false"
 )]
 pub struct RunCommand {
     #[clap(flatten)]
@@ -180,7 +180,14 @@ pub struct RunCommand {
     /// Rejected with a pointer to `--no-bail`. Turborepo users and agents may
     /// try `--continue`, but `vp run` names it as pnpm does, and unlike
     /// Turborepo's bare `--continue`, the dependents of a failed task don't run.
-    #[clap(long = "continue", hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    #[clap(
+        long = "continue",
+        hide = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        overrides_with = "continue_"
+    )]
     pub(crate) continue_: Option<Str>,
 
     /// Print JSON instead of text. Without a task, print every package and task
@@ -308,7 +315,11 @@ impl RunCommand {
     pub fn is_task_graph_json(&self) -> bool {
         let bare = Self::try_parse_from::<_, &str>([])
             .expect("parsing hardcoded bare command should never fail");
-        self.json && !self.dry_run && self.task_and_args.is_empty() && self.flags == bare.flags
+        self.json
+            && !self.dry_run
+            && self.continue_.is_none()
+            && self.task_and_args.is_empty()
+            && self.flags == bare.flags
     }
 
     /// Resolve the parsed arguments into what the command line asks for,

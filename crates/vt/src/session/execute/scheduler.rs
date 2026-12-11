@@ -356,8 +356,8 @@ impl Session<'_> {
             file_check,
         };
 
-        // Execute the graph with fast-fail: if any task fails, remaining tasks
-        // are skipped. Leaf-level errors are reported through the reporter,
+        // Execute the graph, fast-failing on a task failure at each level that
+        // bails. Leaf-level errors are reported through the reporter,
         // which also decides the exit status, so whether a task failed isn't
         // needed here.
         let scope = CancelScope::root(&interrupt_token, execution_graph.bail);

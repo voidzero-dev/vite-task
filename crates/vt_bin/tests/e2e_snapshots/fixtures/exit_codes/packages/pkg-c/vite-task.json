@@ -73,6 +73,28 @@
     "hangs-after-barrier": {
       "command": "vtt barrier ../../.barrier outer 2 --hang"
     },
+    "nested-bail-then-more": {
+      "command": "vtt print should not run",
+      "dependsOn": ["nested-bail-kills-pair", "runs-after-nested-bail"]
+    },
+    "nested-bail-kills-pair": {
+      "command": "vt run --bail pair-with-failure"
+    },
+    "pair-with-failure": {
+      "command": "vtt print should not run",
+      "dependsOn": ["fails-in-pair", "hangs-in-pair"]
+    },
+    "fails-in-pair": {
+      "command": "vtt barrier ../../.barrier pair 2 --exit=6",
+      "cache": false
+    },
+    "hangs-in-pair": {
+      "command": "vtt barrier ../../.barrier pair 2 --hang",
+      "cache": false
+    },
+    "runs-after-nested-bail": {
+      "command": "vtt print the outer run keeps going"
+    },
     "keep-going-after-forward-failure": {
       "command": "vtt print should not run",
       "dependsOn": ["noisy-beside-independents", "independent-1", "independent-2"]

@@ -179,8 +179,9 @@ pub struct ExecutionGraph {
     pub concurrency_limit: usize,
 
     /// Whether a failed task at this level cancels the run. `false` with
-    /// `--no-bail` or `VP_RUN_BAIL=false` at this level or an outer one: then
-    /// only the failed task's dependents are skipped. Omitted from the
+    /// `--no-bail` at this level, or without a flag, with `VP_RUN_BAIL=false`
+    /// (set by the user or an outer level) or `bail: false` in the root
+    /// config: then only the failed task's dependents are skipped. Omitted from the
     /// serialized plan when `true`.
     #[serde(skip_serializing_if = "is_true")]
     pub bail: bool,

@@ -42,19 +42,34 @@ env = { VP_RUN_BAIL = "1" }
 name = "continue_is_rejected"
 args = ["run", "--continue", "build"]
 
+# Also when repeated, or with `--json` and no task.
+[[plan]]
+name = "repeated_continue_is_rejected"
+args = ["run", "--continue", "--continue", "build"]
+
+[[plan]]
+name = "json_continue_is_rejected"
+args = ["run", "--json", "--continue"]
+
 # A nested `vt run --no-bail` applies to its own level only.
 [[plan]]
 name = "nested_no_bail_applies_to_nested_level"
 args = ["run", "nested-no-bail"]
 
-# A nested level can't turn bailing back on.
+# A nested `vt run --bail` turns bailing back on for its own level.
 [[plan]]
-name = "nested_bail_cannot_turn_bailing_back_on"
+name = "nested_bail_turns_bailing_back_on"
 args = ["run", "--no-bail", "nested-bail"]
 
-# Nor can a `vt run` that a task spawns as a separate process, which sees
-# `VP_RUN` and the `VP_RUN_BAIL=false` written by the level above.
+# So does a `vt run --bail` that a task spawns as a separate process, which
+# sees `VP_RUN` and the `VP_RUN_BAIL=false` written by the level above.
 [[plan]]
-name = "bail_flag_ignored_in_spawned_run_under_no_bail"
+name = "bail_flag_overrides_no_bail_of_spawning_run"
 args = ["run", "--bail", "build"]
 env = { VP_RUN = "1", VP_RUN_BAIL = "false" }
+
+# The flag overrides an invalid `VP_RUN_BAIL` instead of failing on it.
+[[plan]]
+name = "bail_flag_overrides_invalid_env"
+args = ["run", "--no-bail", "build"]
+env = { VP_RUN_BAIL = "1" }

@@ -64,7 +64,7 @@ pub struct PlanOptions {
     pub parallel: bool,
     /// This level's `--bail` (`Some(true)`) or `--no-bail` (`Some(false)`)
     /// flag. When `None`, `VP_RUN_BAIL` from the envs decides, so a nested
-    /// level inherits its parent's setting.
+    /// level inherits its parent's setting, then `bail` in the root config.
     pub bail: Option<bool>,
     /// When `true`, an unmatched `--filter` expression turns the warning into
     /// an [`crate::Error::NoPackagesMatched`] error and the run exits non-zero.

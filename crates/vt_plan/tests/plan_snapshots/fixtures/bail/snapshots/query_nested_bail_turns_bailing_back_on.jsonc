@@ -19,8 +19,7 @@
                     ]
                   }
                 ],
-                "concurrency_limit": 4,
-                "bail": false
+                "concurrency_limit": 4
               }
             }
           }

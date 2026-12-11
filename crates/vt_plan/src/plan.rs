@@ -807,24 +807,20 @@ pub async fn plan_query_request(
     // Resolve `--bail` / `--no-bail` for this level the same way: write the
     // result to `VP_RUN_BAIL`, so nested levels inherit it, whether they're
     // expanded here or run by a `vp run` that a task spawns. The flag wins
-    // over `VP_RUN_BAIL`, which wins over `bail` in the root config, except
-    // that a nested level can turn bailing off but not back on, so a level
-    // that bails never sits below one that doesn't.
-    let inherited_bail = bail_from_env(context.envs())?;
+    // over `VP_RUN_BAIL`, even an invalid one, which wins over `bail` in the
+    // root config. Each level decides for itself: a level that bails may sit
+    // inside one that doesn't, and the other way around.
+    let env_bail = bail_from_env(context.envs());
+    let inherited_bail =
+        if plan_options.bail.is_some() { env_bail.ok().flatten() } else { env_bail? };
     let config_bail = context.indexed_task_graph().bail();
-    let is_nested = context.expanding_task().is_some()
-        || context.envs().contains_key(EnvName::from_ref(OsStr::new(MARKER_ENV_NAME)));
-    let bail = if is_nested && inherited_bail == Some(false) {
-        false
-    } else {
-        plan_options.bail.or(inherited_bail).or(config_bail).unwrap_or(true)
-    };
-    // Also write it when it overrides `bail: false` in the config, which a
+    let bail = plan_options.bail.or(inherited_bail).or(config_bail).unwrap_or(true);
+    // Write it when it replaces an inherited value, including an invalid one,
+    // and when it's `false` or overrides `bail: false` in the config, which a
     // nested level would otherwise fall back to.
-    if inherited_bail.is_some_and(|inherited| inherited != bail)
-        || !bail
-        || config_bail == Some(false)
-    {
+    let replaces_env = inherited_bail != Some(bail)
+        && context.envs().contains_key(EnvName::from_ref(OsStr::new(BAIL_ENV_NAME)));
+    if replaces_env || !bail || config_bail == Some(false) {
         context.add_envs(std::iter::once((BAIL_ENV_NAME, if bail { "true" } else { "false" })));
     }
 
