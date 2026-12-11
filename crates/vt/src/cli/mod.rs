@@ -69,13 +69,13 @@ pub struct RunFlags {
     /// decides, then `bail` in the workspace root config, and runs bail by
     /// default.
     // Named as in pnpm, which has the same behavior.
-    #[clap(long, overrides_with = "bail")]
+    #[clap(long, overrides_with_all = ["bail", "no_bail"])]
     pub no_bail: bool,
 
     /// Stop the run after the first task fails. This is the default; use it to
     /// override `VP_RUN_BAIL=false`, `bail: false` in the config, or an
     /// earlier `--no-bail`.
-    #[clap(long, overrides_with = "no_bail")]
+    #[clap(long, overrides_with_all = ["bail", "no_bail"])]
     pub bail: bool,
 
     /// Show full detailed summary after execution. A cache miss checks every
@@ -465,5 +465,30 @@ mod tests {
         assert!(help.contains("VP_REMOTE_CACHE"), "{help}");
         assert!(help.contains("VP_REMOTE_CACHE_URL"), "{help}");
         assert!(help.contains("VP_REMOTE_CACHE_HEADER_<NAME>"), "{help}");
+    }
+
+    #[test]
+    fn run_help_documents_bail_flags_and_hides_continue() {
+        let help = RunCommand::command().render_long_help().to_string();
+        assert!(help.contains("--no-bail"), "{help}");
+        assert!(help.contains("--bail"), "{help}");
+        assert!(help.contains("VP_RUN_BAIL"), "{help}");
+        assert!(!help.contains("--continue"), "{help}");
+    }
+
+    #[test]
+    fn repeated_bail_flags_are_accepted() {
+        use clap::Parser as _;
+
+        for (args, expected) in [
+            (&["--no-bail", "--no-bail"][..], Some(false)),
+            (&["--bail", "--bail"][..], Some(true)),
+            (&["--bail", "--no-bail", "--no-bail"][..], Some(false)),
+        ] {
+            let command =
+                RunCommand::try_parse_from(std::iter::once("run").chain(args.iter().copied()))
+                    .unwrap_or_else(|err| panic!("{args:?}: {err}"));
+            assert_eq!(command.flags.bail(), expected, "{args:?}");
+        }
     }
 }

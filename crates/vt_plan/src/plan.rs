@@ -815,12 +815,17 @@ pub async fn plan_query_request(
         if plan_options.bail.is_some() { env_bail.ok().flatten() } else { env_bail? };
     let config_bail = context.indexed_task_graph().bail();
     let bail = plan_options.bail.or(inherited_bail).or(config_bail).unwrap_or(true);
-    // Write it when it replaces an inherited value, including an invalid one,
-    // and when it's `false` or overrides `bail: false` in the config, which a
-    // nested level would otherwise fall back to.
-    let replaces_env = inherited_bail != Some(bail)
-        && context.envs().contains_key(EnvName::from_ref(OsStr::new(BAIL_ENV_NAME)));
-    if replaces_env || !bail || config_bail == Some(false) {
+    // Write it only when a flag changes it: when the flag replaces an
+    // inherited value, including an invalid one, is `--no-bail`, or overrides
+    // `bail: false` in the config, which a nested level would otherwise fall
+    // back to. The config itself isn't written: nested levels in this
+    // workspace read it anyway, and a `vp run` in another workspace follows
+    // that workspace's config.
+    let env_has_bail = context.envs().contains_key(EnvName::from_ref(OsStr::new(BAIL_ENV_NAME)));
+    if plan_options.bail.is_some()
+        && inherited_bail != Some(bail)
+        && (env_has_bail || !bail || config_bail == Some(false))
+    {
         context.add_envs(std::iter::once((BAIL_ENV_NAME, if bail { "true" } else { "false" })));
     }
 

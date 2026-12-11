@@ -1,3 +1,9 @@
 {
-  "bail": false
+  "bail": false,
+  "tasks": {
+    "print-bail": {
+      "command": "vtt print-env VP_RUN_BAIL",
+      "cache": false
+    }
+  }
 }

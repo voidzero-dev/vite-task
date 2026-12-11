@@ -4,6 +4,7 @@
 flowchart TD
   task_0["<workspace>/#build"]
   task_1["<workspace>/#nested-plain"]
+  task_2["<workspace>/#print-bail"]
 ```
 
 ## `<workspace>/#build`
@@ -83,6 +84,28 @@ flowchart TD
     }
   },
   "source": "PackageJsonScript"
+}
+```
+
+## `<workspace>/#print-bail`
+
+```json
+{
+  "task_display": {
+    "package_name": "@test/bail-config",
+    "task_name": "print-bail",
+    "package_path": "<workspace>/"
+  },
+  "resolved_config": {
+    "commands": [
+      "vtt print-env VP_RUN_BAIL"
+    ],
+    "resolved_options": {
+      "cwd": "<workspace>/",
+      "cache_config": null
+    }
+  },
+  "source": "TaskConfig"
 }
 ```
 

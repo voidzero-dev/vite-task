@@ -1,0 +1,27 @@
+// run print-bail
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "print-bail"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Leaf": {
+                "Spawn": {
+                  "spawn_command": {
+                    "spawn_envs": {}
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "bail": false
+}
