@@ -16,7 +16,7 @@ use vt_plan::{
     execution_graph::ExecutionNodeIndex,
 };
 
-use super::{SpawnOutcome, execute_spawn};
+use super::{SpawnOutcome, cancel::CancelScope, execute_spawn};
 use crate::{
     Session,
     session::{
@@ -63,23 +63,9 @@ struct ExecutionContext<'a> {
     run_kind: RunKind,
     /// How many changed files a cache miss lists.
     file_check: FileCheck,
-    /// Token cancelled when a task fails. Kills in-flight child processes
-    /// (via `start_kill` in spawn.rs).
-    fast_fail_token: CancellationToken,
-    /// Token cancelled by Ctrl-C, and by fast-fail as a child of
-    /// `fast_fail_token`. Prevents scheduling new tasks and caching results,
-    /// and stops remote cache lookups. On Ctrl-C, running processes are
-    /// left to handle SIGINT naturally.
-    cancel_token: CancellationToken,
 }
 
 impl ExecutionContext<'_> {
-    /// Returns true if execution has been cancelled, either by a task
-    /// failure (fast-fail) or by Ctrl-C (interrupt).
-    fn cancelled(&self) -> bool {
-        self.cancel_token.is_cancelled()
-    }
-
     /// Execute all tasks in an execution graph concurrently, respecting dependencies.
     ///
     /// Uses a DAG scheduler: tasks whose dependencies have all completed are scheduled
@@ -87,21 +73,28 @@ impl ExecutionContext<'_> {
     /// `concurrency_limit` permits. Each recursive `Expanded` graph creates its own
     /// semaphore, so nested graphs have independent concurrency limits.
     ///
-    /// Fast-fail: if any task fails, `execute_leaf` cancels the `fast_fail_token`
-    /// (killing in-flight child processes). Ctrl-C cancels the `cancel_token`.
-    /// Either cancellation causes this method to close the semaphore, drain
-    /// remaining futures, and return.
+    /// Fast-fail: when a node fails, this acts on it through `scope`, which
+    /// kills the in-flight child processes and stops the run. Once `scope`
+    /// has stopped, by a failure or by Ctrl-C, this closes the semaphore,
+    /// drains the remaining futures, and returns.
     ///
     /// `path` is where `graph` is: empty for the root graph, and the path of
     /// the item it expands for a nested one.
+    ///
+    /// Returns whether any node in the graph failed.
     #[tracing::instrument(
         level = "debug",
         skip_all,
         fields(tasks = graph.graph.node_count(), concurrency_limit = graph.concurrency_limit)
     )]
-    async fn execute_expanded_graph(&self, graph: &ExecutionGraph, path: &LeafPath) {
+    async fn execute_expanded_graph(
+        &self,
+        graph: &ExecutionGraph,
+        path: &LeafPath,
+        scope: &CancelScope,
+    ) -> bool {
         if graph.graph.node_count() == 0 {
-            return;
+            return false;
         }
 
         let semaphore =
@@ -119,18 +112,25 @@ impl ExecutionContext<'_> {
         // Schedule initially ready nodes (no dependencies).
         for (&node_ix, &count) in &dep_count {
             if count == 0 {
-                futures.push(self.spawn_node(graph, path, node_ix, &semaphore));
+                futures.push(self.spawn_node(graph, path, node_ix, &semaphore, scope));
             }
         }
 
         // Process completions and schedule newly ready dependents.
-        // On failure, `execute_leaf` cancels the token — we detect it here, close
-        // the semaphore (so pending acquires fail immediately), and drain.
-        while let Some(completed_ix) = futures.next().await {
-            if self.cancelled() {
+        // A failed node is acted on here, by the graph that owns it, not by
+        // the leaf that failed, even once the scope has stopped: a task that
+        // fails after Ctrl-C still kills the others. Once the scope has
+        // stopped, close the semaphore (so pending acquires fail
+        // immediately), schedule nothing more, and drain.
+        let mut any_failed = false;
+        while let Some((completed_ix, failed)) = futures.next().await {
+            if failed {
+                any_failed = true;
+                scope.fail();
+            }
+            if scope.is_stopped() {
                 semaphore.close();
-                while futures.next().await.is_some() {}
-                return;
+                continue;
             }
 
             // Find dependents of the completed node (nodes that depend on it).
@@ -140,79 +140,95 @@ impl ExecutionContext<'_> {
                 let count = dep_count.get_mut(&dependent).expect("all nodes are in dep_count");
                 *count -= 1;
                 if *count == 0 {
-                    futures.push(self.spawn_node(graph, path, dependent, &semaphore));
+                    futures.push(self.spawn_node(graph, path, dependent, &semaphore, scope));
                 }
             }
         }
+        any_failed
     }
 
     /// Create a future that acquires a semaphore permit, then executes a graph node.
     ///
-    /// On failure, `execute_node` cancels the `fast_fail_token` — the caller
-    /// detects this after the future completes. On semaphore closure or prior
-    /// cancellation, the node is skipped.
+    /// The future resolves to the node and whether it failed; the caller acts
+    /// on a failure. On semaphore closure or once `scope` has stopped, the node
+    /// is skipped and doesn't count as failed.
     fn spawn_node<'a>(
         &'a self,
         graph: &'a ExecutionGraph,
         path: &'a LeafPath,
         node_ix: ExecutionNodeIndex,
         semaphore: &Arc<Semaphore>,
-    ) -> LocalBoxFuture<'a, ExecutionNodeIndex> {
+        scope: &'a CancelScope,
+    ) -> LocalBoxFuture<'a, (ExecutionNodeIndex, bool)> {
         let sem = semaphore.clone();
         async move {
             let start = Instant::now();
-            if let Ok(_permit) = sem.acquire_owned().await
-                && !self.cancelled()
+            let failed = if let Ok(_permit) = sem.acquire_owned().await
+                && !scope.is_stopped()
             {
                 tracing::debug!(
                     task = %graph.graph[node_ix].task_display,
                     waited = ?start.elapsed(),
                     "acquired a concurrency permit"
                 );
-                self.execute_node(graph, path, node_ix).await;
-            }
-            node_ix
+                self.execute_node(graph, path, node_ix, scope).await
+            } else {
+                false
+            };
+            (node_ix, failed)
         }
         .boxed_local()
     }
 
-    /// Execute a single node's items sequentially.
+    /// Execute a single node's items sequentially, returning whether one failed.
     ///
     /// A node may have multiple items (from `&&`-split commands). Items are executed
-    /// in order; if any item fails, `execute_leaf` cancels the `fast_fail_token`
-    /// and remaining items are skipped (preserving `&&` semantics).
+    /// in order; if any item fails, remaining items are skipped (preserving `&&`
+    /// semantics). An `Expanded` item runs in a scope nested in `scope`, and
+    /// fails if any node in its graph fails.
     async fn execute_node(
         &self,
         graph: &ExecutionGraph,
         path: &LeafPath,
         node_ix: ExecutionNodeIndex,
-    ) {
+        scope: &CancelScope,
+    ) -> bool {
         let task_execution = &graph.graph[node_ix];
 
         for (item_index, item) in task_execution.items.iter().enumerate() {
-            if self.cancelled() {
-                return;
+            if scope.is_stopped() {
+                return false;
             }
             let item_path: Vec<_> = path.iter().copied().chain([(node_ix, item_index)]).collect();
-            match &item.kind {
+            let failed = match &item.kind {
                 ExecutionItemKind::Leaf(leaf_kind) => {
-                    self.execute_leaf(&item_path, &item.execution_item_display, leaf_kind)
+                    self.execute_leaf(&item_path, &item.execution_item_display, leaf_kind, scope)
                         .boxed_local()
-                        .await;
+                        .await
                 }
                 ExecutionItemKind::Expanded(nested_graph) => {
-                    self.execute_expanded_graph(nested_graph, &item_path).boxed_local().await;
+                    self.execute_expanded_graph(nested_graph, &item_path, &scope.child())
+                        .boxed_local()
+                        .await
                 }
+            };
+            if failed {
+                return true;
             }
         }
+        false
     }
 
     /// Execute a single leaf item (in-process command or spawned process).
     ///
     /// Creates a [`LeafExecutionReporter`](crate::session::reporter::LeafExecutionReporter)
     /// from the graph reporter and delegates to the appropriate execution
-    /// method. On failure (non-zero exit or infrastructure error), cancels the
-    /// `fast_fail_token`.
+    /// method. Returns whether the leaf failed (non-zero exit or
+    /// infrastructure error); the graph acts on it.
+    ///
+    /// A spawn gets its own kill token in `scope`: a failure still kills it,
+    /// and when the spawn kills its own process (after failing to forward its
+    /// output), other tasks keep running until the graph acts on the failure.
     #[tracing::instrument(
         level = "debug",
         skip_all,
@@ -223,7 +239,8 @@ impl ExecutionContext<'_> {
         path: &LeafPath,
         item_display: &ExecutionItemDisplay,
         leaf_kind: &LeafExecutionKind,
-    ) {
+        scope: &CancelScope,
+    ) -> bool {
         let start = Instant::now();
         // Borrow the reporter briefly to create the leaf reporter, then drop
         // the RefCell guard before any `.await` point.
@@ -257,8 +274,8 @@ impl ExecutionContext<'_> {
                     self.program_name,
                     self.run_kind,
                     self.file_check,
-                    self.fast_fail_token.clone(),
-                    self.cancel_token.clone(),
+                    scope.spawn_kill_token(),
+                    scope.stop_token(),
                 )
                 .await;
                 match outcome {
@@ -271,9 +288,7 @@ impl ExecutionContext<'_> {
             }
         };
         tracing::debug!(failed, elapsed = ?start.elapsed(), "finished the task item");
-        if failed {
-            self.fast_fail_token.cancel();
-        }
+        failed
     }
 }
 
@@ -288,26 +303,24 @@ impl Session<'_> {
     /// would do: nothing runs, and no cache entry is written.
     /// `file_check` says how many changed files a cache miss lists.
     ///
-    /// `fast_fail_token` and `cancel_token` are described on [`ExecutionContext`].
+    /// `interrupt_token` is cancelled by Ctrl-C and nothing else. It stops the
+    /// run (see [`CancelScope`]) without killing the running processes.
     ///
     /// Uploads to the remote cache run in the background and can outlive
     /// their tasks. Once the graph is done, this waits for them before the
-    /// summary, telling the reporter how many are left. `interrupt_token`,
-    /// which only Ctrl-C cancels, cancels them instead. Fast-fail doesn't, so
-    /// tasks that succeeded before another one failed are still uploaded.
+    /// summary, telling the reporter how many are left. `interrupt_token`
+    /// cancels them instead. Fast-fail doesn't, so tasks that succeeded
+    /// before another one failed are still uploaded.
     ///
     /// Returns `Err(ExitStatus)` to indicate the caller should exit with the given status code.
     /// Returns `Ok(())` when all tasks succeeded.
     #[tracing::instrument(level = "debug", skip_all)]
-    #[expect(clippy::too_many_arguments, reason = "each argument sets how the graph is executed")]
     pub(crate) async fn execute_graph(
         &self,
         execution_graph: ExecutionGraph,
         builder: Box<dyn GraphExecutionReporterBuilder>,
         run_kind: RunKind,
         file_check: FileCheck,
-        fast_fail_token: CancellationToken,
-        cancel_token: CancellationToken,
         interrupt_token: CancellationToken,
     ) -> Result<(), ExitStatus> {
         // Initialize cache before building the reporter. Cache errors are reported
@@ -332,13 +345,14 @@ impl Session<'_> {
             program_name: self.program_name.as_str(),
             run_kind,
             file_check,
-            fast_fail_token,
-            cancel_token,
         };
 
         // Execute the graph with fast-fail: if any task fails, remaining tasks
-        // are skipped. Leaf-level errors are reported through the reporter.
-        execution_context.execute_expanded_graph(&execution_graph, &[]).await;
+        // are skipped. Leaf-level errors are reported through the reporter,
+        // which also decides the exit status, so whether a task failed isn't
+        // needed here.
+        let scope = CancelScope::root(&interrupt_token);
+        execution_context.execute_expanded_graph(&execution_graph, &[], &scope).await;
 
         // Nested graphs share the cache, so this waits for their uploads too.
         // After Ctrl-C, the uploads are cancelled without a message.

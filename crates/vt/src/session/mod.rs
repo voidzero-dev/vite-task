@@ -374,11 +374,11 @@ impl<'a> Session<'a> {
                 };
                 // Don't let SIGINT/CTRL_C kill the runner. Child tasks receive
                 // the signal directly from the terminal driver and handle it
-                // themselves. Cancelling the cancel token prevents scheduling
-                // new tasks and caching results of in-flight tasks, and stops
-                // remote cache lookups. It's a child of the fast-fail token,
-                // so fast-fail cancels it too. Only Ctrl-C cancels the
-                // interrupt token, which cancels remote cache uploads.
+                // themselves. Ctrl-C cancels the interrupt token, and nothing
+                // else does. That stops the run without killing running
+                // processes (see `CancelScope`): no new tasks or cache
+                // lookups start, and in-flight results aren't cached. It also
+                // cancels remote cache uploads.
                 //
                 // On Windows, an ancestor process (e.g. cargo) may have been
                 // created with CREATE_NEW_PROCESS_GROUP, which sets a per-process
@@ -397,29 +397,15 @@ impl<'a> Session<'a> {
                     }
                     SetConsoleCtrlHandler(None, 0);
                 }
-                let fast_fail_token = tokio_util::sync::CancellationToken::new();
-                let cancel_token = fast_fail_token.child_token();
                 let interrupt_token = tokio_util::sync::CancellationToken::new();
-                let ct = cancel_token.clone();
                 let it = interrupt_token.clone();
-                ctrlc::set_handler(move || {
-                    ct.cancel();
-                    it.cancel();
-                })?;
+                ctrlc::set_handler(move || it.cancel())?;
 
                 // `-v` lists every change, so the file check checks every file.
                 let file_check = FileCheck::from_verbosity(run_command.flags.verbose);
-                self.execute_graph(
-                    graph,
-                    builder,
-                    run_kind,
-                    file_check,
-                    fast_fail_token,
-                    cancel_token,
-                    interrupt_token,
-                )
-                .await
-                .map_err(SessionError::EarlyExit)
+                self.execute_graph(graph, builder, run_kind, file_check, interrupt_token)
+                    .await
+                    .map_err(SessionError::EarlyExit)
             }
         }
     }
@@ -794,8 +780,8 @@ impl<'a> Session<'a> {
         );
 
         // Execute the spawn directly using the free function, bypassing the graph pipeline
-        let fast_fail_token = tokio_util::sync::CancellationToken::new();
-        let cancel_token = fast_fail_token.child_token();
+        // Nothing cancels it: there is no Ctrl-C handler, and no other task.
+        let scope = execute::cancel::CancelScope::root(&tokio_util::sync::CancellationToken::new());
         let outcome = execute::execute_spawn(
             Box::new(plain_reporter),
             &spawn_execution,
@@ -805,8 +791,8 @@ impl<'a> Session<'a> {
             self.program_name.as_str(),
             RunKind::Real,
             FileCheck::First,
-            fast_fail_token,
-            cancel_token,
+            scope.spawn_kill_token(),
+            scope.stop_token(),
         )
         .await;
         // Nothing interrupts the upload, if any. The plain reporter has no

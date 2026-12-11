@@ -1,0 +1,14 @@
+{
+  "tasks": {
+    "forward-failure": {
+      "command": "vtt print should not run",
+      "dependsOn": ["noisy", "hangs-beside-noisy"]
+    },
+    "noisy": {
+      "command": "vtt barrier ../../.barrier forward 2 && vtt print some output"
+    },
+    "hangs-beside-noisy": {
+      "command": "vtt barrier ../../.barrier forward 2 --hang"
+    }
+  }
+}
