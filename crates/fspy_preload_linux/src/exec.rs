@@ -4,7 +4,10 @@
 use core::{mem::MaybeUninit, ptr::with_exposed_provenance};
 
 use allocator_api2::SliceExt;
-use fspy_elf_loader::{is_native_executable, sigsys::SyscallAction};
+use fspy_elf_loader::{
+    is_native_executable,
+    sigsys::{self, SyscallAction},
+};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_nostd::{
     BorrowedFd, CStr, CWD, Error, Fat, Thin,
@@ -13,7 +16,7 @@ use fspy_nostd::{
 };
 use fspy_nostd_alloc::{CString, pooled_bump};
 use fspy_shared::ipc::AccessMode;
-use fspy_shared_unix::linux::{LAUNCH_ENV_NAME, Launch, MODE_NESTED};
+use fspy_shared_unix::linux::{LAUNCH_ENV_NAME, Launch, MODE_NESTED, MODE_NESTED_TARGET_FILTER};
 use linux_raw_sys::{
     errno::ELOOP,
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
@@ -128,7 +131,7 @@ pub unsafe fn handle(
 
     let runtime = runtime();
     let launch = Launch {
-        mode: MODE_NESTED,
+        mode: if sigsys::target_filter() { MODE_NESTED_TARGET_FILTER } else { MODE_NESTED },
         sigmask: Some(sigmask),
         bootstrap: runtime.bootstrap,
         program: &exec.program,

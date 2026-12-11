@@ -23,7 +23,7 @@ mod launcher {
     use fspy_nostd_alloc::{PageBump, page_bump};
     use fspy_shared::ipc::{AccessSender, IpcStr, TrackingLoss};
     use fspy_shared_unix::{
-        linux::{Launch, MODE_NESTED, decode_bootstrap},
+        linux::{Launch, MODE_NESTED_TARGET_FILTER, MODE_ROOT, decode_bootstrap},
         probe::{PROBE_REPLY, is_probe_call},
     };
     use linux_raw_sys::{
@@ -111,7 +111,19 @@ mod launcher {
     ];
 
     static INTERCEPTOR: SyscallInterceptor =
-        SyscallInterceptor { syscalls: TRACKED_SYSCALLS, handle };
+        SyscallInterceptor { syscalls: TRACKED_SYSCALLS, handle, observe };
+
+    /// Reports a syscall the traced program's own seccomp filter traps and
+    /// handles, such as a sandbox's brokered `open`.
+    ///
+    /// # Safety
+    ///
+    /// `call` must hold the arguments the traced program passed for its
+    /// syscall.
+    unsafe fn observe(call: &Syscall) {
+        // SAFETY: these are the traced program's arguments for the syscall.
+        unsafe { report::syscall(call.sysno, call.args) };
+    }
 
     /// Reports a trapped syscall's access, or runs an exec through the
     /// nested launcher.
@@ -192,10 +204,13 @@ mod launcher {
             .expect("cannot open the program");
         // `/proc/self/exe` names the program by its resolved path.
         let exe_path = report::fd_path(bump, file.as_raw_fd()).expect("cannot resolve the program");
+        if mode == MODE_NESTED_TARGET_FILTER {
+            sigsys::set_target_filter();
+        }
         // SAFETY: this fresh single-threaded launcher has not entered the
         // target, and the kernel's auxv describes it.
         let installed = unsafe {
-            sigsys::install(stack.auxv(), &exe_path, &INTERCEPTOR, mode != MODE_NESTED, page_bump())
+            sigsys::install(stack.auxv(), &exe_path, &INTERCEPTOR, mode == MODE_ROOT, page_bump())
         };
         if let Err(error) = installed {
             // Run untracked, and say so, so the run is not cached.

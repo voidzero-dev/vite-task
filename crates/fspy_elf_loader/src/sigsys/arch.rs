@@ -4,7 +4,9 @@
 mod imp {
     use core::arch::naked_asm;
 
-    use linux_raw_sys::general::{kernel_sigset_t, stack_t};
+    use linux_raw_sys::general::{
+        SIG_SETMASK, SIGSYS, SS_AUTODISARM, SS_DISABLE, kernel_sigset_t, stack_t,
+    };
     use syscalls::Sysno;
 
     const REG_R8: usize = 0;
@@ -27,13 +29,17 @@ mod imp {
     pub struct Ucontext {
         uc_flags: u64,
         uc_link: usize,
-        uc_stack: stack_t,
+        pub uc_stack: stack_t,
         uc_mcontext: Mcontext,
         pub uc_sigmask: kernel_sigset_t,
     }
 
+    const UC_STACK: usize = 16;
+    const UC_STACK_FLAGS: usize = UC_STACK + core::mem::offset_of!(stack_t, ss_flags);
+    const UC_SIGMASK: usize = 296;
+    const _: () = assert!(core::mem::offset_of!(Ucontext, uc_stack) == UC_STACK);
     const _: () = assert!(core::mem::offset_of!(Ucontext, uc_mcontext) == 40);
-    const _: () = assert!(core::mem::offset_of!(Ucontext, uc_sigmask) == 296);
+    const _: () = assert!(core::mem::offset_of!(Ucontext, uc_sigmask) == UC_SIGMASK);
 
     impl Ucontext {
         /// The trapped syscall's arguments, which syscall entry leaves in
@@ -68,6 +74,12 @@ mod imp {
     /// The `SIGSYS` handler. It switches to a private stack, because the
     /// trapping code may run on a tiny one (musl's `posix_spawn` child has
     /// about 5 KiB), calls `dispatch`, and switches back.
+    ///
+    /// When `dispatch` returns a target handler, it runs here, on the stack
+    /// the kernel delivered to, after the private stack is released: with
+    /// the alternate stack the kernel saved, the mask `dispatch` computed,
+    /// and the trapping thread's registers, as the kernel would run it.
+    /// `SIGSYS` is left out of the mask the kernel restores on return.
     #[unsafe(naked)]
     pub unsafe extern "C" fn handler() {
         // Entry: RDI = signo, RSI = siginfo, RDX = ucontext, RSP % 16 == 8.
@@ -76,7 +88,9 @@ mod imp {
             "push r12",
             "push r13",
             "push r14",
-            "sub rsp, 8",
+            "push r15",
+            // [rsp]: the target handler's mask.
+            "sub rsp, 16",
             "mov rbx, rsi",
             "mov r12, rdx",
             "call {acquire}",
@@ -88,14 +102,46 @@ mod imp {
             "2:",
             "mov rdi, rbx",
             "mov rsi, r12",
+            "mov rdx, r14",
             "call {dispatch}",
             "mov rsp, r13",
+            "mov r15, rax",
+            "mov [rsp], rdx",
             "test r14, r14",
             "jz 3f",
             "mov rdi, r14",
             "call {release}",
             "3:",
-            "add rsp, 8",
+            "test r15, r15",
+            "jz 5f",
+            // Restore the alternate stack the kernel saved, which `dispatch`
+            // disables on the private stack once the target has a filter.
+            // Otherwise it is unchanged and the call fails, harmlessly, since
+            // the handler runs on it. The kernel leaves an `SS_AUTODISARM`
+            // one disabled while the handler runs.
+            "test r14, r14",
+            "jz 4f",
+            "test dword ptr [r12 + {uc_stack_flags}], {ss_kept_off}",
+            "jnz 4f",
+            "mov eax, {sys_sigaltstack}",
+            "lea rdi, [r12 + {uc_stack}]",
+            "xor esi, esi",
+            "syscall",
+            "4:",
+            "mov eax, {sys_rt_sigprocmask}",
+            "mov edi, {sig_setmask}",
+            "mov rsi, rsp",
+            "xor edx, edx",
+            "mov r10d, 8",
+            "syscall",
+            "mov edi, {sigsys}",
+            "mov rsi, rbx",
+            "mov rdx, r12",
+            "call r15",
+            "btr qword ptr [r12 + {uc_sigmask}], {sigsys} - 1",
+            "5:",
+            "add rsp, 16",
+            "pop r15",
             "pop r14",
             "pop r13",
             "pop r12",
@@ -104,6 +150,14 @@ mod imp {
             acquire = sym crate::sigsys::stack::acquire,
             dispatch = sym crate::sigsys::dispatch,
             release = sym crate::sigsys::stack::release,
+            uc_stack = const UC_STACK,
+            uc_stack_flags = const UC_STACK_FLAGS,
+            uc_sigmask = const UC_SIGMASK,
+            ss_kept_off = const SS_DISABLE | SS_AUTODISARM,
+            sys_sigaltstack = const Sysno::sigaltstack as usize,
+            sys_rt_sigprocmask = const Sysno::rt_sigprocmask as usize,
+            sig_setmask = const SIG_SETMASK,
+            sigsys = const SIGSYS,
         );
     }
 }
@@ -112,7 +166,9 @@ mod imp {
 mod imp {
     use core::arch::naked_asm;
 
-    use linux_raw_sys::general::{kernel_sigset_t, stack_t};
+    use linux_raw_sys::general::{
+        SIG_SETMASK, SIGSYS, SS_AUTODISARM, SS_DISABLE, kernel_sigset_t, stack_t,
+    };
     use syscalls::Sysno;
 
     #[repr(C, align(16))]
@@ -128,14 +184,18 @@ mod imp {
     pub struct Ucontext {
         uc_flags: u64,
         uc_link: usize,
-        uc_stack: stack_t,
+        pub uc_stack: stack_t,
         pub uc_sigmask: kernel_sigset_t,
         /// The kernel pads `uc_sigmask` to 128 bytes.
         sigmask_padding: [u8; 120],
         uc_mcontext: Sigcontext,
     }
 
-    const _: () = assert!(core::mem::offset_of!(Ucontext, uc_sigmask) == 40);
+    const UC_STACK: usize = 16;
+    const UC_STACK_FLAGS: usize = UC_STACK + core::mem::offset_of!(stack_t, ss_flags);
+    const UC_SIGMASK: usize = 40;
+    const _: () = assert!(core::mem::offset_of!(Ucontext, uc_stack) == UC_STACK);
+    const _: () = assert!(core::mem::offset_of!(Ucontext, uc_sigmask) == UC_SIGMASK);
     const _: () = assert!(core::mem::offset_of!(Ucontext, uc_mcontext) == 176);
 
     impl Ucontext {
@@ -173,14 +233,23 @@ mod imp {
     /// The `SIGSYS` handler. It switches to a private stack, because the
     /// trapping code may run on a tiny one (musl's `posix_spawn` child has
     /// about 5 KiB), calls `dispatch`, and switches back.
+    ///
+    /// When `dispatch` returns a target handler, it runs here, on the stack
+    /// the kernel delivered to, after the private stack is released: with
+    /// the alternate stack the kernel saved, the mask `dispatch` computed,
+    /// and the trapping thread's registers, including X28 (Go's `g`), as
+    /// the kernel would run it. `SIGSYS` is left out of the mask the kernel
+    /// restores on return.
     #[unsafe(naked)]
     pub unsafe extern "C" fn handler() {
         // Entry: X0 = signo, X1 = siginfo, X2 = ucontext, X30 = restorer.
         naked_asm!(
-            "stp x29, x30, [sp, #-48]!",
+            "stp x29, x30, [sp, #-64]!",
             "mov x29, sp",
             "stp x19, x20, [sp, #16]",
             "stp x21, x22, [sp, #32]",
+            // [sp, #56]: the target handler's mask.
+            "str x23, [sp, #48]",
             "mov x19, x1",
             "mov x20, x2",
             "bl {acquire}",
@@ -191,19 +260,63 @@ mod imp {
             "2:",
             "mov x0, x19",
             "mov x1, x20",
+            "mov x2, x21",
             "bl {dispatch}",
             "mov sp, x22",
+            "mov x23, x0",
+            "str x1, [sp, #56]",
             "cbz x21, 3f",
             "mov x0, x21",
             "bl {release}",
             "3:",
+            "cbz x23, 5f",
+            // Restore the alternate stack the kernel saved, which `dispatch`
+            // disables on the private stack once the target has a filter.
+            // Otherwise it is unchanged and the call fails, harmlessly, since
+            // the handler runs on it. The kernel leaves an `SS_AUTODISARM`
+            // one disabled while the handler runs.
+            "cbz x21, 4f",
+            "ldr w9, [x20, #{uc_stack_flags}]",
+            "tst w9, #{ss_disable}",
+            "b.ne 4f",
+            "tst w9, #{ss_autodisarm}",
+            "b.ne 4f",
+            "add x0, x20, #{uc_stack}",
+            "mov x1, xzr",
+            "mov x8, #{sys_sigaltstack}",
+            "svc #0",
+            "4:",
+            "mov x0, #{sig_setmask}",
+            "add x1, sp, #56",
+            "mov x2, xzr",
+            "mov x3, #8",
+            "mov x8, #{sys_rt_sigprocmask}",
+            "svc #0",
+            "mov x0, #{sigsys}",
+            "mov x1, x19",
+            "mov x2, x20",
+            "blr x23",
+            "ldr x9, [x20, #{uc_sigmask}]",
+            "and x9, x9, #~(1 << ({sigsys} - 1))",
+            "str x9, [x20, #{uc_sigmask}]",
+            "5:",
+            "ldr x23, [sp, #48]",
             "ldp x21, x22, [sp, #32]",
             "ldp x19, x20, [sp, #16]",
-            "ldp x29, x30, [sp], #48",
+            "ldp x29, x30, [sp], #64",
             "ret",
             acquire = sym crate::sigsys::stack::acquire,
             dispatch = sym crate::sigsys::dispatch,
             release = sym crate::sigsys::stack::release,
+            uc_stack = const UC_STACK,
+            uc_stack_flags = const UC_STACK_FLAGS,
+            uc_sigmask = const UC_SIGMASK,
+            ss_disable = const SS_DISABLE,
+            ss_autodisarm = const SS_AUTODISARM,
+            sys_sigaltstack = const Sysno::sigaltstack as usize,
+            sys_rt_sigprocmask = const Sysno::rt_sigprocmask as usize,
+            sig_setmask = const SIG_SETMASK,
+            sigsys = const SIGSYS,
         );
     }
 }
