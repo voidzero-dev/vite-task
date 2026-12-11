@@ -424,7 +424,8 @@ impl<'a> Session<'a> {
     }
 
     /// The graph that `run_command` runs, or `None` when `--filter` selects no
-    /// package, which the planner has already warned about. A run plan
+    /// package, which the planner has already warned about, or when
+    /// `--if-present` finds no package with the task. A run plan
     /// (`--json`) of no tasks is still a document, so it gets the empty graph.
     async fn plan_run(
         &mut self,
@@ -454,18 +455,20 @@ impl<'a> Session<'a> {
         if plan_result.graph.graph.node_count() > 0 {
             return Ok(Some(plan_result.graph));
         }
-        // Three empty-graph outcomes, in order of precedence:
+        // Four empty-graph outcomes, in order of precedence:
         //   1. `--filter` selected zero packages — the planner has
         //      already warned per filter; exit 0 silently. This is the
         //      pnpm-compatible default; `--fail-if-no-match` opts in
         //      to strict behaviour and is raised inside the planner.
-        //   2. Bare `vp run` (cwd-only, no execution flags) — fall
+        //   2. `--if-present` — no selected package has the task; exit 0
+        //      silently, as pnpm does.
+        //   3. Bare `vp run` (cwd-only, no execution flags) — fall
         //      through to the interactive task selector.
-        //   3. Otherwise (e.g. typoed task, `-r` with no matching
+        //   4. Otherwise (e.g. typoed task, `-r` with no matching
         //      package) — surface NoTasksMatched.
         let has_execution_flags =
             run_command.flags.concurrency_limit.is_some() || run_command.flags.parallel;
-        if plan_result.no_packages_matched {
+        if plan_result.no_packages_matched || run_command.flags.if_present {
             Ok((run_command.mode == RunMode::DryJson).then_some(plan_result.graph))
         } else if is_cwd_only && !has_execution_flags && run_command.mode != RunMode::DryJson {
             let qpr = self.handle_no_task(is_interactive, run_command).await?;
@@ -649,6 +652,8 @@ impl<'a> Session<'a> {
                 // The selector path runs whatever the user picked interactively;
                 // there is no `--filter` in play, so strict-mode does not apply.
                 fail_if_no_match: false,
+                // The selected task exists by construction.
+                if_present: false,
             },
         })
     }
