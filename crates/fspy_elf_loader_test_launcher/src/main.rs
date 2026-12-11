@@ -20,19 +20,24 @@ mod freestanding {
     const SENTINEL: isize = 0x5eed;
 
     #[cfg(target_arch = "x86_64")]
-    const TRAPPED: &[Sysno] = &[Sysno::getegid, Sysno::access, Sysno::faccessat, Sysno::faccessat2];
+    const TRAPPED: &[Sysno] =
+        &[Sysno::getegid, Sysno::getgid, Sysno::access, Sysno::faccessat, Sysno::faccessat2];
     #[cfg(target_arch = "aarch64")]
-    const TRAPPED: &[Sysno] = &[Sysno::getegid, Sysno::faccessat, Sysno::faccessat2];
+    const TRAPPED: &[Sysno] = &[Sysno::getegid, Sysno::getgid, Sysno::faccessat, Sysno::faccessat2];
 
-    /// Returns [`SENTINEL`] from `getegid` and replays the access checks.
+    /// Returns [`SENTINEL`] from `getegid`, the result of a `getppid` of its
+    /// own from `getgid`, and replays the access checks.
     static TEST_INTERCEPTOR: SyscallInterceptor =
-        SyscallInterceptor { syscalls: TRAPPED, handle: handle_test_syscall };
+        SyscallInterceptor { syscalls: TRAPPED, handle: handle_test_syscall, observe: |_| {} };
 
     fn handle_test_syscall(call: &Syscall) -> SyscallAction {
-        if call.sysno == Sysno::getegid {
-            SyscallAction::Return(SENTINEL)
-        } else {
-            SyscallAction::Replay
+        match call.sysno {
+            Sysno::getegid => SyscallAction::Return(SENTINEL),
+            // SAFETY: `getppid` takes no arguments.
+            Sysno::getgid => SyscallAction::Return(
+                unsafe { syscalls::raw::syscall0(Sysno::getppid as usize) }.cast_signed(),
+            ),
+            _ => SyscallAction::Replay,
         }
     }
 
