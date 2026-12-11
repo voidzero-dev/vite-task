@@ -113,13 +113,26 @@ mod launcher {
     static INTERCEPTOR: SyscallInterceptor =
         SyscallInterceptor { syscalls: TRACKED_SYSCALLS, handle };
 
-    fn handle(call: &Syscall) -> SyscallAction {
+    /// Reports a trapped syscall's access, or runs an exec through the
+    /// nested launcher.
+    ///
+    /// # Safety
+    ///
+    /// `call` must hold the arguments the traced program passed for its
+    /// syscall.
+    unsafe fn handle(call: &Syscall) -> SyscallAction {
         let args = call.args;
         match call.sysno {
-            Sysno::execve => exec::handle(AT_FDCWD, args[0], args[1], args[2], 0, call.sigmask),
+            // SAFETY: these are the traced program's `execve` arguments.
+            Sysno::execve => unsafe {
+                exec::handle(AT_FDCWD, args[0], args[1], args[2], 0, call.sigmask)
+            },
             Sysno::execveat => {
                 let flags = arg_u32(args[4]);
-                exec::handle(arg_i32(args[0]), args[1], args[2], args[3], flags, call.sigmask)
+                // SAFETY: these are the traced program's `execveat` arguments.
+                unsafe {
+                    exec::handle(arg_i32(args[0]), args[1], args[2], args[3], flags, call.sigmask)
+                }
             }
             Sysno::faccessat | Sysno::faccessat2
                 if is_probe_call(
@@ -131,7 +144,8 @@ mod launcher {
                 SyscallAction::Return(PROBE_REPLY as isize)
             }
             sysno => {
-                report::syscall(sysno, args);
+                // SAFETY: these are the traced program's arguments for `sysno`.
+                unsafe { report::syscall(sysno, args) };
                 SyscallAction::Replay
             }
         }
