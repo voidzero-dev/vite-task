@@ -32,34 +32,50 @@ impl Tokens {
 /// - Ctrl-C cancels the root scope's `stop`, through the interrupt token it
 ///   is a child of, and leaves `kill` alone: the running processes have
 ///   received the interrupt themselves and may exit gracefully.
-/// - A failing task cancels both tokens of its scope's `fail_target`. Every
-///   scope's target is the root scope, so a failure anywhere kills every
-///   process and stops the whole run.
+/// - A failing task cancels both tokens of its scope's `fail_target`, if it
+///   has one. A scope that doesn't bail (`--continue`) has none, so the
+///   failure only keeps the failed node's dependents from starting. A
+///   bailing scope targets its parent's target if the parent bails too, and
+///   itself otherwise, so a failure stops the outermost run of bailing
+///   levels that it is nested in.
 ///
 /// Failures are reported up as return values and acted on by the graph that
 /// owns the failed node, so nothing below a graph cancels its scope.
 #[derive(Clone)]
 pub struct CancelScope {
     tokens: Tokens,
-    /// The tokens that a task failing in this scope cancels.
-    fail_target: Tokens,
+    /// The tokens that a task failing in this scope cancels, or `None` if the
+    /// scope doesn't bail.
+    fail_target: Option<Tokens>,
 }
 
 impl CancelScope {
     /// The scope of the root graph. Cancelling `interrupt` (Ctrl-C) stops it.
-    pub fn root(interrupt: &CancellationToken) -> Self {
+    /// `bail` says whether a failing task stops it.
+    pub fn root(interrupt: &CancellationToken, bail: bool) -> Self {
         let tokens = Tokens { kill: CancellationToken::new(), stop: interrupt.child_token() };
-        Self { fail_target: tokens.clone(), tokens }
+        Self { fail_target: bail.then(|| tokens.clone()), tokens }
     }
 
-    /// The scope of a graph nested in this one.
-    pub fn child(&self) -> Self {
-        Self { tokens: self.tokens.child(), fail_target: self.fail_target.clone() }
+    /// The scope of a graph nested in this one. `bail` says whether a failing
+    /// task stops it.
+    pub fn child(&self, bail: bool) -> Self {
+        let tokens = self.tokens.child();
+        let fail_target = if !bail {
+            None
+        } else if let Some(target) = &self.fail_target {
+            Some(target.clone())
+        } else {
+            Some(tokens.clone())
+        };
+        Self { tokens, fail_target }
     }
 
     /// Acts on a task failing in this scope.
     pub fn fail(&self) {
-        self.fail_target.cancel();
+        if let Some(target) = &self.fail_target {
+            target.cancel();
+        }
     }
 
     /// Whether this scope has stopped: no task may start, and no result may
