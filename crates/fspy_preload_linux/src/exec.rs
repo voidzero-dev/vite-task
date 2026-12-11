@@ -1,14 +1,14 @@
 //! Runs a trapped exec through a nested launcher, so the new program is
 //! loaded and traced like the first.
 
-use core::ptr::with_exposed_provenance;
+use core::{mem::MaybeUninit, ptr::with_exposed_provenance};
 
 use allocator_api2::SliceExt;
 use fspy_elf_loader::{is_native_executable, sigsys::SyscallAction};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_nostd::{
-    CStr, CWD, Error, Fat, Thin,
-    fs::{Mode, OFlags, openat},
+    BorrowedFd, CStr, CWD, Error, Fat, Thin,
+    fs::{Mode, OFlags, openat, readlinkat},
     io::read,
 };
 use fspy_nostd_alloc::{CString, pooled_bump};
@@ -53,19 +53,10 @@ pub fn handle(
     // Under `AT_SYMLINK_NOFOLLOW` the kernel fails with `ELOOP` for a symlink,
     // such as `/proc/self/exe`. Only a symlink has a target to read.
     if flags & AT_SYMLINK_NOFOLLOW != 0 && !path.is_empty() {
-        let mut target = 0_u8;
-        // SAFETY: `c_path` is the traced program's C string, and `target` is
-        // one writable byte.
-        let read = unsafe {
-            syscalls::syscall4(
-                Sysno::readlinkat,
-                dirfd.cast_unsigned() as usize,
-                c_path.as_ptr().expose_provenance(),
-                (&raw mut target).expose_provenance(),
-                1,
-            )
-        };
-        if read.is_ok() {
+        // SAFETY: `dirfd` is the descriptor the traced program passed for
+        // this exec, and the kernel fails one that is not open with `EBADF`.
+        let dir = unsafe { BorrowedFd::try_borrow_raw(dirfd) };
+        if dir.is_some_and(|dir| readlinkat(dir, c_path, &mut [MaybeUninit::uninit()]).is_ok()) {
             return error(Error::from_raw_os_error(ELOOP.cast_signed()));
         }
     }

@@ -31,12 +31,16 @@ use core::{
 
 use allocator_api2::alloc::Allocator;
 use elf::abi::{PF_X, PT_LOAD, PT_PHDR};
-use fspy_nostd::{CStr, CWD, Result, Thin, env::AuxEntry, fs::readlinkat};
+use fspy_nostd::{
+    BorrowedFd, CStr, CWD, Result, Thin,
+    env::AuxEntry,
+    fs::{Mode, OFlags, openat, readlinkat},
+};
 use linux_raw_sys::{
     auxvec::{AT_PHDR, AT_PHNUM},
     errno::EINVAL,
     general::{
-        __kernel_sighandler_t, __sigrestore_t, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_ACCMODE, O_CLOEXEC,
+        __kernel_sighandler_t, __sigrestore_t, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_ACCMODE,
         O_NOFOLLOW, O_PATH, O_TRUNC, SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_SETMASK,
         SIG_UNBLOCK, SIGKILL, SIGSTOP, SIGSYS, SYS_SECCOMP, kernel_sigaction, kernel_sigset_t,
         open_how, siginfo_t,
@@ -267,10 +271,20 @@ extern "C" fn dispatch(info: *const siginfo_t, context: *mut c_void) {
     let result = match sysno {
         Sysno::rt_sigaction => sigaction(args),
         Sysno::rt_sigprocmask => sigprocmask(context, args),
+        // SAFETY: the target passed `args[0]` to `readlink` as its path.
         #[cfg(target_arch = "x86_64")]
-        Sysno::readlink if names_exe(CWD_ARG, args[0]) => read_exe_path(args[1], args[2]),
-        Sysno::readlinkat if names_exe(args[0], args[1]) => read_exe_path(args[2], args[3]),
-        _ => intercept(sysno, nr, follow_exe(sysno, args), context.uc_sigmask.sig[0]),
+        Sysno::readlink if unsafe { names_exe(CWD_ARG, args[0]) } => {
+            read_exe_path(args[1], args[2])
+        }
+        // SAFETY: the target passed `args[1]` to `readlinkat` as its path.
+        Sysno::readlinkat if unsafe { names_exe(args[0], args[1]) } => {
+            read_exe_path(args[2], args[3])
+        }
+        _ => {
+            // SAFETY: these are the arguments the target passed for `sysno`.
+            let args = unsafe { follow_exe(sysno, args) };
+            intercept(sysno, nr, args, context.uc_sigmask.sig[0])
+        }
     };
     context.set_result(result);
 }
@@ -396,7 +410,13 @@ const fn open_follows(flags: usize) -> bool {
 /// Replaces the path of a syscall that follows a symlink at the end of its
 /// path with the target's path, if the path names this process's `exe` link.
 /// Calls that do not follow it, such as `lstat`, keep the link.
-fn follow_exe(sysno: Sysno, mut args: [usize; 6]) -> [usize; 6] {
+///
+/// # Safety
+///
+/// `args` must be arguments that the kernel accepts for `sysno`: its path is
+/// NULL or a C string, and an `openat2` `open_how` is NULL or readable for
+/// the size passed.
+unsafe fn follow_exe(sysno: Sysno, mut args: [usize; 6]) -> [usize; 6] {
     let unset = |index: usize, flag: u32| args[index] & flag as usize == 0;
     let (dirfd, path) = match sysno {
         #[cfg(target_arch = "x86_64")]
@@ -405,7 +425,8 @@ fn follow_exe(sysno: Sysno, mut args: [usize; 6]) -> [usize; 6] {
         Sysno::stat | Sysno::access => (CWD_ARG, 0),
         Sysno::execve => (CWD_ARG, 0),
         Sysno::openat if open_follows(args[2]) => (args[0], 1),
-        Sysno::openat2 if open_how_follows(args[2], args[3]) => (args[0], 1),
+        // SAFETY: the caller passes `openat2`'s `open_how` and its size.
+        Sysno::openat2 if unsafe { open_how_follows(args[2], args[3]) } => (args[0], 1),
         Sysno::faccessat => (args[0], 1),
         Sysno::statx if unset(2, AT_SYMLINK_NOFOLLOW) => (args[0], 1),
         #[cfg(target_arch = "x86_64")]
@@ -416,7 +437,8 @@ fn follow_exe(sysno: Sysno, mut args: [usize; 6]) -> [usize; 6] {
         Sysno::execveat if unset(4, AT_SYMLINK_NOFOLLOW) => (args[0], 1),
         _ => return args,
     };
-    if names_exe(dirfd, args[path]) {
+    // SAFETY: the caller passes the path argument as NULL or a C string.
+    if unsafe { names_exe(dirfd, args[path]) } {
         // SAFETY: `install` wrote the NUL-terminated path before the filter.
         args[path] = unsafe { (*EXE_PATH.0.get()).as_ptr() }.expose_provenance();
     }
@@ -426,11 +448,16 @@ fn follow_exe(sysno: Sysno, mut args: [usize; 6]) -> [usize; 6] {
 /// Whether `openat2` with the `open_how` at `how`, of `size` bytes, follows
 /// this process's `exe` link. The kernel follows no `/proc` magic link under
 /// a `RESOLVE_*` flag, so the call is replayed as it is.
-fn open_how_follows(how: usize, size: usize) -> bool {
+///
+/// # Safety
+///
+/// `how` must be NULL or readable for `size` bytes.
+unsafe fn open_how_follows(how: usize, size: usize) -> bool {
     if how == 0 || size < size_of::<open_how>() {
         return false;
     }
-    // SAFETY: the target passed `how` for an `open_how` of `size` bytes.
+    // SAFETY: the caller passes `how` readable for `size` bytes, which holds
+    // an `open_how`.
     let how = unsafe { core::ptr::with_exposed_provenance::<open_how>(how).read_unaligned() };
     how.flags & u64::from(OPEN_KEEPS_LINK) == 0 && how.resolve == 0
 }
@@ -439,22 +466,37 @@ fn open_how_follows(how: usize, size: usize) -> bool {
 /// `/proc/self/exe`, `/proc/<pid>/exe`, `/proc/thread-self/exe`, or `exe` at
 /// a `/proc/self` descriptor. The kernel opens the link itself, and the
 /// descriptor's `/proc/self/fd` entry names it under `/proc/<pid>/`.
-fn names_exe(dirfd: usize, path: usize) -> bool {
+///
+/// # Safety
+///
+/// `path` must be NULL or a C string.
+unsafe fn names_exe(dirfd: usize, path: usize) -> bool {
     if path == 0 {
         return false;
     }
-    // SAFETY: the target passed `path` for a C string.
-    let name = unsafe { core::ffi::CStr::from_ptr(core::ptr::with_exposed_provenance(path)) };
-    let name = name.to_bytes();
+    // SAFETY: the caller passes `path` as a C string.
+    let path = unsafe { CStr::<Thin>::from_ptr(core::ptr::with_exposed_provenance(path)) };
+    let name = path.count().as_units();
     if name != b"exe" && !name.ends_with(b"/exe") {
         return false;
     }
-    // SAFETY: the target passed `path` for a C string.
-    let Ok(fd) = (unsafe {
-        syscalls::syscall!(Sysno::openat, dirfd, path, O_PATH | O_NOFOLLOW | O_CLOEXEC)
-    }) else {
+    // The kernel reads `dirfd` as an `int`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "takes the low word"
+    )]
+    let dirfd = dirfd as i32;
+    // SAFETY: `dirfd` is the target's descriptor argument, and the kernel
+    // fails one that is not open with `EBADF`.
+    let Some(dirfd) = (unsafe { BorrowedFd::try_borrow_raw(dirfd) }) else {
         return false;
     };
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(file) = openat(dirfd, path, flags, Mode::empty()) else {
+        return false;
+    };
+    let fd = file.as_raw_fd().cast_unsigned() as usize;
     // `/proc/self/fd/<fd>` and a NUL.
     let mut fd_link = *b"/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0";
     let digits = fd.checked_ilog10().unwrap_or(0) as usize + 1;
@@ -466,8 +508,7 @@ fn names_exe(dirfd: usize, path: usize) -> bool {
     let mut link = [MaybeUninit::uninit(); 64];
     // SAFETY: the zeroed tail NUL-terminates `fd_link`.
     let link = readlinkat(CWD, unsafe { CStr::<Thin>::from_ptr(fd_link.as_ptr()) }, &mut link);
-    // SAFETY: closes the descriptor opened above.
-    let _ = unsafe { syscalls::syscall!(Sysno::close, fd) };
+    drop(file);
     let mut pid = [MaybeUninit::uninit(); 16];
     let pid = readlinkat(CWD, CStr::from(c"/proc/self"), &mut pid);
     let (Ok(link), Ok(pid)) = (link, pid) else {
