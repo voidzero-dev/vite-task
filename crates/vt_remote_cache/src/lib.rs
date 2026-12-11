@@ -30,8 +30,9 @@ use vt_str::Str;
 
 use crate::auth::{Auth, AuthError, Operation};
 
-/// Headers reserved for HTTP framing, routing, transport, or body encoding
-/// that cannot be configured on a [`Client`].
+/// Headers reserved for HTTP framing, routing, transport, or body encoding,
+/// or for the protocol version that the client states, that cannot be
+/// configured on a [`Client`].
 pub const BLOCKED_HEADER_NAMES: &[&str] = &[
     "host",
     "content-length",
@@ -48,6 +49,7 @@ pub const BLOCKED_HEADER_NAMES: &[&str] = &[
     "expect",
     "range",
     "proxy-authorization",
+    PROTOCOL_HEADER,
 ];
 
 /// The version of the server API this client speaks.
@@ -58,8 +60,9 @@ pub const BLOCKED_HEADER_NAMES: &[&str] = &[
 /// `secondary_key`.
 pub const PROTOCOL_VERSION: u32 = 2;
 
-/// The response header in which a server states the protocol version it
-/// implements. Servers of version 1 predate the header and send none.
+/// The header in which each side states the protocol version it implements:
+/// the client on every request, the server on every response. Clients and
+/// servers of version 1 predate the header and send none.
 const PROTOCOL_HEADER: &str = "vp-remote-cache-protocol";
 
 /// The protocol version of a server whose answer carries no
@@ -103,7 +106,7 @@ pub enum Error {
     /// source is the parse error if it isn't a URL at all.
     #[error("invalid endpoint")]
     InvalidEndpoint(#[source] Option<ParseError>),
-    /// A custom header is reserved for HTTP framing, routing, or transport.
+    /// A custom header is one of the [`BLOCKED_HEADER_NAMES`].
     #[error("header '{0}' cannot be configured on the remote cache client")]
     InvalidHeader(HeaderName),
     /// A custom header value is not a valid HTTP header value. The value
@@ -574,6 +577,10 @@ impl Client {
                 headers.append(name, value);
             }
         }
+        // The version the client implements, whatever shape the request has:
+        // it says which answers the client reads.
+        headers
+            .insert(HeaderName::from_static(PROTOCOL_HEADER), HeaderValue::from(PROTOCOL_VERSION));
         Ok(headers)
     }
 
@@ -2083,6 +2090,32 @@ mod tests {
         for request in server.join().unwrap() {
             assert!(contains(&request, b"cf-access-client-id: client-id-value\r\n"));
             assert!(contains(&request, b"cf-access-client-secret: super-secret-value\r\n"));
+        }
+    }
+
+    /// A server can tell this client's version from any request, a blob
+    /// download included, and from a request in version 1's shape.
+    #[tokio::test]
+    async fn every_request_states_the_client_protocol_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let server = std::thread::spawn(move || {
+            [
+                serve_once(&listener, "HTTP/1.1 400 Bad Request", b"Invalid request"),
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b""),
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b""),
+                serve_once(&listener, "HTTP/1.1 200 OK", b""),
+            ]
+        });
+
+        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        client.download("7").await.unwrap_err();
+        client.store(b"k", b"v", None).await.unwrap();
+
+        let requests = server.join().unwrap();
+        assert!(contains(&requests[1], b"secondary_key"), "the fallback request");
+        for request in requests {
+            assert!(contains(&request, b"vp-remote-cache-protocol: 2\r\n"));
         }
     }
 
