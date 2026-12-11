@@ -66,6 +66,10 @@ pub struct PlanOptions {
     /// an [`crate::Error::NoPackagesMatched`] error and the run exits non-zero.
     /// Mirrors pnpm's `--fail-if-no-match`.
     pub fail_if_no_match: bool,
+    /// When `true`, a query whose selected packages have none of the
+    /// requested task plans to an empty graph instead of failing with
+    /// [`crate::Error::NoTasksMatched`]. Mirrors pnpm's `--if-present`.
+    pub if_present: bool,
 }
 
 #[derive(Debug)]

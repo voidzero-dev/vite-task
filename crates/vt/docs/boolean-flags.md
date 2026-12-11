@@ -10,6 +10,7 @@ This document describes how boolean flags work in `vp` commands.
 - `--transitive` / `-t` — Run task in the current package and its transitive dependencies
 - `--workspace-root` / `-w` — Run task in the workspace root package
 - `--ignore-depends-on` — Skip explicit `dependsOn` dependencies
+- `--if-present` — Exit successfully without running anything when no selected package has the task
 - `--verbose` / `-v` — Show full detailed summary after execution
 - `--cache` / `--no-cache` — Force caching on or off for all tasks and scripts
 
@@ -41,6 +42,9 @@ vp run build -w
 
 # Skip explicit dependsOn edges
 vp run build --ignore-depends-on
+
+# Succeed without running anything if no selected package has `lint`
+vp run --if-present lint
 
 # Verbose output
 vp run build -v

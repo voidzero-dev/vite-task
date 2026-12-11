@@ -1,0 +1,9 @@
+{
+  "cache": true,
+  "tasks": {
+    "nested-if-present": {
+      "command": "vt run --if-present missing",
+      "cache": false
+    }
+  }
+}
