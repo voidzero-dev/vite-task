@@ -99,8 +99,13 @@ async fn path_handled_by_own_filter_is_recorded() -> anyhow::Result<()> {
                 );
             }
             install_filter(libc::SYS_openat);
-            let error = fs::File::open(&path).unwrap_err();
-            c_int::from(error.raw_os_error() != Some(libc::EACCES))
+            let path = CString::new(path).unwrap();
+            // Call `openat` itself: musl's `open` issues `open` on x86-64,
+            // which the filter doesn't trap.
+            // SAFETY: `path` is a C string.
+            let fd = unsafe { libc::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_RDONLY) };
+            let error = std::io::Error::last_os_error();
+            c_int::from(fd != -1 || error.raw_os_error() != Some(libc::EACCES))
         });
         assert_eq!(status, 0, "the program's own handler denies the open");
     })
