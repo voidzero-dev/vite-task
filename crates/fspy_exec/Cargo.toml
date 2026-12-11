@@ -1,0 +1,17 @@
+[package]
+name = "fspy_exec"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "none"))'.dependencies]
+allocator-api2 = { workspace = true, features = ["alloc"] }
+bstr = { workspace = true }
+fspy_nostd = { workspace = true }
+fspy_nostd_alloc = { workspace = true }
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

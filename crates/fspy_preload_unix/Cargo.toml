@@ -8,6 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [target.'cfg(unix)'.dependencies]
+fspy_exec = { workspace = true }
 ctor = { workspace = true }
 fspy_client_unix = { workspace = true }
 fspy_shared = { workspace = true }

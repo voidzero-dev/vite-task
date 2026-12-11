@@ -4,14 +4,12 @@ use std::{
 };
 
 use allocator_api2::{alloc::Allocator, vec::Vec};
+use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_shared::ipc::{IpcStr, TrackingLoss};
-use fspy_shared_unix::exec::ExecResolveConfig;
 use libc::{c_char, c_int};
 
-use crate::{
-    client::{global_client, raw_exec::RawExec},
-    macros::intercept,
-};
+use super::caller_path;
+use crate::{client::global_client, macros::intercept};
 
 #[cfg(target_os = "macos")]
 pub unsafe fn environ() -> *const *const c_char {
@@ -156,7 +154,7 @@ unsafe extern "C" fn execlp(path: *const c_char, arg: *const c_char, mut valist:
     let (argv, envp) = unsafe { (collect_argv(&arena, arg, &mut valist), environ()) };
     handle_exec(
         &arena,
-        ExecResolveConfig::search_path_enabled(None),
+        ExecResolveConfig::search_path_enabled(caller_path()),
         path,
         argv.as_ptr(),
         envp,
@@ -215,7 +213,7 @@ intercept!(execvp(64): unsafe extern "C" fn(
 unsafe extern "C" fn execvp(prog: *const c_char, argv: *const *const c_char) -> c_int {
     handle_exec(
         fspy_nostd_alloc::pooled_bump(),
-        ExecResolveConfig::search_path_enabled(None),
+        ExecResolveConfig::search_path_enabled(caller_path()),
         prog,
         argv,
         // SAFETY: environ() returns the valid process environment pointer
@@ -254,7 +252,7 @@ mod linux_only {
     ) -> c_int {
         handle_exec(
             fspy_nostd_alloc::pooled_bump(),
-            ExecResolveConfig::search_path_enabled(None),
+            ExecResolveConfig::search_path_enabled(caller_path()),
             file,
             argv,
             envp,

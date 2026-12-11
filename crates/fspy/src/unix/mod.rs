@@ -8,13 +8,13 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
+use fspy_exec::ExecResolveConfig;
 #[cfg(target_os = "linux")]
 use fspy_seccomp_unotify::supervisor::supervise;
 #[cfg(not(target_env = "musl"))]
 use fspy_shared::ipc::IpcStr;
 use fspy_shared::ipc::{PathAccess, access_channel};
 use fspy_shared_unix::{
-    exec::ExecResolveConfig,
     payload::{Payload, encode_payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
     spawn::handle_exec,
@@ -145,7 +145,8 @@ impl SpyImpl {
         let mut exec_resolve_accesses = PathAccessArena::default();
         let pre_exec = handle_exec(
             &mut exec,
-            ExecResolveConfig::search_path_enabled(None),
+            // `Command::spawn` has already resolved the program against `PATH`.
+            ExecResolveConfig::search_path_disabled(),
             &encoded_payload,
             |path| {
                 exec_resolve_accesses.add(PathAccess::Read(path.into()));
