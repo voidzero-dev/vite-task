@@ -20,37 +20,39 @@ The `--cache` flag supports a `--no-cache` negation form. When `--no-cache` is u
 
 ```bash
 # Force caching off
-vp run build --no-cache
+vp run --no-cache build
 
 # Force caching on (even for scripts that default to uncached)
-vp run build --cache
+vp run --cache build
 ```
 
 The positive and negative forms are mutually exclusive — you cannot use both `--cache` and `--no-cache` in the same command.
 
 ## Examples
 
+Flags go before the task name. Anything after the task name is passed to the task, so `vp run build -r` runs `build` in the current package with `-r` appended to its command.
+
 ```bash
 # Recursive build (all packages in dependency order)
-vp run build -r
+vp run -r build
 
 # Current package + transitive dependencies
-vp run build -t
+vp run -t build
 
 # Run in workspace root
-vp run build -w
+vp run -w build
 
 # Skip explicit dependsOn edges
-vp run build --ignore-depends-on
+vp run --ignore-depends-on build
 
 # Succeed without running anything if no selected package has `lint`
 vp run --if-present lint
 
 # Verbose output
-vp run build -v
+vp run -v build
 
 # Force caching off for this run
-vp run build --no-cache
+vp run --no-cache build
 ```
 
 ## Implementation Details
