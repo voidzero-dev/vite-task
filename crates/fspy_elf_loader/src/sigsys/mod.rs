@@ -341,7 +341,9 @@ unsafe fn sigaction(args: [usize; 6]) -> isize {
     #[expect(clippy::cast_possible_truncation, reason = "takes the low word")]
     let signal = args[0] as u32;
     if signal != SIGSYS {
-        return install_sigaction(args);
+        // SAFETY: the caller passes `act` as NULL or a readable kernel
+        // `sigaction`.
+        return unsafe { install_sigaction(args) };
     }
     let old = SIGSYS_ACTION.load();
     if args[1] != 0 {
@@ -358,9 +360,13 @@ unsafe fn sigaction(args: [usize; 6]) -> isize {
 
 /// Issues `rt_sigaction` for a signal other than `SIGSYS`, with `SIGSYS`
 /// removed from the handler's mask. `oldact` then reads back without it.
-fn install_sigaction(args: [usize; 6]) -> isize {
+///
+/// # Safety
+///
+/// `act` must be NULL or a readable kernel `sigaction`.
+unsafe fn install_sigaction(args: [usize; 6]) -> isize {
     let action = (args[1] != 0).then(|| {
-        // SAFETY: the target passed `act` for a kernel `sigaction`.
+        // SAFETY: the caller passes `act` as a readable kernel `sigaction`.
         let mut action =
             unsafe { core::ptr::with_exposed_provenance::<kernel_sigaction>(args[1]).read() };
         action.sa_mask.sig[0] &= !signal_bit(SIGSYS);
