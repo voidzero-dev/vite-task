@@ -1,18 +1,22 @@
-use std::{ffi::CStr, ptr::null};
+use core::{
+    ffi::{CStr, c_char},
+    ptr::null,
+};
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
-use fspy_shared_unix::exec::{Exec, to_vec_in};
+use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
+
+use crate::exec::Exec;
 
 #[derive(Clone, Copy)]
 pub struct RawExec {
-    pub prog: *const libc::c_char,
-    pub argv: *const *const libc::c_char,
-    pub envp: *const *const libc::c_char,
+    pub prog: *const c_char,
+    pub argv: *const *const c_char,
+    pub envp: *const *const c_char,
 }
 
 impl RawExec {
     unsafe fn collect_c_str_array<T, A: Allocator>(
-        strs: *const *const libc::c_char,
+        strs: *const *const c_char,
         allocator: A,
         mut map_fn: impl FnMut(&[u8]) -> T,
     ) -> Vec<T, A> {
@@ -40,16 +44,14 @@ impl RawExec {
     }
 
     /// NUL-terminates `s` and leaks it into its allocator.
-    fn into_c_str<A: Allocator>(mut s: Vec<u8, A>) -> *const libc::c_char {
+    fn into_c_str<A: Allocator>(mut s: Vec<u8, A>) -> *const c_char {
         s.push(0);
         s.leak().as_ptr().cast()
     }
 
     /// Builds a NULL-terminated array of C strings, leaked into the strings'
     /// allocator.
-    fn into_c_str_array<A: Allocator + Clone>(
-        strs: Vec<Vec<u8, A>, A>,
-    ) -> *const *const libc::c_char {
+    fn into_c_str_array<A: Allocator + Clone>(strs: Vec<Vec<u8, A>, A>) -> *const *const c_char {
         let mut ptrs = Vec::with_capacity_in(strs.len() + 1, strs.allocator().clone());
         ptrs.extend(strs.into_iter().map(Self::into_c_str));
         ptrs.push(null());
@@ -65,13 +67,14 @@ impl RawExec {
     pub unsafe fn to_exec<A: Allocator + Clone>(self, allocator: A) -> Exec<A> {
         // SAFETY: self.prog is a non-null pointer to a valid null-terminated C
         // string, as guaranteed by the libc exec calling convention.
-        let program = to_vec_in(unsafe { CStr::from_ptr(self.prog) }.to_bytes(), allocator.clone());
+        let program =
+            SliceExt::to_vec_in(unsafe { CStr::from_ptr(self.prog) }.to_bytes(), allocator.clone());
 
         // SAFETY: self.argv is a valid null-terminated array of C string
         // pointers, as guaranteed by the libc exec calling convention.
         let args = unsafe {
             Self::collect_c_str_array(self.argv, allocator.clone(), |arg| {
-                to_vec_in(arg, allocator.clone())
+                SliceExt::to_vec_in(arg, allocator.clone())
             })
         };
 
@@ -80,11 +83,11 @@ impl RawExec {
         let envs = unsafe {
             Self::collect_c_str_array(self.envp, allocator.clone(), |env| {
                 env.iter().position(|b| *b == b'=').map_or_else(
-                    || (to_vec_in(env, allocator.clone()), None),
+                    || (SliceExt::to_vec_in(env, allocator.clone()), None),
                     |eq_pos| {
                         (
-                            to_vec_in(&env[..eq_pos], allocator.clone()),
-                            Some(to_vec_in(&env[(eq_pos + 1)..], allocator.clone())),
+                            SliceExt::to_vec_in(&env[..eq_pos], allocator.clone()),
+                            Some(SliceExt::to_vec_in(&env[(eq_pos + 1)..], allocator.clone())),
                         )
                     },
                 )

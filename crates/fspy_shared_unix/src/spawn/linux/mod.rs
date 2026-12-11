@@ -1,21 +1,17 @@
 #[cfg(not(target_env = "musl"))]
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::Path};
+use std::{ffi::OsStr, fs::File, os::unix::ffi::OsStrExt as _, path::Path};
 
 use allocator_api2::alloc::Allocator;
+use fspy_exec::Exec;
 use fspy_seccomp_unotify::{payload::SeccompPayload, target::install_target};
 #[cfg(not(target_env = "musl"))]
 use memmap2::Mmap;
 
 #[cfg(not(target_env = "musl"))]
-use crate::{
-    elf,
-    exec::{append_path_env, ensure_env},
-    open_exec::open_executable,
-};
-use crate::{
-    exec::Exec,
-    payload::{EncodedPayload, PAYLOAD_ENV_NAME},
-};
+use super::env::{append_path_env, ensure_env};
+#[cfg(not(target_env = "musl"))]
+use crate::elf;
+use crate::payload::{EncodedPayload, PAYLOAD_ENV_NAME};
 
 const LD_PRELOAD: &str = "LD_PRELOAD";
 
@@ -39,11 +35,13 @@ pub fn handle_exec<A: Allocator + Clone>(
     // Always use seccomp-based tracking instead.
     #[cfg(not(target_env = "musl"))]
     {
-        let executable_fd = open_executable(Path::new(OsStr::from_bytes(&command.program)))?;
+        let io_to_nix =
+            |io_error| nix::Error::try_from(io_error).unwrap_or(nix::Error::UnknownErrno);
+        // `resolve` has checked that the program is executable.
+        let executable =
+            File::open(Path::new(OsStr::from_bytes(&command.program))).map_err(io_to_nix)?;
         // SAFETY: The file descriptor is valid and we only read from the mapping.
-        let executable_mmap = unsafe { Mmap::map(&executable_fd) }.map_err(|io_error| {
-            nix::Error::try_from(io_error).unwrap_or(nix::Error::UnknownErrno)
-        })?;
+        let executable_mmap = unsafe { Mmap::map(&executable) }.map_err(io_to_nix)?;
         if elf::is_dynamically_linked_to_libc(executable_mmap)? {
             // Append (don't overwrite) so a user-provided LD_PRELOAD keeps
             // working. fspy's shim goes last so user preloads that

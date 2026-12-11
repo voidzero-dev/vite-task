@@ -1,9 +1,6 @@
-use std::path::Path;
-
-use allocator_api2::{alloc::Allocator, vec::Vec};
+use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
 use bstr::ByteSlice;
-
-use super::to_vec_in;
+use fspy_nostd::{Error, Result};
 
 #[derive(Debug, Clone)]
 pub struct Shebang<A: Allocator> {
@@ -69,20 +66,16 @@ impl Default for ParseShebangOptions {
 ///
 /// Returns `ENOEXEC` where the kernel would refuse the script instead of
 /// running a truncated interpreter path.
-///
-/// # Panics
-///
-/// Panics if `options.max_line_len` is larger than 512.
 pub fn parse_shebang<A: Allocator + Clone>(
-    mut peek_executable: impl FnMut(&Path, &mut [u8]) -> nix::Result<usize>,
-    path: &Path,
+    mut peek_executable: impl FnMut(&[u8], &mut [u8]) -> Result<usize>,
+    path: &[u8],
     options: ParseShebangOptions,
     allocator: A,
-) -> Result<Option<Shebang<A>>, nix::Error> {
-    let mut buf = [0u8; MACOS_MAX_LINE_LEN];
-    let buf = &mut buf[..options.max_line_len];
+) -> Result<Option<Shebang<A>>> {
+    let mut buf = Vec::new_in(allocator.clone());
+    buf.resize(options.max_line_len, 0);
 
-    let total_read_size = peek_executable(path, buf)?;
+    let total_read_size = peek_executable(path, &mut buf)?;
     let buf = &buf[..total_read_size];
 
     let Some(line) = buf.strip_prefix(b"#!") else {
@@ -93,7 +86,7 @@ pub fn parse_shebang<A: Allocator + Clone>(
     let line = if let Some(line_end) = line.find_byteset(line_ends) {
         &line[..line_end]
     } else if options.require_line_end {
-        return Err(nix::Error::ENOEXEC);
+        return Err(Error::NOEXEC);
     } else if total_read_size < options.max_line_len {
         // The whole file fits in the buffer, so nothing was cut off.
         line
@@ -103,7 +96,7 @@ pub fn parse_shebang<A: Allocator + Clone>(
         // cut off. Like the kernel, look for one in the whole buffer but keep
         // its last byte as a terminator.
         if !line.iter().skip_while(|ch| is_whitespace(**ch)).any(|ch| is_whitespace(*ch)) {
-            return Err(nix::Error::ENOEXEC);
+            return Err(Error::NOEXEC);
         }
         &line[..line.len() - 1]
     };
@@ -111,7 +104,7 @@ pub fn parse_shebang<A: Allocator + Clone>(
     let line = line.trim_ascii();
     let interpreter = line.split(|ch| is_whitespace(*ch)).next().unwrap_or_default();
     if interpreter.is_empty() {
-        return Err(nix::Error::ENOEXEC);
+        return Err(Error::NOEXEC);
     }
     let arguments_buf = line[interpreter.len()..].trim_ascii_start().as_bstr();
 
@@ -119,185 +112,29 @@ pub fn parse_shebang<A: Allocator + Clone>(
     if options.split_arguments {
         arguments.extend(arguments_buf.split(|ch| is_whitespace(*ch)).filter_map(|arg| {
             let arg = arg.trim_ascii();
-            if arg.is_empty() { None } else { Some(to_vec_in(arg, allocator.clone())) }
+            if arg.is_empty() { None } else { Some(SliceExt::to_vec_in(arg, allocator.clone())) }
         }));
     } else if !arguments_buf.is_empty() {
-        arguments.push(to_vec_in(arguments_buf, allocator.clone()));
+        arguments.push(SliceExt::to_vec_in(&**arguments_buf, allocator.clone()));
     }
 
-    Ok(Some(Shebang { interpreter: to_vec_in(interpreter, allocator), arguments }))
+    Ok(Some(Shebang { interpreter: SliceExt::to_vec_in(interpreter, allocator), arguments }))
 }
-
-// #[derive(Debug)]
-// pub struct RecursiveParseOpts {
-//     pub recursion_limit: usize,
-//     pub split_arguments: bool,
-// }
-
-// impl Default for RecursiveParseOpts {
-//     fn default() -> Self {
-//         Self {
-//             recursion_limit: 4, // BINPRM_MAX_RECURSION
-//             split_arguments: false,
-//         }
-//     }
-// }
-
-// fn parse_shebang_recursive_impl<R: Read>(
-//     buf: &mut [u8],
-//     reader: R,
-//     mut get_reader: impl FnMut(&OsStr) -> io::Result<R>,
-//     mut on_shebang: impl FnMut(shebang<'_>) -> io::Result<()>,
-// ) -> io::Result<()> {
-//     let Some(mut shebang) = parse_shebang(buf, reader)? else {
-//         return Ok(());
-//     };
-//     on_shebang(shebang)?;
-//     loop {
-//         let reader = get_reader(&shebang.interpreter)?;
-//         let Some(cur_shebang) = parse_shebang(buf, reader)? else {
-//             break Ok(());
-//         };
-//         on_shebang(cur_shebang)?;
-//         shebang = cur_shebang;
-//     }
-// }
-
-// pub fn parse_shebang_recursive<
-//     const PEEK_CAP: usize,
-//     R: Read,
-//     O: FnMut(&OsStr) -> io::Result<R>,
-//     C: FnMut(&OsStr) -> io::Result<()>,
-// >(
-//     opts: RecursiveParseOpts,
-//     reader: R,
-//     open: O,
-//     mut on_arg_reverse: C,
-// ) -> io::Result<()> {
-//     let mut peek_buf = [0u8; PEEK_CAP];
-//     let mut recursive_count = 0;
-//     parse_shebang_recursive_impl(&mut peek_buf, reader, open, |shebang| {
-//         if recursive_count > opts.recursion_limit {
-//             return Err(io::Error::from_raw_os_error(libc::ELOOP));
-//         }
-//         if opts.split_arguments {
-//             for arg in shebang.arguments.split().rev() {
-//                 on_arg_reverse(arg)?;
-//             }
-//         } else {
-//             on_arg_reverse(shebang.arguments.as_one())?;
-//         }
-//         on_arg_reverse(shebang.interpreter)?;
-//         recursive_count += 1;
-//         Ok(())
-//     })?;
-//     Ok(())
-// }
-
-// #[cfg(test)]
-// mod tests {
-//     use std::os::unix::ffi::OsStrExt;
-
-//     use super::*;
-
-//     #[test]
-//     fn shebang_basic() {
-//         let mut buf = [0u8; PEEK_SIZE];
-//         let shebang = parse_shebang(&mut buf, "#!/bin/sh a b\n".as_bytes())
-//             .unwrap()
-//             .unwrap();
-//         assert_eq!(shebang.interpreter.as_bytes(), b"/bin/sh");
-//         assert_eq!(shebang.arguments.as_one().as_bytes(), b"a b");
-//         assert_eq!(
-//             shebang
-//                 .arguments
-//                 .split()
-//                 .map(OsStrExt::as_bytes)
-//                 .collect::<Vec<_>>(),
-//             vec![b"a", b"b"]
-//         );
-//     }
-
-//     #[test]
-//     fn shebang_trimming_spaces() {
-//         let mut buf = [0u8; PEEK_SIZE];
-//         let shebang = parse_shebang(&mut buf, "#! /bin/sh a \n".as_bytes())
-//             .unwrap()
-//             .unwrap();
-//         assert_eq!(shebang.interpreter, b"/bin/sh");
-//         assert_eq!(shebang.arguments.as_one().as_bytes(), b"a");
-//         assert_eq!(
-//             shebang
-//                 .arguments
-//                 .split()
-//                 .map(OsStrExt::as_bytes)
-//                 .collect::<Vec<_>>(),
-//             vec![b"a"]
-//         );
-//     }
-
-//     #[test]
-//     fn shebang_split_arguments() {
-//         let mut buf = [0u8; PEEK_SIZE];
-//         let shebang = parse_shebang(&mut buf, "#! /bin/sh a  b\tc \n".as_bytes())
-//             .unwrap()
-//             .unwrap();
-//         assert_eq!(shebang.interpreter, b"/bin/sh");
-//         assert_eq!(
-//             shebang
-//                 .arguments
-//                 .split()
-//                 .map(OsStrExt::as_bytes)
-//                 .collect::<Vec<_>>(),
-//             &[b"a", b"b", b"c"]
-//         );
-//     }
-//     #[test]
-//     fn shebang_recursive_basic() {
-//         let mut args = Vec::<String>::new();
-//         parse_shebang_recursive::<PEEK_SIZE, _, _, _>(
-//             RecursiveParseOpts {
-//                 split_arguments: true,
-//                 ..RecursiveParseOpts::default()
-//             },
-//             "#!/bin/B bparam".as_bytes(),
-//             |path| {
-//                 Ok(match path.as_bytes() {
-//                     b"/bin/B" => "#! /bin/A aparam1 aparam2".as_bytes(),
-//                     b"/bin/A" => "not a shebang script".as_bytes(),
-//                     _ => unreachable!("Unexpected path: {}", path.display()),
-//                 })
-//             },
-//             |arg| {
-//                 args.push(str::from_utf8(arg.as_bytes()).unwrap().to_owned());
-//                 Ok(())
-//             },
-//         )
-//         .unwrap();
-//         args.reverse();
-//         assert_eq!(
-//             args,
-//             vec!["/bin/A", "aparam1", "aparam2", "/bin/B", "bparam"]
-//         );
-//     }
-// }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use allocator_api2::alloc::Global;
 
     use super::*;
 
-    fn parse(content: &[u8], options: ParseShebangOptions) -> nix::Result<Option<Shebang<Global>>> {
+    fn parse(content: &[u8], options: ParseShebangOptions) -> Result<Option<Shebang<Global>>> {
         parse_shebang(
             |_, buf| {
                 let len = content.len().min(buf.len());
                 buf[..len].copy_from_slice(&content[..len]);
                 Ok(len)
             },
-            Path::new("/script"),
+            b"/script",
             options,
             Global,
         )
@@ -326,13 +163,13 @@ mod tests {
         assert_eq!(shebang.interpreter, interpreter.as_slice());
 
         let (script, _) = script_with_interpreter_len(510);
-        assert_eq!(parse(&script, ParseShebangOptions::macos()).unwrap_err(), nix::Error::ENOEXEC);
+        assert_eq!(parse(&script, ParseShebangOptions::macos()).unwrap_err(), Error::NOEXEC);
     }
 
     #[test]
     fn macos_requires_newline() {
         let result = parse(b"#!/bin/sh", ParseShebangOptions::macos());
-        assert_eq!(result.unwrap_err(), nix::Error::ENOEXEC);
+        assert_eq!(result.unwrap_err(), Error::NOEXEC);
     }
 
     #[test]
@@ -353,7 +190,7 @@ mod tests {
         assert_eq!(shebang.interpreter, interpreter.as_slice());
 
         let (script, _) = script_with_interpreter_len(254);
-        assert_eq!(parse(&script, ParseShebangOptions::linux()).unwrap_err(), nix::Error::ENOEXEC);
+        assert_eq!(parse(&script, ParseShebangOptions::linux()).unwrap_err(), Error::NOEXEC);
     }
 
     #[test]
@@ -376,7 +213,7 @@ mod tests {
     #[test]
     fn linux_refuses_truncated_interpreter() {
         let (script, _) = script_with_interpreter_len(300);
-        assert_eq!(parse(&script, ParseShebangOptions::linux()).unwrap_err(), nix::Error::ENOEXEC);
+        assert_eq!(parse(&script, ParseShebangOptions::linux()).unwrap_err(), Error::NOEXEC);
     }
 
     #[test]
@@ -391,7 +228,7 @@ mod tests {
     #[test]
     fn missing_interpreter_is_an_error() {
         for options in [ParseShebangOptions::macos(), ParseShebangOptions::linux()] {
-            assert_eq!(parse(b"#!  \n", options).unwrap_err(), nix::Error::ENOEXEC);
+            assert_eq!(parse(b"#!  \n", options).unwrap_err(), Error::NOEXEC);
         }
     }
 

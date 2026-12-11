@@ -28,6 +28,7 @@ nix = { workspace = true, features = ["uio"] }
 tokio = { workspace = true, features = ["bytes"] }
 
 [target.'cfg(unix)'.dependencies]
+fspy_exec = { workspace = true }
 fspy_shared_unix = { workspace = true }
 nix = { workspace = true, features = ["fs", "process", "socket", "feature"] }
 

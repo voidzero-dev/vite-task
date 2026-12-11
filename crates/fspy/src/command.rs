@@ -5,9 +5,9 @@ use std::{
 };
 
 #[cfg(unix)]
-use allocator_api2::alloc::Global;
+use allocator_api2::{SliceExt, alloc::Global};
 #[cfg(unix)]
-use fspy_shared_unix::exec::{Exec, to_vec_in};
+use fspy_exec::Exec;
 use rustc_hash::FxHashMap;
 use tokio::process::Command as TokioCommand;
 use tokio_util::sync::CancellationToken;
@@ -60,18 +60,18 @@ impl Command {
 
         let arg0 = self.arg0.as_ref().unwrap_or(&self.program);
         Exec {
-            program: to_vec_in(self.program.as_bytes(), Global),
+            program: SliceExt::to_vec_in(self.program.as_bytes(), Global),
             args: once(arg0)
                 .chain(&self.args)
-                .map(|arg| to_vec_in(arg.as_bytes(), Global))
+                .map(|arg| SliceExt::to_vec_in(arg.as_bytes(), Global))
                 .collect(),
             envs: self
                 .envs
                 .iter()
                 .map(|(name, value)| {
                     (
-                        to_vec_in(name.inner().as_bytes(), Global),
-                        Some(to_vec_in(value.as_bytes(), Global)),
+                        SliceExt::to_vec_in(name.inner().as_bytes(), Global),
+                        Some(SliceExt::to_vec_in(value.as_bytes(), Global)),
                     )
                 })
                 .collect(),

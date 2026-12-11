@@ -6,19 +6,17 @@
 #![cfg(all(unix, not(target_env = "musl")))]
 
 pub mod convert;
-pub mod raw_exec;
 
 use std::{ffi::OsStr, fmt::Debug, os::unix::ffi::OsStrExt as _, path::Path};
 
 use allocator_api2::alloc::Allocator;
 use convert::{ToAbsolutePath, ToAccessMode};
+use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_shared::ipc::{AccessMode, AccessSender, TrackingLoss};
 use fspy_shared_unix::{
-    exec::ExecResolveConfig,
     payload::{EncodedPayload, decode_payload_from_env},
     spawn::{PreExec, handle_exec},
 };
-use raw_exec::RawExec;
 
 pub struct Client<'a> {
     encoded_payload: EncodedPayload<'a>,
