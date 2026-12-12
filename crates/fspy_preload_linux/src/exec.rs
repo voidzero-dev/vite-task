@@ -16,7 +16,7 @@ use fspy_nostd::{
 };
 use fspy_nostd_alloc::{CString, pooled_bump};
 use fspy_shared::ipc::AccessMode;
-use fspy_shared_unix::linux::{LAUNCH_ENV_NAME, Launch, MODE_NESTED, MODE_NESTED_TARGET_FILTER};
+use fspy_shared_unix::linux::{LAUNCH_ENV_NAME, Launch, LaunchMode};
 use linux_raw_sys::{
     errno::ELOOP,
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
@@ -125,17 +125,20 @@ pub unsafe fn handle(
         Ok(_) => return error(Error::NOEXEC),
         Err(errno) => return error(errno),
     }
-    drop((file, c_program));
+    drop(file);
 
     let runtime = runtime();
     let launch = Launch {
-        mode: if sigsys::target_filter() { MODE_NESTED_TARGET_FILTER } else { MODE_NESTED },
-        sigmask: Some(sigmask),
-        bootstrap: runtime.bootstrap,
-        program: &exec.program,
+        mode: LaunchMode::Nested { sigmask, target_filter: sigsys::target_filter() },
+        channel: runtime.channel,
+        program: c_program.as_c_str().as_thin(),
     }
     .encode_in(&bump);
-    exec.envs.push((SliceExt::to_vec_in(LAUNCH_ENV_NAME, &bump), Some(launch)));
+    drop(c_program);
+    exec.envs.push((
+        SliceExt::to_vec_in(LAUNCH_ENV_NAME, &bump),
+        Some(SliceExt::to_vec_in(launch, &bump)),
+    ));
     exec.program = SliceExt::to_vec_in(runtime.launcher, &bump);
     let raw = RawExec::from_exec(exec);
     // `from_exec` built a C string and NULL-terminated arrays of C strings in

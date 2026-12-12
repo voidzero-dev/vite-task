@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fs::File,
     io::{self, Read as _},
     os::unix::ffi::OsStrExt as _,
@@ -10,7 +10,7 @@ use allocator_api2::SliceExt;
 use fspy_exec::ExecResolveConfig;
 use fspy_shared::ipc::PathAccess;
 use fspy_shared_unix::{
-    linux::{LAUNCH_ENV_NAME, Launch, MODE_ROOT, encode_bootstrap},
+    linux::{LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
 use tokio::process::Child;
@@ -78,12 +78,19 @@ impl SpyImpl {
         }
 
         let bump = bumpalo::Bump::new();
-        let bootstrap = encode_bootstrap(&tracker.conf(), &bump);
-        let launch = Launch { mode: MODE_ROOT, sigmask: None, bootstrap, program: &exec.program }
-            .encode_in(allocator_api2::alloc::Global);
+        // `exec.resolve` has already failed a program with a NUL inside, as
+        // `execve` would.
+        let c_program = CString::new(exec.program.as_slice())
+            .map_err(|_| SpawnError::OsSpawn(io::Error::from_raw_os_error(libc::EINVAL)))?;
+        let launch = Launch {
+            mode: LaunchMode::Root,
+            channel: tracker.conf(),
+            program: c_program.as_c_str().into(),
+        }
+        .encode_in(&bump);
         exec.envs.push((
             SliceExt::to_vec_in(LAUNCH_ENV_NAME, allocator_api2::alloc::Global),
-            Some(launch),
+            Some(SliceExt::to_vec_in(launch, allocator_api2::alloc::Global)),
         ));
         exec.program = SliceExt::to_vec_in(
             self.launcher_path.as_os_str().as_bytes(),
