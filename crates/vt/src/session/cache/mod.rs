@@ -1369,23 +1369,28 @@ impl ExecutionCache {
     /// Record the files that a finished run of the task put into
     /// `workspace_root` (see [`owned`]), whatever its exit status, so that a
     /// later hit can remove the ones its result doesn't have.
+    ///
+    /// Returns the files the task owns there now, which the archive of the
+    /// run's result takes: `None` if they can't be told.
     pub fn record_owned_outputs(
         &self,
         cache_metadata: &CacheMetadata,
         writes: &RunWrites<'_>,
         workspace_root: &AbsolutePath,
-    ) {
+    ) -> Option<OwnedOutputs> {
         let recorded = (|| {
             let task = serialize_cache(&cache_metadata.execution_cache_key)?;
             let filter = OutputFilter::new(&cache_metadata.output_config)?;
             let previous = self.owned_outputs(&task);
             let next = previous.after_run(&filter, writes, workspace_root);
             self.save_owned_outputs(&task, &previous, &next);
-            anyhow::Ok(())
+            anyhow::Ok(next)
         })();
-        if let Err(err) = recorded {
-            tracing::warn!(?err, "failed to record the files the task put into the worktree");
-        }
+        recorded
+            .inspect_err(|err| {
+                tracing::warn!(?err, "failed to record the files the task put into the worktree");
+            })
+            .ok()
     }
 
     /// Restore the output files of `hit` into `workspace_root`, which leaves

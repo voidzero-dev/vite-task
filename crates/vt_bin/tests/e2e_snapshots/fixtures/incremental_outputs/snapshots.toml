@@ -1,0 +1,330 @@
+# These cases run the TypeScript compiler and the JavaScript it emits, so they
+# are ignored unless Node.js and the workspace's packages are installed.
+# `tsc --incremental` writes only the outputs whose sources changed since its
+# last build: after an edit to `src/b.ts` it writes `dist/b.js` and leaves
+# `dist/a.js` as the build before made it.
+
+[[e2e]]
+name = "hit_keeps_the_outputs_an_incremental_run_skipped"
+comment = """
+The task's outputs are inferred from what it writes. A run that skipped an output still depends on it, so a hit of that run's result keeps the file.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the first build writes `dist/a.js` and `dist/b.js`" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 1",
+    "a + 2",
+  ], comment = "only `src/b.ts` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the build writes `dist/b.js` and leaves `dist/a.js`" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "nothing changed: a hit" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "`dist/a.js` is still there" },
+  { argv = [
+    "node",
+    "dist/b.js",
+  ], comment = "and the build still runs" },
+]
+
+[[e2e]]
+name = "hit_keeps_the_outputs_an_incremental_run_skipped_with_output_globs"
+comment = """
+As `hit_keeps_the_outputs_an_incremental_run_skipped`, for a task whose `output` also names `dist/**`.
+"""
+ignore = true
+steps = [
+  [
+    "vt",
+    "run",
+    "build-globs",
+  ],
+  [
+    "node",
+    "dist/b.js",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 1",
+    "a + 2",
+  ], comment = "only `src/b.ts` changes" },
+  [
+    "vt",
+    "run",
+    "build-globs",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "build-globs",
+  ], comment = "nothing changed: a hit" },
+  [
+    "vtt",
+    "list-dir",
+    "dist",
+  ],
+  [
+    "node",
+    "dist/b.js",
+  ],
+]
+
+[[e2e]]
+name = "hit_restores_an_output_an_incremental_run_skipped"
+comment = """
+A result holds every output its run depends on, the ones the run skipped too: a hit brings back a skipped output that went missing.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the first build writes `dist/a.js` and `dist/b.js`" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 1",
+    "a + 2",
+  ], comment = "only `src/b.ts` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the build writes `dist/b.js` and leaves `dist/a.js`" },
+  { argv = [
+    "vtt",
+    "rm",
+    "dist/a.js",
+  ], comment = "the output that the last build skipped goes missing" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "a hit of the last build's result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "`dist/a.js` is back" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+]
+
+[[e2e]]
+name = "remote_hit_restores_the_outputs_an_incremental_run_skipped"
+comment = """
+As `hit_restores_an_output_an_incremental_run_skipped`, from the remote cache: the archive a run uploads holds the outputs it skipped.
+"""
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the first build writes `dist/a.js` and `dist/b.js`" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 1",
+    "a + 2",
+  ], comment = "only `src/b.ts` changes" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the build writes `dist/b.js` alone, and its result is stored" },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: an empty local store" },
+  { argv = [
+    "vtt",
+    "rm",
+    "dist/a.js",
+  ], comment = "without the output that the last build skipped" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+  ], comment = "a remote hit of the last build's result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "the hit restored `dist/a.js`" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "remote_hit_restores_an_incremental_build_into_an_empty_worktree"
+comment = """
+The task leaves its outputs and the compiler's build info out of its inputs, so a worktree without them finds the result of an incremental run. The restore brings every output that run left: the one it wrote and the one it skipped.
+"""
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build-portable",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the first build writes `dist/a.js` and `dist/b.js`" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 1",
+    "a + 2",
+  ], comment = "only `src/b.ts` changes" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build-portable",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the build writes `dist/b.js` alone, and its result is stored" },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: an empty local store" },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+  ], comment = "no outputs" },
+  { argv = [
+    "vtt",
+    "rm",
+    "tsconfig.tsbuildinfo",
+  ], comment = "and no build info" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build-portable",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+  ], comment = "a remote hit of the last build's result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "the hit restored both files" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]

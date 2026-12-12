@@ -1,5 +1,6 @@
 //! The files a task put into a worktree, so a hit can remove the ones its
-//! result doesn't have.
+//! result doesn't have, and a run's archive can hold the ones the run left
+//! as they were.
 //!
 //! A hit unpacks its result's archive over the tree. A file that an earlier
 //! run or hit of the task left there, and that the result lacks, would stay:
@@ -8,6 +9,14 @@
 //! for each task in each worktree, the files the task owns there, each with
 //! its [`Stamp`], and a hit first removes the owned files that its archive
 //! lacks.
+//!
+//! A run's archive holds every file the task owns once the run is done: the
+//! files the run wrote, and the owned files it left as they were. An
+//! incremental tool rewrites only the outputs whose sources changed, and the
+//! result depends on the others too, so a hit of it keeps them, and brings
+//! them back into a tree that lacks them. A tool that cleans its output
+//! folder removes its old files itself, so they are gone when the archive is
+//! made and the archive lacks them.
 //!
 //! Only files the task itself put there are owned, and only while they are as
 //! it left them:
@@ -129,6 +138,11 @@ impl OwnedOutputs {
         self.files.is_empty()
     }
 
+    /// The paths of the owned files, sorted.
+    pub fn paths(&self) -> impl Iterator<Item = &RelativePathBuf> {
+        self.files.keys()
+    }
+
     /// # Errors
     ///
     /// Returns an error if encoding or compressing fails.
@@ -153,7 +167,8 @@ impl OwnedOutputs {
 
     /// What the task owns after a run that left `writes`, whatever the run's
     /// exit status: the files it owned that are unchanged under `root`,
-    /// and the files the run wrote, as they are now.
+    /// and the files the run wrote, as they are now. The archive of the run's
+    /// result holds all of them.
     #[must_use]
     pub fn after_run(
         &self,
@@ -518,6 +533,45 @@ mod tests {
 
         let next = previous.after_run(&filter, &RunWrites::default(), &root);
         assert_eq!(names(&next), ["out/a.js"]);
+    }
+
+    /// An incremental tool rewrites only the outputs whose sources changed.
+    /// The run's archive holds the files the task owns after it, so a hit of
+    /// its result keeps the outputs the run left, and brings back one that
+    /// went missing.
+    #[test]
+    fn a_restore_keeps_and_brings_back_the_files_a_run_left_unchanged() {
+        let (_tmp, root) = workspace();
+        let config = config(true, &[], &[]);
+        let filter = OutputFilter::new(&config).unwrap();
+        let no_reads = FxHashSet::default();
+        let tracked_run = |owned: &OwnedOutputs, written: &[&str]| {
+            let written: FxHashSet<RelativePathBuf> = written.iter().copied().map(rel).collect();
+            let writes = RunWrites { globbed: None, tracked: Some((&written, &no_reads)) };
+            owned.after_run(&filter, &writes, &root)
+        };
+        write(&root, "dist/a.js", "a", 50);
+        write(&root, "dist/b.js", "b", 50);
+        let first = tracked_run(&OwnedOutputs::default(), &["dist/a.js", "dist/b.js"]);
+        // The next run rewrites `b.js` alone.
+        write(&root, "dist/b.js", "b, again", 10);
+        let second = tracked_run(&first, &["dist/b.js"]);
+        let files: Vec<&str> = second.paths().map(|path| path.as_str()).collect();
+        assert_eq!(files, ["dist/a.js", "dist/b.js"]);
+
+        let (_cached, cached) = workspace();
+        for path in &files {
+            write(&cached, path, "cached", 30);
+        }
+        let both = ["a.js", "b.js"].map(Str::from);
+        let next = restore(&second, &config, &cached, &files, &root);
+        assert_eq!(listed(&root, "dist"), both.clone().into());
+        assert_eq!(names(&next), files);
+
+        fs::remove_file(root.join("dist/a.js")).unwrap();
+        let next = restore(&next, &config, &cached, &files, &root);
+        assert_eq!(listed(&root, "dist"), both.into());
+        assert_eq!(names(&next), files);
     }
 
     /// The owned files a restore removes, and what stays in `dist`.

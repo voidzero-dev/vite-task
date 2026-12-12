@@ -11,6 +11,7 @@ use std::{
 use rustc_hash::FxHashSet;
 use tokio_util::sync::CancellationToken;
 use vt_glob::path::PathGlobSet;
+use vt_graph::config::ResolvedGlobConfig;
 use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
 use vt_plan::cache_metadata::{CacheMetadata, EnvValueHash};
 use vt_server::Reports;
@@ -31,7 +32,7 @@ use crate::{
         cache::{
             CacheEntryValue, ExecutionCache, archive,
             model::{self, Origin},
-            owned::{self, RunWrites, Stamps},
+            owned::{self, OwnedOutputs, RunWrites, Stamps},
         },
         event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
     },
@@ -96,6 +97,9 @@ pub(super) struct Observed {
     fspy_outcome: Option<TrackingOutcome>,
     /// The files the task's output globs match, if it has output globs.
     globbed_outputs: Option<anyhow::Result<Vec<RelativePathBuf>>>,
+    /// The files the task owns now that the run is done, which the archive
+    /// of the run's result takes. `None` if they couldn't be recorded.
+    owned_outputs: Option<OwnedOutputs>,
 }
 
 /// Read what a finished spawn in cached mode left, and record the files it
@@ -155,7 +159,7 @@ pub(super) fn observe(
         .outputs_before
         .as_ref()
         .zip(globbed_outputs.as_ref().and_then(|outputs| outputs.as_ref().ok()));
-    cache.record_owned_outputs(
+    let owned_outputs = cache.record_owned_outputs(
         metadata,
         &RunWrites {
             globbed: globbed.map(|(before, outputs)| (before, &outputs[..])),
@@ -166,7 +170,7 @@ pub(super) fn observe(
         workspace_root,
     );
 
-    Observed { ignored_input_rels, cache_root, fspy_outcome, globbed_outputs }
+    Observed { ignored_input_rels, cache_root, fspy_outcome, globbed_outputs, owned_outputs }
 }
 
 /// Decide whether a finished, exit-0 spawn may be cached, and store it if so.
@@ -223,7 +227,8 @@ pub(super) async fn update_cache(
         Some(TrackedAccesses::Recorded(_)) | None => {}
     }
 
-    let Observed { ignored_input_rels, cache_root, fspy_outcome, globbed_outputs } = observed;
+    let Observed { ignored_input_rels, cache_root, fspy_outcome, globbed_outputs, owned_outputs } =
+        observed;
 
     if fspy_outcome.is_none() && fspy.is_some() {
         // Task requested fspy auto-inference but this binary was built without
@@ -265,9 +270,10 @@ pub(super) async fn update_cache(
     };
 
     let output_archive = match collect_and_archive_outputs(
-        metadata,
+        &metadata.output_config,
         fspy_outcome.as_ref(),
         globbed_outputs,
+        owned_outputs.as_ref(),
         workspace_root,
         cache_dir,
     ) {
@@ -516,6 +522,14 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
 /// - fspy-tracked writes (already empty when `output_config.includes_auto` is false)
 /// - Positive output globs (always, if configured): the files they match are
 ///   `globbed_outputs`, listed after the run
+/// - `owned_outputs`, the files the task owns once the run is done (see
+///   [`owned`]): next to the files this run wrote, the outputs of an earlier
+///   run or hit that it left as they were. An incremental tool leaves the
+///   outputs whose sources didn't change, and a hit of this result needs
+///   them too. A file that is gone, that changed since the task wrote it, or
+///   that the `output` config no longer takes is no longer owned, so it
+///   isn't added. `None` if the owned files couldn't be recorded: the
+///   archive then holds the files of the two lists above alone.
 /// - Negative output globs and tool-reported `ignoreOutput` paths filter
 ///   fspy-tracked writes before this function receives them
 ///
@@ -526,14 +540,13 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
 /// Returns `Some(archive_filename)` if files or folders were archived, `None`
 /// if there are no outputs.
 fn collect_and_archive_outputs(
-    cache_metadata: &CacheMetadata,
+    output_config: &ResolvedGlobConfig,
     tracking: Option<&TrackingOutcome>,
     globbed_outputs: Option<anyhow::Result<Vec<RelativePathBuf>>>,
+    owned_outputs: Option<&OwnedOutputs>,
     workspace_root: &AbsolutePath,
     cache_dir: &AbsolutePath,
 ) -> anyhow::Result<Option<Str>> {
-    let output_config = &cache_metadata.output_config;
-
     let mut output_files: FxHashSet<RelativePathBuf> = FxHashSet::default();
     let mut output_folders: Vec<RelativePathBuf> = Vec::new();
 
@@ -551,6 +564,10 @@ fn collect_and_archive_outputs(
 
     if let Some(glob_paths) = globbed_outputs {
         output_files.extend(glob_paths?);
+    }
+
+    if let Some(owned_outputs) = owned_outputs {
+        output_files.extend(owned_outputs.paths().cloned());
     }
 
     if output_files.is_empty() && output_folders.is_empty() {
@@ -585,12 +602,143 @@ fn collect_and_archive_outputs(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{fs, sync::Arc};
 
     use rustc_hash::FxHashSet;
-    use vt_path::{AbsolutePath, RelativePathBuf};
+    use tempfile::TempDir;
+    use vt_graph::config::ResolvedGlobConfig;
+    use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
+    use vt_str::Str;
 
-    use super::normalize_ignored_paths;
+    use super::{
+        HashMap, OwnedOutputs, Rebuildable, RunWrites, TrackingOutcome, archive,
+        collect_and_archive_outputs, normalize_ignored_paths,
+    };
+    use crate::session::cache::owned::OutputFilter;
+
+    fn workspace() -> (TempDir, AbsolutePathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        (tmp, root)
+    }
+
+    /// Write `content` to `path` under `root`, making its folders. A file's
+    /// size is part of its stamp, so content of another length changes it.
+    fn write(root: &AbsolutePath, path: &str, content: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+    }
+
+    fn output_config(auto: bool, negative: &[&str]) -> ResolvedGlobConfig {
+        ResolvedGlobConfig {
+            includes_auto: auto,
+            positive_globs: [].into(),
+            negative_globs: negative.iter().map(|glob| Str::from(*glob)).collect(),
+        }
+    }
+
+    /// A finished run of a task with inferred outputs that wrote `written`,
+    /// as [`super::observe`] and [`super::update_cache`] handle it. Returns
+    /// what the task owns after it, and the files its archive holds: with
+    /// the owned files, and as when they couldn't be recorded.
+    fn tracked_run(
+        root: &AbsolutePath,
+        owned: &OwnedOutputs,
+        config: &ResolvedGlobConfig,
+        written: &[&str],
+    ) -> (OwnedOutputs, Vec<Str>, Vec<Str>) {
+        let path_writes: FxHashSet<RelativePathBuf> =
+            written.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect();
+        let read_writes = FxHashSet::default();
+        let writes = RunWrites { globbed: None, tracked: Some((&path_writes, &read_writes)) };
+        let owned = owned.after_run(&OutputFilter::new(config).unwrap(), &writes, root);
+        let tracking = TrackingOutcome {
+            path_reads: HashMap::default(),
+            path_writes,
+            empty_folders: FxHashSet::default(),
+            read_writes,
+            rebuildable: Rebuildable::default(),
+        };
+        let (_cache, cache_dir) = workspace();
+        let archived = |owned: Option<&OwnedOutputs>| {
+            collect_and_archive_outputs(config, Some(&tracking), None, owned, root, &cache_dir)
+                .unwrap()
+                .map(|name| archive::list_output_files(&cache_dir.join(name.as_str())).unwrap())
+                .unwrap_or_default()
+        };
+        let (with_owned, without_owned) = (archived(Some(&owned)), archived(None));
+        (owned, with_owned, without_owned)
+    }
+
+    /// An incremental tool rewrites only the outputs whose sources changed.
+    /// The result of such a run depends on the outputs it left too.
+    #[test]
+    fn a_run_archives_the_owned_files_it_left_unchanged() {
+        let (_tmp, root) = workspace();
+        let config = output_config(true, &[]);
+        write(&root, "dist/a.js", "a");
+        write(&root, "dist/b.js", "b");
+        let (owned, archived, _) =
+            tracked_run(&root, &OwnedOutputs::default(), &config, &["dist/a.js", "dist/b.js"]);
+        assert_eq!(archived, ["dist/a.js", "dist/b.js"]);
+
+        // The next run rewrites `b.js` alone.
+        write(&root, "dist/b.js", "b, again");
+        let (owned, archived, without_owned) = tracked_run(&root, &owned, &config, &["dist/b.js"]);
+        assert_eq!(archived, ["dist/a.js", "dist/b.js"]);
+        // If the owned files can't be recorded, the archive holds what the
+        // run wrote.
+        assert_eq!(without_owned, ["dist/b.js"]);
+
+        // A run that writes nothing archives every file it left.
+        let (_, archived, without_owned) = tracked_run(&root, &owned, &config, &[]);
+        assert_eq!(archived, ["dist/a.js", "dist/b.js"]);
+        assert!(without_owned.is_empty());
+    }
+
+    /// A tool that cleans its output folder removes the files of the state
+    /// before, and a file that something else changed is no longer the
+    /// task's.
+    #[test]
+    fn a_run_does_not_archive_an_owned_file_that_is_gone_or_changed() {
+        let (_tmp, root) = workspace();
+        let config = output_config(true, &[]);
+        for path in ["dist/gone.js", "dist/edited.js", "dist/kept.js"] {
+            write(&root, path, "task");
+        }
+        let all = ["dist/gone.js", "dist/edited.js", "dist/kept.js"];
+        let (owned, archived, _) = tracked_run(&root, &OwnedOutputs::default(), &config, &all);
+        assert_eq!(archived, ["dist/edited.js", "dist/gone.js", "dist/kept.js"]);
+
+        fs::remove_file(root.join("dist/gone.js")).unwrap();
+        write(&root, "dist/edited.js", "by hand");
+        write(&root, "dist/new.js", "task");
+        let (_, archived, _) = tracked_run(&root, &owned, &config, &["dist/new.js"]);
+        assert_eq!(archived, ["dist/kept.js", "dist/new.js"]);
+    }
+
+    #[test]
+    fn a_run_does_not_archive_an_owned_file_the_output_config_no_longer_takes() {
+        let (_tmp, root) = workspace();
+        for path in ["dist/a.js", "dist/b.js", "dist/skip.js"] {
+            write(&root, path, "task");
+        }
+        let all = ["dist/a.js", "dist/b.js", "dist/skip.js"];
+        let (owned, archived, _) =
+            tracked_run(&root, &OwnedOutputs::default(), &output_config(true, &[]), &all);
+        assert_eq!(archived, all);
+
+        // A negative glob now excludes `skip.js`, which is unchanged.
+        let excluding = output_config(true, &["dist/skip.js"]);
+        write(&root, "dist/b.js", "task, again");
+        let (_, archived, _) = tracked_run(&root, &owned, &excluding, &["dist/b.js"]);
+        assert_eq!(archived, ["dist/a.js", "dist/b.js"]);
+
+        // With `output: []` the task has no outputs, so nothing is archived.
+        let (_, archived, _) = tracked_run(&root, &owned, &output_config(false, &[]), &[]);
+        assert!(archived.is_empty());
+    }
 
     #[test]
     fn normalize_ignored_paths_cleans_relative_components() {
