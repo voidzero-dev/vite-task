@@ -1,7 +1,8 @@
 //! The kernel names a tracked process after the launcher it execs. Other
 //! processes must still see the process named after the file it exec'd, as
 //! untracked: `pgrep`, `pkill`, `killall` and `ps` find processes by that
-//! name.
+//! name. The kernel's records of the process under `/proc/<pid>` must
+//! describe the program too.
 #![cfg(target_os = "linux")]
 
 mod test_utils;
@@ -10,14 +11,14 @@ use std::{
     ffi::{CStr, CString, OsStr},
     fs,
     io::{self, BufRead as _, BufReader, Read, Write as _},
-    mem::offset_of,
+    mem::{offset_of, size_of},
     os::{
         fd::AsRawFd as _,
         unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
     },
     path::Path,
     process::{Command, Stdio},
-    ptr::null,
+    ptr::{self, null},
 };
 
 use libc::c_char;
@@ -260,6 +261,115 @@ async fn exec_name_reaches_the_program() -> anyhow::Result<()> {
             let expected = format!("{execfn} {}\n", comm_of(OsStr::new(name)));
             assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
         }
+    })
+    .await?;
+    Ok(())
+}
+
+/// Checks, from inside a tracked process, that the kernel's records of it
+/// describe the program, as they do after an untracked exec.
+fn check_own_records() {
+    // Overwrite `argv[0]` in place, as `setproctitle` and Node's
+    // `process.title` do. The argument strings end where the environment
+    // strings start, and `cmdline` holds them before the overwrite.
+    let cmdline = fs::read("/proc/self/cmdline").unwrap();
+    // SAFETY: the test's environment, which tracked processes inherit, has
+    // entries. Each is a C string.
+    let envs_start = unsafe { *environ }.addr();
+    let args = ptr::with_exposed_provenance_mut::<u8>(envs_start - cmdline.len());
+    // SAFETY: the argument strings lie right below the environment strings,
+    // writable and used by nothing else.
+    let args = unsafe { std::slice::from_raw_parts_mut(args, cmdline.len()) };
+    assert_eq!(args, &cmdline[..], "the argument strings are not below the environment");
+    let title_len = args.iter().position(|&unit| unit == 0).unwrap();
+    args[..title_len].fill(b'x');
+    let cmdline = fs::read("/proc/self/cmdline").unwrap();
+    assert_eq!(String::from_utf8_lossy(&cmdline), String::from_utf8_lossy(args), "cmdline");
+
+    let mut own_envs = Vec::new();
+    // SAFETY: `environ` is a null-terminated array of C strings.
+    unsafe {
+        let mut env = environ;
+        while !(*env).is_null() {
+            own_envs.extend_from_slice(CStr::from_ptr(*env).to_bytes_with_nul());
+            env = env.add(1);
+        }
+    }
+    // Without showing the environment, which may hold secrets.
+    assert!(fs::read("/proc/self/environ").unwrap() == own_envs, "environ differs");
+
+    // `stat` fields, numbered from 1 as in `proc_pid_stat(5)`; field 3 starts
+    // after the last `)`.
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+    let field = |number: usize| fields[number - 3].parse::<usize>().unwrap();
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    let mapping_of = |address: usize| {
+        maps.lines()
+            .find(|line| {
+                let (low, high) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+                (usize::from_str_radix(low, 16).unwrap()..usize::from_str_radix(high, 16).unwrap())
+                    .contains(&address)
+            })
+            .unwrap()
+    };
+    let exe = std::env::current_exe().unwrap();
+    let code = mapping_of(field(26));
+    assert!(code.ends_with(exe.to_str().unwrap()), "startcode is in {code}");
+    let local = 0_u8;
+    let stack = mapping_of(ptr::from_ref(&local).addr());
+    assert_eq!(mapping_of(field(28)), stack, "startstack");
+    assert!(stack.ends_with("[stack]"), "the stack is {stack}");
+
+    let auxv = fs::read("/proc/self/auxv").unwrap();
+    let auxv: Vec<usize> = auxv
+        .as_chunks::<{ size_of::<usize>() }>()
+        .0
+        .iter()
+        .map(|word| usize::from_ne_bytes(*word))
+        .collect();
+    let auxv = auxv.as_chunks::<2>().0;
+    for key in [
+        libc::AT_PHDR,
+        libc::AT_PHENT,
+        libc::AT_PHNUM,
+        libc::AT_ENTRY,
+        libc::AT_BASE,
+        libc::AT_FLAGS,
+        libc::AT_EXECFN,
+        libc::AT_RANDOM,
+    ] {
+        let key = usize::try_from(key).unwrap();
+        let value = auxv.iter().find(|entry| entry[0] == key).map(|entry| entry[1]);
+        // SAFETY: `getauxval` takes any key.
+        let expected = usize::try_from(unsafe { libc::getauxval(key.try_into().unwrap()) });
+        assert_eq!(value, Some(expected.unwrap()), "auxv entry {key}");
+    }
+}
+
+#[test(tokio::test)]
+async fn proc_records_describe_the_program() -> anyhow::Result<()> {
+    // Started by fspy, then by a tracked process.
+    track_fn!((), |(): ()| check_own_records()).await?;
+    track_fn!((), |(): ()| {
+        let records = command_for_fn!((), |(): ()| check_own_records());
+        assert!(Command::from(records).status().unwrap().success());
+    })
+    .await?;
+    Ok(())
+}
+
+/// Where the kernel's records can't change, the program still runs, named
+/// after what it exec'd.
+#[test(tokio::test)]
+async fn programs_run_where_proc_records_cannot_change() -> anyhow::Result<()> {
+    track_fn!((), |(): ()| {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", SHELL]);
+        let deny = libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EPERM).unwrap();
+        // SAFETY: the closure only makes system calls.
+        unsafe { command.pre_exec(move || filter_prctl(libc::PR_SET_MM, deny)) };
+        assert_eq!(name_while_running(&mut command), "sh");
     })
     .await?;
     Ok(())
