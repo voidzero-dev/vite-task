@@ -461,6 +461,21 @@ async fn exe_links_name_programs_to_tracked_observers() -> anyhow::Result<()> {
         let error = fs::read_link(format!("/proc/{pid}/exe")).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
         assert!(child.wait().unwrap().success());
+
+        // The link of a program replaced on disk reaches the replacement, as
+        // a process's own link does.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("replaced");
+        fs::copy(&shell, &program).unwrap();
+        while_running(Command::new(&program).arg0("sh").args(["-c", SHELL]), |pid| {
+            fs::remove_file(&program).unwrap();
+            fs::write(&program, "replacement").unwrap();
+            let exe = format!("/proc/{pid}/exe");
+            let mut deleted = program.clone().into_os_string();
+            deleted.push(" (deleted)");
+            assert_eq!(fs::read_link(&exe).unwrap(), Path::new(&deleted));
+            assert!(fs::read(&exe).unwrap() == b"replacement", "{exe} reads another file");
+        });
     })
     .await?;
     Ok(())

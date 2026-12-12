@@ -44,10 +44,16 @@ impl Program {
         unsafe { slice::from_raw_parts(self.scratch.ptr.as_ptr(), self.len) }
     }
 
-    /// The path as a syscall argument, or `None` for a program that was
-    /// unlinked, which no path reaches.
-    pub fn path_arg(&self) -> Option<usize> {
-        (!self.as_bytes().ends_with(DELETED)).then(|| self.scratch.ptr.as_ptr().expose_provenance())
+    /// The path as a syscall argument. The path of a program that was
+    /// unlinked reaches what replaced it, as this process's own link does.
+    pub fn path_arg(&mut self) -> usize {
+        if let Some(path) = self.as_bytes().strip_suffix(DELETED) {
+            self.len = path.len();
+            // SAFETY: `program` wrote more than `len` bytes at the start of
+            // the scratch, which only `self` accesses.
+            unsafe { self.scratch.ptr.as_ptr().add(self.len).write(0) };
+        }
+        self.scratch.ptr.as_ptr().expose_provenance()
     }
 }
 
@@ -84,15 +90,13 @@ pub fn program(dir: BorrowedFd<'_>) -> Option<Program> {
     // A second try for a process that exec'd between the reads.
     for _ in 0..2 {
         let code = start_code(dir)?;
-        let path = mapped_path(dir, code, window)?;
-        let len = unescape(&window[path], answer)?;
-        // The launcher's own code holds `startcode` while the program loads,
-        // or where its records could not change.
-        if answer[..len] == *link {
-            return None;
-        }
+        let len = mapped_path(dir, code, window)
+            .and_then(|path| unescape(&window[path], answer))
+            // The launcher's own code holds `startcode` while the program
+            // loads, or where its records could not change.
+            .filter(|&len| answer[..len] != *link);
         if start_code(dir)? == code {
-            return Some(Program { scratch, len });
+            return len.map(|len| Program { scratch, len });
         }
     }
     None

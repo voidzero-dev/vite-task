@@ -385,20 +385,20 @@ extern "C" fn dispatch(
         #[cfg(target_arch = "x86_64")]
         Sysno::readlink => unsafe { read_exe_link(CWD_ARG, args[0], args[1], args[2]) }
             // SAFETY: these are the target's arguments for `sysno`.
-            .unwrap_or_else(|| unsafe { intercept(sysno, nr, args, sigmask, private_stack) }),
+            .unwrap_or_else(|| unsafe { intercept(sysno, nr, args, sigmask, private_stack, None) }),
         // SAFETY: these are the target's `readlinkat(dirfd, path, buffer,
         // size)` arguments.
         Sysno::readlinkat => unsafe { read_exe_link(args[0], args[1], args[2], args[3]) }
             // SAFETY: these are the target's arguments for `sysno`.
-            .unwrap_or_else(|| unsafe { intercept(sysno, nr, args, sigmask, private_stack) }),
+            .unwrap_or_else(|| unsafe { intercept(sysno, nr, args, sigmask, private_stack, None) }),
         Sysno::seccomp | Sysno::prctl => install_target_filter(nr, args),
         _ => {
             // SAFETY: these are the arguments the target passed for `sysno`.
-            let (args, _program) = unsafe { follow_exe(sysno, args) };
+            let (args, program) = unsafe { follow_exe(sysno, args) };
             // SAFETY: these are still the target's arguments, with a path
             // that `follow_exe` may have replaced by a target's path, which
-            // `_program` keeps alive.
-            unsafe { intercept(sysno, nr, args, sigmask, private_stack) }
+            // lives in `program`.
+            unsafe { intercept(sysno, nr, args, sigmask, private_stack, program) }
         }
     };
     context.set_result(result);
@@ -553,16 +553,20 @@ fn die_of_sigsys() -> ! {
 
 /// Handles a trapped syscall with the installed interceptor. `private_stack`
 /// is the top of the private stack the handler runs on, or 0 for none.
+/// `program` holds a path that `args` may point to, which lives until the
+/// syscall is made.
 ///
 /// # Safety
 ///
-/// `args` must be the arguments the target passed for `sysno`, numbered `nr`.
+/// `args` must be the arguments the target passed for `sysno`, numbered `nr`,
+/// or point into `program` instead.
 unsafe fn intercept(
     sysno: Sysno,
     nr: usize,
     args: [usize; 6],
     sigmask: u64,
     private_stack: usize,
+    program: Option<Program>,
 ) -> isize {
     // SAFETY: `install` stored a `'static` interceptor before the filter.
     let interceptor = unsafe { &*INTERCEPTOR.load(Ordering::Acquire) };
@@ -579,8 +583,15 @@ unsafe fn intercept(
                 .cast_signed()
         },
         SyscallAction::Return(result) => result,
-        // SAFETY: the interceptor built the exec's arguments in its scratch.
-        SyscallAction::Exec(exec) => unsafe { reclaim::exec(exec, private_stack) },
+        SyscallAction::Exec(exec) => {
+            // The exec's arguments live in its own scratch. A successful exec
+            // never returns, which in a `vfork` child sharing its parent's
+            // memory would leave `program` mapped there.
+            drop(program);
+            // SAFETY: the interceptor built the exec's arguments in its
+            // scratch.
+            unsafe { reclaim::exec(exec, private_stack) }
+        }
     }
 }
 
@@ -743,9 +754,9 @@ unsafe fn follow_exe(sysno: Sysno, mut args: [usize; 6]) -> ([usize; 6], Option<
             (args, None)
         }
         Some(ExeLink::Other(dir)) => {
-            let program = other_exe::program(dir.as_fd());
-            if let Some(path_arg) = program.as_ref().and_then(Program::path_arg) {
-                args[path] = path_arg;
+            let mut program = other_exe::program(dir.as_fd());
+            if let Some(program) = &mut program {
+                args[path] = program.path_arg();
             }
             (args, program)
         }
