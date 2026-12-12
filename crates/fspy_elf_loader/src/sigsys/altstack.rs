@@ -8,10 +8,11 @@
 //! block signals on its way out, would raise `SIGSEGV` instead of `SIGSYS`.
 //!
 //! So `sigaltstack` is virtual. The kernel gets a stack that the runtime
-//! owns, at least as large as the one the target set, and the target reads
-//! back its own. The target's handlers run on the runtime's stack too, and a
-//! query from one of them reports that stack: Go's handlers adopt the
-//! reported stack when they find themselves outside their own.
+//! owns, at least as large as the one the target set unless that size can't
+//! be mapped, and the target reads back its own. The target's handlers run
+//! on the runtime's stack too, and a query from one of them reports that
+//! stack: Go's handlers adopt the reported stack when they find themselves
+//! outside their own.
 //!
 //! The runtime never unmaps these stacks. A thread keeps its stack after
 //! disabling it, and another thread takes it over once its owner has exited.
@@ -22,7 +23,6 @@
 //! than an `AArch64` frame, shares its parent's alternate stack.
 
 use core::{
-    mem::MaybeUninit,
     ptr,
     sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
@@ -86,9 +86,15 @@ const fn byte_size(stack: &stack_t) -> usize {
     stack.ss_size as usize
 }
 
+/// Whether `sp` lies on the `size`-byte stack at `bottom`, as the kernel
+/// decides it.
+const fn contains(bottom: usize, size: usize, sp: usize) -> bool {
+    sp > bottom && sp - bottom <= size
+}
+
 /// Gives the calling thread a stack, which the target sees as disabled.
 pub fn install() {
-    if let Some(altstack) = claim(0, stack::STACK_SIZE) {
+    if let Some(altstack) = claim(0, stack::STACK_SIZE, 0) {
         let stack = altstack.stack(0);
         // SAFETY: `stack` describes a mapping that is never released.
         let _ = unsafe {
@@ -115,8 +121,7 @@ pub unsafe fn sigaltstack(context: &mut Ucontext, args: [usize; 6]) -> isize {
     // Whether the thread ran on it, as the kernel decides: an
     // `SS_AUTODISARM` stack is disabled while a handler runs on it.
     let sp = context.sp();
-    let on_stack =
-        enabled && flags & SS_AUTODISARM == 0 && sp > bottom && sp - bottom <= byte_size(&saved);
+    let on_stack = enabled && flags & SS_AUTODISARM == 0 && contains(bottom, byte_size(&saved), sp);
     let old = if !enabled {
         DISABLED
     } else if on_stack {
@@ -136,23 +141,26 @@ pub unsafe fn sigaltstack(context: &mut Ucontext, args: [usize; 6]) -> isize {
         if let Err(errno) = unsafe { syscalls::syscall2(Sysno::sigaltstack, args[0], 0) } {
             return neg_errno(errno.into_raw().cast_unsigned());
         }
-        let mut new = MaybeUninit::<stack_t>::uninit();
+        let mut new = DISABLED;
         let disabled = DISABLED;
         // SAFETY: the kernel writes a `stack_t` to `new`, then the thread
         // has no alternate stack until the handler returns.
-        let new = unsafe {
-            let _ = syscalls::syscall2(Sysno::sigaltstack, 0, new.as_mut_ptr().expose_provenance());
+        unsafe {
+            let _ = syscalls::syscall2(Sysno::sigaltstack, 0, (&raw mut new).expose_provenance());
             let _ = syscalls::syscall2(
                 Sysno::sigaltstack,
                 (&raw const disabled).expose_provenance(),
                 0,
             );
-            new.assume_init()
-        };
+        }
         let new_flags = new.ss_flags.cast_unsigned();
         if new_flags & SS_DISABLE != 0 {
             context.uc_stack = DISABLED;
-        } else if let Some(altstack) = claim(bottom, byte_size(&new)) {
+        } else if let Some(altstack) = claim(bottom, byte_size(&new), sp)
+            // A size the runtime can't map, which the kernel accepts, gets
+            // a stack of the default size.
+            .or_else(|| claim(bottom, stack::STACK_SIZE, sp))
+        {
             altstack.set_target(&new);
             context.uc_stack = altstack.stack(new_flags & SS_AUTODISARM);
         } else {
@@ -186,14 +194,18 @@ fn stacks() -> impl Iterator<Item = &'static Altstack> {
 
 /// Returns a stack of at least `size` bytes for the calling thread: the one
 /// at `registered`, which only this thread may use, or one that this thread
-/// or an exited thread of this process owns, or a new one. Returns `None`
-/// if none can be mapped.
-fn claim(registered: usize, size: usize) -> Option<&'static Altstack> {
+/// or an exited thread of this process owns, or a new one. Skips the stack
+/// at `sp`, which a handler still runs on after its `SS_AUTODISARM` stack
+/// was disabled. Returns `None` if none can be mapped.
+fn claim(registered: usize, size: usize, sp: usize) -> Option<&'static Altstack> {
     // SAFETY: neither takes arguments.
     let pid = unsafe { syscalls::raw::syscall0(Sysno::getpid as usize) };
     // SAFETY: as above.
     let me = thread_id(pid, unsafe { syscalls::raw::syscall0(Sysno::gettid as usize) });
-    for altstack in stacks().filter(|altstack| altstack.size >= size) {
+    let fits = |altstack: &&Altstack| {
+        altstack.size >= size && !contains(altstack.bottom, altstack.size, sp)
+    };
+    for altstack in stacks().filter(fits) {
         let owner = altstack.owner.load(Ordering::Relaxed);
         let free = altstack.bottom == registered || owner == me || has_exited(owner, pid);
         if free
@@ -206,8 +218,8 @@ fn claim(registered: usize, size: usize) -> Option<&'static Altstack> {
         }
     }
 
-    let size = size.next_multiple_of(align_of::<Altstack>());
-    let bottom = stack::map(size + size_of::<Altstack>())?;
+    let size = size.checked_next_multiple_of(align_of::<Altstack>())?;
+    let bottom = stack::map(size.checked_add(size_of::<Altstack>())?)?;
     let header = ptr::with_exposed_provenance_mut::<Altstack>(bottom + size);
     let mut next = STACKS.load(Ordering::Relaxed);
     // SAFETY: `header` lies in the fresh mapping, above the stack.

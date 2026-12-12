@@ -42,14 +42,10 @@ pub extern "C" fn acquire() -> usize {
 
 /// Maps `size` writable bytes above a guard and returns their address.
 pub fn map(size: usize) -> Option<usize> {
+    let total = GUARD_SIZE.checked_add(size)?;
     // SAFETY: a fresh anonymous mapping aliases nothing.
     let base = unsafe {
-        mm::mmap_anonymous(
-            ptr::null_mut(),
-            GUARD_SIZE + size,
-            ProtFlags::empty(),
-            MapFlags::PRIVATE,
-        )
+        mm::mmap_anonymous(ptr::null_mut(), total, ProtFlags::empty(), MapFlags::PRIVATE)
     }
     .ok()?;
     let stack = base.cast::<u8>().wrapping_add(GUARD_SIZE).cast();
@@ -58,7 +54,7 @@ pub fn map(size: usize) -> Option<usize> {
         .is_err()
     {
         // SAFETY: the mapping is unused.
-        let _ = unsafe { mm::munmap(base, GUARD_SIZE + size) };
+        let _ = unsafe { mm::munmap(base, total) };
         return None;
     }
     Some(stack.expose_provenance())
