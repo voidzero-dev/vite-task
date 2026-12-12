@@ -37,6 +37,9 @@ pub enum LaunchMode {
         /// The signal mask to run the program with. A nested launcher starts
         /// with the mask of the `SIGSYS` handler that exec'd it.
         sigmask: u64,
+        /// Whether the process that exec'd the launcher installed a seccomp
+        /// filter of its own, which the launcher inherits too.
+        target_filter: bool,
     },
 }
 
@@ -78,8 +81,8 @@ mod tests {
         let channel: AccessChannelConf<'_> = wincode::deserialize(&shm_id).unwrap();
         for mode in [
             LaunchMode::Root,
-            LaunchMode::Nested { sigmask: 0 },
-            LaunchMode::Nested { sigmask: u64::MAX },
+            LaunchMode::Nested { sigmask: 0, target_filter: false },
+            LaunchMode::Nested { sigmask: u64::MAX, target_filter: true },
         ] {
             for program in [c"/a:b/c", c"rel/\xff"] {
                 let launch = Launch { mode, channel, program: CStr::<Thin>::from(program) };

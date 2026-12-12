@@ -4,7 +4,10 @@
 use core::{mem::MaybeUninit, ptr::with_exposed_provenance};
 
 use allocator_api2::SliceExt;
-use fspy_elf_loader::{is_native_executable, sigsys::SyscallAction};
+use fspy_elf_loader::{
+    is_native_executable,
+    sigsys::{self, SyscallAction},
+};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_nostd::{
     BorrowedFd, CStr, CWD, Error, Fat, Thin,
@@ -128,7 +131,7 @@ pub unsafe fn handle(
 
     let runtime = runtime();
     let launch = Launch {
-        mode: LaunchMode::Nested { sigmask },
+        mode: LaunchMode::Nested { sigmask, target_filter: sigsys::target_filter() },
         channel: runtime.channel,
         program: c_program.as_c_str().as_thin(),
     }

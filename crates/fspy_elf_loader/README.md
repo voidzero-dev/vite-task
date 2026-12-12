@@ -80,6 +80,10 @@ working under the target:
   signals' handlers are installed with `SIGSYS` left out of their masks.
 - `rt_sigprocmask` is applied to the interrupted context's mask with `SIGSYS`
   left unblocked, since a trap with `SIGSYS` blocked kills the process.
+- A `SIGSYS` the runtime didn't raise, from the target's own seccomp filter or
+  from `kill`, goes to the virtual disposition: the target's handler runs, or
+  an unhandled trap kills the process. A syscall both filters trap reaches the
+  callback first.
 - The process's own `exe` link, such as `/proc/self/exe` or
   `/proc/<pid>/exe`, names the target: `readlink` returns the target's path,
   and trapped syscalls that follow the link get the target's path instead.

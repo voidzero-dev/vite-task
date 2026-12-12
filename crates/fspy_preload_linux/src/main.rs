@@ -111,7 +111,19 @@ mod launcher {
     ];
 
     static INTERCEPTOR: SyscallInterceptor =
-        SyscallInterceptor { syscalls: TRACKED_SYSCALLS, handle };
+        SyscallInterceptor { syscalls: TRACKED_SYSCALLS, handle, observe };
+
+    /// Reports a syscall the traced program's own seccomp filter traps and
+    /// handles, such as a sandbox's brokered `open`.
+    ///
+    /// # Safety
+    ///
+    /// `call` must hold the arguments the traced program passed for its
+    /// syscall.
+    unsafe fn observe(call: &Syscall) {
+        // SAFETY: these are the traced program's arguments for the syscall.
+        unsafe { report::syscall(call.sysno, call.args) };
+    }
 
     /// Reports a trapped syscall's access, or runs an exec through the
     /// nested launcher.
@@ -188,6 +200,9 @@ mod launcher {
             .expect("cannot open the program");
         // `/proc/self/exe` names the program by its resolved path.
         let exe_path = report::fd_path(bump, file.as_raw_fd()).expect("cannot resolve the program");
+        if let LaunchMode::Nested { target_filter: true, .. } = mode {
+            sigsys::set_target_filter();
+        }
         // SAFETY: this fresh single-threaded launcher has not entered the
         // target, and the kernel's auxv describes it.
         let installed = unsafe {
@@ -223,7 +238,7 @@ mod launcher {
             };
             panic!("cannot exec the program untracked: {error:?}");
         }
-        if let LaunchMode::Nested { sigmask } = mode {
+        if let LaunchMode::Nested { sigmask, .. } = mode {
             // `SIGSYS` stays unblocked: a trap with it blocked kills the thread.
             let sigmask = kernel_sigset_t { sig: [sigmask & !(1 << (SIGSYS - 1))] };
             // SAFETY: `sigmask` is a valid kernel `sigset_t`.
