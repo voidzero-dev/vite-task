@@ -69,9 +69,9 @@ async fn hard_link_destination() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// glibc's `renameat2`, looked up at run time, since glibc added it in 2.28,
-/// with the destination relative to a descriptor for its folder.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// The `renameat2` system call, made directly since glibc added its wrapper
+/// in 2.28, with the destination relative to a descriptor for its folder.
+#[cfg(target_os = "linux")]
 #[test(tokio::test)]
 async fn renameat2_destination() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;
@@ -80,23 +80,19 @@ async fn renameat2_destination() -> anyhow::Result<()> {
     let tmp_path_str = tmp_path.to_str().unwrap().to_owned();
     let accesses = track_fn!(tmp_path_str, |tmp_path_str: String| {
         use std::os::fd::AsRawFd as _;
-        type Renameat2 = unsafe extern "C" fn(
-            libc::c_int,
-            *const libc::c_char,
-            libc::c_int,
-            *const libc::c_char,
-            libc::c_uint,
-        ) -> libc::c_int;
-        // SAFETY: the name is a valid C string.
-        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"renameat2".as_ptr()) };
-        assert!(!symbol.is_null(), "glibc has no renameat2");
-        // SAFETY: glibc's `renameat2` has this signature.
-        let renameat2 = unsafe { std::mem::transmute::<*mut libc::c_void, Renameat2>(symbol) };
         let dir = File::open(tmp_path_str).unwrap();
         let dir_fd = dir.as_raw_fd();
         // SAFETY: the descriptor is open and the names are valid C strings.
-        let result =
-            unsafe { renameat2(dir_fd, c"source".as_ptr(), dir_fd, c"destination".as_ptr(), 0) };
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir_fd,
+                c"source".as_ptr(),
+                dir_fd,
+                c"destination".as_ptr(),
+                0,
+            )
+        };
         assert_eq!(result, 0);
     })
     .await?;
@@ -206,7 +202,9 @@ async fn metadata() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+// Skipped on statically linked musl, whose `dlopen` fails without opening
+// the FIFO, so the writers below would wait for a reader forever.
+#[cfg(all(target_os = "linux", not(all(target_env = "musl", target_feature = "crt-static"))))]
 #[test(tokio::test)]
 async fn syscall_during_dlopen() {
     let tmp_dir = tempfile::tempdir().unwrap();

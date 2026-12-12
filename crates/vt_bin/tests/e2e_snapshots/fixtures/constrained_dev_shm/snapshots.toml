@@ -3,6 +3,8 @@ name = "constrained_dev_shm"
 comment = """
 With fspy's shared-memory backing moved to memfd, file-access tracking succeeds without consuming a one-page `/dev/shm` mount.
 """
-cfg = 'all(target_os = "linux", target_env = "gnu")'
+# Skipped on musl: the musl CI job runs in a container, which can't create
+# the user namespace that `vtt small_dev_shm` mounts its `/dev/shm` in.
+cfg = 'all(target_os = "linux", not(target_env = "musl"))'
 ignore = true
 steps = [["vtt", "small_dev_shm", "vt", "run", "stress"]]
