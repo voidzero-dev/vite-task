@@ -186,8 +186,7 @@ impl RunScope {
     /// | Outside GitHub Actions, anywhere else            | `local`     | `local`, `protected`, `shared` | Not known    |
     ///
     /// The protected branches are the default branch and those `config`
-    /// names. With `accept_shared_results`, the rows that accept no `shared`
-    /// results accept them too. "Stores" is which servers' write policy
+    /// names. "Stores" is which servers' write policy
     /// accepts the job's token, see [`Stores`]. Outside GitHub Actions the
     /// run has no such token, and the remote cache's `access` decides.
     ///
@@ -243,14 +242,14 @@ impl RunScope {
                     scope.lineage = Some(Str::from(target));
                     if is_protected(target) {
                         scope.produces = TrustClass::Protected;
-                        scope.accepts_shared = config.accept_shared_results;
+                        scope.accepts_shared = false;
                         scope.stores = Stores::Version2;
                     }
                 }
                 (event, Some(branch)) => {
                     scope.lineage = Some(Str::from(branch));
                     if is_protected(branch) {
-                        scope.accepts_shared = config.accept_shared_results;
+                        scope.accepts_shared = false;
                         if event == "push" {
                             scope.produces = TrustClass::Protected;
                             scope.stores = Stores::Any;
@@ -258,7 +257,7 @@ impl RunScope {
                     }
                 }
                 (_, None) if github.git_ref.starts_with("refs/tags/") => {
-                    scope.accepts_shared = config.accept_shared_results;
+                    scope.accepts_shared = false;
                 }
                 (_, None) => {}
             }
@@ -277,7 +276,7 @@ impl RunScope {
             // request's result from the remote cache.
             scope.produces = TrustClass::Local;
             if scope.lineage.as_deref().is_some_and(is_protected) {
-                scope.accepts_shared = config.accept_shared_results;
+                scope.accepts_shared = false;
             }
         }
         scope.default_branch = Some(default_branch);
@@ -464,20 +463,19 @@ mod tests {
     }
 
     #[test]
-    fn config_names_protected_branches_and_lets_them_accept_shared_results() {
+    fn config_names_protected_branches() {
         let config = CacheSharingConfig {
             protected_branches: vec!["release/1.x".into()],
-            accept_shared_results: true,
             ..CacheSharingConfig::default()
         };
         let scope = resolve(&github("push", "refs/heads/release/1.x"), &config);
-        assert_eq!(row(&scope), (Some("release/1.x"), None, PROTECTED, true, Stores::Any));
+        assert_eq!(row(&scope), (Some("release/1.x"), None, PROTECTED, false, Stores::Any));
         assert_eq!(scope.read_lineages(), [Str::from("release/1.x"), Str::from("main")]);
         // What the default branch produces doesn't change.
         let scope = resolve(&github("push", "refs/heads/main"), &config);
-        assert_eq!(row(&scope), (Some("main"), None, PROTECTED, true, Stores::Any));
+        assert_eq!(row(&scope), (Some("main"), None, PROTECTED, false, Stores::Any));
         let scope = resolve(&github("schedule", "refs/heads/main"), &config);
-        assert_eq!(row(&scope), (Some("main"), None, SHARED, true, Stores::No));
+        assert_eq!(row(&scope), (Some("main"), None, SHARED, false, Stores::No));
     }
 
     #[test]
@@ -524,9 +522,6 @@ mod tests {
         assert_eq!(row(&scope), (Some("feat"), None, LOCAL, true, Stores::No));
         assert_eq!(scope.accepted(), [LOCAL, PROTECTED, SHARED]);
         assert_eq!(scope.accepted_remote(), [Class::Protected, Class::Shared]);
-
-        let lenient = CacheSharingConfig { accept_shared_results: true, ..config };
-        assert_eq!(on("main", &lenient).accepted(), [LOCAL, PROTECTED, SHARED]);
     }
 
     /// A workspace outside a repository knows no branch and reads `main`'s

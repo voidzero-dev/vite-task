@@ -29,16 +29,7 @@ defaultBranch?: string,
  * More branches whose pushes produce `protected` results, as pushes to
  * the default branch do, such as release branches.
  */
-protectedBranches?: Array<string>,
-/**
- * Let runs on the default branch, protected branches and tags restore
- * results that pull requests and other branches produced. Without it
- * they restore only what pushes to protected branches and their merge
- * queues built.
- *
- * Default: `false`
- */
-acceptSharedResults?: boolean, };
+protectedBranches?: Array<string>, };
 
 export type Command = string | Array<string>;
 

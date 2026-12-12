@@ -509,14 +509,6 @@ pub struct UserCacheSharingConfig {
     /// More branches whose pushes produce `protected` results, as pushes to
     /// the default branch do, such as release branches.
     pub protected_branches: Option<Vec<Str>>,
-
-    /// Let runs on the default branch, protected branches and tags restore
-    /// results that pull requests and other branches produced. Without it
-    /// they restore only what pushes to protected branches and their merge
-    /// queues built.
-    ///
-    /// Default: `false`
-    pub accept_shared_results: Option<bool>,
 }
 
 /// [`UserCacheSharingConfig`] with its defaults applied. An empty name counts
@@ -527,7 +519,6 @@ pub struct CacheSharingConfig {
     pub base_branch: Option<Str>,
     pub default_branch: Option<Str>,
     pub protected_branches: Vec<Str>,
-    pub accept_shared_results: bool,
 }
 
 impl From<&UserCacheSharingConfig> for CacheSharingConfig {
@@ -544,7 +535,6 @@ impl From<&UserCacheSharingConfig> for CacheSharingConfig {
                 .filter(|name| !name.is_empty())
                 .cloned()
                 .collect(),
-            accept_shared_results: config.accept_shared_results.unwrap_or(false),
         }
     }
 }
@@ -1226,7 +1216,6 @@ mod tests {
                 "baseBranch": "release",
                 "defaultBranch": "trunk",
                 "protectedBranches": ["release", ""],
-                "acceptSharedResults": true,
             },
         }))
         .unwrap();
@@ -1238,7 +1227,6 @@ mod tests {
                 base_branch: Some("release".into()),
                 default_branch: Some("trunk".into()),
                 protected_branches: vec!["release".into()],
-                accept_shared_results: true,
             }
         );
         // Sharing settings don't change which commands are cached.

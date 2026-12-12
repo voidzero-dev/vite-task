@@ -1,9 +1,4 @@
 {
-  "cache": {
-    "sharing": {
-      "acceptSharedResults": false
-    }
-  },
   "tasks": {
     "read": {
       "command": "vtt print-file src/a.txt",
