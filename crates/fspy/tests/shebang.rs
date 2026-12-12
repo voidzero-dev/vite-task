@@ -9,9 +9,8 @@ use std::{
 
 use fspy::PathAccess;
 use test_log::test;
-use test_utils::{assert_contains, assert_includes};
+use test_utils::{assert_contains, assert_includes, track};
 use tokio::fs;
-use tokio_util::sync::CancellationToken;
 
 #[test(tokio::test)]
 async fn spawn_sh_shebang() -> anyhow::Result<()> {
@@ -54,9 +53,7 @@ async fn spawn_root_shebang_script() -> anyhow::Result<()> {
 
     let mut command = fspy::Command::new(&script_path);
     command.stdout(Stdio::null());
-    let termination = command.spawn(CancellationToken::new()).await?.wait_handle.await?;
-    assert!(termination.status.success());
-    let accesses = termination.path_accesses?;
+    let accesses = track(command).await?;
 
     assert_contains(&accesses, &script_path, PathAccess::Read);
     assert_includes(&accesses, Path::new("/bin/sh"), PathAccess::Read);
