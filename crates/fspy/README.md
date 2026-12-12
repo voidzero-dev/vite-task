@@ -8,6 +8,8 @@ Run a command and capture all the paths it tries to access.
 
 When seccomp is unavailable, such as in a sandbox that blocks it, the program runs untracked and `fspy` reports `TrackingIncomplete::SeccompInstallFailed`.
 
+A tracked process's `/proc/<pid>/exe` link names the launcher. The launcher points the process's name and its other `/proc/<pid>` records at the program, and tracked processes see the program in each other's `exe` links, but untracked processes see the launcher there.
+
 ## macOS implementation
 
 It uses `DYLD_INSERT_LIBRARIES` to inject a shared library that intercepts file system calls. The implementation is in `src/macos`.
