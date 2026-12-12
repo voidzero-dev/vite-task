@@ -7,7 +7,10 @@
 mod test_utils;
 
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
+    fs,
+    io::{BufRead as _, BufReader},
+    process::{Command, Stdio},
     ptr::{null, null_mut},
 };
 
@@ -17,22 +20,37 @@ fn mappings() -> usize {
     std::fs::read_to_string("/proc/self/maps").unwrap().lines().count()
 }
 
+/// Returns how many bytes this process maps.
+fn mapped_size() -> usize {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let size = status.lines().find_map(|line| line.strip_prefix("VmSize:")).unwrap();
+    size.trim().strip_suffix(" kB").unwrap().parse::<usize>().unwrap() << 10
+}
+
 /// Runs `/bin/true` with `env` through `posix_spawn` and waits for it.
 /// Returns the error `posix_spawn` reports.
 fn spawn_true(env: &CString) -> i32 {
-    let argv = [c"true".as_ptr().cast_mut(), null_mut()];
-    let envp = [env.as_ptr().cast_mut(), null_mut()];
+    spawn(c"/bin/true", &[c"true"], &[env.as_c_str()])
+}
+
+/// Runs `path` with `args` and `env` through `posix_spawn` and waits for it.
+/// Returns the error `posix_spawn` reports.
+fn spawn(path: &CStr, args: &[&CStr], env: &[&CStr]) -> i32 {
+    let pointers = |strings: &[&CStr]| {
+        strings.iter().map(|string| string.as_ptr().cast_mut()).chain([null_mut()]).collect()
+    };
+    let (arg_pointers, env_pointers): (Vec<_>, Vec<_>) = (pointers(args), pointers(env));
     let mut pid = 0;
-    // SAFETY: the path is a C string, and `argv` and `envp` are
-    // NULL-terminated arrays of C strings.
+    // SAFETY: the path is a C string, and the pointers are NULL-terminated
+    // arrays of C strings.
     let error = unsafe {
         libc::posix_spawn(
             &raw mut pid,
-            c"/bin/true".as_ptr(),
+            path.as_ptr(),
             null(),
             null(),
-            argv.as_ptr(),
-            envp.as_ptr(),
+            arg_pointers.as_ptr(),
+            env_pointers.as_ptr(),
         )
     };
     if error == 0 {
@@ -63,6 +81,35 @@ async fn spawns_leave_no_mappings_behind() -> anyhow::Result<()> {
         }
         let grown = mappings().saturating_sub(before);
         assert!(grown < 20, "{grown} more mappings after 250 spawns");
+    })
+    .await?;
+    Ok(())
+}
+
+/// Spawns through another tracked process's `exe` link leave the parent's
+/// memory about as it was.
+#[test(tokio::test)]
+async fn spawns_through_exe_links_leave_no_memory_behind() -> anyhow::Result<()> {
+    track_fn!((), |(): ()| {
+        let mut other = Command::new("/bin/sh")
+            .args(["-c", "echo ready; read line; true"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Once it runs, its link names its program.
+        BufReader::new(other.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
+        let exe = CString::new(format!("/proc/{}/exe", other.id())).unwrap();
+        let spawn_exe = || spawn(&exe, &[c"sh", c"-c", c"true"], &[]);
+        assert_eq!(spawn_exe(), 0);
+        let before = mapped_size();
+        for _ in 0..200 {
+            assert_eq!(spawn_exe(), 0);
+        }
+        let grown = mapped_size().saturating_sub(before);
+        assert!(grown < 1 << 20, "{grown} more bytes mapped after 200 spawns");
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
     })
     .await?;
     Ok(())
