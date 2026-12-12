@@ -28,7 +28,7 @@ $ vtt write-file dist/output.txt built
 
 ## `VP_REMOTE_CACHE=read-write remote-cache-server run --github-actions vt run build`
 
-A remote hit downloads the output archive. The run stores no result, only its manifest.
+A remote hit downloads the output archive. No task ran, so the run stores nothing: no result and no manifest.
 
 ```
 $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
@@ -37,7 +37,6 @@ $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [1]
 [remote-cache] GET /blob/1 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt print-file dist/output.txt`
@@ -76,7 +75,7 @@ No result is stored for the changed input. The newest run manifest lists the tas
 ```
 $ vtt write-file dist/output.txt built ○ cache miss: input files changed, executing
 
-[remote-cache] POST /fetch 200 exact [-, -]
+[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 ```

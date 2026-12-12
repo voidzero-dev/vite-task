@@ -31,7 +31,7 @@ As on another machine: the local store is empty.
 
 ## `VP_REMOTE_CACHE=read-write ACTIONS_ID_TOKEN_REQUEST_TOKEN=merge-queue VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run read`
 
-A merge queue run for `main` reads the index of `main` and restores the `protected` result. It stores its manifest.
+A merge queue run for `main` reads the index of `main` and restores the `protected` result. No task ran, so it stores no manifest.
 
 ```
 $ vtt print-file src/a.txt ◉ remote cache hit, replaying
@@ -41,7 +41,6 @@ vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /store 200
 ```
 
 ## `vtt write-file src/a.txt 2`

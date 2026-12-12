@@ -1497,7 +1497,6 @@ impl ExecutionCache {
                 selector,
                 view.as_deref(),
                 !includes_auto,
-                hit.source == CacheHitSource::Remote,
                 ManifestTask {
                     task,
                     key: key_bytes,

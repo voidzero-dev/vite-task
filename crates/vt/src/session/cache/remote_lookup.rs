@@ -232,10 +232,10 @@ struct PendingManifest {
     endpoint: Arc<RemoteEndpoint>,
     lineage: Str,
     tasks: Vec<ManifestTask>,
-    /// Whether a task ran or was restored from the remote cache. A run whose
-    /// tasks all hit locally found the states an earlier manifest lists, so
-    /// it stores none.
-    new_states: bool,
+    /// Whether a task ran. A run whose tasks all hit built no state, so it
+    /// stores no manifest: a later miss is explained against the newest run
+    /// that built one.
+    ran: bool,
     /// Set when one of the run's stores fails: the remote cache rejects the
     /// run's writes or is down, and would answer the manifest the same way.
     store_failed: Arc<AtomicBool>,
@@ -255,15 +255,15 @@ pub(super) struct RunManifests {
 type FetchedManifests = Arc<OnceCell<Arc<[Manifest]>>>;
 
 impl RunManifests {
-    /// List `task` in the manifest that the run stores for `lineage`.
-    /// `new_state` says that the task ran or was restored from the remote
-    /// cache. Returns the flag to set when a store of the task fails.
+    /// List `task` in the manifest that the run stores for `lineage`. `ran`
+    /// says that the task ran, and `false` that it hit. Returns the flag to
+    /// set when a store of the task fails.
     fn add(
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lineage: &Str,
         task: ManifestTask,
-        new_state: bool,
+        ran: bool,
     ) -> Arc<AtomicBool> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let manifest = pending.iter_mut().find(|manifest| {
@@ -271,7 +271,7 @@ impl RunManifests {
         });
         if let Some(manifest) = manifest {
             manifest.tasks.push(task);
-            manifest.new_states |= new_state;
+            manifest.ran |= ran;
             return Arc::clone(&manifest.store_failed);
         }
         let store_failed = Arc::default();
@@ -279,7 +279,7 @@ impl RunManifests {
             endpoint: Arc::clone(endpoint),
             lineage: lineage.clone(),
             tasks: vec![task],
-            new_states: new_state,
+            ran,
             store_failed: Arc::clone(&store_failed),
         });
         store_failed
@@ -1057,9 +1057,10 @@ impl ExecutionCache {
     }
 
     /// What a run that writes to the remote cache does after a hit: list the
-    /// task in the run's manifest, and after a remote hit store the selector
-    /// and the index entry that a lookup of its lineage wouldn't reach, in
-    /// the background. A local hit read no index, so it stores neither.
+    /// task in the manifest that the run stores if one of its tasks runs,
+    /// and after a remote hit store the selector and the index entry that a
+    /// lookup of its lineage wouldn't reach, in the background. A local hit
+    /// read no index, so it stores neither.
     #[expect(clippy::too_many_arguments, reason = "everything one hit may store")]
     pub(super) fn after_hit(
         &self,
@@ -1069,14 +1070,13 @@ impl ExecutionCache {
         selector: &Arc<[u8]>,
         view: Option<&RemoteView>,
         skip_index: bool,
-        remote_hit: bool,
         manifest_task: ManifestTask,
     ) {
         let Ok(endpoint) = self.remote_clients.endpoint(remote_config) else {
             return;
         };
         let store_failed =
-            self.manifests.add(&endpoint, &scope.index_lineage(), manifest_task, remote_hit);
+            self.manifests.add(&endpoint, &scope.index_lineage(), manifest_task, false);
         let Some(view) = view else {
             return;
         };
@@ -1101,9 +1101,10 @@ impl ExecutionCache {
         self.uploads.spawn(upload, Arc::default());
     }
 
-    /// Store one manifest per remote cache and lineage this run wrote to,
-    /// listing the tasks it ran or hit. Call it once the run's other stores
-    /// are done: a manifest goes to a remote cache that took them. The run
+    /// Store one manifest per remote cache and lineage in which a task of
+    /// this run ran, listing the tasks it ran or hit. Call it once the run's
+    /// other stores are done: a manifest goes to a remote cache that took
+    /// them. The run
     /// waits for the manifests up to [`MANIFEST_STORE_WAIT`], or until
     /// `interrupt_token` is cancelled, and a manifest that isn't stored by
     /// then is dropped.
@@ -1115,8 +1116,8 @@ impl ExecutionCache {
             return;
         }
         let stores = pending.into_iter().filter_map(|manifest| {
-            let PendingManifest { endpoint, lineage, tasks, new_states, store_failed } = manifest;
-            if !new_states || store_failed.load(Ordering::Relaxed) {
+            let PendingManifest { endpoint, lineage, tasks, ran, store_failed } = manifest;
+            if !ran || store_failed.load(Ordering::Relaxed) {
                 return None;
             }
             // A manifest past the size limit isn't stored. That loses the

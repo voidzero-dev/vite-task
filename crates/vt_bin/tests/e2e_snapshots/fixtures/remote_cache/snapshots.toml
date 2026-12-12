@@ -158,7 +158,7 @@ steps = [
       "VP_REMOTE_CACHE",
       "read-write",
     ],
-  ], comment = "A remote hit downloads the output archive. The run stores no result, only its manifest." },
+  ], comment = "A remote hit downloads the output archive. No task ran, so the run stores nothing: no result and no manifest." },
   { argv = [
     "vtt",
     "print-file",
