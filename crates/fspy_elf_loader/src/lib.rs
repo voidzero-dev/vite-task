@@ -24,6 +24,7 @@ use linux_raw_sys::auxvec::AT_PAGESZ;
 
 mod image;
 mod mapping;
+mod records;
 pub mod sigsys;
 mod stack;
 
@@ -110,7 +111,7 @@ pub unsafe fn exec_elf<'a>(
     let executable_image = executable.map(page_size);
     let interpreter_image = interpreter.as_ref().map(|file| file.map(page_size));
     // SAFETY: the caller supplies live auxiliary payloads from this process.
-    let stack = unsafe {
+    let (stack, strings) = unsafe {
         stack::build(
             execfn,
             argv,
@@ -125,6 +126,8 @@ pub unsafe fn exec_elf<'a>(
     // at the executable. It uses that value to hand off after linking.
     // Without PT_INTERP, AT_BASE is 0 and the executable's e_entry starts.
     let entry = interpreter_image.as_ref().map_or(executable_image.entry, |image| image.entry);
+    // SAFETY: `stack::build` laid out the stack.
+    unsafe { records::publish(&executable_image.code, stack, &strings) };
     // File mappings keep their backing storage alive after close. Release
     // only our parsing views and descriptors, then retain the execution maps
     // so Rust destructors cannot unmap code the target is about to use.

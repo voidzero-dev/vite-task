@@ -15,6 +15,7 @@
 
 use core::{
     mem::{align_of, size_of},
+    ops::Range,
     ptr,
 };
 
@@ -37,6 +38,14 @@ const CAPACITY: usize = 8 * 1024 * 1024;
 // argv/envp fails loudly during loading instead of immediately SIGSEGVing at
 // process entry.
 const MIN_STACK_HEADROOM: usize = 64 * 1024;
+
+/// Where the argument and environment strings lie, which the kernel records
+/// for `/proc/<pid>/cmdline` and `environ`. The environment strings directly
+/// follow the argument strings.
+pub struct Strings {
+    pub args: Range<usize>,
+    pub envs: Range<usize>,
+}
 
 struct Builder {
     mapping: Mapping,
@@ -117,11 +126,16 @@ impl Builder {
         self.copy(value.count().as_units_with_nul())
     }
 
+    /// The address of the lowest payload byte.
+    fn payloads(&self) -> usize {
+        add(self.mapping.ptr.as_ptr().addr(), self.strings)
+    }
+
     fn args_envs<'a>(
         &mut self,
         argv: impl Iterator<Item = CStr<'a, Thin>>,
         envp: impl Iterator<Item = CStr<'a, Thin>>,
-    ) {
+    ) -> Strings {
         let argc_slot = self.word_count;
         self.push(0);
         let pointers_start = self.word_count;
@@ -141,6 +155,7 @@ impl Builder {
         // the last environment entry back to argv[0], because allocation grows
         // downward. The result is contiguous argv strings followed by envp.
         // libuv relies on this layout when updating the process title.
+        let end = self.payloads();
         for index in (pointers_start..self.word_count).rev() {
             let source = self.words_mut()[index];
             if source == 0 {
@@ -151,6 +166,11 @@ impl Builder {
             let string = unsafe { CStr::from_ptr(ptr::with_exposed_provenance(source)) };
             self.words_mut()[index] = self.string(string);
         }
+        let envs_start = match self.words_mut()[add(add(pointers_start, argument_count), 1)] {
+            0 => end,
+            first_env => first_env,
+        };
+        Strings { args: self.payloads()..envs_start, envs: envs_start..end }
     }
 
     fn aux(&mut self, key: u32, value: usize) {
@@ -190,9 +210,9 @@ pub unsafe fn build<'a>(
     image: &Image,
     interpreter: Option<&Image>,
     page: usize,
-) -> *mut usize {
+) -> (*mut usize, Strings) {
     let mut stack = Builder::new(page);
-    stack.args_envs(argv, envp);
+    let strings = stack.args_envs(argv, envp);
     for mut entry in inherited {
         let Ok(key) = u32::try_from(entry.key) else {
             stack.push(entry.key);
@@ -249,7 +269,7 @@ pub unsafe fn build<'a>(
     // argv[0] without changing which pathname AT_EXECFN reports.
     stack.aux(abi::AT_EXECFN, execfn);
     stack.aux(abi::AT_NULL, 0);
-    stack.finish()
+    (stack.finish(), strings)
 }
 
 #[cfg(test)]
@@ -269,7 +289,7 @@ mod tests {
                 let thin = |value: &'static core::ffi::CStr| {
                     CStr::from_units_with_nul(value.to_bytes_with_nul()).unwrap().as_thin()
                 };
-                builder.args_envs(
+                let strings = builder.args_envs(
                     args[..argc].iter().copied().map(thin),
                     envs[..envc].iter().copied().map(thin),
                 );
@@ -286,11 +306,14 @@ mod tests {
                 assert_eq!(stack.args().len(), argc);
                 assert_eq!(stack.envs().len(), envc);
                 let mut previous_end = None;
-                for (actual, expected) in stack
+                // Where the argument and environment strings start and end.
+                let mut bounds = [None; 4];
+                for (index, (actual, expected)) in stack
                     .args()
                     .iter()
                     .chain(stack.envs())
                     .zip(args[..argc].iter().chain(&envs[..envc]))
+                    .enumerate()
                 {
                     let actual = actual.count();
                     assert_eq!(actual.as_units_with_nul(), expected.to_bytes_with_nul());
@@ -298,8 +321,19 @@ mod tests {
                     if let Some(end) = previous_end {
                         assert_eq!(start, end, "argv and envp strings must be contiguous");
                     }
-                    previous_end = Some(add(start, actual.as_units_with_nul().len()));
+                    let end = add(start, actual.as_units_with_nul().len());
+                    let kind = if index < argc { 0 } else { 2 };
+                    bounds[kind].get_or_insert(start);
+                    bounds[kind + 1] = Some(end);
+                    previous_end = Some(end);
                 }
+                // Strings of a kind that has none are empty, where the next
+                // kind starts or the last one ends.
+                let end = bounds[3].or(bounds[1]).unwrap_or(strings.envs.end);
+                let envs_start = bounds[2].unwrap_or(end);
+                let args_start = bounds[0].unwrap_or(envs_start);
+                assert_eq!(strings.args, args_start..envs_start);
+                assert_eq!(strings.envs, envs_start..end);
             }
         }
     }
@@ -333,7 +367,8 @@ mod tests {
                 None,
                 page,
             )
-        };
+        }
+        .0;
         // SAFETY: build returned a complete initial stack.
         let stack = unsafe { InitialStack::from_ptr(sp) };
         let aux_random = stack
