@@ -117,8 +117,9 @@ pub enum PathAccess<'a> {
     Write(&'a IpcPath),
     ReadWrite(&'a IpcPath),
     ReadDir(&'a IpcPath),
-    /// The new path of a rename. What is there after the call, a file or a
-    /// whole folder, was put there without being opened.
+    /// The new path of a rename, or of a clone of a folder on macOS. What is
+    /// there after the call, a file or a whole folder, was put there without
+    /// being opened.
     RenameTarget(&'a IpcPath),
     /// A folder made by `mkdir`, recorded whether or not the call succeeded,
     /// so the folder may have been there already.
