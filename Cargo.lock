@@ -1635,6 +1635,7 @@ dependencies = [
  "linux-raw-sys 0.12.1",
  "syscalls",
  "tempfile",
+ "wincode",
  "windows-sys 0.101.0",
 ]
 
