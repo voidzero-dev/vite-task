@@ -1,6 +1,6 @@
 # jest_worker_threads_swc_plugin
 
-Jest runs the test file on a worker thread, where `next/jest` transforms it with Next.js's SWC and its `@swc/plugin-remove-console` wasm plugin. On Linux, the wasm runtime gives the thread an alternate signal stack and unmaps it, still registered, when Jest ends the thread. Jest's durations vary, so they're redacted.
+Jest runs the test file on a worker thread, where `next/jest` transforms it with Next.js's SWC and its `@swc/plugin-remove-console` wasm plugin. On Linux, the wasm runtime gives the thread an alternate signal stack and unmaps it, still registered, when Jest ends the thread. Jest's durations vary, so they're redacted, and Jest's `√` mark for a passed test on Windows is shown as `✓`.
 
 ## `vt run test`
 
