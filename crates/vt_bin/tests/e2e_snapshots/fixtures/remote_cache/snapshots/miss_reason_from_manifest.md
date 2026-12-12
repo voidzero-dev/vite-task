@@ -12,7 +12,6 @@ $ vtt write-file dist/output.txt built
 
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
@@ -35,8 +34,6 @@ No result is stored for the changed command. The newest run manifest lists the t
 $ vtt write-file dist/output.txt rebuilt ○ cache miss: args changed, executing
 
 [remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 ```

@@ -34,8 +34,6 @@ vt run: 0/2 cache hit (0%), 2/2 successful. remote-cache#build (and 1 more) not 
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 ```
 
 ## `vt run --last-details`

@@ -14,7 +14,6 @@ $ vtt write-file dist/output.txt built
 
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
@@ -26,7 +25,6 @@ $ vtt print checked
 checked
 
 [remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200

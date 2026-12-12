@@ -18,7 +18,6 @@ $ vtt write-file dist/output.txt built
 [remote-cache] POST /fetch drop
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 503
 [remote-cache] POST /store 429
 [remote-cache] POST /store drop

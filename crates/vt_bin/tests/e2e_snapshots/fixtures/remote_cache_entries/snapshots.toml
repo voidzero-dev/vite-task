@@ -124,6 +124,7 @@ steps = [
 
 [[e2e]]
 name = "miss_reason_from_newest_manifest"
+comment = "A machine without a run of its own explains a miss against the newest run manifest that lists the task. `listed` infers its inputs, so the result that the manifest names holds what each file had."
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -137,7 +138,7 @@ steps = [
     "--github-actions",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "VP_REMOTE_CACHE",
@@ -151,8 +152,8 @@ steps = [
   [
     "vtt",
     "write-file",
-    "src/b.txt",
-    "x",
+    "list.txt",
+    "parts/b.txt",
   ],
   { argv = [
     "remote-cache-server",
@@ -160,7 +161,7 @@ steps = [
     "--github-actions",
     "vt",
     "run",
-    "build",
+    "listed",
   ], envs = [
     [
       "VP_REMOTE_CACHE",
@@ -170,12 +171,12 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The result for `src/b.txt` with x is stored, and the run's manifest names it." },
+  ], comment = "The result for the list that names `parts/b.txt` is stored, and the run's manifest names it." },
   [
     "vtt",
-    "write-file",
-    "src/b.txt",
-    "y",
+    "cp",
+    "parts/c.txt",
+    "parts/b.txt",
   ],
   [
     "vt",
@@ -187,8 +188,8 @@ steps = [
     "run",
     "vt",
     "run",
-    "build",
-  ], comment = "No result matches. The miss is explained against the result that the newest run manifest names, in which `src/b.txt` had other contents. The older run had no `src/b.txt`." },
+    "listed",
+  ], comment = "No result matches. The miss is explained against the result that the newest run manifest names, in which `parts/b.txt` had other contents. The older run had another `list.txt`." },
   [
     "remote-cache-server",
     "stop",
@@ -575,7 +576,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The result for 2 has expired, so the lookup finds nothing. The newest run manifest names that result, so the miss has no entry to compare with." },
+  ], comment = "The result for 2 has expired, so the lookup finds nothing. The newest run manifest lists the task in this state, so the miss has no entry to compare with." },
   [
     "vtt",
     "write-file",
@@ -605,7 +606,118 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The result for 1 has expired too, so the run misses." },
+  ], comment = "The result for 1 has expired too, so the run misses. The newest run manifest lists the task with the files of 2, so the miss says that the input files changed." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "tool_env_states"
+comment = "`target` names its inputs and asks vt for `TARGET` while it runs. An env that a tool asks for is in no key, so the results of two values are entries of one key. A lookup is one fetch, and it takes the entry whose env matches."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "target",
+  ], envs = [
+    [
+      "TARGET",
+      "web",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The lookup is one fetch: the task infers no inputs, so it has no index to read. The run stores the result and its manifest." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "target",
+  ], envs = [
+    [
+      "TARGET",
+      "node",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The key is the same, so the fetch returns the result for web, whose env differs. The result for node becomes the key's second entry." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "target",
+  ], envs = [
+    [
+      "TARGET",
+      "web",
+    ],
+  ], comment = "One fetch returns both entries, newest first. The result for node fails its env check, and the one for web hits." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "target",
+  ], envs = [
+    [
+      "TARGET",
+      "node",
+    ],
+  ], comment = "The local store holds the result for web alone, so the result for node comes from the same remote key." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "target",
+  ], envs = [
+    [
+      "TARGET",
+      "web",
+    ],
+  ], comment = "The local store keeps a result per env state, so the result for web is still there. No request is sent." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "target",
+  ], envs = [
+    [
+      "TARGET",
+      "deno",
+    ],
+  ], comment = "Neither entry has this value, so the run misses after one fetch. The last run here names the env that changed." },
   [
     "remote-cache-server",
     "stop",

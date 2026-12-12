@@ -8,20 +8,23 @@
 //! | ----------- | --------------------------------------- | ------------------ |
 //! | Index entry | wincode([`IndexEntry`])                 |                    |
 //! | Selector    | zstd(wincode(`Selector`))               |                    |
-//! | Result      | zstd(wincode(`CacheEntryValue`))        | The output archive |
+//! | Result      | zstd(wincode([`RemoteValue`]))          | The output archive |
 //! | Manifest    | zstd(wincode([`Manifest`]))             |                    |
 //!
-//! A key keeps its newest entries. Requests still carry an empty
+//! A key keeps its newest entries. Under a result's key those are the states
+//! of the envs the task's tools asked for, which no key covers: a lookup
+//! takes the first entry whose envs match the current ones. Requests still carry an empty
 //! `secondary_key`, which servers that predate these records require, and a
 //! `fallback` response is a miss.
 
 mod retry;
 
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, Read as _, Write as _},
     sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -30,7 +33,7 @@ use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument as _;
-use vt_path::{AbsolutePath, AbsolutePathBuf};
+use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_plan::remote_cache::{
     HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig,
 };
@@ -39,13 +42,16 @@ use vt_remote_cache::{
     PROTOCOL_VERSION, RetryHint, TlsConfig,
     auth::{Anonymous, Auth, GithubOidc},
 };
+use vt_str::Str;
 use wincode::{SchemaRead, SchemaReadOwned, SchemaWrite, error::WriteError};
 
 use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableError};
 use super::{
-    CacheEntryValue, CacheMiss, TaskCacheConfig, archive, deserialize_cache, model::Digest,
+    CacheEntryValue, CacheMiss, TaskCacheConfig, archive, deserialize_cache,
+    model::{Digest, Origin},
     serialize_cache,
 };
+use crate::session::execute::{fingerprint::PostRunFingerprint, pipe::StdOutput};
 
 /// If set, remote cache retries use zero backoff delay while keeping
 /// production attempt counts and circuit-breaker thresholds. Internal: tests
@@ -688,13 +694,66 @@ where
     deserialize_cache(&decompressed).map_err(DecodeValueError::Decode)
 }
 
-/// Encode a result as it's stored in the remote cache.
-pub(super) fn encode_value(value: &CacheEntryValue) -> Result<Vec<u8>, UploadError> {
-    compress_record(value)
+/// A result as the remote cache holds it: a [`CacheEntryValue`] without the
+/// list of files that matched the input globs.
+///
+/// The result's key covers those files through the pre-run fingerprint, so a
+/// run that finds the result matched the same ones. The list would cost every
+/// reader a few bytes for each file a glob matches, whether the task reads
+/// the file or not.
+#[derive(Debug, SchemaWrite, SchemaRead)]
+pub(super) struct RemoteValue {
+    pub post_run_fingerprint: PostRunFingerprint,
+    pub std_outputs: Arc<[StdOutput]>,
+    pub duration: Duration,
+    /// As [`CacheEntryValue::output_archive`], in the store of the run that
+    /// stored the result. A reader only takes from it whether the result has
+    /// an archive.
+    pub output_archive: Option<Str>,
+    pub origin: Origin,
+}
+
+impl RemoteValue {
+    /// The result with `globbed_inputs`, the files matching the input globs
+    /// of the execution that found it.
+    pub(super) fn into_value(
+        self,
+        globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+    ) -> CacheEntryValue {
+        let Self { post_run_fingerprint, std_outputs, duration, output_archive, origin } = self;
+        CacheEntryValue {
+            post_run_fingerprint,
+            std_outputs,
+            duration,
+            globbed_inputs,
+            output_archive,
+            origin,
+        }
+    }
+}
+
+/// Encode a result as it's stored in the remote cache: without the files
+/// that matched its input globs.
+pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadError> {
+    let CacheEntryValue {
+        post_run_fingerprint,
+        std_outputs,
+        duration,
+        globbed_inputs: _,
+        output_archive,
+        origin,
+    } = value;
+    compress_record(&RemoteValue {
+        post_run_fingerprint,
+        std_outputs,
+        duration,
+        output_archive,
+        origin,
+    })
 }
 
 /// Decode a result stored in the remote cache.
-pub(super) fn decode_value(bytes: &[u8]) -> Result<CacheEntryValue, DecodeValueError> {
+pub(super) fn decode_value(bytes: &[u8]) -> Result<RemoteValue, DecodeValueError> {
     decompress_record(bytes)
 }
 
@@ -735,6 +794,9 @@ pub(super) struct ManifestTask {
     pub task: Vec<u8>,
     /// The encoded `CacheEntryKey`: the run's weak-fingerprint fields.
     pub key: Vec<u8>,
+    /// The run's pre-run fingerprint. With an equal `key`, another one says
+    /// that the files matching the task's input globs changed.
+    pub pre_run: Digest,
     pub selector: Digest,
     pub strong: Digest,
 }
@@ -786,6 +848,35 @@ mod tests {
         let selector = Selector::default();
         let encoded = compress_record(&selector).unwrap();
         assert_eq!(decompress_record::<Selector>(&encoded).unwrap(), selector);
+    }
+
+    /// A result in the remote cache goes without the files that matched its
+    /// input globs, and the reader fills them in from its workspace.
+    #[test]
+    fn a_remote_result_leaves_out_the_matched_files() {
+        let files = |count: u64| -> BTreeMap<RelativePathBuf, u64> {
+            (0..count)
+                .map(|index| {
+                    let path = vt_str::format!("src/components/file-{index}.tsx");
+                    (RelativePathBuf::new(path.as_str()).unwrap(), index)
+                })
+                .collect()
+        };
+        let result = |globbed_inputs| CacheEntryValue {
+            post_run_fingerprint: PostRunFingerprint::default(),
+            std_outputs: Arc::new([]),
+            duration: Duration::from_millis(7),
+            globbed_inputs,
+            output_archive: Some(Str::from("archives/ab/result.tar.zst")),
+            origin: Origin::unknown(),
+        };
+        let encoded = encode_value(result(files(1000))).unwrap();
+        assert_eq!(encoded, encode_value(result(BTreeMap::new())).unwrap());
+
+        let decoded = decode_value(&encoded).unwrap().into_value(files(2));
+        assert_eq!(decoded.globbed_inputs, files(2));
+        assert_eq!(decoded.duration, Duration::from_millis(7));
+        assert_eq!(decoded.output_archive.as_deref(), Some("archives/ab/result.tar.zst"));
     }
 
     #[test]
@@ -842,6 +933,7 @@ mod tests {
             tasks: vec![ManifestTask {
                 task: b"task".to_vec(),
                 key: b"key".to_vec(),
+                pre_run: key(),
                 selector: key(),
                 strong: key(),
             }],

@@ -107,7 +107,7 @@ impl StoreLocation {
         }
     }
 
-    /// The store's folder for the cache version `version_dir`, such as `v25`.
+    /// The store's folder for the cache version `version_dir`, such as `v26`.
     #[must_use]
     pub fn store_dir(&self, version_dir: &str) -> AbsolutePathBuf {
         self.root.join(version_dir)

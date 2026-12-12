@@ -400,7 +400,7 @@ impl PostRunFingerprint {
 
 /// Build the current match-set for `query` by enumerating the given env
 /// snapshot and keeping matching UTF-8 names.
-pub(super) fn match_env_query(
+fn match_env_query(
     query: &TrackedEnvQuery,
     envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
 ) -> anyhow::Result<EnvQueryMatches> {
@@ -438,13 +438,13 @@ fn collect_matching_envs(
 
 /// The envs a tracked query matches now.
 #[derive(Default)]
-pub(super) struct EnvQueryMatches {
+struct EnvQueryMatches {
     /// The matched envs with UTF-8 values.
-    pub(super) values: BTreeMap<Str, EnvValueHash>,
+    values: BTreeMap<Str, EnvValueHash>,
     /// The matched envs whose values aren't UTF-8. The JS client errors when
     /// it queries such a value, so each one is a change, which keeps a stale
     /// cache entry from being replayed.
-    pub(super) non_utf8_values: BTreeSet<Str>,
+    non_utf8_values: BTreeSet<Str>,
 }
 
 /// Every difference between the stored match-set of a tracked env query and

@@ -13,12 +13,18 @@
 //! store keys results by it, and a remote cache's server keeps the entries
 //! of each class in a partition of their own.
 //!
-//! A weak fingerprint covers what `vp run` knows before a task starts. A
-//! selector, recorded by an earlier run, says what else the task depends on.
-//! Observed in the current workspace, it gives the strong fingerprint, under
-//! which a run in the same state stored its result.
+//! A weak fingerprint covers a task's config. With the files that match its
+//! input globs it gives the pre-run fingerprint: what `vp run` knows before
+//! the task starts. A selector, recorded by an earlier run, names the other
+//! paths the task depends on. Observed in the current workspace, it gives
+//! the strong fingerprint, under which a run in the same state stored its
+//! result.
+//!
+//! The envs a task's tools asked for are in no key. A result records them,
+//! and a lookup compares them with the current ones once it has the result,
+//! so a strong fingerprint holds one result per state of those envs.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
@@ -28,7 +34,10 @@ use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite, error::WriteResult};
 
 use super::{CACHE_SCHEMA_VERSION, serialize_cache};
-use crate::session::execute::selector::{Observations, Selector};
+use crate::session::execute::{
+    fingerprint::PostRunFingerprint,
+    selector::{Observations, Selector},
+};
 
 /// A 256-bit digest. Every record's key is one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, SchemaWrite, SchemaRead)]
@@ -40,6 +49,13 @@ impl Digest {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
+    }
+
+    /// The digest that `bytes` are.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn from_array(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
     }
 
     /// The digest that `bytes` holds, if it has the length of one.
@@ -105,10 +121,23 @@ impl KeyHasher {
 }
 
 /// The weak fingerprint of the executions whose encoded `CacheEntryKey` is
-/// `key`: everything known before the task runs.
+/// `key`: the task's config, without the content of any file.
 #[must_use]
 pub fn weak_fingerprint(key: &[u8]) -> Digest {
     KeyHasher::new("weak").field(key).finish()
+}
+
+/// The pre-run fingerprint of an execution: its weak fingerprint, and the
+/// files matching its input globs with their hashes. Everything `vp run`
+/// knows before the task starts.
+pub fn pre_run_fingerprint(
+    weak: &Digest,
+    globbed_inputs: &BTreeMap<RelativePathBuf, u64>,
+) -> WriteResult<Digest> {
+    Ok(KeyHasher::new("pre-run")
+        .field(weak.as_bytes())
+        .field(&serialize_cache(globbed_inputs)?)
+        .finish())
 }
 
 /// The digest that names `selector`, from its encoded form.
@@ -116,26 +145,39 @@ pub fn selector_digest(selector: &Selector) -> WriteResult<Digest> {
     Ok(KeyHasher::new("selector").field(&serialize_cache(selector)?).finish())
 }
 
-/// A digest of the files matching a task's input globs, with their hashes.
-pub fn globbed_inputs_digest(
-    globbed_inputs: &std::collections::BTreeMap<RelativePathBuf, u64>,
-) -> WriteResult<Digest> {
-    Ok(KeyHasher::new("globbed-inputs").field(&serialize_cache(globbed_inputs)?).finish())
-}
-
-/// The strong fingerprint of a task in one state: its weak fingerprint, the
-/// selector that says what it depends on, and what those hold.
+/// The strong fingerprint of a task in one state: its pre-run fingerprint,
+/// the selector that names the other paths it depends on, and what those
+/// hold.
 pub fn strong_fingerprint(
-    weak: &Digest,
+    pre_run: &Digest,
     selector: &Digest,
-    globbed_inputs: &Digest,
     observations: &Observations,
 ) -> WriteResult<Digest> {
     Ok(KeyHasher::new("strong")
-        .field(weak.as_bytes())
+        .field(pre_run.as_bytes())
         .field(selector.as_bytes())
-        .field(globbed_inputs.as_bytes())
         .field(&serialize_cache(observations)?)
+        .finish())
+}
+
+/// The strong fingerprint that the run which left `fingerprint` stored its
+/// result under, when `selector` is the digest of its selector: what a
+/// lookup computes when the workspace holds what the run observed.
+pub fn recorded_strong_fingerprint(
+    pre_run: &Digest,
+    selector: &Digest,
+    fingerprint: &PostRunFingerprint,
+) -> WriteResult<Digest> {
+    strong_fingerprint(pre_run, selector, &Observations::recorded(fingerprint))
+}
+
+/// A digest of the envs that the tools of the run which left `fingerprint`
+/// asked for, with the values they got. The local store tells the results of
+/// one strong fingerprint apart by it.
+pub fn envs_digest(fingerprint: &PostRunFingerprint) -> WriteResult<Digest> {
+    Ok(KeyHasher::new("envs")
+        .field(&serialize_cache(&fingerprint.tracked_envs)?)
+        .field(&serialize_cache(&fingerprint.tracked_env_queries)?)
         .finish())
 }
 
@@ -229,10 +271,15 @@ pub fn result_key(strong: &Digest) -> Digest {
 }
 
 /// What names the output archive of the result that the local store keeps for
-/// `strong` in the class `trust`.
+/// `strong` in the class `trust`, from a run whose tools got the envs that
+/// `envs` digests.
 #[must_use]
-pub fn archive_key(trust: TrustClass, strong: &Digest) -> Digest {
-    KeyHasher::new("archive").field(trust.as_str().as_bytes()).field(strong.as_bytes()).finish()
+pub fn archive_key(trust: TrustClass, strong: &Digest, envs: &Digest) -> Digest {
+    KeyHasher::new("archive")
+        .field(trust.as_str().as_bytes())
+        .field(strong.as_bytes())
+        .field(envs.as_bytes())
+        .finish()
 }
 
 /// The key of the list of selectors that the runs of `lineage` recorded for
@@ -258,12 +305,13 @@ pub fn manifest_key(lineage: &str) -> Digest {
 pub const ARCHIVES_DIR: &str = "archives";
 
 /// Where the output archive of the result that the store keeps for `strong`
-/// in the class `trust` sits in the store's folder:
+/// and `envs` in the class `trust` sits in the store's folder:
 /// `archives/<aa>/<key>.tar.zst`, with their [`archive_key`]. Two input
-/// states of a task keep two archives.
+/// states of a task keep two archives, as do two states of the envs its
+/// tools asked for.
 #[must_use]
-pub fn archive_name(trust: TrustClass, strong: &Digest) -> Str {
-    let hex = archive_key(trust, strong).to_hex();
+pub fn archive_name(trust: TrustClass, strong: &Digest, envs: &Digest) -> Str {
+    let hex = archive_key(trust, strong, envs).to_hex();
     vt_str::format!("{ARCHIVES_DIR}/{}/{hex}.tar.zst", &hex[..2])
 }
 
@@ -274,11 +322,14 @@ mod tests {
     #[test]
     fn keys_of_different_records_differ() {
         let digest = KeyHasher::new("weak").finish();
+        let envs = envs_digest(&PostRunFingerprint::default()).unwrap();
         let keys = [
             result_key(&digest),
-            archive_key(TrustClass::Protected, &digest),
-            archive_key(TrustClass::Shared, &digest),
-            archive_key(TrustClass::Local, &digest),
+            archive_key(TrustClass::Protected, &digest, &envs),
+            archive_key(TrustClass::Shared, &digest, &envs),
+            archive_key(TrustClass::Local, &digest, &envs),
+            archive_key(TrustClass::Local, &digest, &digest),
+            pre_run_fingerprint(&digest, &BTreeMap::new()).unwrap(),
             index_key("main", &digest),
             index_key("feat", &digest),
             selector_key(&digest),
@@ -301,11 +352,48 @@ mod tests {
 
     #[test]
     fn archive_name_fans_out_by_the_key_prefix() {
-        let strong = Digest([0xab; Digest::LEN]);
-        let name = archive_name(TrustClass::Local, &strong);
-        let hex = archive_key(TrustClass::Local, &strong).to_hex();
+        let (strong, envs) = (Digest([0xab; Digest::LEN]), Digest([0xcd; Digest::LEN]));
+        let name = archive_name(TrustClass::Local, &strong, &envs);
+        let hex = archive_key(TrustClass::Local, &strong, &envs).to_hex();
         assert_eq!(name, vt_str::format!("archives/{}/{hex}.tar.zst", &hex[..2]));
-        assert_ne!(name, archive_name(TrustClass::Shared, &strong));
+        assert_ne!(name, archive_name(TrustClass::Shared, &strong, &envs));
+        assert_ne!(name, archive_name(TrustClass::Local, &strong, &strong));
+    }
+
+    /// The files an input glob matches are part of the pre-run fingerprint,
+    /// and so of every result's key.
+    #[test]
+    fn the_pre_run_fingerprint_covers_the_matched_files() {
+        let weak = weak_fingerprint(b"key");
+        let files = |hash| BTreeMap::from([(RelativePathBuf::new("src/a.ts").unwrap(), hash)]);
+        let pre_run = |files| pre_run_fingerprint(&weak, &files).unwrap();
+        assert_eq!(pre_run(files(1)), pre_run(files(1)));
+        assert_ne!(pre_run(files(1)), pre_run(files(2)));
+        assert_ne!(pre_run(files(1)), pre_run(BTreeMap::new()));
+        assert_ne!(pre_run(BTreeMap::new()), weak);
+    }
+
+    /// The envs a task's tools asked for are in no key: two runs that got
+    /// different values store under one strong fingerprint, and the envs'
+    /// digest tells their results apart.
+    #[test]
+    fn tool_asked_envs_stay_out_of_the_strong_fingerprint() {
+        use vt_plan::cache_metadata::EnvValueHash;
+
+        let pre_run = pre_run_fingerprint(&weak_fingerprint(b"key"), &BTreeMap::new()).unwrap();
+        let ran_with = |value| PostRunFingerprint {
+            tracked_envs: BTreeMap::from([(Str::from("MODE"), Some(EnvValueHash::new(value)))]),
+            ..PostRunFingerprint::default()
+        };
+        let (dev, prod) = (ran_with("dev"), ran_with("prod"));
+        let selector = selector_digest(&Selector::of(&dev)).unwrap();
+        assert_eq!(selector, selector_digest(&Selector::default()).unwrap());
+        assert_eq!(
+            recorded_strong_fingerprint(&pre_run, &selector, &dev).unwrap(),
+            recorded_strong_fingerprint(&pre_run, &selector, &prod).unwrap()
+        );
+        assert_ne!(envs_digest(&dev).unwrap(), envs_digest(&prod).unwrap());
+        assert_eq!(envs_digest(&dev).unwrap(), envs_digest(&ran_with("dev")).unwrap());
     }
 
     #[test]

@@ -44,7 +44,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The lookup finds no result and no index entry, and no run manifest explains the miss. The run stores the result, and then its manifest. vt run waits for both after the task finishes." },
+  ], comment = "The task names its inputs, so its lookup is one fetch, which finds no result. No run manifest explains the miss. The run stores the result alone, and then its manifest. vt run waits for both after the task finishes." },
   { argv = [
     "remote-cache-server",
     "run",
@@ -188,7 +188,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "No result is stored for the changed input. The newest run manifest names the result of the last run on the main branch, which is fetched and compared for the miss reason. No archive is downloaded." },
+  ], comment = "No result is stored for the changed input. The newest run manifest lists the task's last run on the main branch, which matched other files under the input globs. The manifest holds a digest of them, so the miss reason names no file. No archive is downloaded." },
   [
     "remote-cache-server",
     "stop",
@@ -751,7 +751,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "Outside GitHub Actions, the upload has no token, so the backend rejects it. The task succeeds. The workspace isn't in a repository, so the run reads and writes the index of the runs without a branch, and says so." },
+  ], comment = "Outside GitHub Actions, the upload has no token, so the backend rejects it. The task succeeds. The workspace isn't in a repository, so the run writes to the lineage that the runs without a branch share, and says so." },
   { argv = [
     "vt",
     "run",

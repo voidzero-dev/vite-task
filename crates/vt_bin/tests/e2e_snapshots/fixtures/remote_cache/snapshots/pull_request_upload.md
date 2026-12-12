@@ -17,8 +17,6 @@ vt run: remote-cache#build not uploaded to the remote cache: HTTP status 403. (R
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 403
 ```
 

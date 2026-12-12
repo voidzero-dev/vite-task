@@ -55,7 +55,7 @@ use self::{
     remote::{ManifestTask, ReadError, RemoteClients, RemoteUploads, UploadError},
     remote_lookup::{RemoteView, RunManifests},
     scope::{RunScope, Stores},
-    store::{Candidate, LastRun, Limits, LocalStore, Record, Used},
+    store::{Candidate, LastRun, Limits, LocalStore, Record, StoredResult, Used},
 };
 use super::{
     event::RunKind,
@@ -63,7 +63,7 @@ use super::{
         fingerprint::{PathFingerprint, PostRunFingerprint},
         ignored_paths::relative_cache_root,
         pipe::StdOutput,
-        selector::{Observations, Observer, Selector},
+        selector::{Observer, Selector},
     },
 };
 
@@ -86,13 +86,13 @@ where
     wincode::config::deserialize_exact(bytes, TASK_CACHE_CONFIG)
 }
 
-/// What `vp run` knows of an execution before the task starts: the fields of
-/// its weak fingerprint.
+/// An execution's config: the fields of its weak fingerprint.
 ///
 /// A lookup hashes the key into the weak fingerprint, which finds the
-/// selectors earlier runs recorded. The store also keeps the key of each
-/// worktree's last run of a task whole, so a miss can say which field
-/// changed.
+/// selectors earlier runs recorded. With the files matching the input globs
+/// it gives the pre-run fingerprint, which every result's key derives from.
+/// The store also keeps the key of each worktree's last run of a task whole,
+/// so a miss can say which field changed.
 #[derive(Debug, SchemaWrite, SchemaRead, Serialize, PartialEq, Eq, Clone)]
 pub struct CacheEntryKey {
     /// The spawn fingerprint (command, args, cwd, envs)
@@ -121,7 +121,9 @@ impl CacheEntryKey {
 /// Contains the post-run fingerprint (from fspy), captured outputs,
 /// execution duration, and explicit input file hashes. The fingerprint holds
 /// what the run observed, so a miss can name the file that changed, and the
-/// paths the task wrote and then read, which a hit still has to check.
+/// result's checks, which a lookup runs once it has the result (see
+/// [`Self::check`]): the envs the task's tools asked for, and the paths the
+/// task wrote and then read.
 #[derive(Debug, SchemaWrite, SchemaRead, Serialize)]
 pub struct CacheEntryValue {
     pub post_run_fingerprint: PostRunFingerprint,
@@ -130,7 +132,13 @@ pub struct CacheEntryValue {
     /// Hashes of explicit input files computed from positive globs.
     /// Files matching negative globs are already filtered out.
     /// Path is relative to workspace root, value is `xxHash3_64` of file content.
-    /// Stored in the value (not the key) so changes can be detected and reported.
+    ///
+    /// The pre-run fingerprint covers them, so a result found under its key
+    /// came from a run that matched the same files. The local store keeps
+    /// the list so that a miss can name the file that changed. A result in
+    /// the remote cache goes without it (see `remote::RemoteValue`): it
+    /// would cost every reader a few bytes per matched file, read by the task
+    /// or not. A remote hit fills it in from the workspace.
     pub globbed_inputs: BTreeMap<RelativePathBuf, u64>,
     /// The output archive, relative to the store's folder: the name its
     /// result's key gives it (see [`model::archive_name`]). `None` if no
@@ -138,21 +146,6 @@ pub struct CacheEntryValue {
     pub output_archive: Option<Str>,
     /// Who produced the result.
     pub origin: Origin,
-}
-
-impl CacheEntryValue {
-    /// The strong fingerprint the result is stored under, for executions
-    /// with the weak fingerprint `weak`, when `selector` is the digest of its
-    /// run's selector: what a lookup computes when the workspace holds what
-    /// the run observed.
-    fn strong_fingerprint(&self, weak: &Digest, selector: &Digest) -> WriteResult<Digest> {
-        model::strong_fingerprint(
-            weak,
-            selector,
-            &model::globbed_inputs_digest(&self.globbed_inputs)?,
-            &Observations::recorded(&self.post_run_fingerprint),
-        )
-    }
 }
 
 /// What `vp run -vv` shows of a cached run: everything it depends on, changed
@@ -282,6 +275,13 @@ impl Comparison {
         Self::new(old_key.changes_to(current_key), None, true)
     }
 
+    /// The miss for a task whose previous cached run has the same key and
+    /// another pre-run fingerprint: the files matching its input globs
+    /// changed. Which ones isn't known, and nothing else is compared.
+    fn of_input_files() -> Self {
+        Self::new(vec![Change::InputFiles], None, true)
+    }
+
     /// The comparison, with `baseline` describing the cached run.
     fn with_baseline(self, baseline: Option<Arc<BaselineDetails>>) -> Self {
         Self { baseline, ..self }
@@ -322,6 +322,10 @@ pub enum Change {
     Env { mismatch: EnvMismatch, source: EnvSource },
     /// An input file or folder was added, removed, or modified.
     File { kind: InputChangeKind, path: RelativePathBuf },
+    /// The files matching the task's input globs changed: one was added,
+    /// removed or modified. The cached run comes from another machine, whose
+    /// run manifest holds a digest of those files without their names.
+    InputFiles,
 }
 
 impl Change {
@@ -347,13 +351,14 @@ impl Change {
                 };
                 (6, OrderName::Env(EnvName::new(mismatch.name().as_str())), how)
             }
+            Self::InputFiles => (7, exact(""), 0),
             Self::File { kind, path } => {
                 let how = match kind {
                     InputChangeKind::ContentModified => 0,
                     InputChangeKind::Added => 1,
                     InputChangeKind::Removed => 2,
                 };
-                (7, exact(path.as_str()), how)
+                (8, exact(path.as_str()), how)
             }
         }
     }
@@ -490,22 +495,23 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
 /// Bump this whenever any of them changes in an incompatible way.
 ///
 /// The version names the local store's folder (see
-/// [`cache_schema_dir_name`], e.g. `v25`) and is hashed into every record's
+/// [`cache_schema_dir_name`], e.g. `v26`) and is hashed into every record's
 /// key (see [`model`]). Vite+ builds that pin different versions never open
 /// each other's database and share no remote entries: each keeps its own
 /// cache warm across branch switches, and a cache from a different version is
 /// ignored rather than aborting the run. Bumping the version starts a fresh
 /// cache.
-const CACHE_SCHEMA_VERSION: u32 = 25;
+const CACHE_SCHEMA_VERSION: u32 = 26;
 
-/// Name of the per-version subdirectory (e.g. `v25`) under the task-cache
+/// Name of the per-version subdirectory (e.g. `v26`) under the task-cache
 /// directory that holds the database and output archives for the current
 /// [`CACHE_SCHEMA_VERSION`].
 pub fn cache_schema_dir_name() -> Str {
     vt_str::format!("v{CACHE_SCHEMA_VERSION}")
 }
 
-/// How many selectors a lookup tries in each store. It's also how many
+/// How many selectors a lookup tries in each store, and how many results it
+/// reads under one strong fingerprint in the local store. It's also how many
 /// entries a key keeps on the reference server.
 const MAX_CANDIDATES: usize = 8;
 
@@ -711,10 +717,10 @@ impl Validation {
         )
     }
 
-    /// Check the paths `cache_value`'s task wrote and then read, as
-    /// [`CacheEntryValue::check_self_written`] does.
-    fn check_self_written(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
-        cache_value.check_self_written(
+    /// Run the checks of `cache_value`, as [`CacheEntryValue::check`] does.
+    fn check(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
+        cache_value.check(
+            &self.unfiltered_envs,
             &self.input_negative_globs,
             &self.workspace_root,
             self.cache_root.as_deref(),
@@ -731,33 +737,44 @@ struct Lookup {
     /// `key`, encoded.
     key_bytes: Vec<u8>,
     weak: Digest,
+    /// The weak fingerprint with the files matching the input globs.
+    pre_run: Digest,
     /// The encoded task identity.
     task: Vec<u8>,
-    /// A digest of the files matching the input globs.
-    globbed_inputs: Digest,
     scope: Arc<RunScope>,
     validation: Validation,
     observer: Observer,
-    /// Whether the task's inputs are inferred. When they aren't, the empty
-    /// selector is a candidate without the index naming it.
+    /// Whether the task's inputs are inferred. When they aren't, the task
+    /// has one selector, the empty one, and no index is read for it.
     includes_auto: bool,
     run_kind: RunKind,
 }
 
 impl Lookup {
     /// The strong fingerprint that the selector `digest` gives in the current
-    /// workspace. `None` when no recorded run can have observed what it holds
-    /// now.
-    fn strong(&self, digest: &Digest, selector: &Selector) -> anyhow::Result<Option<Digest>> {
-        let Some(observations) = self.observer.observe(selector)? else {
-            return Ok(None);
-        };
-        Ok(Some(model::strong_fingerprint(
-            &self.weak,
-            digest,
-            &self.globbed_inputs,
-            &observations,
-        )?))
+    /// workspace.
+    fn strong(&self, digest: &Digest, selector: &Selector) -> anyhow::Result<Digest> {
+        let observations = self.observer.observe(selector)?;
+        Ok(model::strong_fingerprint(&self.pre_run, digest, &observations)?)
+    }
+
+    /// The selectors to try in the local store, at most [`MAX_CANDIDATES`]:
+    /// those its index lists for the weak fingerprint, the one of `worktree`'s
+    /// last run first. A task without inference has one, the empty selector,
+    /// and the index isn't read for it.
+    fn local_candidates(
+        &self,
+        store: &LocalStore,
+        worktree: &str,
+    ) -> anyhow::Result<Vec<Candidate>> {
+        if self.includes_auto {
+            return store.candidates(&self.weak, worktree, &self.task, MAX_CANDIDATES);
+        }
+        let selector = Selector::default();
+        Ok(vec![Candidate {
+            digest: model::selector_digest(&selector)?,
+            selector: remote::compress_record(&selector)?,
+        }])
     }
 }
 
@@ -775,6 +792,8 @@ struct Computed {
 #[derive(Debug)]
 pub struct Located {
     used: Used,
+    /// The pre-run fingerprint of the execution that hit.
+    pre_run: Digest,
     /// The compressed selector.
     selector: Arc<[u8]>,
     /// What the lookup read of the remote index, for a remote hit.
@@ -917,7 +936,8 @@ impl ExecutionCache {
     /// Try to hit the cache for an execution, in two phases: its weak
     /// fingerprint finds the selectors earlier runs recorded, and each
     /// selector, observed in the workspace, gives the strong fingerprint a
-    /// matching result is stored under.
+    /// matching result is stored under. A task without inference skips the
+    /// first phase: its one selector is the empty one.
     /// Returns `Ok(Some(Ok(cache_hit)))` on cache hit, `Ok(Some(Err(cache_miss)))`
     /// on miss.
     ///
@@ -955,12 +975,13 @@ impl ExecutionCache {
         let input_negative_globs =
             Arc::new(PathGlobSet::new(&cache_metadata.input_config.negative_globs)?.into_owned());
         let cache_root = relative_cache_root(cache_dir, workspace_root);
+        let weak = model::weak_fingerprint(&key_bytes);
         let lookup = Arc::new(Lookup {
-            weak: model::weak_fingerprint(&key_bytes),
+            weak,
+            pre_run: model::pre_run_fingerprint(&weak, globbed_inputs)?,
             key,
             key_bytes,
             task: serialize_cache(&cache_metadata.execution_cache_key)?,
-            globbed_inputs: model::globbed_inputs_digest(globbed_inputs)?,
             scope: self.scope(),
             validation: Validation {
                 unfiltered_envs: Arc::clone(&cache_metadata.unfiltered_envs),
@@ -970,12 +991,7 @@ impl ExecutionCache {
                 cache_root: cache_root.clone(),
                 file_check,
             },
-            observer: Observer::new(
-                Arc::clone(&cache_metadata.unfiltered_envs),
-                input_negative_globs,
-                Arc::clone(workspace_root),
-                cache_root,
-            ),
+            observer: Observer::new(input_negative_globs, Arc::clone(workspace_root), cache_root),
             includes_auto: cache_metadata.input_config.includes_auto,
             run_kind,
         });
@@ -1110,7 +1126,8 @@ impl ExecutionCache {
 
     /// Update the cache after a successful execution: record its selector,
     /// an index entry and its result in the local store, and name them as
-    /// this worktree's last run of the task. `cache_value.output_archive`
+    /// this worktree's last run of the task. A task without inference
+    /// records its result alone. `cache_value.output_archive`
     /// names the archive the run just wrote into `cache_dir`. It takes the
     /// name its result's key gives it before the result is recorded, so a
     /// result in the store always has its archive, and an earlier state's
@@ -1132,16 +1149,22 @@ impl ExecutionCache {
         let scope = self.scope();
         let key_bytes = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
         let weak = model::weak_fingerprint(&key_bytes);
+        let pre_run = model::pre_run_fingerprint(&weak, &cache_value.globbed_inputs)?;
         let task = serialize_cache(&cache_metadata.execution_cache_key)?;
-        let selector = Selector::of(&cache_value.post_run_fingerprint);
+        // Without inference the run recorded no paths, so this is the empty
+        // selector, which a lookup tries without an index.
+        let includes_auto = cache_metadata.input_config.includes_auto;
+        let fingerprint = &cache_value.post_run_fingerprint;
+        let selector = Selector::of(fingerprint);
         let selector_digest = model::selector_digest(&selector)?;
         let selector_bytes: Arc<[u8]> = remote::compress_record(&selector)?.into();
-        let strong = cache_value.strong_fingerprint(&weak, &selector_digest)?;
+        let strong = model::recorded_strong_fingerprint(&pre_run, &selector_digest, fingerprint)?;
+        let envs = model::envs_digest(fingerprint)?;
         let trust = scope.produces;
         cache_value.origin = scope.origin();
 
         if let Some(written) = cache_value.output_archive.take() {
-            let name = model::archive_name(trust, &strong);
+            let name = model::archive_name(trust, &strong, &envs);
             let (from, to) = (cache_dir.join(written.as_str()), cache_dir.join(name.as_str()));
             if let Some(folder) = to.parent() {
                 std::fs::create_dir_all(folder.as_path())?;
@@ -1151,7 +1174,7 @@ impl ExecutionCache {
         }
 
         let value_bytes = serialize_cache(&cache_value)?;
-        let used = Used { weak, selector: selector_digest, trust, strong };
+        let used = Used { weak, selector: selector_digest, trust, strong, envs };
         self.store.record(
             &Record {
                 worktree: self.worktree.as_str(),
@@ -1159,9 +1182,10 @@ impl ExecutionCache {
                 key: &key_bytes,
                 weak: &weak,
                 selector_digest: &selector_digest,
-                selector: &selector_bytes,
+                selector: includes_auto.then_some(&selector_bytes[..]),
                 trust,
                 strong: &strong,
+                envs: &envs,
                 value: &value_bytes,
                 archive: cache_value.output_archive.as_deref(),
             },
@@ -1177,12 +1201,12 @@ impl ExecutionCache {
         let upload = self.prepare_upload(
             remote_config,
             &scope,
-            &cache_value,
+            cache_value,
             &used,
             &selector_bytes,
             view.as_deref(),
-            !cache_metadata.input_config.includes_auto && selector.is_empty(),
-            ManifestTask { task, key: key_bytes, selector: selector_digest, strong },
+            !includes_auto,
+            ManifestTask { task, key: key_bytes, pre_run, selector: selector_digest, strong },
         );
         match upload {
             Ok(upload) => self.uploads.spawn(upload, Arc::clone(&upload_error)),
@@ -1287,7 +1311,7 @@ impl ExecutionCache {
                         // its result, the next run's task runs.
                         if !archive_path.as_path().exists() {
                             let used = &hit.located.used;
-                            let _ = self.store.remove_result(used.trust, &used.strong);
+                            let _ = self.store.remove_result(used.trust, &used.strong, &used.envs);
                         }
                     }
                 }
@@ -1300,10 +1324,11 @@ impl ExecutionCache {
             );
         }
 
-        let Located { used, selector, view } = &hit.located;
+        let Located { used, pre_run, selector, view } = &hit.located;
         self.used.lock().unwrap_or_else(PoisonError::into_inner).push(*used);
         let key_bytes = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
         let task = serialize_cache(&cache_metadata.execution_cache_key)?;
+        let includes_auto = cache_metadata.input_config.includes_auto;
         if hit.source == CacheHitSource::Remote {
             let recorded =
                 serialize_cache(&hit.value).map_err(anyhow::Error::from).and_then(|value_bytes| {
@@ -1314,9 +1339,10 @@ impl ExecutionCache {
                             key: &key_bytes,
                             weak: &used.weak,
                             selector_digest: &used.selector,
-                            selector,
+                            selector: includes_auto.then_some(&selector[..]),
                             trust: used.trust,
                             strong: &used.strong,
+                            envs: &used.envs,
                             value: &value_bytes,
                             archive: hit.value.output_archive.as_deref(),
                         },
@@ -1331,19 +1357,21 @@ impl ExecutionCache {
         }
         let scope = self.scope();
         if let Some(remote_config) = self.written_remote(cache_metadata, &scope) {
-            // A lookup tries the empty selector of a task whose inputs aren't
-            // inferred without an index.
-            let skip_index = !cache_metadata.input_config.includes_auto
-                && model::selector_digest(&Selector::default())? == used.selector;
             self.after_hit(
                 remote_config,
                 &scope,
                 used,
                 selector,
                 view.as_deref(),
-                skip_index,
+                !includes_auto,
                 hit.source == CacheHitSource::Remote,
-                ManifestTask { task, key: key_bytes, selector: used.selector, strong: used.strong },
+                ManifestTask {
+                    task,
+                    key: key_bytes,
+                    pre_run: *pre_run,
+                    selector: used.selector,
+                    strong: used.strong,
+                },
             );
         }
         tracing::debug!(source = ?hit.source, elapsed = ?start.elapsed(), "restored the outputs");
@@ -1394,7 +1422,9 @@ impl ExecutionCache {
 struct LocalLookup {
     outcome: Result<CacheHit, CacheMiss>,
     /// The selectors it tried, with the strong fingerprints they gave. The
-    /// remote phase probes them before it reads any index.
+    /// remote phase probes them while it reads the index. For a task without
+    /// inference it's the empty selector alone, and the remote phase probes
+    /// nothing else.
     computed: Vec<Computed>,
 }
 
@@ -1423,9 +1453,14 @@ fn writes_remote(
 }
 
 /// The local phase of a lookup: try the selectors the store's index lists
-/// for the execution's weak fingerprint, the worktree's last run's first.
-/// The first whose strong fingerprint names a result the run accepts, with
-/// its archive in place and its self-written paths unchanged, is a hit.
+/// for the execution's weak fingerprint, the worktree's last run's first. A
+/// task without inference has one selector, the empty one, and the index
+/// isn't read for it.
+///
+/// A strong fingerprint holds a result for each state of the envs the task's
+/// tools asked for. The first that the run accepts, with its archive in
+/// place and its checks passing, is a hit: its tools got the envs the
+/// execution has now, and the paths it wrote and then read are unchanged.
 ///
 /// A miss is explained against this worktree's last run of the task, so the
 /// reason names what changed in this checkout. A worktree without one has
@@ -1436,88 +1471,107 @@ fn lookup_local(
     lookup: &Lookup,
 ) -> anyhow::Result<LocalLookup> {
     let last_run = store.last_run(worktree, &lookup.task)?;
-    let candidates = store.candidates(&lookup.weak, worktree, &lookup.task, MAX_CANDIDATES)?;
+    let candidates = lookup.local_candidates(store, worktree)?;
     let mut computed = Vec::with_capacity(candidates.len());
-    // A result that matched but whose self-written paths changed.
+    // A result under a strong fingerprint whose checks failed.
     let mut stale = None;
-    // Why a selector couldn't be observed, such as a tracked env whose value
-    // isn't valid Unicode.
-    let mut unobservable = None;
+    // Why a selector couldn't be observed or a result checked, such as a
+    // tracked env whose value isn't valid Unicode.
+    let mut unchecked = None;
     for Candidate { digest, selector: selector_bytes } in candidates {
         let selector: Selector = remote::decompress_record(&selector_bytes)?;
         let strong = match lookup.strong(&digest, &selector) {
-            Ok(Some(strong)) => strong,
-            Ok(None) => continue,
+            Ok(strong) => strong,
             Err(err) => {
-                unobservable.get_or_insert(err);
+                unchecked.get_or_insert(err);
                 continue;
             }
         };
         let selector_bytes: Arc<[u8]> = selector_bytes.into();
         computed.push(Computed { digest, selector: Arc::clone(&selector_bytes), strong });
         for &trust in lookup.scope.accepted() {
-            let Some(value_blob) = store.result(trust, &strong)? else {
-                continue;
-            };
-            let value: CacheEntryValue = deserialize_cache(&value_blob)?;
-            if let Some(archive) = &value.output_archive
-                && !store.dir().join(archive.as_str()).as_path().exists()
+            let mut results = store.results(trust, &strong, MAX_CANDIDATES)?;
+            // The result of this worktree's last run first, so a miss is
+            // explained against it.
+            if let Some(last) = &last_run
+                && last.trust == trust
+                && last.strong == strong
             {
-                // The archive is gone, so the task runs. Its result takes
-                // this one's place.
-                if lookup.run_kind == RunKind::Real {
-                    store.remove_result(trust, &strong)?;
+                results.sort_by_key(|result| result.envs != last.envs);
+            }
+            for StoredResult { envs, value } in results {
+                let value: CacheEntryValue = deserialize_cache(&value)?;
+                if let Some(archive) = &value.output_archive
+                    && !store.dir().join(archive.as_str()).as_path().exists()
+                {
+                    // The archive is gone, so the task runs. Its result takes
+                    // this one's place.
+                    if lookup.run_kind == RunKind::Real {
+                        store.remove_result(trust, &strong, &envs)?;
+                    }
+                    continue;
                 }
-                continue;
+                let checked = match lookup.validation.check(&value) {
+                    Ok(checked) => checked,
+                    Err(err) => {
+                        unchecked.get_or_insert(err);
+                        continue;
+                    }
+                };
+                let baseline = ExecutionCache::describe(
+                    lookup.validation.file_check,
+                    &lookup.key,
+                    &value,
+                    CacheHitSource::Local,
+                    store.dir(),
+                );
+                if !checked.changes.is_empty() {
+                    stale.get_or_insert(CacheMiss::Changed(
+                        Comparison::of_value(&value, checked).with_baseline(baseline),
+                    ));
+                    continue;
+                }
+                let used = Used { weak: lookup.weak, selector: digest, trust, strong, envs };
+                let is_last_run = last_run.as_ref().is_some_and(|last| {
+                    last.key == lookup.key_bytes
+                        && last.selector == digest
+                        && last.trust == trust
+                        && last.strong == strong
+                        && last.envs == envs
+                });
+                if lookup.run_kind == RunKind::Real && !is_last_run {
+                    store.set_last_run(
+                        worktree,
+                        &lookup.task,
+                        &lookup.key_bytes,
+                        &used,
+                        store::now(),
+                    )?;
+                }
+                return Ok(LocalLookup {
+                    outcome: Ok(CacheHit {
+                        value,
+                        source: CacheHitSource::Local,
+                        baseline,
+                        located: Located {
+                            used,
+                            pre_run: lookup.pre_run,
+                            selector: selector_bytes,
+                            view: None,
+                        },
+                    }),
+                    computed,
+                });
             }
-            let checked = lookup.validation.check_self_written(&value)?;
-            let baseline = ExecutionCache::describe(
-                lookup.validation.file_check,
-                &lookup.key,
-                &value,
-                CacheHitSource::Local,
-                store.dir(),
-            );
-            if !checked.changes.is_empty() {
-                stale.get_or_insert(CacheMiss::Changed(
-                    Comparison::of_value(&value, checked).with_baseline(baseline),
-                ));
-                continue;
-            }
-            let used = Used { weak: lookup.weak, selector: digest, trust, strong };
-            let is_last_run = last_run.as_ref().is_some_and(|last| {
-                last.key == lookup.key_bytes
-                    && last.selector == digest
-                    && last.trust == trust
-                    && last.strong == strong
-            });
-            if lookup.run_kind == RunKind::Real && !is_last_run {
-                store.set_last_run(
-                    worktree,
-                    &lookup.task,
-                    &lookup.key_bytes,
-                    &used,
-                    store::now(),
-                )?;
-            }
-            return Ok(LocalLookup {
-                outcome: Ok(CacheHit {
-                    value,
-                    source: CacheHitSource::Local,
-                    baseline,
-                    located: Located { used, selector: selector_bytes, view: None },
-                }),
-                computed,
-            });
         }
     }
     let miss = match stale {
         Some(miss) => miss,
         None => explain_local(store, last_run.as_ref(), lookup)?,
     };
-    // A selector that can't be observed fails the lookup only when nothing
-    // else explains the miss, as a result that can't be validated does.
-    if let (Some(err), CacheMiss::NotFound) = (unobservable, &miss) {
+    // A selector that can't be observed, or a result that can't be checked,
+    // fails the lookup only when nothing else explains the miss.
+    if let (Some(err), CacheMiss::NotFound) = (unchecked, &miss) {
         return Err(err);
     }
     Ok(LocalLookup { outcome: Err(miss), computed })
@@ -1537,7 +1591,7 @@ fn explain_local(
         let old_key: CacheEntryKey = deserialize_cache(&last_run.key)?;
         return Ok(CacheMiss::Changed(Comparison::of_key(&old_key, &lookup.key)));
     }
-    let Some(value_blob) = store.result(last_run.trust, &last_run.strong)? else {
+    let Some(value_blob) = store.result(last_run.trust, &last_run.strong, &last_run.envs)? else {
         return Ok(CacheMiss::NotFound);
     };
     let value: CacheEntryValue = deserialize_cache(&value_blob)?;

@@ -1,16 +1,20 @@
 //! The local store: one SQLite database and one folder of output archives,
 //! shared by every worktree that names the same folder.
 //!
-//! | Table            | Key                               | Value                                    |
-//! | ---------------- | --------------------------------- | ---------------------------------------- |
-//! | `index_entries`  | Weak fingerprint, selector digest | Created and last-used times              |
-//! | `selectors`      | Selector digest                   | The compressed selector                  |
-//! | `results`        | Trust class, strong fingerprint   | The result, created and last-used times  |
-//! | `last_runs`      | Worktree, task identity           | The run's key, selector and result       |
-//! | `last_summaries` | Worktree                          | The last run's summary                   |
+//! | Table            | Key                                           | Value                                   |
+//! | ---------------- | --------------------------------------------- | --------------------------------------- |
+//! | `index_entries`  | Weak fingerprint, selector digest             | Created and last-used times             |
+//! | `selectors`      | Selector digest                               | The compressed selector                 |
+//! | `results`        | Trust class, strong fingerprint, envs' digest | The result, created and last-used times |
+//! | `last_runs`      | Worktree, task identity                       | The run's key, selector and result      |
+//! | `last_summaries` | Worktree                                      | The last run's summary                  |
 //!
 //! Records hold paths relative to the workspace root, so one worktree's
 //! records fit another's. A worktree is named by its workspace root's path.
+//!
+//! A strong fingerprint holds one result for each state of the envs the
+//! task's tools asked for: those envs are in no fingerprint, and a lookup
+//! takes the first result whose envs match the current ones.
 
 use std::{
     fs::File,
@@ -75,6 +79,15 @@ pub struct Candidate {
     pub selector: Vec<u8>,
 }
 
+/// A result the store holds for a strong fingerprint.
+#[derive(Debug)]
+pub struct StoredResult {
+    /// The digest of the envs that the tools of the result's run asked for.
+    pub envs: Digest,
+    /// The encoded result.
+    pub value: Vec<u8>,
+}
+
 /// A worktree's last run of a task.
 #[derive(Debug)]
 pub struct LastRun {
@@ -83,6 +96,7 @@ pub struct LastRun {
     pub selector: Digest,
     pub trust: TrustClass,
     pub strong: Digest,
+    pub envs: Digest,
 }
 
 /// Everything one run of a task records.
@@ -95,10 +109,14 @@ pub struct Record<'a> {
     pub key: &'a [u8],
     pub weak: &'a Digest,
     pub selector_digest: &'a Digest,
-    /// The compressed selector.
-    pub selector: &'a [u8],
+    /// The compressed selector, to record with an index entry. `None` for a
+    /// task without inference: its one selector is the empty one, which a
+    /// lookup tries without reading the index.
+    pub selector: Option<&'a [u8]>,
     pub trust: TrustClass,
     pub strong: &'a Digest,
+    /// The digest of the envs that the run's tools asked for.
+    pub envs: &'a Digest,
     /// The encoded result.
     pub value: &'a [u8],
     /// The result's output archive, relative to the store's folder.
@@ -112,6 +130,8 @@ pub struct Used {
     pub selector: Digest,
     pub trust: TrustClass,
     pub strong: Digest,
+    /// The digest of the envs that the tools of the result's run asked for.
+    pub envs: Digest,
 }
 
 #[derive(Debug)]
@@ -133,11 +153,12 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS results (
         trust INTEGER NOT NULL,
         strong BLOB NOT NULL,
+        envs BLOB NOT NULL,
         value BLOB NOT NULL,
         archive TEXT,
         created INTEGER NOT NULL,
         last_used INTEGER NOT NULL,
-        PRIMARY KEY (trust, strong)
+        PRIMARY KEY (trust, strong, envs)
     );
     CREATE TABLE IF NOT EXISTS last_runs (
         worktree TEXT NOT NULL,
@@ -147,6 +168,7 @@ const SCHEMA: &str = "
         selector BLOB NOT NULL,
         trust INTEGER NOT NULL,
         strong BLOB NOT NULL,
+        envs BLOB NOT NULL,
         updated INTEGER NOT NULL,
         PRIMARY KEY (worktree, task)
     );
@@ -348,32 +370,69 @@ impl LocalStore {
         })
     }
 
-    /// The encoded result that runs of the class `trust` stored for `strong`.
-    pub fn result(&self, trust: TrustClass, strong: &Digest) -> anyhow::Result<Option<Vec<u8>>> {
+    /// At most `limit` results that runs of the class `trust` stored for
+    /// `strong`, the most recently used first: one for each state of the envs
+    /// their tools asked for.
+    pub fn results(
+        &self,
+        trust: TrustClass,
+        strong: &Digest,
+        limit: usize,
+    ) -> anyhow::Result<Vec<StoredResult>> {
         self.read(|conn| {
-            conn.prepare_cached("SELECT value FROM results WHERE trust = ?1 AND strong = ?2")?
-                .query_row(params![trust.as_column(), strong.as_bytes()], |row| row.get(0))
-                .optional()
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            conn.prepare_cached(
+                "SELECT envs, value FROM results WHERE trust = ?1 AND strong = ?2
+                 ORDER BY last_used DESC, created DESC, envs
+                 LIMIT ?3",
+            )?
+            .query_map(params![trust.as_column(), strong.as_bytes(), limit], |row| {
+                Ok(StoredResult { envs: digest_column(row, 0)?, value: row.get(1)? })
+            })?
+            .collect()
+        })
+    }
+
+    /// The encoded result that a run of the class `trust` stored for `strong`
+    /// when its tools got the envs that `envs` digests.
+    pub fn result(
+        &self,
+        trust: TrustClass,
+        strong: &Digest,
+        envs: &Digest,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        self.read(|conn| {
+            conn.prepare_cached(
+                "SELECT value FROM results WHERE trust = ?1 AND strong = ?2 AND envs = ?3",
+            )?
+            .query_row(params![trust.as_column(), strong.as_bytes(), envs.as_bytes()], |row| {
+                row.get(0)
+            })
+            .optional()
         })
     }
 
     /// Forget a result whose archive is gone. The row goes, and the archive
     /// with it if a file is still there.
-    pub fn remove_result(&self, trust: TrustClass, strong: &Digest) -> anyhow::Result<()> {
+    pub fn remove_result(
+        &self,
+        trust: TrustClass,
+        strong: &Digest,
+        envs: &Digest,
+    ) -> anyhow::Result<()> {
         let mut archive: Option<Str> = None;
         self.write(|tx| {
             archive = tx
-                .prepare_cached("SELECT archive FROM results WHERE trust = ?1 AND strong = ?2")?
-                .query_row(params![trust.as_column(), strong.as_bytes()], |row| {
+                .prepare_cached(
+                    "DELETE FROM results WHERE trust = ?1 AND strong = ?2 AND envs = ?3
+                     RETURNING archive",
+                )?
+                .query_row(params![trust.as_column(), strong.as_bytes(), envs.as_bytes()], |row| {
                     row.get::<_, Option<Box<str>>>(0)
                 })
                 .optional()?
                 .flatten()
                 .map(|archive| Str::from(&*archive));
-            tx.execute(
-                "DELETE FROM results WHERE trust = ?1 AND strong = ?2",
-                params![trust.as_column(), strong.as_bytes()],
-            )?;
             Ok(())
         })?;
         if let Some(archive) = archive {
@@ -386,7 +445,8 @@ impl LocalStore {
     pub fn last_run(&self, worktree: &str, task: &[u8]) -> anyhow::Result<Option<LastRun>> {
         self.read(|conn| {
             conn.prepare_cached(
-                "SELECT key, selector, trust, strong FROM last_runs WHERE worktree = ?1 AND task = ?2",
+                "SELECT key, selector, trust, strong, envs FROM last_runs
+                 WHERE worktree = ?1 AND task = ?2",
             )?
             .query_row(params![worktree, task], |row| {
                 Ok(LastRun {
@@ -394,33 +454,45 @@ impl LocalStore {
                     selector: digest_column(row, 1)?,
                     trust: trust_column(row, 2)?,
                     strong: digest_column(row, 3)?,
+                    envs: digest_column(row, 4)?,
                 })
             })
             .optional()
         })
     }
 
-    /// Record a run of a task: its selector, an index entry, its result, and
-    /// that it's this worktree's last run of the task. One transaction holds
-    /// all four, so another worktree sees the result with its selector or not
-    /// at all.
+    /// Record a run of a task: its selector and an index entry, unless the
+    /// task has no inference, its result, and that it's this worktree's last
+    /// run of the task. One transaction holds them all, so another worktree
+    /// sees the result with its selector or not at all.
     pub fn record(&self, record: &Record<'_>, now: i64) -> anyhow::Result<()> {
         self.write(|tx| {
-            tx.prepare_cached("INSERT OR IGNORE INTO selectors (digest, value) VALUES (?1, ?2)")?
-                .execute(params![record.selector_digest.as_bytes(), record.selector])?;
+            if let Some(selector) = record.selector {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO selectors (digest, value) VALUES (?1, ?2)",
+                )?
+                .execute(params![record.selector_digest.as_bytes(), selector])?;
+                tx.prepare_cached(
+                    "INSERT INTO index_entries (weak, selector, created, last_used)
+                     VALUES (?1, ?2, ?3, ?3)
+                     ON CONFLICT (weak, selector) DO UPDATE SET last_used = ?3",
+                )?
+                .execute(params![
+                    record.weak.as_bytes(),
+                    record.selector_digest.as_bytes(),
+                    now
+                ])?;
+            }
             tx.prepare_cached(
-                "INSERT INTO index_entries (weak, selector, created, last_used) VALUES (?1, ?2, ?3, ?3)
-                 ON CONFLICT (weak, selector) DO UPDATE SET last_used = ?3",
-            )?
-            .execute(params![record.weak.as_bytes(), record.selector_digest.as_bytes(), now])?;
-            tx.prepare_cached(
-                "INSERT INTO results (trust, strong, value, archive, created, last_used)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-                 ON CONFLICT (trust, strong) DO UPDATE SET value = ?3, archive = ?4, last_used = ?5",
+                "INSERT INTO results (trust, strong, envs, value, archive, created, last_used)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT (trust, strong, envs)
+                 DO UPDATE SET value = ?4, archive = ?5, last_used = ?6",
             )?
             .execute(params![
                 record.trust.as_column(),
                 record.strong.as_bytes(),
+                record.envs.as_bytes(),
                 record.value,
                 record.archive,
                 now
@@ -435,6 +507,7 @@ impl LocalStore {
                     selector: *record.selector_digest,
                     trust: record.trust,
                     strong: *record.strong,
+                    envs: *record.envs,
                 },
                 now,
             )
@@ -471,10 +544,12 @@ impl LocalStore {
         now: i64,
     ) -> rusqlite::Result<()> {
         tx.prepare_cached(
-            "INSERT INTO last_runs (worktree, task, key, weak, selector, trust, strong, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO last_runs
+                (worktree, task, key, weak, selector, trust, strong, envs, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (worktree, task) DO UPDATE SET
-                key = ?3, weak = ?4, selector = ?5, trust = ?6, strong = ?7, updated = ?8",
+                key = ?3, weak = ?4, selector = ?5, trust = ?6, strong = ?7, envs = ?8,
+                updated = ?9",
         )?
         .execute(params![
             worktree,
@@ -484,6 +559,7 @@ impl LocalStore {
             used.selector.as_bytes(),
             used.trust.as_column(),
             used.strong.as_bytes(),
+            used.envs.as_bytes(),
             now
         ])?;
         Ok(())
@@ -514,14 +590,21 @@ impl LocalStore {
                  WHERE weak = ?2 AND selector = ?3 AND last_used < ?4",
             )?;
             let mut results = tx.prepare_cached(
-                "UPDATE results SET last_used = ?1 WHERE trust = ?2 AND strong = ?3 AND last_used < ?4",
+                "UPDATE results SET last_used = ?1
+                 WHERE trust = ?2 AND strong = ?3 AND envs = ?4 AND last_used < ?5",
             )?;
             for used in used {
-                index.execute(params![now, used.weak.as_bytes(), used.selector.as_bytes(), stale])?;
+                index.execute(params![
+                    now,
+                    used.weak.as_bytes(),
+                    used.selector.as_bytes(),
+                    stale
+                ])?;
                 results.execute(params![
                     now,
                     used.trust.as_column(),
                     used.strong.as_bytes(),
+                    used.envs.as_bytes(),
                     stale
                 ])?;
             }
@@ -612,7 +695,8 @@ impl LocalStore {
                     "DELETE FROM results
                      WHERE last_used < ?1 AND NOT EXISTS (
                         SELECT 1 FROM last_runs l
-                        WHERE l.trust = results.trust AND l.strong = results.strong)
+                        WHERE l.trust = results.trust AND l.strong = results.strong
+                          AND l.envs = results.envs)
                      RETURNING archive",
                 )?
                 .query_map([unused_before], |row| row.get::<_, Option<Box<str>>>(0))?
@@ -708,6 +792,12 @@ mod tests {
         Digest::from_slice(&[byte; Digest::LEN]).unwrap()
     }
 
+    /// The digest of the envs of the tests' results, unless a test names
+    /// another.
+    const ENVS: Digest = Digest::from_array([0xee; Digest::LEN]);
+    const DEV: Digest = Digest::from_array([0xd0; Digest::LEN]);
+    const PROD: Digest = Digest::from_array([0xd1; Digest::LEN]);
+
     fn record<'a>(
         worktree: &'a str,
         weak: &'a Digest,
@@ -721,12 +811,19 @@ mod tests {
             key: b"key",
             weak,
             selector_digest: selector,
-            selector: b"selector",
+            selector: Some(b"selector"),
             trust: TrustClass::Shared,
             strong,
+            envs: &ENVS,
             value: b"value",
             archive,
         }
+    }
+
+    /// The result the store holds for `strong` and [`ENVS`] in the class
+    /// `trust`.
+    fn result(store: &LocalStore, trust: TrustClass, strong: &Digest) -> Option<Vec<u8>> {
+        store.result(trust, strong, &ENVS).unwrap()
     }
 
     const DAY: i64 = 24 * 60 * 60;
@@ -740,11 +837,8 @@ mod tests {
 
         let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
         let store = LocalStore::open(&dir).unwrap();
-        assert_eq!(
-            store.result(TrustClass::Shared, &strong).unwrap().as_deref(),
-            Some(&b"value"[..])
-        );
-        assert_eq!(store.result(TrustClass::Protected, &strong).unwrap(), None);
+        assert_eq!(result(&store, TrustClass::Shared, &strong).as_deref(), Some(&b"value"[..]));
+        assert_eq!(result(&store, TrustClass::Protected, &strong), None);
     }
 
     /// Two input states of one task keep two results, and both selectors
@@ -755,13 +849,64 @@ mod tests {
         let weak = digest(1);
         store.record(&record("/w", &weak, &digest(2), &digest(3), None), 100).unwrap();
         store.record(&record("/w", &weak, &digest(4), &digest(5), None), 200).unwrap();
-        assert!(store.result(TrustClass::Shared, &digest(3)).unwrap().is_some());
-        assert!(store.result(TrustClass::Shared, &digest(5)).unwrap().is_some());
+        assert!(result(&store, TrustClass::Shared, &digest(3)).is_some());
+        assert!(result(&store, TrustClass::Shared, &digest(5)).is_some());
         let candidates = store.candidates(&weak, "/w", b"task", 8).unwrap();
         assert_eq!(
             candidates.iter().map(|candidate| candidate.digest).collect::<Vec<_>>(),
             [digest(4), digest(2)]
         );
+    }
+
+    /// The envs a task's tools asked for are in no fingerprint, so one strong
+    /// fingerprint holds a result for each state of them, the most recently
+    /// used first.
+    #[test]
+    fn env_states_of_one_fingerprint_coexist() {
+        let (_tmp, store) = temp_store();
+        let (weak, selector, strong) = (digest(1), digest(2), digest(3));
+        let base = record("/w", &weak, &selector, &strong, None);
+        store.record(&Record { envs: &DEV, value: b"dev", ..base }, 100).unwrap();
+        store.record(&Record { envs: &PROD, value: b"prod", ..base }, 200).unwrap();
+
+        let values = |limit| -> Vec<Vec<u8>> {
+            let results = store.results(TrustClass::Shared, &strong, limit).unwrap();
+            results.into_iter().map(|result| result.value).collect()
+        };
+        assert_eq!(values(8), [b"prod".to_vec(), b"dev".to_vec()]);
+        assert_eq!(values(1), [b"prod".to_vec()]);
+        assert!(store.results(TrustClass::Protected, &strong, 8).unwrap().is_empty());
+        assert_eq!(
+            store.result(TrustClass::Shared, &strong, &DEV).unwrap().as_deref(),
+            Some(&b"dev"[..])
+        );
+
+        // A hit on the older state makes it the first to try, and the
+        // worktree's last run.
+        let used = Used { weak, selector, trust: TrustClass::Shared, strong, envs: DEV };
+        store.touch(&[used], 2 * 3600).unwrap();
+        assert_eq!(values(8), [b"dev".to_vec(), b"prod".to_vec()]);
+        store.set_last_run("/w", b"task", b"key", &used, 2 * 3600).unwrap();
+        assert_eq!(store.last_run("/w", b"task").unwrap().unwrap().envs, DEV);
+
+        // Removing one state leaves the other.
+        store.remove_result(TrustClass::Shared, &strong, &DEV).unwrap();
+        assert_eq!(values(8), [b"prod".to_vec()]);
+    }
+
+    /// A task without inference records no selector and no index entry: a
+    /// lookup tries its one selector, the empty one, without the index.
+    #[test]
+    fn a_record_without_a_selector_adds_no_index_entry() {
+        let (_tmp, store) = temp_store();
+        let (weak, selector, strong) = (digest(1), digest(2), digest(3));
+        let without_index =
+            Record { selector: None, ..record("/w", &weak, &selector, &strong, None) };
+        store.record(&without_index, 100).unwrap();
+        assert!(result(&store, TrustClass::Shared, &strong).is_some());
+        assert!(store.candidates(&weak, "/w", b"task", 8).unwrap().is_empty());
+        assert_eq!(store.selector(&selector).unwrap(), None);
+        assert_eq!(store.last_run("/w", b"task").unwrap().unwrap().strong, strong);
     }
 
     /// The selector of the worktree's own last run comes first, ahead of one
@@ -785,8 +930,13 @@ mod tests {
         let weak = digest(1);
         store.record(&record("/w", &weak, &digest(2), &digest(3), None), 100).unwrap();
         assert!(store.last_run("/other", b"task").unwrap().is_none());
-        let used =
-            Used { weak, selector: digest(4), trust: TrustClass::Protected, strong: digest(5) };
+        let used = Used {
+            weak,
+            selector: digest(4),
+            trust: TrustClass::Protected,
+            strong: digest(5),
+            envs: ENVS,
+        };
         store.set_last_run("/w", b"task", b"key2", &used, 200).unwrap();
         let last = store.last_run("/w", b"task").unwrap().unwrap();
         assert_eq!(
@@ -817,10 +967,10 @@ mod tests {
         std::fs::write(dir.join("archives/ab/old.tar.zst").as_path(), b"archive").unwrap();
 
         let store = LocalStore::open(&dir).unwrap();
-        assert_eq!(store.result(TrustClass::Shared, &digest(3)).unwrap(), None);
+        assert_eq!(result(&store, TrustClass::Shared, &digest(3)), None);
         assert!(!dir.join("archives").as_path().exists());
         store.record(&record("/w", &digest(1), &digest(2), &digest(3), None), 100).unwrap();
-        assert!(store.result(TrustClass::Shared, &digest(3)).unwrap().is_some());
+        assert!(result(&store, TrustClass::Shared, &digest(3)).is_some());
     }
 
     fn write_archive(store: &LocalStore, name: &str) {
@@ -855,8 +1005,8 @@ mod tests {
         let limits = Limits { orphan_archive_age: Duration::from_secs(3600), ..Limits::DEFAULT };
         assert!(store.trim(8 * DAY, &limits, |_| true).unwrap());
 
-        assert_eq!(store.result(TrustClass::Shared, &digest(3)).unwrap(), None);
-        assert!(store.result(TrustClass::Shared, &digest(5)).unwrap().is_some());
+        assert_eq!(result(&store, TrustClass::Shared, &digest(3)), None);
+        assert!(result(&store, TrustClass::Shared, &digest(5)).is_some());
         assert!(!store.dir().join("archives/aa/old.tar.zst").as_path().exists());
         assert!(store.dir().join("archives/bb/last.tar.zst").as_path().exists());
         assert_eq!(store.selector(&digest(2)).unwrap(), None);
@@ -889,9 +1039,9 @@ mod tests {
         assert_eq!(store.summary("/gone").unwrap(), None);
         assert!(store.last_run("/idle", b"task").unwrap().is_none());
         assert!(store.last_run("/live", b"task").unwrap().is_some());
-        assert_eq!(store.result(TrustClass::Shared, &digest(3)).unwrap(), None);
-        assert_eq!(store.result(TrustClass::Shared, &digest(6)).unwrap(), None);
-        assert!(store.result(TrustClass::Shared, &digest(9)).unwrap().is_some());
+        assert_eq!(result(&store, TrustClass::Shared, &digest(3)), None);
+        assert_eq!(result(&store, TrustClass::Shared, &digest(6)), None);
+        assert!(result(&store, TrustClass::Shared, &digest(9)).is_some());
     }
 
     /// An archive no result names goes once it's old enough, and a fresh one
@@ -915,7 +1065,7 @@ mod tests {
         let (_tmp, store) = temp_store();
         let (weak, selector, strong) = (digest(1), digest(2), digest(3));
         store.record(&record("/w", &weak, &selector, &strong, None), 0).unwrap();
-        let used = Used { weak, selector, trust: TrustClass::Shared, strong };
+        let used = Used { weak, selector, trust: TrustClass::Shared, strong, envs: ENVS };
         let last_used = |store: &LocalStore| -> i64 {
             store.conn().query_one("SELECT last_used FROM results", (), |row| row.get(0)).unwrap()
         };

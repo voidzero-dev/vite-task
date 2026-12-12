@@ -18,7 +18,6 @@ vt: the remote cache server implements protocol version 1, and this vt expects v
 [remote-cache] POST /fetch 400
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```

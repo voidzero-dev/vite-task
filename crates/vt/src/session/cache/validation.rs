@@ -59,16 +59,25 @@ impl CacheEntryValue {
         Ok(Checked { changes, partial })
     }
 
-    /// Check the paths the task wrote and then read against the workspace.
-    /// A selector leaves them out, because a later run may find them missing,
-    /// so a result found under its strong fingerprint matches only if they
-    /// also do. Returns what changed, as [`Self::validate`] does.
+    /// Run the result's checks: what its strong fingerprint leaves out, which
+    /// a result found under one must still match.
+    ///
+    /// - The paths the task wrote and then read, against the workspace. A
+    ///   selector leaves them out, because a later run may find them missing.
+    /// - The envs the task's tools asked for, against `unfiltered_envs`, the
+    ///   execution's `CacheMetadata::unfiltered_envs`. No key covers them:
+    ///   their names are known after the run, and a selector that listed
+    ///   them would make every task depend on an index.
+    ///
+    /// Returns what changed, as [`Self::validate`] does.
     ///
     /// # Errors
     ///
-    /// Returns an error if a path can't be checked and no other changed.
-    pub(crate) fn check_self_written(
+    /// Returns an error if a path or an env can't be checked and nothing
+    /// else changed.
+    pub(crate) fn check(
         &self,
+        unfiltered_envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
         input_negative_globs: &PathGlobSet<'_>,
         workspace_root: &AbsolutePath,
         cache_root: Option<&RelativePath>,
@@ -82,7 +91,10 @@ impl CacheEntryValue {
             file_check,
         );
         let mut partial = add_checked(&mut changes, input_changes, "self-written inputs")?;
-        partial |= file_check == FileCheck::First && !changes.is_empty();
+        let env_changes = self.post_run_fingerprint.env_changes(unfiltered_envs);
+        partial |= add_checked(&mut changes, env_changes, "tracked envs")?;
+        partial |= file_check == FileCheck::First
+            && changes.iter().any(|change| matches!(change, Change::File { .. }));
         Ok(Checked { changes, partial })
     }
 }
@@ -320,6 +332,58 @@ mod tests {
             }]
         );
         assert!(changes.partial);
+    }
+
+    /// A result's strong fingerprint leaves out the envs its tools asked for.
+    /// Its checks compare them: a result from a run that got another value
+    /// doesn't match, whatever files the input globs matched then.
+    #[test]
+    fn checks_compare_the_envs_the_tools_asked_for() {
+        use vt_plan::cache_metadata::EnvValueHash;
+
+        let value = CacheEntryValue {
+            post_run_fingerprint: PostRunFingerprint {
+                tracked_envs: BTreeMap::from([(
+                    Str::from("PROBE_ENV"),
+                    Some(EnvValueHash::new("dev")),
+                )]),
+                ..PostRunFingerprint::default()
+            },
+            std_outputs: Arc::new([]),
+            duration: Duration::ZERO,
+            globbed_inputs: BTreeMap::from([(RelativePathBuf::new("a.txt").unwrap(), 1)]),
+            output_archive: None,
+            origin: Origin::unknown(),
+        };
+        let workspace_root = vt_path::current_dir().unwrap();
+        let check = |current: Option<&str>| {
+            let unfiltered_envs: FxHashMap<_, _> = current
+                .map(|current| {
+                    (
+                        EnvName::new(Arc::<OsStr>::from(OsStr::new("PROBE_ENV"))),
+                        Arc::<OsStr>::from(OsStr::new(current)),
+                    )
+                })
+                .into_iter()
+                .collect();
+            value
+                .check(
+                    &unfiltered_envs,
+                    &PathGlobSet::default(),
+                    &workspace_root,
+                    None,
+                    FileCheck::First,
+                )
+                .unwrap()
+        };
+        let tracked = |mismatch| Change::Env { mismatch, source: EnvSource::Tracked };
+        let name = || Str::from("PROBE_ENV");
+
+        assert!(check(Some("dev")).changes.is_empty());
+        let changed = check(Some("prod"));
+        assert_eq!(changed.changes, [tracked(EnvMismatch::Changed { name: name() })]);
+        assert!(!changed.partial);
+        assert_eq!(check(None).changes, [tracked(EnvMismatch::Removed { name: name() })]);
     }
 
     /// Without `-v`, the file check stops at the first changed explicit

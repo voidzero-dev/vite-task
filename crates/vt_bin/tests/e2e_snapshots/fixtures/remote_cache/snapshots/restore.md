@@ -12,7 +12,6 @@ $ vtt write-file dist/output.txt built
 
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
@@ -72,15 +71,12 @@ vt run: cache hit.
 
 ## `remote-cache-server run vt run build`
 
-No result is stored for the changed input. The newest run manifest names the result of the last run on the main branch, which is fetched and compared for the miss reason. No archive is downloaded.
+No result is stored for the changed input. The newest run manifest lists the task's last run on the main branch, which matched other files under the input globs. The manifest holds a digest of them, so the miss reason names no file. No archive is downloaded.
 
 ```
-$ vtt write-file dist/output.txt built ○ cache miss: 'src/a.txt' modified, executing
+$ vtt write-file dist/output.txt built ○ cache miss: input files changed, executing
 
 [remote-cache] POST /fetch 200 exact [-, -]
-[remote-cache] POST /fetch 200 exact [1]
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 ```

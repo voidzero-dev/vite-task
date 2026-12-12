@@ -4,11 +4,17 @@
 //! this machine doesn't have, and probes the results their strong
 //! fingerprints name. In parallel with the index it probes the fingerprints
 //! the local phase already computed, so a machine that knows the task's
-//! selector hits in one round trip. A task whose inputs aren't inferred
-//! probes before it reads any index: its selector is nearly always the empty
-//! one.
+//! selector hits in one round trip.
+//!
+//! A task without inference has one selector, the empty one, whose strong
+//! fingerprint follows from the pre-run fingerprint. Its lookup is one probe,
+//! hit or miss: it reads no index, and its run stores none.
+//!
+//! A probe returns the entries of a result's key, one for each state of the
+//! envs the task's tools asked for. The first whose checks pass is the hit.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     sync::{
         Arc, Mutex, PoisonError,
@@ -325,7 +331,8 @@ fn check_probes(
 
 /// Check one result entry found under the strong fingerprint of `candidate`.
 /// It must decode, have a blob exactly when it has an archive, be the value
-/// its key names, and its self-written paths must match the workspace. An
+/// its key names, and pass its checks: the envs its tools asked for have the
+/// values they have now, and its self-written paths match the workspace. An
 /// entry that can't be checked is a read failure, so a remote entry never
 /// fails the task. The result keeps the class the server states for the
 /// entry.
@@ -343,12 +350,17 @@ fn check_result(
     // A writer can store any value under a key, in the partition of its own
     // class. One whose recorded inputs give another fingerprint isn't a
     // result for this state.
-    let recorded = value
-        .strong_fingerprint(&lookup.weak, &candidate.digest)
-        .map_err(|err| ReadError::Encode(err).into_miss())?;
+    let fingerprint = &value.post_run_fingerprint;
+    let recorded =
+        model::recorded_strong_fingerprint(&lookup.pre_run, &candidate.digest, fingerprint)
+            .map_err(|err| ReadError::Encode(err).into_miss())?;
     if recorded != candidate.strong {
         return Err(ReadError::MismatchedKey.into_miss());
     }
+    let envs = model::envs_digest(fingerprint).map_err(|err| ReadError::Encode(err).into_miss())?;
+    // The key covers the files matching the input globs, so the run that
+    // stored the result matched the ones this workspace holds.
+    let value = value.into_value(BTreeMap::clone(&lookup.validation.globbed_inputs));
     let describe = |value: &CacheEntryValue| {
         ExecutionCache::describe(
             lookup.validation.file_check,
@@ -358,7 +370,7 @@ fn check_result(
             dir,
         )
     };
-    match lookup.validation.check_self_written(&value) {
+    match lookup.validation.check(&value) {
         Ok(checked) if checked.changes.is_empty() => {
             let baseline = describe(&value);
             let used = Used {
@@ -366,6 +378,7 @@ fn check_result(
                 selector: candidate.digest,
                 trust,
                 strong: candidate.strong,
+                envs,
             };
             Ok(Found { value, blob_id, baseline, used, selector: Arc::clone(&candidate.selector) })
         }
@@ -427,8 +440,7 @@ fn compute_listed(store: &LocalStore, lookup: &Lookup, listed: Vec<Listed>) -> V
             continue;
         }
         let strong = match lookup.strong(&digest, &selector) {
-            Ok(Some(strong)) => strong,
-            Ok(None) => continue,
+            Ok(strong) => strong,
             Err(err) => {
                 tracing::debug!(?err, "failed to observe a listed selector");
                 continue;
@@ -447,7 +459,9 @@ fn compute_listed(store: &LocalStore, lookup: &Lookup, listed: Vec<Listed>) -> V
 
 impl ExecutionCache {
     /// The remote phase of a lookup, in the remote cache that `remote_config`
-    /// configures. `computed` holds the selectors the local phase tried.
+    /// configures. `computed` holds the selectors the local phase tried: for
+    /// a task without inference the empty one, which is all its lookup
+    /// probes.
     ///
     /// A result that matches is a hit once its output archive is downloaded
     /// into the local store, or right away in a dry run. A failed read, or a
@@ -459,7 +473,7 @@ impl ExecutionCache {
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
         lookup: &Arc<Lookup>,
-        mut computed: Vec<Computed>,
+        computed: Vec<Computed>,
         explain: bool,
         cancel_token: &CancellationToken,
     ) -> Result<CacheHit, CacheMiss> {
@@ -470,36 +484,24 @@ impl ExecutionCache {
         let accept = lookup.scope.accepted_remote();
         let mut miss = None;
 
-        // A task whose inputs aren't inferred has the empty selector unless
-        // a tool asked for a tracked env. Its results need no index to find,
-        // and a run stores none for it.
-        let empty = if lookup.includes_auto { None } else { empty_selector(lookup) };
-        if let Some(empty) = &empty
-            && !computed.iter().any(|known| known.digest == empty.digest)
-        {
-            computed.push(empty.clone());
-        }
-
-        let lineages: Vec<Str> = lookup.scope.read_lineages();
+        // A task without inference has the empty selector, which the local
+        // phase computed. Its results need no index to find, and a run
+        // stores none for it. Any other task reads the index of each of its
+        // lineages while it probes what the local phase computed.
+        let lineages: Vec<Str> =
+            if lookup.includes_auto { lookup.scope.read_lineages() } else { Vec::new() };
         let index_keys: Vec<Digest> =
             lineages.iter().map(|lineage| model::index_key(lineage, &lookup.weak)).collect();
         let fetch_index =
-            || join_all(index_keys.iter().map(|key| endpoint.fetch(key, accept, cancel_token)));
+            join_all(index_keys.iter().map(|key| endpoint.fetch(key, accept, cancel_token)));
         let probes = probe(&endpoint, &computed, accept, cancel_token);
-        // Such a task probes first and reads the index only when the empty
-        // selector doesn't hit. Any other reads both in one round trip.
-        let (index, mut found) = if let Some(empty) = &empty {
-            let found = self.check(lookup, probes.await, &mut miss, cancel_token).await?;
-            let through_empty =
-                found.as_ref().is_some_and(|found| found.used.selector == empty.digest);
-            (if through_empty { None } else { Some(fetch_index().await) }, found)
-        } else {
-            let (index, probes) = join(fetch_index(), probes).await;
-            (Some(index), self.check(lookup, probes, &mut miss, cancel_token).await?)
-        };
+        let (index, probes) = join(fetch_index, probes).await;
+        // The strong fingerprints whose results the lookup has fetched.
+        let mut tried: Vec<Digest> = computed.iter().map(|known| known.strong).collect();
+        let mut found = self.check(lookup, probes, &mut miss, cancel_token).await?;
         let mut lists = Vec::with_capacity(lineages.len());
-        let mut index_read = index.is_some();
-        for (lineage, entries) in lineages.into_iter().zip(index.unwrap_or_default()) {
+        let mut index_read = lookup.includes_auto;
+        for (lineage, entries) in lineages.into_iter().zip(index) {
             match entries {
                 Ok(entries) => lists.push((lineage, IndexEntry::decode_all(&entries))),
                 Err(err) => {
@@ -527,6 +529,7 @@ impl ExecutionCache {
                     .run_off_thread(cancel_token, move || compute_listed(&store, &shared, listed))
                     .await
                     .ok_or_else(|| ReadError::Cancelled.into_miss())?;
+                tried.extend(computed.iter().map(|listed| listed.strong));
                 let probes = probe(&endpoint, &computed, accept, cancel_token).await;
                 found = self.check(lookup, probes, &mut miss, cancel_token).await?;
             }
@@ -537,11 +540,13 @@ impl ExecutionCache {
         let Some(Found { mut value, blob_id, mut baseline, used, selector }) = found else {
             return Err(match miss {
                 Some(miss) => miss,
-                None if explain => self.explain_remote(&endpoint, lookup, cancel_token).await,
+                None if explain => {
+                    self.explain_remote(&endpoint, lookup, &tried, cancel_token).await
+                }
                 None => CacheMiss::NotFound,
             });
         };
-        let located = Located { used, selector, view };
+        let located = Located { used, pre_run: lookup.pre_run, selector, view };
         // A result has an archive exactly when it has a blob to download, so
         // the hit a dry run shows says whether it restores outputs.
         if lookup.run_kind == RunKind::Dry {
@@ -549,7 +554,7 @@ impl ExecutionCache {
         }
 
         if let Some(blob_id) = blob_id {
-            let name = model::archive_name(used.trust, &used.strong);
+            let name = model::archive_name(used.trust, &used.strong, &used.envs);
             let archive_path = self.store.dir().join(name.as_str());
             endpoint
                 .download_archive(&blob_id, &archive_path, cancel_token)
@@ -637,9 +642,14 @@ impl ExecutionCache {
 
     /// Why a lookup that found no result anywhere misses, from the newest
     /// run manifest of its lineages that lists the task: its own branch's,
-    /// then its base's, then the default branch's. The manifest's
-    /// weak-fingerprint fields are compared first. When they match, that
-    /// run's result is fetched and compared with the workspace.
+    /// then its base's, then the default branch's.
+    ///
+    /// The manifest's weak-fingerprint fields are compared first. When they
+    /// match, the pre-run fingerprints are: another one says that the files
+    /// matching the input globs changed, and no record names them. When
+    /// those match too, that run's result is fetched and compared with the
+    /// workspace, unless the lookup already fetched the results of its
+    /// strong fingerprint, one of `tried`, and found none to compare with.
     ///
     /// The task waits for the reason up to [`MANIFEST_WAIT`]. Without one in
     /// time, the miss has no entry to compare with.
@@ -647,12 +657,13 @@ impl ExecutionCache {
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lookup: &Arc<Lookup>,
+        tried: &[Digest],
         cancel_token: &CancellationToken,
     ) -> CacheMiss {
         let limit = (!self.envs.contains_key(EnvName::from_ref(OsStr::new(AWAIT_MISS_REASON_ENV))))
             .then_some(MANIFEST_WAIT);
         let explained =
-            within(limit, self.explain_from_manifests(endpoint, lookup, cancel_token)).await;
+            within(limit, self.explain_from_manifests(endpoint, lookup, tried, cancel_token)).await;
         match explained {
             Some(Some(miss)) => miss,
             Some(None) => CacheMiss::NotFound,
@@ -667,6 +678,7 @@ impl ExecutionCache {
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lookup: &Arc<Lookup>,
+        tried: &[Digest],
         cancel_token: &CancellationToken,
     ) -> Option<CacheMiss> {
         let accept = lookup.scope.accepted_remote();
@@ -682,12 +694,22 @@ impl ExecutionCache {
                 let old_key: CacheEntryKey = deserialize_cache(&task.key).ok()?;
                 return Some(CacheMiss::Changed(Comparison::of_key(&old_key, &lookup.key)));
             }
+            if task.pre_run != lookup.pre_run {
+                return Some(CacheMiss::Changed(Comparison::of_input_files()));
+            }
+            if tried.contains(&task.strong) {
+                return None;
+            }
             let key = model::result_key(&task.strong);
             let entries = endpoint.fetch(&key, accept, cancel_token).await.ok()?;
             let (store, lookup) = (Arc::clone(&self.store), Arc::clone(lookup));
             return self
                 .run_off_thread(cancel_token, move || {
                     let value = entries.iter().find_map(|entry| decode_value(&entry.value).ok())?;
+                    // The pre-run fingerprints match, so that run matched
+                    // the files this workspace holds under the input globs.
+                    let globbed_inputs = BTreeMap::clone(&lookup.validation.globbed_inputs);
+                    let value = value.into_value(globbed_inputs);
                     let checked = lookup.validation.validate(&value).ok()?;
                     if checked.changes.is_empty() {
                         return None;
@@ -716,17 +738,18 @@ impl ExecutionCache {
     /// doesn't encode fails here. The future owns everything the upload
     /// needs, so it can run in a spawned task.
     ///
-    /// The result goes first. Its selector and an index entry follow when
+    /// The result goes first, without the files that matched its input
+    /// globs. Its selector and an index entry follow when
     /// [`RemoteView::writes`] says the lists the lookup read lack them, so
     /// an index entry never names a selector or a state that isn't stored
-    /// yet. `skip_index` leaves both out, for the empty selector of a task
-    /// whose inputs aren't inferred: a lookup tries it without an index.
+    /// yet. `skip_index` leaves both out, for a task without inference: a
+    /// lookup tries its one selector, the empty one, without an index.
     #[expect(clippy::too_many_arguments, reason = "everything one upload stores")]
     pub(super) fn prepare_upload(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
         scope: &RunScope,
-        cache_value: &CacheEntryValue,
+        cache_value: CacheEntryValue,
         used: &Used,
         selector: &Arc<[u8]>,
         view: Option<&RemoteView>,
@@ -734,9 +757,9 @@ impl ExecutionCache {
         manifest_task: ManifestTask,
     ) -> Result<impl Future<Output = Result<(), UploadError>> + Send + use<>, UploadError> {
         let endpoint = self.remote_clients.endpoint(remote_config)?;
-        let value = encode_value(cache_value)?;
         let archive =
             cache_value.output_archive.as_ref().map(|name| self.store.dir().join(name.as_str()));
+        let value = encode_value(cache_value)?;
         let small = Self::index_stores(scope, used, selector, view, skip_index)?;
         tracing::debug!(
             value_bytes = value.len(),
@@ -873,15 +896,6 @@ impl ExecutionCache {
             tracing::debug!("the run manifests weren't stored in time");
         }
     }
-}
-
-/// The empty selector, with the strong fingerprint it gives: that of a task
-/// which depends on nothing but its input globs.
-fn empty_selector(lookup: &Lookup) -> Option<Computed> {
-    let selector = Selector::default();
-    let digest = model::selector_digest(&selector).ok()?;
-    let strong = lookup.strong(&digest, &selector).ok()??;
-    Some(Computed { digest, selector: remote::compress_record(&selector).ok()?.into(), strong })
 }
 
 #[cfg(test)]

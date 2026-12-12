@@ -377,6 +377,55 @@ steps = [
 ]
 
 [[e2e]]
+name = "fetch_env_keeps_a_result_per_value"
+comment = """
+A tracked env is in no cache key, so the results of two values are kept side by side. Going back to an earlier value hits.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "fetch-env",
+  ], envs = [
+    [
+      "PROBE_ENV",
+      "first",
+    ],
+  ], comment = "first run records the result for PROBE_ENV=first" },
+  { argv = [
+    "vt",
+    "run",
+    "fetch-env",
+  ], envs = [
+    [
+      "PROBE_ENV",
+      "second",
+    ],
+  ], comment = "cache miss: tracked PROBE_ENV changed, and its result is kept beside the first" },
+  { argv = [
+    "vt",
+    "run",
+    "fetch-env",
+  ], envs = [
+    [
+      "PROBE_ENV",
+      "first",
+    ],
+  ], comment = "cache hit: the result for PROBE_ENV=first is still there" },
+  { argv = [
+    "vt",
+    "run",
+    "fetch-env",
+  ], envs = [
+    [
+      "PROBE_ENV",
+      "second",
+    ],
+  ], comment = "cache hit: so is the result for PROBE_ENV=second" },
+]
+
+[[e2e]]
 name = "fetch_env_tracks_with_explicit_inputs"
 comment = """
 Runner-aware env tracking must not depend on fspy auto-input inference. This task uses `input: []`, but `getEnv(name, { tracked: true })` still records the served value and later env changes miss.

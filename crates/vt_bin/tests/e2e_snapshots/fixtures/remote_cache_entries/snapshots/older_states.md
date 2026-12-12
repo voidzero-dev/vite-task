@@ -16,7 +16,6 @@ $ vtt cp src/a.txt output.txt
 
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
@@ -34,7 +33,6 @@ The result for 2 gets a key of its own. The miss reason comes from the local sto
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
@@ -49,7 +47,6 @@ $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 ```
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200

@@ -449,6 +449,14 @@ type RunPlan = {
                         change: 'added' | 'removed' | 'changed';
                       }
                     | {
+                        /**
+                         * Files that the task's `input` globs match were added, removed or
+                         * changed. They aren't named: the cached run comes from the remote
+                         * cache, which keeps a digest of those files without their paths.
+                         */
+                        kind: 'inputFiles';
+                      }
+                    | {
                         kind: 'file';
                         path: string;
                         /** `added` also covers a new file in a directory the task listed. */

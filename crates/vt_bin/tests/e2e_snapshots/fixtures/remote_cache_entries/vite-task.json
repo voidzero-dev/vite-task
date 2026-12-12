@@ -13,6 +13,13 @@
       "cache": {
         "env": ["MODE"]
       }
+    },
+    "target": {
+      "command": "node scripts/target.mjs",
+      "cache": {
+        "input": ["src/**"],
+        "output": []
+      }
     }
   }
 }

@@ -12,7 +12,6 @@ $ vtt cp src/a.txt output.txt
 
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
@@ -27,7 +26,6 @@ $ vtt cp src/a.txt output.txt
 ```
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -45,15 +43,12 @@ $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
 ## `remote-cache-server run vt run build`
 
-The result for 2 has expired, so the lookup finds nothing. The newest run manifest names that result, so the miss has no entry to compare with.
+The result for 2 has expired, so the lookup finds nothing. The newest run manifest lists the task in this state, so the miss has no entry to compare with.
 
 ```
 $ vtt cp src/a.txt output.txt
 
 [remote-cache] POST /fetch 200 exact [-, -]
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 ```
@@ -88,15 +83,12 @@ vt run: remote cache hit.
 
 ## `remote-cache-server run vt run build`
 
-The result for 1 has expired too, so the run misses.
+The result for 1 has expired too, so the run misses. The newest run manifest lists the task with the files of 2, so the miss says that the input files changed.
 
 ```
-$ vtt cp src/a.txt output.txt
+$ vtt cp src/a.txt output.txt ○ cache miss: input files changed, executing
 
 [remote-cache] POST /fetch 200 exact [-, -]
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
-[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 ```

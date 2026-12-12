@@ -1,13 +1,19 @@
-//! Selectors and observations, the two halves of a post-run fingerprint.
+//! Selectors and observations: the paths a task depends on, and what they
+//! hold.
 //!
-//! A [`Selector`] names what a task depends on: the paths it read, listed or
-//! looked for, and the envs its tools asked for. [`Observations`] are what
-//! those hold in one workspace at one time. A selector from an earlier run,
-//! observed now, gives the key under which a matching result is stored.
+//! A [`Selector`] names the paths a task read, listed or looked for.
+//! [`Observations`] are what those hold in one workspace at one time. A
+//! selector from an earlier run, observed now, gives the key under which a
+//! matching result is stored.
+//!
+//! The envs a task's tools asked for are in neither. A result records them,
+//! and a lookup compares them with the current ones once it has the result
+//! (see `CacheEntryValue::check`). A selector that listed them would make a
+//! task that names its inputs depend on an index: Vite asks for every
+//! `VITE_*`, so its selector would never be the empty one.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
@@ -15,30 +21,23 @@ use std::{
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
-use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
 use vt_path::{AbsolutePath, RelativePathBuf};
-use vt_plan::cache_metadata::EnvValueHash;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite};
 
 use super::fingerprint::{
-    PathFingerprint, PathRead, PostRunFingerprint, TrackedEnvQuery, fingerprint_path,
-    leave_out_excluded_entries, match_env_query,
+    PathFingerprint, PathRead, PostRunFingerprint, fingerprint_path, leave_out_excluded_entries,
 };
 
-/// What a task depends on, without the values: the same for every run of the
-/// task that reads the same paths and asks for the same envs.
+/// The paths a task depends on, without what they hold: the same for every
+/// run of the task that reads the same paths.
 #[derive(Debug, Default, Clone, PartialEq, Eq, SchemaWrite, SchemaRead, Serialize)]
 pub struct Selector {
     /// The paths the task read, listed or looked for, relative to the
     /// workspace root. Paths the task wrote and then read are left out: a
     /// later run may find them missing, so the result checks them instead.
     pub paths: BTreeMap<RelativePathBuf, PathSelector>,
-    /// The env names runner-aware tools read with `tracked: true`.
-    pub envs: BTreeSet<Str>,
-    /// The env queries runner-aware tools made with `tracked: true`.
-    pub env_queries: BTreeSet<TrackedEnvQuery>,
 }
 
 /// How a selector's path is observed.
@@ -70,16 +69,7 @@ impl Selector {
                 (path.clone(), selector)
             })
             .collect();
-        Self {
-            paths,
-            envs: fingerprint.tracked_envs.keys().cloned().collect(),
-            env_queries: fingerprint.tracked_env_queries.keys().cloned().collect(),
-        }
-    }
-
-    /// Whether the task depends on nothing but its input globs.
-    pub fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.envs.is_empty() && self.env_queries.is_empty()
+        Self { paths }
     }
 
     /// Whether every path stays in the workspace when joined to its root: it
@@ -95,14 +85,11 @@ impl Selector {
     }
 }
 
-/// What a selector's paths and envs hold. Two runs of a task with equal
-/// observations of one selector, and equal input glob matches, read the same
-/// values.
+/// What a selector's paths hold. Two runs of a task with equal observations
+/// of one selector, and equal input glob matches, read the same files.
 #[derive(Debug, Default, PartialEq, Eq, SchemaWrite)]
 pub struct Observations {
     pub paths: BTreeMap<RelativePathBuf, PathFingerprint>,
-    pub envs: BTreeMap<Str, Option<EnvValueHash>>,
-    pub env_queries: BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>,
 }
 
 impl Observations {
@@ -115,8 +102,6 @@ impl Observations {
                 .filter(|(_, input)| !input.may_be_missing)
                 .map(|(path, input)| (path.clone(), input.fingerprint.clone()))
                 .collect(),
-            envs: fingerprint.tracked_envs.clone(),
-            env_queries: fingerprint.tracked_env_queries.clone(),
         }
     }
 }
@@ -124,8 +109,6 @@ impl Observations {
 /// Observes selectors in the current workspace. One lookup's candidate
 /// selectors share most of their paths, so each path is fingerprinted once.
 pub struct Observer {
-    /// The execution's `CacheMetadata::unfiltered_envs`.
-    pub unfiltered_envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
     /// The task's input negative globs, which leave entries out of listings.
     pub input_negative_globs: Arc<PathGlobSet<'static>>,
     pub workspace_root: Arc<AbsolutePath>,
@@ -138,13 +121,11 @@ pub struct Observer {
 
 impl Observer {
     pub fn new(
-        unfiltered_envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
         input_negative_globs: Arc<PathGlobSet<'static>>,
         workspace_root: Arc<AbsolutePath>,
         cache_root: Option<RelativePathBuf>,
     ) -> Self {
         Self {
-            unfiltered_envs,
             input_negative_globs,
             workspace_root,
             cache_root,
@@ -152,40 +133,14 @@ impl Observer {
         }
     }
 
-    /// What `selector` holds now. `None` when a tracked query matches an env
-    /// whose value isn't UTF-8: no recorded run observed that, so no result
-    /// matches.
+    /// What `selector` holds now.
     ///
     /// # Errors
     ///
-    /// Returns an error if a path can't be fingerprinted, or if a tracked env
-    /// is set to a value that isn't UTF-8.
+    /// Returns an error if a path can't be fingerprinted.
     #[tracing::instrument(level = "debug", skip_all)]
-    pub fn observe(&self, selector: &Selector) -> anyhow::Result<Option<Observations>> {
+    pub fn observe(&self, selector: &Selector) -> anyhow::Result<Observations> {
         let start = Instant::now();
-        let mut envs = BTreeMap::new();
-        for name in &selector.envs {
-            let value = self
-                .unfiltered_envs
-                .get(EnvName::from_ref(OsStr::new(name.as_str())))
-                .map(|value| {
-                    let value = value.to_str().ok_or_else(|| {
-                        anyhow::anyhow!("tracked env value for {name} is not valid UTF-8")
-                    })?;
-                    anyhow::Ok(EnvValueHash::new(value))
-                })
-                .transpose()?;
-            envs.insert(name.clone(), value);
-        }
-        let mut env_queries = BTreeMap::new();
-        for query in &selector.env_queries {
-            let matches = match_env_query(query, &self.unfiltered_envs)?;
-            if !matches.non_utf8_values.is_empty() {
-                return Ok(None);
-            }
-            env_queries.insert(query.clone(), matches.values);
-        }
-
         // Rayon's threads don't run in this thread's span, so the per-path
         // events name it as their parent, which keeps them under the task.
         let span = tracing::Span::current();
@@ -207,7 +162,7 @@ impl Observer {
             elapsed = ?start.elapsed(),
             "observed a selector"
         );
-        Ok(Some(Observations { paths, envs, env_queries }))
+        Ok(Observations { paths })
     }
 
     fn observe_path(
@@ -253,10 +208,7 @@ mod tests {
     use super::*;
 
     fn reading(path: &str) -> Selector {
-        Selector {
-            paths: [(RelativePathBuf::new(path).unwrap(), PathSelector::Read)].into(),
-            ..Selector::default()
-        }
+        Selector { paths: [(RelativePathBuf::new(path).unwrap(), PathSelector::Read)].into() }
     }
 
     /// A selector from the remote cache may name any path. One that leaves
