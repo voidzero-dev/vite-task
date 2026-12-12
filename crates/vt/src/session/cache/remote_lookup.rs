@@ -54,7 +54,7 @@ use tracing::Instrument as _;
 use vt_casefold::EnvName;
 use vt_path::AbsolutePath;
 use vt_plan::remote_cache::ResolvedRemoteCacheConfig;
-use vt_remote_cache::{Accept, Entry};
+use vt_remote_cache::{Entry, Partition};
 use vt_str::Str;
 
 use super::{
@@ -331,7 +331,7 @@ impl RunManifests {
         fetched: FetchedManifests,
         endpoint: &Arc<RemoteEndpoint>,
         lineage: &Str,
-        accept: &[Accept],
+        accept: &[Partition],
         cancel_token: &CancellationToken,
     ) -> JoinHandle<Arc<[Manifest]>> {
         let (endpoint, lineage, cancel_token) =
@@ -364,7 +364,7 @@ impl RunManifests {
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lineages: &[Str],
-        accept: &[Accept],
+        accept: &[Partition],
         cancel_token: &CancellationToken,
     ) {
         for lineage in lineages {
@@ -383,7 +383,7 @@ impl RunManifests {
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lineage: &Str,
-        accept: &[Accept],
+        accept: &[Partition],
         cancel_token: &CancellationToken,
     ) -> Arc<[Manifest]> {
         let (fetched, _) = self.fetched(endpoint, lineage);
@@ -462,7 +462,7 @@ struct Probe {
 async fn probe(
     endpoint: &RemoteEndpoint,
     candidates: &[Computed],
-    accept: &[Accept],
+    accept: &[Partition],
     cancel_token: &CancellationToken,
 ) -> Vec<Probe> {
     join_all(candidates.iter().map(|candidate| async move {
@@ -978,7 +978,7 @@ impl ExecutionCache {
         endpoint: &RemoteEndpoint,
         lists: &[LineageList],
         known: &[Computed],
-        accept: &[Accept],
+        accept: &[Partition],
         miss: &mut Option<CacheMiss>,
         cancel_token: &CancellationToken,
     ) -> (Vec<Listed>, Vec<Digest>) {
@@ -1269,7 +1269,6 @@ mod tests {
 
     use tokio::sync::oneshot;
     use vt_graph::config::CacheSharingConfig;
-    use vt_remote_cache::Partition;
 
     use super::*;
     use crate::session::{cache::scope::GithubRun, execute::selector::PathSelector};
@@ -1542,14 +1541,12 @@ mod tests {
             event: "pull_request".into(),
             git_ref: "refs/pull/7/merge".into(),
             head_ref: Some("feat".into()),
-            base_ref: Some("main".into()),
+            base_ref: Some("other".into()),
             default_branch: Some("main".into()),
             ..GithubRun::default()
         };
-        // The run reads every `shared` partition.
-        let config =
-            CacheSharingConfig { trust_all_branches: true, ..CacheSharingConfig::default() };
-        let scope = RunScope::resolve(Some(&pull_request), None, &config);
+        // The run names the partition of its base, `other`.
+        let scope = RunScope::resolve(Some(&pull_request), None, &CacheSharingConfig::default());
         let (own, other) = (Partition::Shared("feat".into()), Partition::Shared("other".into()));
         let lists = [
             ("feat".into(), vec![held(1, other.clone()), held(2, own.clone())]),

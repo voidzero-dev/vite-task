@@ -28,7 +28,7 @@ use rustc_hash::FxHashSet;
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
-use super::model::{Accepted, Digest, TrustClass};
+use super::model::{Digest, TrustClass};
 
 /// A last-use time is rewritten once it's this old, so a hit on a record used
 /// moments ago writes nothing.
@@ -84,8 +84,6 @@ pub struct Candidate {
 /// A result the store holds for a strong fingerprint.
 #[derive(Debug)]
 pub struct StoredResult {
-    /// The class of the run that built the result.
-    pub trust: TrustClass,
     /// The digest of the envs that the tools of the result's run asked for.
     pub envs: Digest,
     /// The encoded result.
@@ -243,11 +241,6 @@ fn trust_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Trust
     })
 }
 
-/// The bounds of the names of the `shared` classes, each stored as
-/// `shared:<branch>`: every such name sorts after the first and before the
-/// second, as `;` follows `:`. Neither is the name of a class.
-const SHARED_NAMES: (&str, &str) = ("shared:", "shared;");
-
 impl LocalStore {
     /// Open the store in `dir`, creating the folder and the database if
     /// they're missing. A database SQLite reports as damaged is deleted with
@@ -386,38 +379,24 @@ impl LocalStore {
         })
     }
 
-    /// At most `limit` results that runs of the classes `accepted` names
-    /// stored for `strong`, the most recently used first: one for each state
-    /// of the envs their tools asked for, and with [`Accepted::AnyShared`],
-    /// for each branch.
+    /// At most `limit` results that runs of the class `trust` stored for
+    /// `strong`, the most recently used first: one for each state of the envs
+    /// their tools asked for.
     pub fn results(
         &self,
-        accepted: &Accepted,
+        trust: &TrustClass,
         strong: &Digest,
         limit: usize,
     ) -> anyhow::Result<Vec<StoredResult>> {
-        // One class is the range that holds its name alone.
-        let (first, last) = match accepted {
-            Accepted::Class(trust) => {
-                let name = trust.name();
-                (name.clone(), name)
-            }
-            Accepted::AnyShared => (Str::from(SHARED_NAMES.0), Str::from(SHARED_NAMES.1)),
-        };
         self.read(|conn| {
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             conn.prepare_cached(
-                "SELECT trust, envs, value FROM results
-                 WHERE strong = ?1 AND trust BETWEEN ?2 AND ?3
-                 ORDER BY last_used DESC, created DESC, envs, trust
-                 LIMIT ?4",
+                "SELECT envs, value FROM results WHERE strong = ?2 AND trust = ?1
+                 ORDER BY last_used DESC, created DESC, envs
+                 LIMIT ?3",
             )?
-            .query_map(params![strong.as_bytes(), first.as_str(), last.as_str(), limit], |row| {
-                Ok(StoredResult {
-                    trust: trust_column(row, 0)?,
-                    envs: digest_column(row, 1)?,
-                    value: row.get(2)?,
-                })
+            .query_map(params![trust.name().as_str(), strong.as_bytes(), limit], |row| {
+                Ok(StoredResult { envs: digest_column(row, 0)?, value: row.get(1)? })
             })?
             .collect()
         })
@@ -945,15 +924,12 @@ mod tests {
         store.record(&Record { envs: &PROD, value: b"prod", ..base }, 200).unwrap();
 
         let values = |limit| -> Vec<Vec<u8>> {
-            let results =
-                store.results(&Accepted::Class(TrustClass::Local), &strong, limit).unwrap();
+            let results = store.results(&TrustClass::Local, &strong, limit).unwrap();
             results.into_iter().map(|result| result.value).collect()
         };
         assert_eq!(values(8), [b"prod".to_vec(), b"dev".to_vec()]);
         assert_eq!(values(1), [b"prod".to_vec()]);
-        assert!(
-            store.results(&Accepted::Class(TrustClass::Protected), &strong, 8).unwrap().is_empty()
-        );
+        assert!(store.results(&TrustClass::Protected, &strong, 8).unwrap().is_empty());
         assert_eq!(
             store.result(&TrustClass::Local, &strong, &DEV).unwrap().as_deref(),
             Some(&b"dev"[..])
@@ -974,8 +950,7 @@ mod tests {
 
     /// A result keeps the class of the run that built it, with the branch or
     /// the commit. A lookup that accepts one branch's results gets no other
-    /// branch's, and one that accepts every `shared` result gets those of
-    /// each branch and nothing else.
+    /// branch's.
     #[test]
     fn results_of_two_branches_stay_apart() {
         let (_tmp, store) = temp_store();
@@ -995,26 +970,23 @@ mod tests {
             store.record(&Record { trust, value, ..base }, now).unwrap();
         }
 
-        let values = |accepted: Accepted| -> Vec<(TrustClass, Vec<u8>)> {
-            let results = store.results(&accepted, &strong, 8).unwrap();
-            results.into_iter().map(|result| (result.trust, result.value)).collect()
+        let values = |trust: &TrustClass| -> Vec<Vec<u8>> {
+            let results = store.results(trust, &strong, 8).unwrap();
+            results.into_iter().map(|result| result.value).collect()
         };
         for (trust, value) in stored {
-            assert_eq!(values(Accepted::Class(trust.clone())), [(trust.clone(), value.to_vec())]);
+            assert_eq!(values(trust), [value.to_vec()]);
             assert_eq!(store.result(trust, &strong, &ENVS).unwrap().as_deref(), Some(value));
         }
         // The start of a branch's name is another branch's name.
-        assert_eq!(values(Accepted::Class(TrustClass::Shared("feat".into()))), []);
-        assert_eq!(values(Accepted::Class(TrustClass::Queue("other".into()))), []);
-        assert_eq!(
-            values(Accepted::AnyShared),
-            [(other.clone(), b"other".to_vec()), (feature.clone(), b"feature".to_vec())]
-        );
+        assert!(values(&TrustClass::Shared("feat".into())).is_empty());
+        assert!(values(&TrustClass::Queue("other".into())).is_empty());
 
         // Removing one branch's result leaves the other's.
         store.remove_result(&feature, &strong, &ENVS).unwrap();
-        assert_eq!(values(Accepted::AnyShared), [(other, b"other".to_vec())]);
-        assert_eq!(values(Accepted::Class(queue.clone())), [(queue, b"queue".to_vec())]);
+        assert!(values(&feature).is_empty());
+        assert_eq!(values(&other), [b"other".to_vec()]);
+        assert_eq!(values(&queue), [b"queue".to_vec()]);
     }
 
     /// A task without inference records no selector and no index entry: a

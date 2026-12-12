@@ -509,23 +509,6 @@ pub struct UserCacheSharingConfig {
     /// More branches whose pushes produce `protected` results, as pushes to
     /// the default branch do, such as release branches.
     pub protected_branches: Option<Vec<Str>>,
-
-    /// Let runs on the default branch, protected branches, their merge
-    /// queues and tags restore results that pull requests and other branches
-    /// produced. Without it they restore only what pushes to protected
-    /// branches built, and a push also what the merge queue built for its
-    /// commit.
-    ///
-    /// Default: `false`
-    pub accept_shared_results: Option<bool>,
-
-    /// Let every other run, such as a pull request or a run on a developer
-    /// machine, restore the results that the pull requests of any branch
-    /// produced. Without it such a run restores what its own branch and its
-    /// base branch produced, and what pushes to protected branches built.
-    ///
-    /// Default: `false`
-    pub trust_all_branches: Option<bool>,
 }
 
 /// [`UserCacheSharingConfig`] with its defaults applied. An empty name counts
@@ -536,8 +519,6 @@ pub struct CacheSharingConfig {
     pub base_branch: Option<Str>,
     pub default_branch: Option<Str>,
     pub protected_branches: Vec<Str>,
-    pub accept_shared_results: bool,
-    pub trust_all_branches: bool,
 }
 
 impl From<&UserCacheSharingConfig> for CacheSharingConfig {
@@ -554,8 +535,6 @@ impl From<&UserCacheSharingConfig> for CacheSharingConfig {
                 .filter(|name| !name.is_empty())
                 .cloned()
                 .collect(),
-            accept_shared_results: config.accept_shared_results.unwrap_or(false),
-            trust_all_branches: config.trust_all_branches.unwrap_or(false),
         }
     }
 }
@@ -1237,8 +1216,6 @@ mod tests {
                 "baseBranch": "release",
                 "defaultBranch": "trunk",
                 "protectedBranches": ["release", ""],
-                "acceptSharedResults": true,
-                "trustAllBranches": true,
             },
         }))
         .unwrap();
@@ -1250,15 +1227,8 @@ mod tests {
                 base_branch: Some("release".into()),
                 default_branch: Some("trunk".into()),
                 protected_branches: vec!["release".into()],
-                accept_shared_results: true,
-                trust_all_branches: true,
             }
         );
-        // Both are off unless the config sets them.
-        let unset: UserGlobalCacheConfig =
-            serde_json::from_value(json!({ "sharing": {} })).unwrap();
-        let unset = ResolvedGlobalCacheConfig::resolve_from(Some(&unset)).unwrap();
-        assert_eq!(*unset.sharing, CacheSharingConfig::default());
         // Sharing settings don't change which commands are cached.
         assert!(!resolved.scripts);
         assert!(resolved.tasks);

@@ -43,7 +43,7 @@ use vt_plan::remote_cache::{
 };
 pub(super) use vt_remote_cache::StoreBlob;
 use vt_remote_cache::{
-    Accept, Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
+    Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
     PROTOCOL_VERSION, Partition, RetryHint, TlsConfig,
     auth::{Anonymous, Auth, GithubOidc},
 };
@@ -259,7 +259,7 @@ impl RemoteEndpoint {
     pub(super) async fn fetch(
         &self,
         key: &Digest,
-        accept: &[Accept],
+        accept: &[Partition],
         cancel_token: &CancellationToken,
     ) -> Result<Vec<Entry>, ReadError> {
         let permit = cancel_token
@@ -1069,9 +1069,10 @@ mod tests {
         let (remote_config, requested) = serve_stalled(b"");
         let cancel_token = CancellationToken::new();
         let key = key();
+        let accept = both();
 
         let endpoint = RemoteClients::default().endpoint(&remote_config).unwrap();
-        let fetch = endpoint.fetch(&key, BOTH, &cancel_token);
+        let fetch = endpoint.fetch(&key, &accept, &cancel_token);
         let (fetched, ()) = tokio::join!(fetch, async {
             requested.await.unwrap();
             cancel_token.cancel();
@@ -1224,9 +1225,11 @@ mod tests {
         encoder.finish().unwrap()
     }
 
-    /// What a run that accepts every entry names: `protected` and every
-    /// `shared` partition.
-    const BOTH: &[Accept] = &[Accept::Partition(Partition::Protected), Accept::AnyShared];
+    /// What a pull request of `feature` names: `protected` and the partition
+    /// of its branch.
+    fn both() -> [Partition; 2] {
+        [Partition::Protected, Partition::Shared("feature".into())]
+    }
 
     /// A version 1 server refuses a fetch that names partitions. It gets the
     /// fetch again with an empty `secondary_key` and no names, without a
@@ -1252,14 +1255,14 @@ mod tests {
         });
 
         let endpoint = RemoteClients::with_retry(NO_RETRY).endpoint(&remote_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(), []);
         assert_eq!(endpoint.server_protocol(), Some(1));
         assert_eq!(
-            endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(),
+            endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(),
             [Entry { value: b"v".to_vec(), blob_id: None, class: None }]
         );
         let (refused, fallback, exact) = server.join().unwrap();
-        assert!(refused.ends_with(b"\x66accept\x82\x69protected\x68shared:*"));
+        assert!(refused.ends_with(b"\x66accept\x82\x69protected\x6eshared:feature"));
         for request in [fallback, exact] {
             assert!(contains(
                 &request,
@@ -1291,10 +1294,10 @@ mod tests {
         let clients = RemoteClients::with_retry(NO_RETRY);
         assert_eq!(clients.old_server_protocol(), None);
         let endpoint = clients.endpoint(&current_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(), []);
         assert_eq!(clients.old_server_protocol(), None);
         let endpoint = clients.endpoint(&old_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(), []);
         assert_eq!(clients.old_server_protocol(), Some(1));
         server.join().unwrap();
     }
@@ -1320,7 +1323,7 @@ mod tests {
         let fetched = RemoteClients::with_retry(FAST_RETRY)
             .endpoint(&remote_config)
             .unwrap()
-            .fetch(&key(), BOTH, &CancellationToken::new())
+            .fetch(&key(), &both(), &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(fetched, []);
@@ -1511,7 +1514,7 @@ mod tests {
         );
 
         let endpoint = clients.endpoint(&remote_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(), []);
         // Fetch must complete well before the store's 200 ms cooldown elapses.
         assert!(
             rate_limited_at.elapsed() < Duration::from_millis(150),
@@ -1556,7 +1559,7 @@ mod tests {
 
         let clients = RemoteClients::with_retry(retry);
         let endpoint = clients.endpoint(&remote_config).unwrap();
-        let fetch = || async { endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await };
+        let fetch = || async { endpoint.fetch(&key(), &both(), &CancellationToken::new()).await };
 
         let err = store_record(&clients, &remote_config).await.unwrap_err();
         assert!(

@@ -1628,17 +1628,17 @@ fn lookup_local(
         };
         let selector_bytes: Arc<[u8]> = selector_bytes.into();
         computed.push(Computed { digest, selector: Arc::clone(&selector_bytes), strong });
-        for accepted in &accepted {
-            let mut results = store.results(accepted, &strong, MAX_CANDIDATES)?;
+        for trust in &accepted {
+            let mut results = store.results(trust, &strong, MAX_CANDIDATES)?;
             // The result of this worktree's last run first, so a miss is
             // explained against it.
             if let Some(last) = &last_run
+                && last.trust == *trust
                 && last.strong == strong
             {
-                results
-                    .sort_by_key(|result| result.trust != last.trust || result.envs != last.envs);
+                results.sort_by_key(|result| result.envs != last.envs);
             }
-            for StoredResult { trust, envs, value } in results {
+            for StoredResult { envs, value } in results {
                 let value: CacheEntryValue = deserialize_cache(&value)?;
                 if let Some(archive) = &value.output_archive
                     && !store.dir().join(archive.as_str()).as_path().exists()
@@ -1646,7 +1646,7 @@ fn lookup_local(
                     // The archive is gone, so the task runs. Its result takes
                     // this one's place.
                     if lookup.run_kind == RunKind::Real {
-                        store.remove_result(&trust, &strong, &envs)?;
+                        store.remove_result(trust, &strong, &envs)?;
                     }
                     continue;
                 }
@@ -1673,10 +1673,11 @@ fn lookup_local(
                 let is_last_run = last_run.as_ref().is_some_and(|last| {
                     last.key == lookup.key_bytes
                         && last.selector == digest
-                        && last.trust == trust
+                        && last.trust == *trust
                         && last.strong == strong
                         && last.envs == envs
                 });
+                let trust = trust.clone();
                 let used = Used { weak: lookup.weak, selector: digest, trust, strong, envs };
                 if lookup.run_kind == RunKind::Real && !is_last_run {
                     store.set_last_run(

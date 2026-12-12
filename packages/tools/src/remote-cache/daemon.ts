@@ -253,14 +253,9 @@ function numbered(route: string): string {
   return number === undefined ? route : `/blob/${number}`;
 }
 
-/** The name that a fetch gives to every `shared` partition. */
-const anyShared = 'shared:*';
-
 /** Whether `name` names a partition: `protected`, `shared:<branch>` or `queue:<commit>`. */
 function isPartition(name: unknown): name is string {
-  return (
-    typeof name === 'string' && name !== anyShared && /^(protected|(shared|queue):.+)$/.test(name)
-  );
+  return typeof name === 'string' && /^(protected|(shared|queue):.+)$/.test(name);
 }
 
 /**
@@ -359,18 +354,12 @@ interface WireEntry {
 
 /**
  * The partitions that hold an entry among those `named` names, each once, in
- * the order it names them. `shared:*` names every `shared` partition, by
- * name. A name of no partition is skipped.
+ * the order it names them. A name of no partition is skipped.
  */
 function namedPartitions(named: unknown[]): string[] {
   const found = new Set<string>();
   for (const name of named) {
-    if (name === anyShared) {
-      const shared = [...partitions].filter((partition) => partition.startsWith('shared:'));
-      for (const partition of shared.sort()) found.add(partition);
-    } else if (isPartition(name) && partitions.has(name)) {
-      found.add(name);
-    }
+    if (isPartition(name) && partitions.has(name)) found.add(name);
   }
   return [...found];
 }

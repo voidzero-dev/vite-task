@@ -29,7 +29,7 @@ use std::{collections::BTreeMap, fmt};
 use serde::{Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use vt_path::RelativePathBuf;
-use vt_remote_cache::{Accept, Partition};
+use vt_remote_cache::Partition;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite, error::WriteResult};
 
@@ -249,27 +249,6 @@ impl TrustClass {
     }
 }
 
-/// What a lookup accepts results from in the local store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Accepted {
-    /// The results of one class.
-    Class(TrustClass),
-    /// The results of every `shared` class, whatever its branch.
-    AnyShared,
-}
-
-impl Accepted {
-    /// What accepting `accept` from a remote cache accepts from the local
-    /// store: the results fetched from the same partitions.
-    #[must_use]
-    pub fn of_remote(accept: &Accept) -> Self {
-        match accept {
-            Accept::Partition(partition) => Self::Class(TrustClass::of_remote(Some(partition))),
-            Accept::AnyShared => Self::AnyShared,
-        }
-    }
-}
-
 /// Who produced a result, as the run that stored it states: nothing here is
 /// checked. The trust class of a remote result comes from the server.
 #[derive(Debug, Clone, PartialEq, Eq, SchemaWrite, SchemaRead, Serialize)]
@@ -406,16 +385,11 @@ mod tests {
                 (name != "local").then_some(name)
             });
         }
-        for name in ["", "shared", "shared:", "shared:*", "queue:", "release"] {
+        for name in ["", "shared", "shared:", "queue:", "release"] {
             assert_eq!(TrustClass::from_name(name), None, "{name}");
         }
         // An entry of a server that keeps no partitions counts as `protected`.
         assert_eq!(TrustClass::of_remote(None), TrustClass::Protected);
-        assert_eq!(
-            Accepted::of_remote(&Accept::Partition(Partition::Queue("c1".into()))),
-            Accepted::Class(TrustClass::Queue("c1".into()))
-        );
-        assert_eq!(Accepted::of_remote(&Accept::AnyShared), Accepted::AnyShared);
     }
 
     /// The files an input glob matches are part of the pre-run fingerprint,
