@@ -240,13 +240,7 @@ pub unsafe fn install<A: Allocator>(
     if !install_filter {
         return Ok(());
     }
-    let trapped = [
-        Sysno::rt_sigaction,
-        Sysno::rt_sigprocmask,
-        readlink_sysno(),
-        Sysno::readlinkat,
-        Sysno::seccomp,
-    ];
+    let trapped = [Sysno::rt_sigaction, Sysno::rt_sigprocmask, readlink_sysno(), Sysno::readlinkat];
     let syscalls = trapped
         .into_iter()
         .chain(interceptor.syscalls.iter().copied().filter(|sysno| !trapped.contains(sysno)));
