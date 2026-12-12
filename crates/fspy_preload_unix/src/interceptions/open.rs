@@ -101,6 +101,31 @@ unsafe extern "C" fn openat_nocancel(
     }
 }
 
+#[cfg(target_os = "macos")]
+intercept!(open_dprotected_np: unsafe extern "C" fn(*const c_char, c_int, c_int, c_int, ...) -> c_int);
+/// `open` with a data protection class for a file it creates. `copyfile(3)`
+/// opens its destination with it.
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn open_dprotected_np(
+    path: *const c_char,
+    flags: c_int,
+    class: c_int,
+    dpflags: c_int,
+    mut args: ...
+) -> c_int {
+    // SAFETY: path is a valid C string pointer provided by the caller of the interposed function
+    unsafe { handle_open(fspy_nostd::CStr::from_ptr(path.cast()), OpenFlags(flags)) };
+    if has_mode_arg(flags) {
+        // SAFETY: O_CREAT requires a mode argument, matching the open_dprotected_np() contract
+        let mode: Mode = unsafe { args.next_arg() };
+        // SAFETY: calling the original libc open_dprotected_np() with the same arguments forwarded from the interposed function
+        unsafe { open_dprotected_np::original()(path, flags, class, dpflags, mode) }
+    } else {
+        // SAFETY: calling the original libc open_dprotected_np() with the same arguments forwarded from the interposed function
+        unsafe { open_dprotected_np::original()(path, flags, class, dpflags) }
+    }
+}
+
 intercept!(fopen(64): unsafe extern "C" fn(path: *const c_char, mode: *const c_char) -> *mut FILE);
 unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
     // SAFETY: path and mode are valid C string pointers provided by the caller of the interposed function

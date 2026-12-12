@@ -48,6 +48,15 @@ unsafe extern "C" {
     pub unsafe fn openat_nocancel(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
 
     #[cfg(target_os = "macos")]
+    pub unsafe fn open_dprotected_np(
+        path: *const c_char,
+        flags: c_int,
+        class: c_int,
+        dpflags: c_int,
+        ...
+    ) -> c_int;
+
+    #[cfg(target_os = "macos")]
     pub unsafe fn __getdirentries64(
         fd: c_int,
         buf: *mut u8,
