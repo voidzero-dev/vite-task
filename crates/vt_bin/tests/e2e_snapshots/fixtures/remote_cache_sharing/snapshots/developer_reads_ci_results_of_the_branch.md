@@ -1,6 +1,6 @@
 # developer_reads_ci_results_of_the_branch
 
-A run on a developer machine reads the index of the checked-out branch and of the default branch.
+A run on a developer machine reads the index of the checked-out branch and of the default branch, and accepts the results that the pull request of its branch stored. On another branch it accepts no result of that pull request.
 
 ## `vtt write-file .git/HEAD 'ref: refs/heads/feature'`
 
@@ -25,9 +25,9 @@ $ vtt print-file src/a.txt
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200 shared
-[remote-cache] POST /store 200 shared
-[remote-cache] POST /store 200 shared
+[remote-cache] POST /store 200 shared:feature
+[remote-cache] POST /store 200 shared:feature
+[remote-cache] POST /store 200 shared:feature
 ```
 
 ## `vt cache clean`
@@ -39,15 +39,36 @@ As on another machine: the local store is empty.
 
 ## `remote-cache-server run vt run read`
 
-Outside CI, the branch comes from the checkout. The run reads the index of `feature` and of `main`, and restores the result from CI.
+Outside CI, the branch comes from the checkout. The run reads the index of `feature` and of `main`, names `protected` and `shared:feature` in its fetch, and restores the result from CI.
 
 ```
 $ vtt print-file src/a.txt ◉ remote cache hit, replaying
 1
 ---
 vt run: remote cache hit.
-[remote-cache] POST /fetch 200 exact [shared -]
-[remote-cache] POST /fetch 200 exact [shared -]
+[remote-cache] POST /fetch 200 exact [shared:feature -]
+[remote-cache] POST /fetch 200 exact [shared:feature -]
+[remote-cache] POST /fetch miss
+```
+
+## `vtt write-file .git/HEAD 'ref: refs/heads/elsewhere'`
+
+The checkout moves to branch `elsewhere`, with the same content.
+
+```
+```
+
+## `remote-cache-server run vt run read`
+
+The local store holds the result as one of `shared:feature`, which a run on `elsewhere` doesn't accept. Its fetch names `protected` and `shared:elsewhere`, so it finds none in the remote cache either, and runs the task.
+
+```
+$ vtt print-file src/a.txt
+1
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 ```
 

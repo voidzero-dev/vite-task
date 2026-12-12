@@ -29,7 +29,26 @@ defaultBranch?: string,
  * More branches whose pushes produce `protected` results, as pushes to
  * the default branch do, such as release branches.
  */
-protectedBranches?: Array<string>, };
+protectedBranches?: Array<string>,
+/**
+ * Let runs on the default branch, protected branches, their merge
+ * queues and tags restore results that pull requests and other branches
+ * produced. Without it they restore only what pushes to protected
+ * branches built, and a push also what the merge queue built for its
+ * commit.
+ *
+ * Default: `false`
+ */
+acceptSharedResults?: boolean,
+/**
+ * Let every other run, such as a pull request or a run on a developer
+ * machine, restore the results that the pull requests of any branch
+ * produced. Without it such a run restores what its own branch and its
+ * base branch produced, and what pushes to protected branches built.
+ *
+ * Default: `false`
+ */
+trustAllBranches?: boolean, };
 
 export type Command = string | Array<string>;
 

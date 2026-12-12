@@ -1,6 +1,6 @@
 # scheduled_run_stores_nothing
 
-Only pushes and merge queue runs store results for a protected branch in the remote cache. Any other run on it reads the remote cache and stores nothing there.
+Only pushes store `protected` results in the remote cache, and a merge queue run stores its results by commit. Any other run on a protected branch reads the remote cache and stores nothing there.
 
 ## `remote-cache-server start`
 
@@ -20,7 +20,7 @@ $ vtt print-file src/a.txt
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run read`
 
-The scheduled run's result counts as `shared`, in the local store too. A push to `main` restores only `protected` results, so it runs the task and stores its own.
+The scheduled run's result counts as `shared:main` in the local store. A push to `main` restores no `shared` result, so it runs the task and stores its own.
 
 ```
 $ vtt print-file src/a.txt
