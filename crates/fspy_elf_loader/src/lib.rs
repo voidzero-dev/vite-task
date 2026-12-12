@@ -56,8 +56,11 @@ pub use image::is_native_executable;
 /// (`ET_EXEC`) images are supported, with or without `PT_INTERP`.
 /// Fixed-address images must not overlap any existing process mappings.
 /// The new stack has a fixed 8 MiB capacity and a guard page. Existing loader
-/// mappings, the old stack, and kernel process metadata (including `/proc`
-/// identity and `brk`) are retained. This does not emulate a complete exec.
+/// mappings and the old stack are retained. Where the kernel allows it, the
+/// `/proc` records of the code, stack, argument and environment strings, and
+/// auxiliary vector describe the program; the `exe` link, the process name,
+/// and the data and `brk` records stay as they were. This does not emulate a
+/// complete exec.
 /// Processor-specific GNU properties are not applied.
 ///
 /// # Safety
@@ -126,13 +129,13 @@ pub unsafe fn exec_elf<'a>(
     // at the executable. It uses that value to hand off after linking.
     // Without PT_INTERP, AT_BASE is 0 and the executable's e_entry starts.
     let entry = interpreter_image.as_ref().map_or(executable_image.entry, |image| image.entry);
-    // SAFETY: `stack::build` laid out the stack.
-    unsafe { records::publish(&executable_image.code, stack, &strings) };
     // File mappings keep their backing storage alive after close. Release
     // only our parsing views and descriptors, then retain the execution maps
     // so Rust destructors cannot unmap code the target is about to use.
     drop(interpreter);
     drop(executable);
+    // SAFETY: `stack::build` laid out the stack.
+    unsafe { records::publish(&executable_image.code, stack, &strings) };
     executable_image.retain();
     if let Some(image) = interpreter_image {
         image.retain();

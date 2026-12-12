@@ -66,7 +66,8 @@ pub unsafe fn publish(code: &Range<usize>, sp: *const usize, strings: &Strings) 
         arg_end: strings.args.end as u64,
         env_start: strings.envs.start as u64,
         env_end: strings.envs.end as u64,
-        auxv: auxv.as_ptr().cast_mut().cast(),
+        // From `sp`, whose provenance covers `AT_NULL` too.
+        auxv: sp.with_addr(auxv.as_ptr().addr()).cast_mut().cast(),
         auxv_size,
         // Changing the `exe` link needs privilege.
         exe_fd: u32::MAX,
