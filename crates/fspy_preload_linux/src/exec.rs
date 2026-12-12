@@ -3,7 +3,7 @@
 
 use core::{mem::MaybeUninit, ptr::with_exposed_provenance};
 
-use allocator_api2::SliceExt;
+use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
 use fspy_elf_loader::{
     is_native_executable,
     sigsys::{self, Scratch, SyscallAction},
@@ -16,7 +16,7 @@ use fspy_nostd::{
 };
 use fspy_nostd_alloc::{CString, pooled_bump};
 use fspy_shared::ipc::AccessMode;
-use fspy_shared_unix::linux::{LAUNCH_ENV_NAME, Launch, LaunchMode};
+use fspy_shared_unix::linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode};
 use linux_raw_sys::{
     errno::ELOOP,
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
@@ -29,6 +29,18 @@ static EMPTY: [usize; 1] = [0];
 
 const fn error(error: Error) -> SyscallAction {
     SyscallAction::Return(-(error.raw_os_error() as isize))
+}
+
+/// Returns the C string that `parts`, which have no NUL, make up, leaked into
+/// `allocator`.
+pub fn concat_c_str<'a, A: Allocator + 'a>(allocator: A, parts: &[&[u8]]) -> CStr<'a, Thin> {
+    let len = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut units = Vec::with_capacity_in(len + 1, allocator);
+    for part in parts {
+        units.extend_from_slice(part);
+    }
+    units.push(0);
+    CStr::<Fat>::from_units_with_nul(units.leak()).expect("a NUL inside a part").as_thin()
 }
 
 /// Handles `execveat(dirfd, path, argv, envp, flags)`; `execve` comes with
@@ -87,6 +99,22 @@ pub unsafe fn handle(
     }) else {
         return SyscallAction::Replay;
     };
+    // What the kernel's exec takes the process's name from. It names a
+    // relative path `/dev/fd/<dirfd>/<path>`.
+    let exec_name = if path.is_empty() {
+        let Ok(fd) = u32::try_from(dirfd) else {
+            return SyscallAction::Replay;
+        };
+        ExecName::EmptyPath { fd }
+    } else if path.starts_with(b"/") || dirfd == AT_FDCWD {
+        ExecName::Path(c_path)
+    } else {
+        let mut digits = itoa::Buffer::new();
+        ExecName::Path(concat_c_str(
+            &bump,
+            &[b"/dev/fd/", digits.format(dirfd).as_bytes(), b"/", path],
+        ))
+    };
 
     let pointer_array = |pointer: usize| {
         if pointer == 0 { EMPTY.as_ptr().cast() } else { with_exposed_provenance(pointer) }
@@ -132,6 +160,7 @@ pub unsafe fn handle(
         mode: LaunchMode::Nested { sigmask, target_filter: sigsys::target_filter() },
         channel: runtime.channel,
         program: c_program.as_c_str().as_thin(),
+        exec_name,
     }
     .encode_in(&bump);
     drop(c_program);

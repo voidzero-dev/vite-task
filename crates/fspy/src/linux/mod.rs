@@ -10,13 +10,19 @@ use allocator_api2::SliceExt;
 use fspy_exec::ExecResolveConfig;
 use fspy_shared::ipc::PathAccess;
 use fspy_shared_unix::{
-    linux::{LAUNCH_ENV_NAME, Launch, LaunchMode},
+    linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
 use tokio::process::Child;
 use vt_materialized_artifact::{Artifact, artifact};
 
 use crate::{Command, Tracker, error::SpawnError};
+
+/// Copies `path` into a C string, failing like `execve` for one with a NUL
+/// inside.
+fn c_string(path: &[u8]) -> Result<CString, SpawnError> {
+    CString::new(path).map_err(|_| SpawnError::OsSpawn(io::Error::from_raw_os_error(libc::EINVAL)))
+}
 
 const LAUNCHER: Artifact = artifact!("fspy_preload", "CARGO_BIN_FILE_FSPY_PRELOAD_LINUX");
 
@@ -56,6 +62,9 @@ impl SpyImpl {
         // the launcher does for the execs it traps.
         let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
+        // The kernel names the process after the path it execs, before
+        // resolving `#!`.
+        let exec_path = c_string(&exec.program)?;
         exec.resolve(
             |path| sender.send(&PathAccess::Read(Path::new(OsStr::from_bytes(path)).into())),
             // `Command::spawn` has already resolved the program against `PATH`.
@@ -78,14 +87,12 @@ impl SpyImpl {
         }
 
         let bump = bumpalo::Bump::new();
-        // `exec.resolve` has already failed a program with a NUL inside, as
-        // `execve` would.
-        let c_program = CString::new(exec.program.as_slice())
-            .map_err(|_| SpawnError::OsSpawn(io::Error::from_raw_os_error(libc::EINVAL)))?;
+        let c_program = c_string(&exec.program)?;
         let launch = Launch {
             mode: LaunchMode::Root,
             channel: tracker.conf(),
             program: c_program.as_c_str().into(),
+            exec_name: ExecName::Path(exec_path.as_c_str().into()),
         }
         .encode_in(&bump);
         exec.envs.push((
