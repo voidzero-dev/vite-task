@@ -61,7 +61,8 @@ async fn trap_after_unmapping_alternate_stack() -> anyhow::Result<()> {
 }
 
 /// The kernel accepts any size past the minimum, even one no mapping can
-/// have.
+/// have. A range that large also spans the tracker's own stacks, which the
+/// kernel then counts as on it.
 #[test(tokio::test)]
 async fn trap_after_registering_huge_alternate_stack() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;

@@ -135,25 +135,28 @@ pub unsafe fn sigaltstack(context: &mut Ucontext, args: [usize; 6]) -> isize {
         if on_stack {
             return neg_errno(EPERM);
         }
-        // Let the kernel check and read the new stack. The handler runs off
-        // the alternate stack, so it may change it.
-        // SAFETY: the target passed `ss` to `sigaltstack`.
-        if let Err(errno) = unsafe { syscalls::syscall2(Sysno::sigaltstack, args[0], 0) } {
+        // SAFETY: the caller passes `ss` as pointing at a `stack_t`.
+        let new = unsafe { ptr::with_exposed_provenance::<stack_t>(args[0]).read_unaligned() };
+        let new_flags = new.ss_flags.cast_unsigned();
+        // Let the kernel check the new stack, with `SS_AUTODISARM`: then no
+        // stack pointer counts as on it, whatever range it covers, and the
+        // handler can disable it again. The kernel ignores the flag in its
+        // checks.
+        let checked = stack_t { ss_flags: (new_flags | SS_AUTODISARM).cast_signed(), ..new };
+        // SAFETY: `checked` is a `stack_t`.
+        let result = unsafe {
+            syscalls::syscall2(Sysno::sigaltstack, (&raw const checked).expose_provenance(), 0)
+        };
+        if let Err(errno) = result {
             return neg_errno(errno.into_raw().cast_unsigned());
         }
-        let mut new = DISABLED;
         let disabled = DISABLED;
-        // SAFETY: the kernel writes a `stack_t` to `new`, then the thread
-        // has no alternate stack until the handler returns.
-        unsafe {
-            let _ = syscalls::syscall2(Sysno::sigaltstack, 0, (&raw mut new).expose_provenance());
-            let _ = syscalls::syscall2(
-                Sysno::sigaltstack,
-                (&raw const disabled).expose_provenance(),
-                0,
-            );
-        }
-        let new_flags = new.ss_flags.cast_unsigned();
+        // SAFETY: `disabled` is a `stack_t`. The thread then has no alternate
+        // stack until the handler returns.
+        let _ = unsafe {
+            syscalls::syscall2(Sysno::sigaltstack, (&raw const disabled).expose_provenance(), 0)
+        };
+        let new = stack_t { ss_flags: (new_flags & SS_AUTODISARM).cast_signed(), ..new };
         if new_flags & SS_DISABLE != 0 {
             context.uc_stack = DISABLED;
         } else if let Some(altstack) = claim(bottom, byte_size(&new), sp)
