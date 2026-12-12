@@ -13,7 +13,10 @@ fspy_nostd = { workspace = true }
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
-[dev-dependencies]
+# Scoped away from `target_os = "none"`, where `fspy_preload_linux` builds
+# this crate as an artifact dependency: Cargo unifies these dev-dependencies'
+# features into that build, and `std` features do not build there.
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ctor = { workspace = true }
 vt_subprocess_test = { workspace = true }
 tempfile = { workspace = true }

@@ -1,7 +1,13 @@
-#![cfg(unix)]
+#![cfg(any(unix, target_os = "none"))]
+#![cfg_attr(target_os = "none", no_std)]
 
+mod codec;
+#[cfg(any(target_os = "linux", target_os = "none"))]
+pub mod linux;
+#[cfg(target_os = "macos")]
 pub mod payload;
 pub mod probe;
+#[cfg(target_os = "macos")]
 pub mod spawn;
 
 #[cfg(target_os = "linux")]

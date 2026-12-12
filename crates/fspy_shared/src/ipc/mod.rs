@@ -18,8 +18,8 @@ use wincode::{SchemaRead, SchemaWrite};
 #[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
 #[wincode(tag_encoding = "u8")]
 pub enum TrackingLoss<'a> {
-    /// Installing the Linux seccomp-unotify filter failed before executing a
-    /// binary, so the process proceeded untracked.
+    /// Installing the Linux seccomp filter failed before executing a binary,
+    /// so the process proceeded untracked.
     SeccompInstallFailed {
         /// Executable path after exec resolution (may be a script's `#!`
         /// interpreter, or remain relative when `PATH` search is disabled).
