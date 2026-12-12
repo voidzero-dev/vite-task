@@ -4,10 +4,12 @@
 
 `vp run` looks a task up in two phases, in the local cache and in the remote cache:
 
-1. A **weak fingerprint**, computed before the task runs, finds the **selectors** that earlier runs recorded: the paths the task read and the env names its tools asked for.
+1. A **weak fingerprint**, computed before the task runs, finds the **selectors** that earlier runs recorded: the paths the task read.
 2. Each selector, applied to the current workspace, gives a **strong fingerprint**. A result stored under that fingerprint is a hit.
 
-A result's key covers the content of every input, so the results of one task's different input states coexist. Two labels keep runs apart:
+A task that names its inputs has no selector to find: one fetch finds its result, as today.
+
+A result's key covers the content of every file the task depends on, so the results of one task's different input states coexist. Two labels keep runs apart:
 
 - **Lineage** is the branch a run belongs to. The client hashes it into the keys of selector lists, and it decides which lists the run reads and writes.
 - **Trust class** is `protected` or `shared`. The server derives it from the token of the run that stores a record, and it decides whose records a run accepts.
@@ -50,32 +52,38 @@ The key holds what `vp run` knows before the task starts. It learns which files 
 
 ### Fingerprints
 
-| Part               | Contents                                                                                                            | Known                           |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| Weak fingerprint   | Cache version, OS, architecture, command, args, cwd, declared env values, `input` and `output` config               | Before the run                  |
-| Selector           | The paths the task read, listed or looked for, and the env names and env queries its tools asked for                | After the run                   |
-| Observations       | For those paths: content hash, folder entries, or "missing". For those envs: values. Files matching the input globs | For any workspace, at any time  |
-| Strong fingerprint | A digest of the weak fingerprint, the selector's digest, and the observations                                       | Once a candidate selector is in |
+| Part                | Contents                                                                                              | Known                           |
+| ------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------- |
+| Weak fingerprint    | Cache version, OS, architecture, command, args, cwd, declared env values, `input` and `output` config | Before the run                  |
+| Pre-run fingerprint | The weak fingerprint, and the files matching the input globs with their hashes                        | Before the run                  |
+| Selector            | The paths the task read, listed or looked for                                                         | After the run                   |
+| Observations        | For those paths: content hash, folder entries, or "missing"                                           | For any workspace, at any time  |
+| Strong fingerprint  | A digest of the pre-run fingerprint, the selector's digest, and the observations                      | Once a candidate selector is in |
+| Checks              | The envs the task's tools asked for, with their values. The paths the task wrote and then read        | After the run                   |
 
-Today's post-run fingerprint stores a selector and its observations as one value. Stored apart, a selector from an earlier run tells the client which files to hash now, and the hashes give a key the client can look up.
+Today's post-run fingerprint stores a selector and its observations as one value. Stored apart, a selector from an earlier run tells the client which files to hash now, and the hashes give a key the client can look up. The weak fingerprint keys the index, and the strong fingerprint keys a result. A result carries its checks, and the client compares them after it fetches the result.
 
-- **A match is sound.** A result under a strong fingerprint came from a run that observed the same values at the same paths. A deterministic task in that state reads the same paths and writes the same outputs. Selectors include paths the task looked for and didn't find, and folders it listed, so a new file that would change the task's behaviour changes an observation.
+- **A match is sound.** A result under a strong fingerprint came from a run that found the same files under the input globs and observed the same values at the same paths. Its checks hold the envs that run's tools got, and a lookup takes the result when the current env gives the same. A deterministic task in that state reads the same paths and writes the same outputs. Selectors include paths the task looked for and didn't find, and folders it listed, so a new file that would change the task's behaviour changes an observation.
+- **The pre-run fingerprint is everything `vp run` knows before the task starts:** the task's config and the content of the files it names as inputs. Every result's key derives from it.
+- **The index is keyed by the weak fingerprint, without file content.** A task can name input globs and keep inference on, with `{ auto: true }`. Keyed by the pre-run fingerprint, its index would start an empty list with each edit of a matched file. Every input state would store an index entry, and a run would find a path set through the default branch's list only while both had the same files.
 - **Paths the task wrote and then read stay out.** A later run may find them missing, as on a clean checkout, and a digest can't express "equal or missing". The result records them, and the client checks them after it fetches the result, as it does today.
-- **A task with no inferred inputs has the empty selector.** When `input` turns inference off and no tool reports an env, the client computes the strong fingerprint from the input globs and skips phase one.
+- **Envs that tools ask for stay out too.** A tool asks the runner for an env by name or by pattern, as Vite does for `NODE_ENV` and every `VITE_*`, and the names are known after the run. The result records the names, the patterns and the values the run got. The client compares them with the current env after it fetches the result, as it does today. A key keeps its newest N entries, so N env states of one file state coexist, and a lookup takes the first entry that matches. An env named in the task's `env` config is part of the weak fingerprint. [Alternatives considered](#alternatives-considered) has the cost of listing these envs in the selector.
+- **A task without inference has the empty selector.** `input` without `{ auto: true }` turns inference off, and the task then has no paths to list. Its strong fingerprint follows from the pre-run fingerprint. The client reads no index for it and stores none, and one fetch finds its result, on any branch.
 - **Digests are 256 bits.** Keys live in a namespace many branches write to. File hashes stay at 64 bits. A false hit needs two versions of one file to collide while the task's other inputs match. A wider hash wouldn't guard against writers either: a writer can store a result under any key, and the trust class bounds what a `protected` run reads.
 
 ### Records
 
 Each record's key is a digest of a domain tag, the cache version, the OS, the architecture, and the fields below. The server holds four kinds, each record in the partition of its writer's [trust class](#trust-class). The local store holds the first three, and its `last_runs` table stands in for the manifest:
 
-| Record       | Key fields                | Value                                                                                         |
-| ------------ | ------------------------- | --------------------------------------------------------------------------------------------- |
-| Index entry  | Lineage, weak fingerprint | A selector's digest and a timestamp. A key keeps its newest N entries.                        |
-| Selector     | The selector's digest     | The compressed selector. It never changes, so a machine fetches it once.                      |
-| Result       | Strong fingerprint        | Observations, the checks for self-written paths, stdout, duration, origin. Blob: the archive. |
-| Run manifest | Lineage                   | For each task of one run: its identity, readable weak-fingerprint fields, selector, result.   |
+| Record       | Key fields                | Value                                                                                                            |
+| ------------ | ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Index entry  | Lineage, weak fingerprint | A selector's digest and a timestamp. A key keeps its newest N entries.                                           |
+| Selector     | The selector's digest     | The compressed selector. It never changes, so a machine fetches it once.                                         |
+| Result       | Strong fingerprint        | Observations, the checks, stdout, duration, origin. Blob: the archive.                                           |
+| Run manifest | Lineage                   | For each task of one run: its identity, readable weak-fingerprint fields, pre-run fingerprint, selector, result. |
 
-- **Index entries are a hint.** They answer "which path sets should I try?". A missing entry costs a hit. It can't produce a wrong one, because a result's key covers every observed value.
+- **Index entries are a hint.** They answer "which path sets should I try?". A missing entry costs a hit. It can't produce a wrong one: a result's key covers what every path holds, and the client checks the envs of the result it fetched.
+- **The local store keeps the list of files that matched the input globs.** A local result lists them with their hashes, so a miss names the file that changed. A remote result leaves the list out. It would add about 19 bytes after compression for every file a glob matches, whether the task reads the file or not: 101 KB for a glob that matches 5,469 files. A remote hit fills the list in from the workspace, whose files equal the ones the result came from.
 - **The client keeps index entries distinct.** It adds an entry to its own lineage when neither that lineage's list nor the default branch's has the selector. Every run reads the default branch's list, so a copy of an entry there would serve no reader. A key's N slots then hold N path sets, which change less often than file contents do. A run whose files predate a task's last N path sets on its base misses that task once.
 - **A result's origin says who produced it:** branch, commit, and CI run, as the writer's client states them. The trust class comes from the server. `vp run -vv` can show both.
 - **The run manifest is optional.** It serves [miss explanations](#miss-explanations-and-fallback-lookup).
@@ -119,6 +127,8 @@ BuildXL's [two-phase lookup](https://github.com/microsoft/BuildXL/blob/main/Docu
 
 This design lists path sets without observation digests. The server keeps the newest N entries of a key, and a list with one entry per state would reach back N states, as the cache does today. The cost is a request for each candidate selector that returns `404` when no result exists.
 
+BuildXL's weak fingerprint covers a step's declared input files with their contents, and it keys the selector lists. Here the pre-run fingerprint covers them, and the weak fingerprint, which keys the lists, leaves file content out. A list then holds a task's path sets across its input states.
+
 ## Server API
 
 ```text
@@ -150,15 +160,17 @@ Every request and response:  VP-Remote-Cache-Protocol: 2
 
 ### Lookup
 
-1. Compute the weak fingerprint and hash the files matching the input globs.
-2. **Local store.** Read the index for the weak fingerprint. For each selector, hash its paths and compute the strong fingerprint. Read the result in each class the run accepts. On a match, check the self-written paths, then restore the outputs.
+1. Compute the weak fingerprint, hash the files matching the input globs, and derive the pre-run fingerprint.
+2. **Local store.** Read the index for the weak fingerprint. For each selector, hash its paths and compute the strong fingerprint. Read the results in each class the run accepts, and take the first whose checks pass: the envs its tools asked for have the recorded values, and the self-written paths are unchanged. Then restore the outputs.
 3. **Remote cache,** after a local miss, when the run reads it:
    - Fetch the index of each lineage, in parallel.
    - In parallel with those, probe the remote results for the strong fingerprints step 2 computed. A developer machine that pulled new commits hits here in one round trip.
    - Fetch the selectors the machine doesn't have, and compute their strong fingerprints.
    - Probe the results: one request per strong fingerprint, naming the classes the run accepts. The server puts `protected` entries first.
-   - On a match, check the self-written paths, download the blob, restore the outputs, and record the selector and the result in the local store.
+   - Take the first entry whose checks pass, download the blob, restore the outputs, and record the selector and the result in the local store.
 4. With no match, run the task.
+
+A task without inference reads no index in either store. Its one candidate is the empty selector, so step 3 is one fetch, hit or miss.
 
 A lookup tries at most N selectors in each store. In the local store those are the selector of this worktree's last run of the task and the most recently used. In the remote cache they are the newest across the lineages' lists, duplicates removed. A cold miss then makes at most 3 index fetches, N selector fetches and 2N probes: N for the selectors the machine holds and N for the ones it fetched.
 
@@ -166,8 +178,8 @@ One run hashes a file once. Candidate selectors of a task overlap, and tasks sha
 
 ### After a task runs
 
-- **Local store.** Record the selector, an index entry and the result, and name them as this worktree's last run of the task.
-- **Remote cache,** when the run writes to it: store the result with its blob. Store the selector when no list the run read names it, and an index entry when neither the run's own lineage nor the default branch lists the selector.
+- **Local store.** Record the selector, an index entry and the result, with the files that matched the input globs, and name them as this worktree's last run of the task.
+- **Remote cache,** when the run writes to it: store the result with its blob. Store the selector when no list the run read names it, and an index entry when neither the run's own lineage nor the default branch lists the selector. A task without inference stores the result alone.
 - **After a remote hit** through a selector that the base's index lists and the default branch's doesn't: store an index entry in the run's own lineage.
 - **At the end of the run:** store one run manifest.
 
@@ -194,7 +206,7 @@ With a merge queue, the queue's run does the build in the "`feat` merges" row, a
 
 - **One store per repository, in the user's cache directory.** `vp` keeps one directory per project under its cache directory, `~/.cache/vite-plus` by default. It names the directory from the path of the repository's common git directory, which every worktree resolves to the same path. A workspace outside a git repository gets a directory named from its root. The task cache takes one subdirectory of the project's directory, and other tools can take their own, as Rolldown's cache may.
 - **Nothing stays in the checkout.** `node_modules/.vite/task-cache` goes away. The store keeps each worktree's last run of each task, so a miss compares against the run the developer made in this checkout.
-- **The same records.** Index entries, selectors and results, with one lineage. The local index keeps entries until they pass the age limit, and a lookup tries N of them.
+- **The same records.** Index entries, selectors and results, with one lineage. The local index keeps entries until they pass the age limit, and a lookup tries N of them. A local result also lists the files that matched the input globs.
 - **Archives are immutable.** A second input state adds an archive and leaves the first. [Limits](#limits) says when the store removes them.
 - **`VITE_CACHE_PATH` names the store's folder.** Worktrees that name the same folder share results.
 - **A run that can't write the store runs without a local cache.** It prints one notice, executes its tasks, and still uses the remote cache. It saves no summary for `vp run --last-details`. `vp`'s other caches skip a failed write the same way.
@@ -228,14 +240,15 @@ Records hold paths relative to the workspace root, as today, so one worktree's r
 
 The store keeps its records in SQLite, as today. Archives stay files.
 
-| Table            | Key                               | Value                                                             |
-| ---------------- | --------------------------------- | ----------------------------------------------------------------- |
-| `index_entries`  | Weak fingerprint, selector digest | Created and last-used times                                       |
-| `selectors`      | Selector digest                   | The compressed selector                                           |
-| `results`        | Trust class, strong fingerprint   | The result, created and last-used times                           |
-| `last_runs`      | Worktree, task identity           | The run's weak-fingerprint fields, selector digest and result key |
-| `last_summaries` | Worktree                          | The last run's summary, for `vp run --last-details`               |
+| Table            | Key                                                            | Value                                                             |
+| ---------------- | -------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `index_entries`  | Weak fingerprint, selector digest                              | Created and last-used times                                       |
+| `selectors`      | Selector digest                                                | The compressed selector                                           |
+| `results`        | Trust class, strong fingerprint, a digest of the result's envs | The result, created and last-used times                           |
+| `last_runs`      | Worktree, task identity                                        | The run's weak-fingerprint fields, selector digest and result key |
+| `last_summaries` | Worktree                                                       | The last run's summary, for `vp run --last-details`               |
 
+- **A strong fingerprint can hold several results,** one for each state of the envs the task's tools asked for. A lookup reads them newest first and takes the first whose envs match.
 - **`last_runs` points at records.** Worktrees on the same commit name the same selector and result, so the store holds their observations once. A miss explanation reads them through the row.
 - **A worktree is named by its workspace root's path.** A repository that holds several workspaces keeps a last run for each.
 - **WAL mode, as today.** A reader in one worktree doesn't wait for a writer in another. SQLite admits one writer at a time: a write transaction holds one task's records and never spans a task.
@@ -282,15 +295,15 @@ The local cache keeps the same association, so a machine with history doesn't ne
 - **Cold machines** (CI, a fresh clone, after `vp cache clean`): a task whose command, env or config changed reports `no previous cache entry found`. The diagnosis that suffers is a CI task that misses on every run because a declared env changes each time.
 - **With pull requests writing,** the association points at whichever branch stored last, so the comparison it offers would mislead more often than today.
 
-Under this RFC a remote miss is a `404` on a strong fingerprint. No entry under the same key remains to compare with, so cold machines also lose file-level reasons such as `'src/button.tsx' modified`. The run manifest covers both losses.
+Under this RFC a remote miss is a `404` on a strong fingerprint, or entries whose envs differ from the current ones. Those entries name the env that changed. After a `404` no entry under the same key remains to compare with, so cold machines also lose file-level reasons such as `'src/button.tsx' modified`. The run manifest covers both losses, with one exception: for a file that an input glob matched, it says that those files changed and can't name one.
 
 ### The run manifest
 
 A run that writes to the remote cache stores one manifest at its end, keyed by lineage. The server keeps the newest N per lineage in each partition.
 
-On a cold miss, the client fetches the manifests of its lineages once per run and takes the newest that lists the task. It compares weak-fingerprint fields first. When they match, it fetches that run's result and compares observations.
+On a cold miss, the client fetches the manifests of its lineages once per run and takes the newest that lists the task. It compares weak-fingerprint fields first. When they match, it compares the pre-run fingerprints: a difference says that the files matching the input globs changed. When those match too, it fetches that run's result and compares observations.
 
-- **Cost:** one store per run, one fetch per lineage per run, and one fetch per miss whose weak-fingerprint fields match. That fetch adds one round trip to the three the lookup has made: index, selector and result.
+- **Cost:** one store per run, one fetch per lineage per run, and one fetch per miss whose pre-run fingerprint matches. That fetch adds one round trip to the three the lookup has made: index, selector and result.
 - **Better baseline than fallback:** the last run of this branch, then its base, then the default branch.
 - **On the task's path, up to 300 ms.** A task that misses both stores waits for its reason before it starts, and the inline line shows it, as on a cold machine today. A reason that arrives after the limit appears in the full summary alone (`--verbose` and `vp run --last-details`).
 
@@ -304,7 +317,7 @@ An older client against a newer server gets `exact` or `404`, both of which it h
 
 ## Client HTTP changes
 
-A lookup makes more requests than today's fetch and download. A hit of a task with inferred inputs and one candidate selector takes 4 to 6 on a cold CI machine, and 3 to 4 on a developer machine that holds the selector. A hit of a task that names its inputs takes two, as today. A cold miss tries every candidate, at most 3 + 3N requests: 27 at N = 8, against one today. A lookup sends its requests in parallel, and so do the other tasks that start with it. The server's endpoints don't change. The client changes how it connects for one of them and caps how many it sends at once:
+A lookup makes more requests than today's fetch and download. A hit of a task with inferred inputs and one candidate selector takes 4 to 6 on a cold CI machine, and 3 to 4 on a developer machine that holds the selector. A task that names its inputs takes one fetch, hit or miss, and a download on a hit, as today. A cold miss of a task with inferred inputs tries every candidate, at most 3 + 3N requests: 27 at N = 8, against one today. A lookup sends its requests in parallel, and so do the other tasks that start with it. The server's endpoints don't change. The client changes how it connects for one of them and caps how many it sends at once:
 
 | Requests                  | Today           | With this RFC                                                     |
 | ------------------------- | --------------- | ----------------------------------------------------------------- |
@@ -359,6 +372,7 @@ Every key carries the cache version, so old and new clients share no entries and
 - Running `vp run` in a second worktree hits results the first worktree produced.
 - A local miss no longer deletes the previous state's result.
 - On a cold machine, a miss's reason comes from the run manifest. The task waits up to 300 ms for it, and a later reason appears in the full summary alone.
+- On a cold machine, a miss caused by a file that an input glob matched says that those files changed, without naming one. A machine that ran the task before names the file, as today.
 - A default-branch run after a merge still runs the tasks the pull request changed, unless a merge queue built that commit or config lets `protected` runs accept `shared` results.
 - A pull request's run stores to the remote cache where the server states version 2. Against today's server it reads and doesn't store, also in a namespace that has pull request uploads on.
 - On a runner that keeps the local store between runs, a scheduled or manual run on the default branch no longer hits the results that earlier scheduled or manual runs produced.
@@ -372,6 +386,8 @@ Every key carries the cache version, so old and new clients share no entries and
 - **`shared` readers trust every writer.** A pull request's job can store any result in `shared`, with any archive, and the server takes it. Pull requests and developer machines restore `shared` results, and a restore writes the archive's files into the worktree. The repository gives the code its pull request jobs run, dependencies included, the trust it gives its branches. `protected` runs stand outside that: they read `protected` records alone.
 - **Small stores are costly on the reference server.** A store reserves about 10 MiB whatever its size ([vite-plus-remote-cache-cloudflare#48](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/48)), an isolate admits two at a time, and a run waits for its uploads before it exits. Small stores stay rare: a selector and an index entry when a task's path set is new to its branch and to the default branch, an index entry for a hit in a stack, and one manifest per run.
 - **Parallel jobs store duplicates.** Jobs of one push that run the same task read the same lists before any of them stores, and each adds its entry. With k such jobs, a selector takes k of a key's N slots, and the list reaches back N/k path sets. The jobs also store k results under one key, and a fetch returns every one.
+- **Env states share a key's N entries.** Results of one file state that differ in an env a tool asked for sit under one key. Past N such states in a partition the oldest goes, and duplicates from parallel jobs take entries too. A build matrix over such an env with more than N values loses results. Naming the env in the task's `env` config moves it into the weak fingerprint, where each value has its own key. Today every input state of a task shares one key's 8 entries.
+- **A cold machine can't name a changed file that an input glob matched.** A remote result leaves out the list of those files, so a miss there says that they changed. Today it names the first one. A machine that ran the task before keeps the list and names the file.
 - **Expiry can cause a miss.** The server doesn't extend retention on reads. An index entry can expire before the results it leads to, so the client stores a fresh index entry and selector when the newest one is older than half the retention. The list holds both until the older one expires. Results expire as they do today: a task whose inputs never change runs once per retention period.
 - **A stacked pull request hits less after the default branch moves.** A `pull_request` run builds the merge of its head and its base. The run of pull request A includes the default branch's newest commits, and B, stacked on A, builds on A's head without them. For a task whose inputs both A and those commits changed, A's result doesn't match what B sees, and B runs the task until A merges those commits in.
 - **A scheduled or manual run on the default branch doesn't reuse its own results.** Its results are `shared`, and it accepts `protected` results alone. On a runner that keeps the local store between runs, a task that only such runs execute, a nightly end-to-end suite for example, runs every time, where today it hits its previous result. A task that pushes also run hits the `protected` result the last push built.
@@ -402,14 +418,14 @@ The client on `main` (e0c872c1) and this RFC's client ran the same sequence agai
 
 Requests are fetches, stores and blob downloads together. Metadata is every request and response body except blobs. Both clients download the same blobs: 30 downloads and 1,416 KB of blob bytes over the sequence. With blobs and headers, the sequence moves 1,811 KB today and 1,783 KB here.
 
-The measured client predates the server's partitions: it hashed the trust class into each result's key and sent one probe per class. After a local miss, today's client sends one fetch per task. The measured client sent, for a task whose lists name one selector:
+The measured client predates the server's partitions: it hashed the trust class into each result's key and sent one probe per class. It also listed the envs that tools ask for in the selector. After a local miss, today's client sends one fetch per task. The measured client sent, for a task whose lists name one selector:
 
 | Task                  | Hit       | Miss      |
 | --------------------- | --------- | --------- |
 | Inputs named by globs | T         | T + L     |
 | Inferred inputs       | L + 1 + T | L + 1 + T |
 
-T is the number of trust classes the run accepts: 1 for a push to a protected branch, 2 for a pull request or a developer machine. With partitions a probe names its classes in one request, so T is 1 for every run: the pull request and developer machine runs of the sequence send one fetch less per task, an estimated 200 fetches against the 234 measured. L is the number of lineages it reads: 1 on the default branch, 2 on a branch cut from it, 3 for a stacked pull request. The 1 is the selector, which a machine that already holds it skips. A miss on a machine with no earlier run of the task adds the fetches of [the run manifest](#the-run-manifest): one per lineage per run, and one result per missed task.
+T is the number of trust classes the run accepts: 1 for a push to a protected branch, 2 for a pull request or a developer machine. With partitions a probe names its classes in one request, so T is 1 for every run: the pull request and developer machine runs of the sequence send one fetch less per task, an estimated 200 fetches against the 234 measured. L is the number of lineages it reads: 1 on the default branch, 2 on a branch cut from it, 3 for a stacked pull request. The 1 is the selector, which a machine that already holds it skips. The L in a miss of a task that names its inputs goes away: the measured client read the index there to find a selector that lists envs, and this RFC keeps envs out of the selector. A miss on a machine with no earlier run of the task adds the fetches of [the run manifest](#the-run-manifest): one per lineage per run, and one result per missed task.
 
 - **Bodies shrink.** A fetch request carries a 32-byte key in 54 bytes, against a whole key in 1,117. A fetch response averages 621 bytes, against 2,192: today a key collects every input state of its task and a fetch returns them all, so the default branch's fetch responses grew from 11.1 KB at push 2 to 19.2 KB at push 5. Here a key holds one state.
 - **Headers double in this measurement, and HTTP/2 isn't in it.** A fetch costs about 430 header bytes over HTTP/1.1, and a store about 1,400, most of it the upload token. Over HTTPS the fetches of this RFC share an HTTP/2 connection, which compresses repeated headers. Nobody has measured that.
@@ -425,6 +441,10 @@ T is the number of trust classes the run accepts: 1 for a push to a protected br
 - **Two namespaces, one per class.** Today's write policy would enforce the split: pull request uploads off in one namespace, on in the other. Each repository would configure two endpoints, a wrong pairing would go unnoticed, and each further level of trust would need another namespace.
 - **Signed results.** Runs on a protected branch would sign with a key that pull request jobs can't read, and readers would verify with a public key in the config. It works with any server. Each repository would manage a key pair, and stores from pull requests could still push out the default branch's entries. It can come later for servers that can't tell writers apart.
 - **Index entries that embed the selector.** A cold machine would save a round trip and up to N requests per task, and it downloads every candidate either way. A machine with history would download them again on each remote lookup, and a selector that several lineages list would be stored once in each. Measurements of requests against bytes can reopen the choice.
+- **Envs that tools ask for, in the selector.** Each env state would have its own key, with no limit of N. A task that names its inputs would then get a selector whenever its tool asks for an env, as `vite build` does, and the client would find that selector through the index. A client built that way sent 4 fetches for a cold hit of such a task on the default branch and 5 on a pull request, against one today, and stored a selector and an index entry for it.
+- **Input glob hashes in the index key.** The weak fingerprint would then be the pre-run fingerprint, as in BuildXL. Nothing would change for a task that names its inputs, which reads no index. A task that also keeps inference on would pay what [Fingerprints](#fingerprints) lists: an index entry for each input state, and a shorter reach across branches.
+- **The matched files in the remote result.** A cold miss would name the changed file, as today, and each result would carry about 19 bytes for every file its globs match.
+- **Observations out of the remote result too.** They serve miss explanations alone, as the list of matched files does, and they too grow with every path. A task that names its inputs says where to look when its files change: its globs. A task with inferred inputs has no such list, so the name of the changed file is the one pointer a developer gets.
 - **Lineage from commit ancestry.** It matches "the work a run builds on" better than branch names do. CI checkouts are shallow by default, so the client can't walk history there.
 - **No trust class.** The default branch would reuse a merged pull request's results. It would also restore outputs from unreviewed code and from toolchains the fingerprint can't see. A repository that accepts that trade turns on the option in [Trust class](#trust-class).
 - **The store inside the repository.** Under the common git directory, the store would live and die with the repository, and none of the build tools we surveyed keeps its cache there. Under the main worktree's `node_modules/.vite`, as [Turborepo](https://turborepo.dev/docs/crafting-your-repository/caching) does with `.turbo/cache`, a bare repository has no place for it. [Nx](https://nx.dev/docs/kb/change-cache-location) keeps one directory per workspace under the user's home, and this RFC does the same.
