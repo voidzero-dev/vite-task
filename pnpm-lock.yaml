@@ -69,6 +69,9 @@ catalogs:
     postject:
       specifier: 1.0.0-alpha.6
       version: 1.0.0-alpha.6
+    ps-list:
+      specifier: 9.0.0
+      version: 9.0.0
     react:
       specifier: 19.3.1
       version: 19.3.1
@@ -188,6 +191,9 @@ importers:
       postject:
         specifier: 'catalog:'
         version: 1.0.0-alpha.6
+      ps-list:
+        specifier: 'catalog:'
+        version: 9.0.0
       react:
         specifier: 'catalog:'
         version: 19.3.1
@@ -3125,6 +3131,10 @@ packages:
 
   property-information@7.2.0:
     resolution: {integrity: sha512-IAtzIB6sUiWaJYrX9smp3V46pBGbBeLFRGdh25kg1334VcBlD8HzhPeNIWQH9zhGmo2itIe25EHt9dQP7G5hmg==}
+
+  ps-list@9.0.0:
+    resolution: {integrity: sha512-lxMEoIL/BQlk2KunFzxwUPwMvjFH7x7cmvzSLsSHpyMXl9FFfLUlfKrYwFc4wx/ZaIxxuXC4n8rjQ1CX/tkXVQ==}
+    engines: {node: '>=20'}
 
   quansync@1.0.0:
     resolution: {integrity: sha512-5xZacEEufv3HSTPQuchrvV6soaiACMFnq1H8wkVioctoH3TRha9Sz66lOxRwPK/qZj7HPiSveih9yAyh98gvqA==}
@@ -6072,6 +6082,8 @@ snapshots:
   process-ancestry@0.1.0: {}
 
   property-information@7.2.0: {}
+
+  ps-list@9.0.0: {}
 
   quansync@1.0.0: {}
 
