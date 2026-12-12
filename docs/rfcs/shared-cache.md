@@ -185,6 +185,18 @@ One run hashes a file once. Candidate selectors of a task overlap, and tasks sha
 
 A task that ran costs one store, as today, and two more small ones when its path set is new to its branch and to the default branch. A hit stores nothing, as today. Two cases add a selector and an index entry to either: a stack, where the base alone lists the selector, and a selector that a lookup wouldn't reach.
 
+### Restoring outputs
+
+A hit unpacks its result's archive over the worktree. With a result for each input state, unpacking alone leaves the files of another state behind: after a build of state B, a hit for state A puts A's files next to B's. A run of a tool that empties its output folder leaves A's alone.
+
+The local store keeps, for each task in each worktree, the files the task put there, each with its size and modification time. A hit first removes the ones its result doesn't have.
+
+- **After a run,** the task owns the files it wrote, whether the run succeeded or failed. With output globs, those are the matches that are new or changed since the task started. With inferred outputs, those are the tracked writes, without a file the task also read: a formatter rewrites source files, and those are never the runner's to remove.
+- **After a hit,** the task owns the files the restore created. A file that was there before and that the task didn't own stays unowned, though the restore overwrote it: the archive of a task with output globs holds every file they matched, a hand-made one too.
+- **Before a hit unpacks,** it removes the owned files that its archive lacks, then the folders this leaves empty. It keeps a file that changed since the task wrote it, a file the result names as an input, and a file the task's `output` config no longer covers. If a file can't be removed, the restore fails, as when the archive can't be unpacked.
+
+A file that the runner never saw the task write stays where it is: [Costs and risks](#costs-and-risks) lists the cases.
+
 ### Walkthrough
 
 `@acme/ui` has `build: tsdown`. The build reads `src/index.ts` and `src/button.tsx`.
@@ -240,13 +252,14 @@ Records hold paths relative to the workspace root, as today, so one worktree's r
 
 The store keeps its records in SQLite, as today. Archives stay files.
 
-| Table            | Key                                                            | Value                                                             |
-| ---------------- | -------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `index_entries`  | Weak fingerprint, selector digest                              | Created and last-used times                                       |
-| `selectors`      | Selector digest                                                | The compressed selector                                           |
-| `results`        | Trust class, strong fingerprint, a digest of the result's envs | The result, created and last-used times                           |
-| `last_runs`      | Worktree, task identity                                        | The run's weak-fingerprint fields, selector digest and result key |
-| `last_summaries` | Worktree                                                       | The last run's summary, for `vp run --last-details`               |
+| Table            | Key                                                            | Value                                                                              |
+| ---------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `index_entries`  | Weak fingerprint, selector digest                              | Created and last-used times                                                        |
+| `selectors`      | Selector digest                                                | The compressed selector                                                            |
+| `results`        | Trust class, strong fingerprint, a digest of the result's envs | The result, created and last-used times                                            |
+| `last_runs`      | Worktree, task identity                                        | The run's weak-fingerprint fields, selector digest and result key                  |
+| `owned_outputs`  | Worktree, task identity                                        | The files the task put into the worktree, each with its size and modification time |
+| `last_summaries` | Worktree                                                       | The last run's summary, for `vp run --last-details`                                |
 
 - **A strong fingerprint can hold several results,** one for each state of the envs the task's tools asked for. A lookup reads them newest first and takes the first whose envs match.
 - **`last_runs` points at records.** Worktrees on the same commit name the same selector and result, so the store holds their observations once. A miss explanation reads them through the row.
@@ -259,11 +272,11 @@ The store keeps its records in SQLite, as today. Archives stay files.
 
 ### Limits
 
-| Limit         | Default                    | Applies to                                   |
-| ------------- | -------------------------- | -------------------------------------------- |
-| Record age    | 7 days since last use      | Index entries, results and their archives    |
-| Idle worktree | 30 days since its last run | Its rows in `last_runs` and `last_summaries` |
-| Idle project  | 30 days since any run      | The project's whole directory                |
+| Limit         | Default                    | Applies to                                                    |
+| ------------- | -------------------------- | ------------------------------------------------------------- |
+| Record age    | 7 days since last use      | Index entries, results and their archives                     |
+| Idle worktree | 30 days since its last run | Its rows in `last_runs`, `owned_outputs` and `last_summaries` |
+| Idle project  | 30 days since any run      | The project's whole directory                                 |
 
 - **The age limit skips records that a `last_runs` row names.** A worktree hits its own last state however long ago it ran, as today, until the worktree itself counts as idle.
 - **A selector goes when nothing names it.** It has no last-use time. Trimming removes a selector that no index entry and no `last_runs` row names, so an index entry never points at a selector the store dropped.
@@ -371,6 +384,7 @@ Every key carries the cache version, so old and new clients share no entries and
 - A run that can't write the user's cache directory runs without a local cache and prints a notice. Today the cache sits in the workspace, which such a run can write.
 - Running `vp run` in a second worktree hits results the first worktree produced.
 - A local miss no longer deletes the previous state's result.
+- A hit removes the files that the task wrote into the worktree on another input state and that the restored result doesn't have. Today a hit unpacks over what is there.
 - On a cold machine, a miss's reason comes from the run manifest. The task waits up to 300 ms for it, and a later reason appears in the full summary alone.
 - On a cold machine, a miss caused by a file that an input glob matched says that those files changed, without naming one. A machine that ran the task before names the file, as today.
 - A default-branch run after a merge still runs the tasks the pull request changed, unless a merge queue built that commit or config lets `protected` runs accept `shared` results.
@@ -395,6 +409,8 @@ Every key carries the cache version, so old and new clients share no entries and
 - **A cold miss starts later.** A task that misses both stores waits up to 300 ms for its reason before it starts.
 - **Manifests share N slots per lineage.** A fetch returns up to N manifests, and the client uses one. A workflow with more than N jobs on one OS can push out the last push's manifests before the next push reads them. A cancelled run stores none, and neither does a run whose manifest exceeds the server's value limit, 4 MiB on the reference server. Each case loses the reason for a miss. None loses a hit.
 - **The fingerprint misses the toolchain.** A program outside the workspace enters the weak fingerprint by name, and reads outside the workspace aren't tracked. A pull request that changes the Node.js version in its workflow produces results under the same fingerprints. `protected` runs don't read them by default. Other pull requests do.
+- **A hit removes only what the runner saw the task write.** Files stay that a tool left when it ran outside `vp run`, and files that were there before `vp cache clean` emptied the store. With inferred outputs, a file the task looked at before it wrote it, even to find it missing, counts as read, so the task doesn't own it until a hit restores it: a tool that checks its outputs before writing them still leaves another state's files behind. A tool that doesn't empty its output folder leaves them when it runs, and output globs archive them with the new result, as today.
+- **A hit reads its archive twice.** It lists the archive's files before it unpacks them. Listing a 143 MB archive of 5,000 files took 0.07 s with the system `tar`, and unpacking it 1.4 s.
 - **Outputs that embed absolute paths cross worktrees.** Today a local hit restores what the same checkout wrote. A result from another worktree carries that worktree's paths, as a remote hit from CI does today.
 - **One database serves every worktree of a repository.** SQLite can't use WAL mode on a network file system. A user whose home directory sits on one moves the store with `XDG_CACHE_HOME` or `VITE_CACHE_PATH`. A damaged database costs the whole store: the run deletes it and starts empty.
 - **A run that can't write the user's cache directory loses its local cache.** A sandbox that keeps the home directory read-only is the common case. Each run there executes its tasks unless the remote cache has them. Letting the sandbox write `<cache>/projects` restores the local cache.
