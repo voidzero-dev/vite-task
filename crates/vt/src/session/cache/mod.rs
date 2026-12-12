@@ -623,15 +623,15 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
 /// Bump this whenever any of them changes in an incompatible way.
 ///
 /// The version names the local store's folder (see
-/// [`cache_schema_dir_name`], e.g. `v29`) and is hashed into every record's
+/// [`cache_schema_dir_name`], e.g. `v30`) and is hashed into every record's
 /// key (see [`model`]). Vite+ builds that pin different versions never open
 /// each other's database and share no remote entries: each keeps its own
 /// cache warm across branch switches, and a cache from a different version is
 /// ignored rather than aborting the run. Bumping the version starts a fresh
 /// cache.
-const CACHE_SCHEMA_VERSION: u32 = 29;
+const CACHE_SCHEMA_VERSION: u32 = 30;
 
-/// Name of the per-version subdirectory (e.g. `v29`) under the task-cache
+/// Name of the per-version subdirectory (e.g. `v30`) under the task-cache
 /// directory that holds the database and output archives for the current
 /// [`CACHE_SCHEMA_VERSION`].
 pub fn cache_schema_dir_name() -> Str {
@@ -2382,17 +2382,17 @@ fn lookup_local(
         };
         let selector_bytes: Arc<[u8]> = selector_bytes.into();
         computed.push(Computed { digest, selector: Arc::clone(&selector_bytes), strong });
-        for accepted in &accepted {
-            let mut results = store.results(accepted, &strong, MAX_CANDIDATES)?;
+        for trust in &accepted {
+            let mut results = store.results(trust, &strong, MAX_CANDIDATES)?;
             // The result of this worktree's last run first, so a miss is
             // explained against it.
             if let Some(last) = &last_run
+                && last.trust == *trust
                 && last.strong == strong
             {
-                results
-                    .sort_by_key(|result| result.trust != last.trust || result.envs != last.envs);
+                results.sort_by_key(|result| result.envs != last.envs);
             }
-            for StoredResult { trust, envs, value } in results {
+            for StoredResult { envs, value } in results {
                 let value: CacheEntryValue = deserialize_cache(&value)?;
                 if let Some(archive) = &value.output_archive
                     && !store.dir().join(archive.as_str()).as_path().exists()
@@ -2400,7 +2400,7 @@ fn lookup_local(
                     // The archive is gone, so the task runs. Its result takes
                     // this one's place.
                     if lookup.run_kind == RunKind::Real {
-                        store.remove_result(&trust, &strong, &envs)?;
+                        store.remove_result(trust, &strong, &envs)?;
                     }
                     continue;
                 }
@@ -2426,6 +2426,7 @@ fn lookup_local(
                     stale.get_or_insert(CacheMiss::Changed(refusal.with_baseline(baseline)));
                     continue;
                 }
+                let trust = trust.clone();
                 let used = Used { weak: lookup.weak, selector: digest, trust, strong, envs };
                 lookup.set_last_run(store, worktree, last_run.as_ref(), &used)?;
                 let removes_outputs =

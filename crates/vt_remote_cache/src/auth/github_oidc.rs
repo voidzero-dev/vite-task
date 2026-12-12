@@ -340,11 +340,7 @@ mod tests {
         });
 
         assert_eq!(
-            endpoints
-                .client
-                .fetch(b"k", &[crate::Accept::Partition(crate::Partition::Protected)])
-                .await
-                .unwrap(),
+            endpoints.client.fetch(b"k", &[crate::Partition::Protected]).await.unwrap(),
             None
         );
         endpoints.client.download("7").await.unwrap_err();
@@ -508,13 +504,7 @@ mod tests {
             assert!(no_request_waiting(&cache));
 
             let server = serve(&cache, vec![("HTTP/1.1 404 Not Found", Vec::new())]);
-            assert_eq!(
-                client
-                    .fetch(b"k", &[crate::Accept::Partition(crate::Partition::Protected)])
-                    .await
-                    .unwrap(),
-                None
-            );
+            assert_eq!(client.fetch(b"k", &[crate::Partition::Protected]).await.unwrap(), None);
             server.join().unwrap();
         }
     }

@@ -234,10 +234,6 @@ const SHARED_PREFIX: &str = "shared:";
 /// commit.
 const QUEUE_PREFIX: &str = "queue:";
 
-/// The name that stands for every `shared` partition in a fetch. No branch
-/// has it: git allows no `*` in a ref name.
-const ANY_SHARED: &str = "shared:*";
-
 /// A partition of a server: the entries of the runs that one set of
 /// credentials stands for. The server takes it from the credentials of each
 /// store, so a writer can't choose it.
@@ -258,9 +254,6 @@ impl Partition {
         if name == PROTECTED {
             return Some(Self::Protected);
         }
-        if name == ANY_SHARED {
-            return None;
-        }
         if let Some(branch) = name.strip_prefix(SHARED_PREFIX) {
             return (!branch.is_empty()).then(|| Self::Shared(Str::from(branch)));
         }
@@ -280,36 +273,7 @@ impl Partition {
     }
 }
 
-/// What a fetch accepts entries from.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Accept {
-    /// One partition.
-    Partition(Partition),
-    /// `shared:*`: every `shared` partition.
-    AnyShared,
-}
-
-impl Accept {
-    /// Whether an entry of `partition` is one this accepts.
-    #[must_use]
-    pub fn accepts(&self, partition: &Partition) -> bool {
-        match self {
-            Self::Partition(accepted) => accepted == partition,
-            Self::AnyShared => matches!(partition, Partition::Shared(_)),
-        }
-    }
-
-    /// The name a fetch states this by.
-    #[must_use]
-    pub fn name(&self) -> Str {
-        match self {
-            Self::Partition(partition) => partition.name(),
-            Self::AnyShared => Str::from(ANY_SHARED),
-        }
-    }
-}
-
-impl Serialize for Accept {
+impl Serialize for Partition {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.name())
     }
@@ -360,12 +324,12 @@ struct StoreMetadataVersion1<'a> {
     value: &'a [u8],
 }
 
-/// The key a fetch looks up, and what it accepts entries from.
+/// The key a fetch looks up, and the partitions it accepts entries from.
 #[derive(Serialize)]
 struct FetchRequest<'a> {
     #[serde(with = "serde_bytes")]
     key: &'a [u8],
-    accept: &'a [Accept],
+    accept: &'a [Partition],
 }
 
 /// [`FetchRequest`] in [`Shape::Version1`].
@@ -698,7 +662,7 @@ impl Client {
     /// fails, the server responds with a status other than 200 or 404, or the
     /// body of a 200 response isn't an exact or fallback match.
     #[tracing::instrument(level = "debug", skip_all)]
-    pub async fn fetch(&self, key: &[u8], accept: &[Accept]) -> Result<Option<Fetched>, Error> {
+    pub async fn fetch(&self, key: &[u8], accept: &[Partition]) -> Result<Option<Fetched>, Error> {
         let alone = if self.first_fetch_ended.load(Ordering::Relaxed) {
             None
         } else {
@@ -722,7 +686,7 @@ impl Client {
     async fn fetch_as(
         &self,
         key: &[u8],
-        accept: &[Accept],
+        accept: &[Partition],
         shape: Shape,
     ) -> Result<Option<Fetched>, Failure> {
         let start = Instant::now();
@@ -770,7 +734,7 @@ impl Client {
                 // keeps partitions, isn't one the caller accepts.
                 let position = |entry: &Entry| {
                     let partition = entry.class.as_ref()?;
-                    accept.iter().position(|accepted| accepted.accepts(partition))
+                    accept.iter().position(|accepted| accepted == partition)
                 };
                 entries.retain(|entry| match &entry.class {
                     Some(_) => position(entry).is_some(),
@@ -1085,16 +1049,18 @@ mod tests {
         }
     }
 
-    /// What a run that accepts every entry names: `protected` and every
-    /// `shared` partition.
-    const BOTH: &[Accept] = &[Accept::Partition(Partition::Protected), Accept::AnyShared];
-
     fn shared(branch: &str) -> Partition {
         Partition::Shared(Str::from(branch))
     }
 
     fn queue(commit: &str) -> Partition {
         Partition::Queue(Str::from(commit))
+    }
+
+    /// What a pull request of `feature` names: `protected` and the partition
+    /// of its branch.
+    fn both() -> [Partition; 2] {
+        [Partition::Protected, shared("feature")]
     }
 
     #[test]
@@ -1104,8 +1070,6 @@ mod tests {
             ("shared:feature", Some(shared("feature"))),
             ("shared:a/b:c", Some(shared("a/b:c"))),
             ("queue:5aeb9d01", Some(queue("5aeb9d01"))),
-            // The name of every `shared` partition is the name of none.
-            ("shared:*", None),
             ("shared:", None),
             ("queue:", None),
             ("shared", None),
@@ -1117,21 +1081,6 @@ mod tests {
                 assert_eq!(partition.name(), name);
             }
         }
-    }
-
-    #[test]
-    fn every_shared_partition_is_accepted_by_one_name() {
-        let any = Accept::AnyShared;
-        assert_eq!(any.name(), "shared:*");
-        assert!(any.accepts(&shared("feature")));
-        assert!(!any.accepts(&Partition::Protected));
-        assert!(!any.accepts(&queue("feature")));
-
-        let feature = Accept::Partition(shared("feature"));
-        assert_eq!(feature.name(), "shared:feature");
-        assert!(feature.accepts(&shared("feature")));
-        assert!(!feature.accepts(&shared("other")));
-        assert!(!feature.accepts(&queue("feature")));
     }
 
     #[test]
@@ -1161,16 +1110,7 @@ mod tests {
 
     #[test]
     fn a_fetch_names_the_partitions_it_accepts() {
-        let mut expected = vec![0xa2];
-        expected.extend(b"\x63key\x41k");
-        expected.extend(b"\x66accept\x82\x69protected\x68shared:*");
-        assert_eq!(encode_cbor(&FetchRequest { key: b"k", accept: BOTH }), expected);
-
-        let accept = [
-            Accept::Partition(Partition::Protected),
-            Accept::Partition(queue("c1")),
-            Accept::Partition(shared("feature")),
-        ];
+        let accept = [Partition::Protected, queue("c1"), shared("feature")];
         let mut expected = vec![0xa2];
         expected.extend(b"\x63key\x41k");
         expected.extend(b"\x66accept\x83\x69protected\x68queue:c1\x6eshared:feature");
@@ -1248,7 +1188,6 @@ mod tests {
             entry(b"p", "protected"),
             entry(b"r", "release"),
             entry(b"s", "shared:feature"),
-            entry(b"a", "shared:*"),
             entry(b"q", "queue:c1"),
         ];
         let expected = Fetched::Exact {
@@ -1435,7 +1374,7 @@ mod tests {
         let server = std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 200 OK", &body));
 
         assert_eq!(
-            client.fetch(b"k", BOTH).await.unwrap(),
+            client.fetch(b"k", &both()).await.unwrap(),
             Some(Fetched::Exact {
                 entries: vec![Entry { value: b"v".to_vec(), blob_id: None, class: None }]
             })
@@ -1444,7 +1383,7 @@ mod tests {
         let request = server.join().unwrap();
         assert!(request.starts_with(b"POST /projects/test/fetch HTTP/1.1\r\n"));
         assert!(contains(&request, b"content-type: application/cbor\r\n"));
-        let keys = encode_cbor(&FetchRequest { key: b"k", accept: BOTH });
+        let keys = encode_cbor(&FetchRequest { key: b"k", accept: &both() });
         assert!(request.ends_with(&[b"\r\n\r\n".as_slice(), &keys].concat()));
     }
 
@@ -1456,7 +1395,7 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"Not found")
         });
 
-        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
         server.join().unwrap();
     }
 
@@ -1469,7 +1408,7 @@ mod tests {
             serve_raw_once(&listener, b"HTTP/1.1 404 Not Found\r\ncontent-length: 100\r\n\r\nNot")
         });
 
-        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
         server.join().unwrap();
     }
 
@@ -1484,7 +1423,7 @@ mod tests {
             )
         });
 
-        let error = client.fetch(b"k", BOTH).await.unwrap_err();
+        let error = client.fetch(b"k", &both()).await.unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1530,7 +1469,7 @@ mod tests {
             if answer == "store" {
                 client.store(b"k", b"v", StoreBlob::None).await.unwrap();
             } else {
-                client.fetch(b"k", BOTH).await.unwrap();
+                client.fetch(b"k", &both()).await.unwrap();
             }
             server.join().unwrap();
             assert_eq!(client.server_protocol(), Some(1), "{answer}");
@@ -1553,7 +1492,7 @@ mod tests {
             );
         });
 
-        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
         assert_eq!(client.server_protocol(), Some(2));
         client.store(b"k", b"v", StoreBlob::None).await.unwrap_err();
         // The oldest version the answers stated stands.
@@ -1573,7 +1512,7 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
         });
 
-        client.fetch(b"k", BOTH).await.unwrap_err();
+        client.fetch(b"k", &both()).await.unwrap_err();
         client.store(b"k", b"v", StoreBlob::None).await.unwrap_err();
         // The protocol has no `404` answer to a store.
         client.store(b"k", b"v", StoreBlob::None).await.unwrap_err();
@@ -1592,7 +1531,7 @@ mod tests {
                 serve_raw_once(&listener, &head_only("HTTP/1.1 404 Not Found", &header));
             });
 
-            assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+            assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
             assert_eq!(client.server_protocol(), Some(1), "{value:?}");
             server.join().unwrap();
         }
@@ -1641,17 +1580,17 @@ mod tests {
         });
 
         assert_eq!(
-            client.fetch(b"k", BOTH).await.unwrap(),
+            client.fetch(b"k", &both()).await.unwrap(),
             Some(Fetched::Exact {
                 entries: vec![Entry { value: b"v".to_vec(), blob_id: None, class: None }]
             })
         );
         assert_eq!(client.server_protocol(), Some(1));
-        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
 
         let (refused, repeated, next) = server.join().unwrap();
         let version_1 = encode_cbor(&FetchRequestVersion1 { key: b"k", secondary_key: b"" });
-        assert_eq!(body_of(&refused), encode_cbor(&FetchRequest { key: b"k", accept: BOTH }));
+        assert_eq!(body_of(&refused), encode_cbor(&FetchRequest { key: b"k", accept: &both() }));
         assert_eq!(body_of(&repeated), version_1);
         assert_eq!(body_of(&next), version_1);
     }
@@ -1694,7 +1633,7 @@ mod tests {
             assert!(no_request_waiting(&listener));
         });
 
-        let error = client.fetch(b"k", BOTH).await.unwrap_err();
+        let error = client.fetch(b"k", &both()).await.unwrap_err();
         assert!(matches!(error, Error::Status { status: StatusCode::BAD_REQUEST, .. }));
         let error = client.store(b"k", b"v", StoreBlob::None).await.unwrap_err();
         assert!(matches!(error, Error::Status { status: StatusCode::BAD_REQUEST, .. }));
@@ -1703,8 +1642,8 @@ mod tests {
 
     /// The entries come back by partition in the order the fetch names them,
     /// whatever order the server sent, and in the server's order within one
-    /// name. An entry of a partition the fetch didn't name is dropped, and so
-    /// is one whose partition a version 2 server left out.
+    /// partition. An entry of a partition the fetch didn't name is dropped,
+    /// and so is one whose partition a version 2 server left out.
     #[tokio::test]
     async fn a_fetch_returns_the_entries_of_the_partitions_it_names() {
         let entries = exact(vec![
@@ -1713,37 +1652,33 @@ mod tests {
             entry_of(b"queue", Some("queue:c1")),
             entry_of(b"feature", Some("shared:feature")),
             entry_of(b"protected", Some("protected")),
+            entry_of(b"older", Some("shared:feature")),
         ]);
         let entry = |value: &[u8], class| Entry {
             value: value.to_vec(),
             blob_id: None,
             class: Some(class),
         };
-        let protected = Accept::Partition(Partition::Protected);
         for (accept, expected) in [
             (
-                vec![protected.clone(), Accept::Partition(shared("feature"))],
+                vec![Partition::Protected, shared("feature")],
                 vec![
                     entry(b"protected", Partition::Protected),
                     entry(b"feature", shared("feature")),
+                    entry(b"older", shared("feature")),
                 ],
             ),
             (
-                vec![protected.clone(), Accept::Partition(queue("c1")), Accept::AnyShared],
+                vec![shared("feature"), queue("c1"), shared("other")],
                 vec![
-                    entry(b"protected", Partition::Protected),
+                    entry(b"feature", shared("feature")),
+                    entry(b"older", shared("feature")),
                     entry(b"queue", queue("c1")),
                     entry(b"other", shared("other")),
-                    entry(b"feature", shared("feature")),
                 ],
             ),
-            // A name before `shared:*` puts its partition's entries first.
             (
-                vec![Accept::Partition(shared("feature")), Accept::AnyShared],
-                vec![entry(b"feature", shared("feature")), entry(b"other", shared("other"))],
-            ),
-            (
-                vec![protected.clone(), Accept::Partition(queue("c2"))],
+                vec![Partition::Protected, queue("c2")],
                 vec![entry(b"protected", Partition::Protected)],
             ),
         ] {
@@ -1765,7 +1700,7 @@ mod tests {
         let response =
             version_2_response(&exact(vec![entry_of(b"shared", Some("shared:feature"))]));
         let server = std::thread::spawn(move || serve_raw_once(&listener, &response));
-        assert_eq!(client.fetch(b"k", &[protected]).await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", &[Partition::Protected]).await.unwrap(), None);
         server.join().unwrap();
     }
 
@@ -1797,11 +1732,12 @@ mod tests {
             alone
         });
 
+        let accept = both();
         let fetches = async {
             tokio::join!(
-                client.fetch(b"a", BOTH),
-                client.fetch(b"b", BOTH),
-                client.fetch(b"c", BOTH)
+                client.fetch(b"a", &accept),
+                client.fetch(b"b", &accept),
+                client.fetch(b"c", &accept)
             )
         };
         let release = async {
@@ -2000,7 +1936,7 @@ mod tests {
     async fn each_request_carries_the_auth_headers_for_its_operation() {
         let auth: Arc<dyn Auth> = Arc::new(NamesOperation);
         let fetch = request_with_auth(Arc::clone(&auth), |client| async move {
-            assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+            assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
         })
         .await;
         assert!(contains(&fetch, b"x-operation: fetch\r\n"));
@@ -2035,7 +1971,7 @@ mod tests {
         let client = client_with_auth(&listener, Arc::new(Unavailable));
 
         let errors = [
-            client.fetch(b"k", BOTH).await.unwrap_err(),
+            client.fetch(b"k", &both()).await.unwrap_err(),
             client.download("7").await.unwrap_err(),
             client.store(b"k", b"v", StoreBlob::None).await.unwrap_err(),
         ];
@@ -2080,7 +2016,7 @@ mod tests {
         let client = https_client(&listener, &TlsConfig::default());
         let server = std::thread::spawn(move || read_client_hello(&listener));
 
-        let error = client.fetch(b"k", BOTH).await.unwrap_err();
+        let error = client.fetch(b"k", &both()).await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
         server.join().unwrap()
     }
@@ -2138,7 +2074,7 @@ mod tests {
             (tls.conn.alpn_protocol().map(<[u8]>::to_vec), preface)
         });
 
-        let error = client.fetch(b"k", BOTH).await.unwrap_err();
+        let error = client.fetch(b"k", &both()).await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
         let (protocol, preface) = server.join().unwrap();
         assert_eq!(protocol.as_deref(), Some(b"h2".as_slice()));
@@ -2194,7 +2130,7 @@ mod tests {
             serve_tls_once(&listener, config, "HTTP/1.1 404 Not Found").is_some()
         });
 
-        let fetched = client.fetch(b"k", BOTH).await;
+        let fetched = client.fetch(b"k", &both()).await;
         (fetched, server.join().unwrap())
     }
 
@@ -2292,7 +2228,7 @@ mod tests {
             Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default())
                 .unwrap();
 
-        let error = client.fetch(b"k", BOTH).await.unwrap_err();
+        let error = client.fetch(b"k", &both()).await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
         let messages =
             std::iter::successors(Some(&error as &dyn std::error::Error), |err| err.source())
@@ -2354,7 +2290,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
         client.download("7").await.unwrap_err();
         client.store(b"k", b"v", StoreBlob::None).await.unwrap();
 
@@ -2379,7 +2315,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
         client.download("7").await.unwrap_err();
         client.store(b"k", b"v", StoreBlob::None).await.unwrap();
 
@@ -2470,7 +2406,7 @@ mod tests {
         let server =
             std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 404 Not Found", b""));
 
-        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", &both()).await.unwrap(), None);
         let request = server.join().unwrap();
         assert!(contains(&request, b"x-keep: kept\r\n"));
         assert!(!contains(&request, b"custom-old"));

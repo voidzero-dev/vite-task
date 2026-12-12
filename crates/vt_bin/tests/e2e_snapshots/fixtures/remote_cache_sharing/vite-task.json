@@ -1,10 +1,4 @@
 {
-  "cache": {
-    "sharing": {
-      "acceptSharedResults": false,
-      "trustAllBranches": false
-    }
-  },
   "tasks": {
     "read": {
       "command": "vtt print-file src/a.txt",
@@ -13,6 +7,13 @@
     "copy": {
       "command": "vtt cp src/a.txt output.txt",
       "cache": {
+        "output": ["output.txt"]
+      }
+    },
+    "copy-named-inputs": {
+      "command": "vtt cp src/a.txt output.txt",
+      "cache": {
+        "input": ["src/**"],
         "output": ["output.txt"]
       }
     }
