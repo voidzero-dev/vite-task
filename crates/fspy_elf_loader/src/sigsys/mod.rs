@@ -21,6 +21,7 @@
 
 mod arch;
 mod filter;
+mod reclaim;
 mod stack;
 
 use core::{
@@ -51,6 +52,7 @@ use linux_raw_sys::{
 };
 use syscalls::Sysno;
 
+pub use self::reclaim::Scratch;
 use self::{
     arch::Ucontext,
     filter::{AUDIT_ARCH, TRAP_DATA},
@@ -73,6 +75,18 @@ pub enum SyscallAction {
     Replay,
     /// Return this value (a result, or a negated `errno`) without issuing it.
     Return(isize),
+    /// Issue `execve` with these arguments instead.
+    Exec(Exec),
+}
+
+/// An `execve` for the handler to issue. Its pointers point into `scratch`,
+/// which the handler frees once the exec fails, or once a successful exec in
+/// a child sharing this memory no longer needs it.
+pub struct Exec {
+    pub prog: usize,
+    pub argv: usize,
+    pub envp: usize,
+    pub scratch: Scratch,
 }
 
 /// Syscalls to trap and the function that handles them.
@@ -310,7 +324,7 @@ pub struct Forward {
 const DONE: Forward = Forward { handler: 0, mask: 0 };
 
 /// Handles a `SIGSYS` on the handler's private stack. `private_stack` is
-/// non-zero when the entry stub switched to one.
+/// the top of the one the entry stub switched to, or 0 for none.
 extern "C" fn dispatch(
     info: *const siginfo_t,
     context: *mut c_void,
@@ -320,6 +334,7 @@ extern "C" fn dispatch(
     // accesses until the handler returns.
     let context = unsafe { &mut *context.cast::<Ucontext>() };
     allow_nested_sigsys(context, private_stack != 0);
+    reclaim::reclaim();
     // SAFETY: the kernel passes a valid `siginfo_t`.
     let info = unsafe { &(*info).__bindgen_anon_1.__bindgen_anon_1 };
     if info.si_code != SYS_SECCOMP.cast_signed() {
@@ -368,7 +383,7 @@ extern "C" fn dispatch(
             let args = unsafe { follow_exe(sysno, args) };
             // SAFETY: these are still the target's arguments, with a path
             // that `follow_exe` may have replaced by the target's path.
-            unsafe { intercept(sysno, nr, args, context.uc_sigmask.sig[0]) }
+            unsafe { intercept(sysno, nr, args, context.uc_sigmask.sig[0], private_stack) }
         }
     };
     context.set_result(result);
@@ -521,12 +536,19 @@ fn die_of_sigsys() -> ! {
     unreachable!("SIGSYS's default action returned");
 }
 
-/// Handles a trapped syscall with the installed interceptor.
+/// Handles a trapped syscall with the installed interceptor. `private_stack`
+/// is the top of the private stack the handler runs on, or 0 for none.
 ///
 /// # Safety
 ///
 /// `args` must be the arguments the target passed for `sysno`, numbered `nr`.
-unsafe fn intercept(sysno: Sysno, nr: usize, args: [usize; 6], sigmask: u64) -> isize {
+unsafe fn intercept(
+    sysno: Sysno,
+    nr: usize,
+    args: [usize; 6],
+    sigmask: u64,
+    private_stack: usize,
+) -> isize {
     // SAFETY: `install` stored a `'static` interceptor before the filter.
     let interceptor = unsafe { &*INTERCEPTOR.load(Ordering::Acquire) };
     let action = if interceptor.syscalls.contains(&sysno) {
@@ -542,6 +564,8 @@ unsafe fn intercept(sysno: Sysno, nr: usize, args: [usize; 6], sigmask: u64) -> 
                 .cast_signed()
         },
         SyscallAction::Return(result) => result,
+        // SAFETY: the interceptor built the exec's arguments in its scratch.
+        SyscallAction::Exec(exec) => unsafe { reclaim::exec(exec, private_stack) },
     }
 }
 

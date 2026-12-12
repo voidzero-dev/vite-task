@@ -33,6 +33,8 @@ pub mod mm;
 pub mod param;
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 pub mod stdio;
+#[cfg(any(target_os = "linux", target_os = "none"))]
+pub mod thread;
 
 pub use c_str::{CStr, CStrUnit, Fat, OsCStr, Thin, Units, WideCStr};
 pub use error::{Error, Result};
