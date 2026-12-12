@@ -312,6 +312,12 @@ impl RunScope {
         }
         if config.base_branch.is_some() {
             scope.base.clone_from(&config.base_branch);
+        } else if github.is_none() {
+            // No pull request names the base here. `gh stack` records the
+            // branch below each branch of a stack.
+            scope.base = repository
+                .zip(scope.lineage.as_deref())
+                .and_then(|(repository, branch)| repository.stack_base(branch));
         }
         if github.is_none() {
             // Nothing says what started the run, so its branch alone decides
@@ -739,6 +745,63 @@ mod tests {
             on("feat", &based("release/1.x")).accepted_remote(),
             [Partition::Protected, shared("feat")]
         );
+    }
+
+    /// On a developer machine no pull request names the base, and the
+    /// record of `gh stack` does: the run reads the index of the branch
+    /// below its own and accepts that branch's results.
+    #[test]
+    fn a_developer_machine_takes_its_base_from_a_stack_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vt_path::AbsolutePathBuf::new(dir.path().canonicalize().unwrap()).unwrap();
+        let write = |name: &str, content: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap().as_path()).unwrap();
+            std::fs::write(path.as_path(), content).unwrap();
+        };
+        write(
+            ".git/gh-stack",
+            r#"{"schemaVersion":1,"stacks":[{"trunk":{"branch":"main"},"branches":[{"branch":"below"},{"branch":"feat"}]}]}"#,
+        );
+        let on = |branch: &str, config: &CacheSharingConfig| {
+            write(".git/HEAD", &vt_str::format!("ref: refs/heads/{branch}\n"));
+            let repository = GitRepository::find(&root).unwrap();
+            RunScope::resolve(None, Some(&repository), config)
+        };
+        let config = CacheSharingConfig::default();
+
+        let scope = on("feat", &config);
+        assert_scope(
+            &scope,
+            (Some("feat"), Some("below"), "local", Stores::No),
+            &["protected", "shared:feat", "shared:below"],
+            &["local", "protected", "shared:feat", "shared:below"],
+        );
+        assert_eq!(
+            scope.read_lineages(),
+            [Str::from("feat"), Str::from("below"), Str::from("main")]
+        );
+        // The bottom branch builds on the trunk, which is protected here.
+        assert_scope(
+            &on("below", &config),
+            (Some("below"), Some("main"), "local", Stores::No),
+            &["protected", "shared:below"],
+            &["local", "protected", "shared:below"],
+        );
+        // A branch that no stack lists has no base.
+        assert_eq!(on("elsewhere", &config).base, None);
+
+        // Config's base counts before the record's.
+        let named = CacheSharingConfig { base_branch: Some("release".into()), ..config.clone() };
+        assert_eq!(on("feat", &named).base.as_deref(), Some("release"));
+        // In GitHub Actions the pull request names the base, and a run
+        // without one has none.
+        write(".git/HEAD", "ref: refs/heads/feat\n");
+        let repository = GitRepository::find(&root).unwrap();
+        let in_ci =
+            |github: &GithubRun| RunScope::resolve(Some(github), Some(&repository), &config);
+        assert_eq!(in_ci(&pull_request("feat", "main")).base.as_deref(), Some("main"));
+        assert_eq!(in_ci(&github("push", "refs/heads/feat")).base, None);
     }
 
     /// An index entry counts as stored for a run's lineage if it is in
