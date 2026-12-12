@@ -3,122 +3,111 @@
 //!
 //! The launcher's own `argv` is the program's, so `/proc/<pid>/cmdline` reads
 //! as it would untracked. The [`LAUNCH_ENV_NAME`] environment variable holds
-//! `MODE:SIGMASK:BOOTSTRAP:PROGRAM`, which the launcher removes from the
-//! program's environment.
-//!
-//! `MODE` says whether the launcher installs the seccomp filter
-//! ([`MODE_ROOT`]) or inherits it from the tracked process that exec'd it
-//! ([`MODE_NESTED`], or [`MODE_NESTED_TARGET_FILTER`] when that process
-//! installed a seccomp filter of its own). `SIGMASK`, empty or 16 hex digits,
-//! is the signal mask to run the program with: a nested launcher starts with
-//! the mask of the `SIGSYS` handler that exec'd it. `BOOTSTRAP` names the
-//! access channel, and `PROGRAM` is the ELF file to load, with `#!` already
-//! resolved.
+//! a [`Launch`], which the launcher removes from the program's environment.
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
+use allocator_api2::alloc::Allocator;
+use fspy_nostd::{CStr, Thin};
 use fspy_shared::ipc::AccessChannelConf;
+use wincode::{SchemaRead, SchemaWrite};
 
 pub use crate::codec::DecodeError;
 
 /// The environment variable that tells the launcher what to run.
 pub const LAUNCH_ENV_NAME: &[u8] = b"FSPY_LAUNCH";
-/// The mode of a launcher that fspy spawns.
-pub const MODE_ROOT: &[u8] = b"root";
-/// The mode of a launcher that a tracked process execs.
-pub const MODE_NESTED: &[u8] = b"nested";
-/// The mode of a launcher that a tracked process with a seccomp filter of
-/// its own execs.
-pub const MODE_NESTED_TARGET_FILTER: &[u8] = b"nested-filtered";
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
-/// What a launcher runs, decoded from [`LAUNCH_ENV_NAME`].
+/// What a launcher runs. [`LAUNCH_ENV_NAME`] holds its wincode serialization
+/// in base64 (standard alphabet, no padding).
+#[derive(SchemaWrite, SchemaRead)]
 pub struct Launch<'a> {
-    pub mode: &'a [u8],
-    /// `None` keeps the inherited signal mask.
-    pub sigmask: Option<u64>,
-    pub bootstrap: &'a [u8],
-    /// The rest of the environment entry, so it ends where the entry does.
-    pub program: &'a [u8],
+    pub mode: LaunchMode,
+    /// The access channel the launcher reports to.
+    pub channel: AccessChannelConf<'a>,
+    /// The ELF file to load, with `#!` already resolved.
+    pub program: CStr<'a, Thin>,
+}
+
+/// Who started a launcher.
+#[derive(SchemaWrite, SchemaRead, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// fspy spawned the launcher. It installs the seccomp filter and keeps
+    /// the signal mask it inherited.
+    Root,
+    /// A tracked process exec'd the launcher, which inherits the filter.
+    Nested {
+        /// The signal mask to run the program with. A nested launcher starts
+        /// with the mask of the `SIGSYS` handler that exec'd it.
+        sigmask: u64,
+        /// Whether the process that exec'd the launcher installed a seccomp
+        /// filter of its own, which the launcher inherits too.
+        target_filter: bool,
+    },
 }
 
 impl<'a> Launch<'a> {
-    /// Encodes the value of [`LAUNCH_ENV_NAME`].
-    pub fn encode_in<A: Allocator>(&self, allocator: A) -> Vec<u8, A> {
-        let mut value = Vec::with_capacity_in(
-            self.mode.len() + 16 + self.bootstrap.len() + self.program.len() + 3,
-            allocator,
-        );
-        value.extend_from_slice(self.mode);
-        value.push(b':');
-        if let Some(sigmask) = self.sigmask {
-            for byte in sigmask.to_be_bytes() {
-                value.extend([HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]]);
-            }
-        }
-        value.push(b':');
-        value.extend_from_slice(self.bootstrap);
-        value.push(b':');
-        value.extend_from_slice(self.program);
-        value
+    /// Encodes the value of [`LAUNCH_ENV_NAME`], leaking it into `allocator`.
+    #[must_use]
+    pub fn encode_in<'b, A: Allocator + Clone + 'b>(&self, allocator: A) -> &'b [u8] {
+        crate::codec::encode(self, allocator)
     }
 
     /// Decodes a `NAME=VALUE` environment entry, or returns `None` if it is
-    /// not [`LAUNCH_ENV_NAME`].
+    /// not [`LAUNCH_ENV_NAME`]. The result borrows bytes leaked into
+    /// `allocator`.
     #[must_use]
-    pub fn from_env_entry(entry: &'a [u8]) -> Option<Self> {
+    pub fn from_env_entry<A: Allocator + 'a>(
+        entry: &[u8],
+        allocator: A,
+    ) -> Option<Result<Self, DecodeError>> {
         let value = entry.strip_prefix(LAUNCH_ENV_NAME)?.strip_prefix(b"=")?;
-        // Only the program may contain `:`.
-        let mut fields = value.splitn(4, |&byte| byte == b':');
-        let mode = fields.next()?;
-        let sigmask = match fields.next()? {
-            b"" => None,
-            hex => Some(u64::from_str_radix(core::str::from_utf8(hex).ok()?, 16).ok()?),
-        };
-        Some(Self { mode, sigmask, bootstrap: fields.next()?, program: fields.next()? })
+        Some(crate::codec::decode(value, allocator))
     }
-}
-
-/// Encodes the bootstrap, leaking it into `allocator`.
-#[must_use]
-pub fn encode_bootstrap<'a, A: Allocator + Clone + 'a>(
-    conf: &AccessChannelConf<'_>,
-    allocator: A,
-) -> &'a [u8] {
-    crate::codec::encode(conf, allocator)
-}
-
-/// Decodes the bootstrap. The result borrows bytes leaked into `allocator`.
-///
-/// # Errors
-///
-/// Returns an error if `encoded` is not a bootstrap.
-pub fn decode_bootstrap<'a, A: Allocator + 'a>(
-    encoded: &[u8],
-    allocator: A,
-) -> Result<AccessChannelConf<'a>, DecodeError> {
-    crate::codec::decode(encoded, allocator)
 }
 
 #[cfg(test)]
 mod tests {
     use allocator_api2::alloc::Global;
+    use fspy_nostd::{CStr, Thin};
+    use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 
-    use super::Launch;
+    use super::{Launch, LaunchMode};
+
+    fn entry(value: &[u8]) -> Vec<u8> {
+        [&b"FSPY_LAUNCH="[..], value].concat()
+    }
 
     #[test]
-    fn launch_round_trips_a_program_with_colons() {
-        for sigmask in [None, Some(0), Some(0x8000_0000_0001_2345)] {
-            let launch =
-                Launch { mode: b"nested", sigmask, bootstrap: b"AbC+/=", program: b"/a:b/c" };
-            let mut entry = b"FSPY_LAUNCH=".to_vec();
-            entry.extend_from_slice(&launch.encode_in(Global));
-            let decoded = Launch::from_env_entry(&entry).unwrap();
-            assert_eq!(
-                (decoded.mode, decoded.sigmask, decoded.bootstrap, decoded.program),
-                (&b"nested"[..], sigmask, &b"AbC+/="[..], &b"/a:b/c"[..])
-            );
+    fn launch_round_trips() {
+        let shm_id = wincode::serialize(&IpcStr::from_bytes(b"/dev/shm/fspy")).unwrap();
+        let channel: AccessChannelConf<'_> = wincode::deserialize(&shm_id).unwrap();
+        for mode in [
+            LaunchMode::Root,
+            LaunchMode::Nested { sigmask: 0, target_filter: false },
+            LaunchMode::Nested { sigmask: u64::MAX, target_filter: true },
+        ] {
+            for program in [c"/a:b/c", c"rel/\xff"] {
+                let launch = Launch { mode, channel, program: CStr::<Thin>::from(program) };
+                let decoded = Launch::from_env_entry(&entry(launch.encode_in(Global)), Global)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(decoded.mode, mode);
+                assert_eq!(
+                    wincode::serialize(&decoded.channel).unwrap(),
+                    wincode::serialize(&channel).unwrap()
+                );
+                assert_eq!(
+                    decoded.program.count().as_units_with_nul(),
+                    program.to_bytes_with_nul()
+                );
+            }
         }
-        assert!(Launch::from_env_entry(b"FSPY_LAUNCHED=root::x:y").is_none());
+    }
+
+    #[test]
+    fn other_entries_and_invalid_values_are_told_apart() {
+        assert!(Launch::from_env_entry(b"FSPY_LAUNCHED=AA", Global).is_none());
+        assert!(Launch::from_env_entry(b"FSPY_LAUNCH", Global).is_none());
+        assert!(Launch::from_env_entry(&entry(b"not base64!"), Global).unwrap().is_err());
+        // A mode tag past the last variant.
+        assert!(Launch::from_env_entry(&entry(b"AgAAAA"), Global).unwrap().is_err());
     }
 }
