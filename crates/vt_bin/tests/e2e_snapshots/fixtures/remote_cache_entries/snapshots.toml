@@ -197,6 +197,70 @@ steps = [
 ]
 
 [[e2e]]
+name = "late_miss_reason_in_summary"
+comment = "A task doesn't wait for the reason of a miss that the run manifests explain. The backend holds the manifest until the task has written `output.txt`, so the task's line has no reason. The run waits for the reason when it ends, and the full summary shows it."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The run stores the result for `src/a.txt` with 1, and its manifest." },
+  [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ],
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "rm",
+    "output.txt",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--hold-manifests-until",
+    "output.txt",
+    "vt",
+    "run",
+    "-v",
+    "build",
+  ], comment = "The manifests are fetched with the lookup, whose one result fetch finds nothing. The task starts while the manifest is held, and the reason from it is in the summary." },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "The saved summary has the reason too." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
 name = "index_lists_selectors"
 comment = "The files that `listed` reads depend on `list.txt`, so each list gives the task another selector. The index of the main branch lists them, and a machine without a selector finds the result through it."
 cfg = 'not(target_env = "musl")'

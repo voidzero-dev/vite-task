@@ -17,21 +17,35 @@
 //!
 //! A probe returns the entries of a result's key, one for each state of the
 //! envs the task's tools asked for. The first whose checks pass is the hit.
+//!
+//! A lookup on a machine without a run of its own starts fetching the run
+//! manifests of its lineages with its first requests. They explain a miss
+//! that finds no result anywhere. A real run's task starts without waiting
+//! for that reason: one that isn't ready when the lookup ends is read in the
+//! background and goes into the run's summary.
 
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
+    future::poll_fn,
+    mem,
+    pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    task::Poll,
+    time::{Duration, Instant},
 };
 
-use futures_util::future::{join, join_all};
+use futures_util::future::{join_all, join3};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tokio::sync::OnceCell;
+use tokio::{
+    sync::OnceCell,
+    task::{AbortHandle, JoinHandle, JoinSet},
+};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use vt_casefold::EnvName;
 use vt_path::AbsolutePath;
 use vt_plan::remote_cache::ResolvedRemoteCacheConfig;
@@ -40,13 +54,14 @@ use vt_str::Str;
 
 use super::{
     BaselineDetails, CacheEntryKey, CacheEntryValue, CacheHit, CacheHitSource, CacheMiss,
-    Comparison, Computed, ExecutionCache, Located, Lookup, MAX_CANDIDATES, deserialize_cache,
-    list_outputs,
+    Comparison, Computed, ExecutionCache, FinishOrder, LateMissReason, Located, Lookup,
+    MAX_CANDIDATES, Missed, deserialize_cache, list_outputs,
     model::{self, Digest, TrustClass},
     remote::{
         self, IndexEntry, Manifest, ManifestTask, ReadError, RemoteEndpoint, UploadError,
         decode_value, encode_value,
     },
+    run_off_thread,
     scope::RunScope,
     store::{self, LocalStore, Used},
 };
@@ -56,20 +71,74 @@ use crate::session::{event::RunKind, execute::selector::Selector};
 /// the reference server's default.
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// How long a task that misses both stores waits for the reason before it
-/// starts.
+/// How long a run waits for the reasons of its misses in both stores: a dry
+/// run before it shows each task, and a real run once its tasks are done,
+/// for all the reasons that hadn't arrived when their tasks started.
 const MANIFEST_WAIT: Duration = Duration::from_millis(300);
 
 /// If set, a task waits for its miss reason for as long as the fetches take,
-/// past [`MANIFEST_WAIT`]. Internal: tests set this so that the reason they
-/// show doesn't depend on the machine's speed.
+/// and the run fetches a lineage's manifests only once a miss needs them.
+/// Internal: tests set this so that the reason and the requests they show
+/// don't depend on the machine's speed.
 const AWAIT_MISS_REASON_ENV: &str = "VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_MISS_REASON";
+
+/// If set, a run waits for its late miss reasons for as long as their
+/// fetches take, past [`MANIFEST_WAIT`]. Internal: tests set this so that
+/// the summary they show doesn't depend on the machine's speed.
+const AWAIT_LATE_MISS_REASONS_ENV: &str = "VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_LATE_MISS_REASONS";
 
 /// `future`'s output, or `None` once `limit` has passed without one.
 async fn within<T>(limit: Option<Duration>, future: impl Future<Output = T>) -> Option<T> {
     match limit {
         Some(limit) => tokio::time::timeout(limit, future).await.ok(),
         None => Some(future.await),
+    }
+}
+
+/// How long a task waits for the reason of a miss in both stores before it
+/// starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasonWait {
+    /// It doesn't wait. A reason that is ready when the lookup ends shows on
+    /// the task's line, and a later one goes into the run's summary.
+    None,
+    /// Up to this long. A later reason is dropped.
+    UpTo(Duration),
+    /// For as long as the fetches take.
+    Unlimited,
+}
+
+impl ReasonWait {
+    /// The wait in a run of `run_kind`. `awaits` says that
+    /// [`AWAIT_MISS_REASON_ENV`] is set.
+    const fn of(run_kind: RunKind, awaits: bool) -> Self {
+        match (awaits, run_kind) {
+            (true, _) => Self::Unlimited,
+            (false, RunKind::Real) => Self::None,
+            // A dry run starts no task, and its lines are all it shows of a
+            // miss.
+            (false, RunKind::Dry) => Self::UpTo(MANIFEST_WAIT),
+        }
+    }
+}
+
+/// `future`'s output if it comes within `wait`, or else the rest of `future`,
+/// which goes on from where the wait left it.
+///
+/// [`ReasonWait::None`] polls `future` once, so it gets what `future` has
+/// without waiting for anything.
+async fn waited<F: Future>(wait: ReasonWait, future: F) -> Result<F::Output, Pin<Box<F>>> {
+    let mut future = Box::pin(future);
+    let output = match wait {
+        ReasonWait::None => poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await,
+        ReasonWait::UpTo(limit) => {
+            within(Some(limit), future.as_mut()).await.map_or(Poll::Pending, Poll::Ready)
+        }
+        ReasonWait::Unlimited => Poll::Ready(future.as_mut().await),
+    };
+    match output {
+        Poll::Ready(output) => Ok(output),
+        Poll::Pending => Err(future),
     }
 }
 
@@ -179,6 +248,8 @@ pub(super) struct RunManifests {
     pending: Mutex<Vec<PendingManifest>>,
     /// The manifests of each lineage, fetched once per run.
     lists: Mutex<Vec<(Arc<RemoteEndpoint>, Str, FetchedManifests)>>,
+    /// The fetches of `lists` that may still be running.
+    fetches: Mutex<Vec<AbortHandle>>,
 }
 
 type FetchedManifests = Arc<OnceCell<Arc<[Manifest]>>>;
@@ -215,43 +286,37 @@ impl RunManifests {
     }
 
     /// Where the run keeps the manifests of `lineage` in `endpoint`, once
-    /// fetched.
-    fn fetched(&self, endpoint: &Arc<RemoteEndpoint>, lineage: &Str) -> FetchedManifests {
+    /// fetched, and whether the run asks for them for the first time.
+    fn fetched(&self, endpoint: &Arc<RemoteEndpoint>, lineage: &Str) -> (FetchedManifests, bool) {
         let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
         let known = lists
             .iter()
             .find(|(target, name, _)| Arc::ptr_eq(target, endpoint) && name == lineage)
             .map(|(_, _, fetched)| Arc::clone(fetched));
         if let Some(known) = known {
-            return known;
+            return (known, false);
         }
         let fetched = FetchedManifests::default();
         lists.push((Arc::clone(endpoint), lineage.clone(), Arc::clone(&fetched)));
         drop(lists);
-        fetched
+        (fetched, true)
     }
 
-    /// The manifests of `lineage` that runs of the classes in `accept`
-    /// stored, newest first within a class. Empty when none is stored or the
-    /// fetch failed.
-    ///
-    /// The fetch runs in a task of its own. A task that stops waiting for
-    /// its miss reason leaves it running, so the run fetches a lineage's
-    /// manifests once and its later misses find them.
-    async fn of(
+    /// Fetch the manifests of `lineage` into `fetched`, in a task of its own.
+    /// A task that stops waiting for its miss reason leaves the fetch
+    /// running, so the run fetches a lineage's manifests once and its later
+    /// misses find them.
+    fn fetch(
         &self,
+        fetched: FetchedManifests,
         endpoint: &Arc<RemoteEndpoint>,
         lineage: &Str,
         accept: &'static [Class],
         cancel_token: &CancellationToken,
-    ) -> Arc<[Manifest]> {
-        let fetched = self.fetched(endpoint, lineage);
-        if let Some(manifests) = fetched.get() {
-            return Arc::clone(manifests);
-        }
+    ) -> JoinHandle<Arc<[Manifest]>> {
         let (endpoint, lineage, cancel_token) =
             (Arc::clone(endpoint), lineage.clone(), cancel_token.clone());
-        let fetch = tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let manifests = fetched.get_or_init(|| async {
                 let entries = endpoint
                     .fetch(&model::manifest_key(&lineage), accept, &cancel_token)
@@ -265,7 +330,101 @@ impl RunManifests {
             });
             Arc::clone(manifests.await)
         });
-        fetch.await.unwrap_or_default()
+        let mut running = self.fetches.lock().unwrap_or_else(PoisonError::into_inner);
+        running.retain(|fetch| !fetch.is_finished());
+        running.push(task.abort_handle());
+        drop(running);
+        task
+    }
+
+    /// Start fetching the manifests of each of `lineages` that the run
+    /// hasn't asked for yet, all at once.
+    fn start(
+        &self,
+        endpoint: &Arc<RemoteEndpoint>,
+        lineages: &[Str],
+        accept: &'static [Class],
+        cancel_token: &CancellationToken,
+    ) {
+        for lineage in lineages {
+            let (fetched, first) = self.fetched(endpoint, lineage);
+            if first {
+                drop(self.fetch(fetched, endpoint, lineage, accept, cancel_token));
+            }
+        }
+    }
+
+    /// The manifests of `lineage` that runs of the classes in `accept`
+    /// stored, newest first within a class. Empty when none is stored or the
+    /// fetch failed. They are in memory once a fetch has ended, and a fetch
+    /// that is under way is waited for.
+    async fn of(
+        &self,
+        endpoint: &Arc<RemoteEndpoint>,
+        lineage: &Str,
+        accept: &'static [Class],
+        cancel_token: &CancellationToken,
+    ) -> Arc<[Manifest]> {
+        let (fetched, _) = self.fetched(endpoint, lineage);
+        if let Some(manifests) = fetched.get() {
+            return Arc::clone(manifests);
+        }
+        self.fetch(fetched, endpoint, lineage, accept, cancel_token).await.unwrap_or_default()
+    }
+
+    /// Stop the fetches still running.
+    fn stop(&self) {
+        let fetches = mem::take(&mut *self.fetches.lock().unwrap_or_else(PoisonError::into_inner));
+        for fetch in fetches {
+            fetch.abort();
+        }
+    }
+}
+
+/// The miss reasons still being looked up when their tasks started.
+#[derive(Debug, Default)]
+pub(super) struct LateReasons(Mutex<JoinSet<()>>);
+
+impl LateReasons {
+    /// Go on with `explanation` in the background, in the current span. The
+    /// reason it finds, if any, is set in the returned slot.
+    fn spawn(
+        &self,
+        explanation: impl Future<Output = Option<CacheMiss>> + Send + 'static,
+    ) -> LateMissReason {
+        let late = LateMissReason::default();
+        let slot = late.clone();
+        let explain = async move {
+            if let Some(reason) = explanation.await {
+                slot.set(reason);
+            }
+        };
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).spawn(explain.in_current_span());
+        late
+    }
+
+    /// The explanations that may still be running. Dropping them stops them.
+    fn take(&self) -> JoinSet<()> {
+        mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Wait for the explanations still running, up to `limit` for all of
+    /// them together, or until `interrupt_token` is cancelled. Those that
+    /// haven't ended by then are stopped.
+    async fn finish(&self, limit: Option<Duration>, interrupt_token: &CancellationToken) {
+        let mut running = self.take();
+        if running.is_empty() {
+            return;
+        }
+        let (start, explanations) = (Instant::now(), running.len());
+        let all = async { while running.join_next().await.is_some() {} };
+        let ended = interrupt_token.run_until_cancelled(within(limit, all)).await.flatten();
+        tracing::debug!(
+            explanations,
+            in_time = ended.is_some(),
+            elapsed = ?start.elapsed(),
+            "waited for the late miss reasons"
+        );
     }
 }
 
@@ -481,6 +640,83 @@ fn compute_listed(store: &LocalStore, lookup: &Lookup, listed: Vec<Listed>) -> V
     computed
 }
 
+/// What explains a miss from the run manifests. It owns what it reads, so it
+/// can go on in the background once its task has started.
+struct Explanation {
+    manifests: Arc<RunManifests>,
+    store: Arc<LocalStore>,
+    finish_order: Arc<FinishOrder>,
+    endpoint: Arc<RemoteEndpoint>,
+    lookup: Arc<Lookup>,
+    /// The strong fingerprints whose results the lookup fetched.
+    tried: Vec<Digest>,
+    cancel_token: CancellationToken,
+}
+
+impl Explanation {
+    /// Why a lookup that found no result anywhere misses, from the newest
+    /// run manifest of its lineages that lists the task: its own branch's,
+    /// then its base's, then the default branch's. `None` when no manifest
+    /// gives a reason: the miss then has no entry to compare with.
+    ///
+    /// The manifest's weak-fingerprint fields are compared first. When they
+    /// match, the pre-run fingerprints are: another one says that the files
+    /// matching the input globs changed, and no record names them. When
+    /// those match too, that run's result is fetched and compared with the
+    /// workspace, unless the lookup already fetched the results of its
+    /// strong fingerprint, one of `tried`, and found none to compare with.
+    async fn reason(self) -> Option<CacheMiss> {
+        let Self { manifests, store, finish_order, endpoint, lookup, tried, cancel_token } = self;
+        let accept = lookup.scope.accepted_remote();
+        for lineage in lookup.scope.read_lineages() {
+            let manifests = manifests.of(&endpoint, &lineage, accept, &cancel_token).await;
+            let Some(task) = manifests
+                .iter()
+                .find_map(|manifest| manifest.tasks.iter().find(|task| task.task == lookup.task))
+            else {
+                continue;
+            };
+            if task.key != lookup.key_bytes {
+                let old_key: CacheEntryKey = deserialize_cache(&task.key).ok()?;
+                return Some(CacheMiss::Changed(Comparison::of_key(&old_key, &lookup.key)));
+            }
+            if task.pre_run != lookup.pre_run {
+                return Some(CacheMiss::Changed(Comparison::of_input_files()));
+            }
+            if tried.contains(&task.strong) {
+                return None;
+            }
+            let key = model::result_key(&task.strong);
+            let entries = endpoint.fetch(&key, accept, &cancel_token).await.ok()?;
+            let compare = move || {
+                let value = entries.iter().find_map(|entry| decode_value(&entry.value).ok())?;
+                // The pre-run fingerprints match, so that run matched the
+                // files this workspace holds under the input globs.
+                let globbed_inputs = BTreeMap::clone(&lookup.validation.globbed_inputs);
+                let value = value.into_value(globbed_inputs);
+                let checked = lookup.validation.validate(&value).ok()?;
+                if checked.changes.is_empty() {
+                    return None;
+                }
+                let baseline = ExecutionCache::describe(
+                    lookup.validation.file_check,
+                    &lookup.key,
+                    &value,
+                    CacheHitSource::Remote,
+                    store.dir(),
+                );
+                Some(CacheMiss::Changed(
+                    Comparison::of_value(&value, checked).with_baseline(baseline),
+                ))
+            };
+            return run_off_thread(&finish_order, &cancel_token, compare, rayon::spawn_fifo)
+                .await
+                .flatten();
+        }
+        None
+    }
+}
+
 impl ExecutionCache {
     /// The remote phase of a lookup, in the remote cache that `remote_config`
     /// configures. `computed` holds the selectors the local phase tried: for
@@ -492,7 +728,8 @@ impl ExecutionCache {
     /// result that can't be checked, is a miss, so the remote cache never
     /// fails the task. When nothing matches and this worktree has no run of
     /// its own to compare with (`explain`), the miss's reason comes from the
-    /// run manifests of the lookup's lineages, if it arrives in time.
+    /// run manifests of the lookup's lineages, which the lookup starts
+    /// fetching with its first requests (see [`Self::explain_remote`]).
     pub(super) async fn try_hit_remote(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
@@ -500,13 +737,14 @@ impl ExecutionCache {
         computed: Vec<Computed>,
         explain: bool,
         cancel_token: &CancellationToken,
-    ) -> Result<CacheHit, CacheMiss> {
+    ) -> Result<CacheHit, Missed> {
         let endpoint = self
             .remote_clients
             .endpoint(remote_config)
             .map_err(|err| ReadError::Fetch(err).into_miss())?;
         let accept = lookup.scope.accepted_remote();
         let mut miss = None;
+        let wait = ReasonWait::of(lookup.run_kind, self.has_env(AWAIT_MISS_REASON_ENV));
 
         // A task without inference has the empty selector, which the local
         // phase computed. Its results need no index to find, and a run
@@ -519,7 +757,19 @@ impl ExecutionCache {
         let fetch_index =
             join_all(index_keys.iter().map(|key| endpoint.fetch(key, accept, cancel_token)));
         let probes = probe(&endpoint, &computed, accept, cancel_token);
-        let (index, probes) = join(fetch_index, probes).await;
+        // The manifests that would explain a miss go out with these
+        // requests, all lineages at once, so a lookup that takes longer than
+        // they do ends with its reason in memory. They start once the
+        // lookup's own requests have: a run's first fetch goes alone (see
+        // `vt_remote_cache::Client::fetch`), and a manifest in its place
+        // would hold the lookup up.
+        let fetch_manifests = async {
+            if explain && wait != ReasonWait::Unlimited {
+                let lineages = lookup.scope.read_lineages();
+                self.manifests.start(&endpoint, &lineages, accept, cancel_token);
+            }
+        };
+        let (index, probes, ()) = join3(fetch_index, probes, fetch_manifests).await;
         // The strong fingerprints whose results the lookup has fetched.
         let mut tried: Vec<Digest> = computed.iter().map(|known| known.strong).collect();
         let mut found = self.check(lookup, probes, &mut miss, cancel_token).await?;
@@ -552,7 +802,7 @@ impl ExecutionCache {
             }
         }
         if cancel_token.is_cancelled() {
-            return Err(ReadError::Cancelled.into_miss());
+            return Err(ReadError::Cancelled.into_miss().into());
         }
         // A list that couldn't be read says nothing about what it names, so
         // the run then stores as if it had read none.
@@ -565,11 +815,11 @@ impl ExecutionCache {
         }
         let Some(Found { mut value, blob_id, mut baseline, used, selector }) = found else {
             return Err(match miss {
-                Some(miss) => miss,
+                Some(miss) => miss.into(),
                 None if explain => {
-                    self.explain_remote(&endpoint, lookup, &tried, cancel_token).await
+                    self.explain_remote(wait, endpoint, lookup, tried, cancel_token).await
                 }
-                None => CacheMiss::NotFound,
+                None => CacheMiss::NotFound.into(),
             });
         };
         let located = Located { used, pre_run: lookup.pre_run, selector, view };
@@ -667,95 +917,67 @@ impl ExecutionCache {
         (listed, missing)
     }
 
-    /// Why a lookup that found no result anywhere misses, from the newest
-    /// run manifest of its lineages that lists the task: its own branch's,
-    /// then its base's, then the default branch's.
+    /// Whether the env `name` is set.
+    fn has_env(&self, name: &str) -> bool {
+        self.envs.contains_key(EnvName::from_ref(OsStr::new(name)))
+    }
+
+    /// The miss of a lookup that found no result anywhere, with the reason
+    /// that the run manifests give (see [`Explanation::reason`]) as far as
+    /// `wait` lets the task wait for it.
     ///
-    /// The manifest's weak-fingerprint fields are compared first. When they
-    /// match, the pre-run fingerprints are: another one says that the files
-    /// matching the input globs changed, and no record names them. When
-    /// those match too, that run's result is fetched and compared with the
-    /// workspace, unless the lookup already fetched the results of its
-    /// strong fingerprint, one of `tried`, and found none to compare with.
-    ///
-    /// The task waits for the reason up to [`MANIFEST_WAIT`]. Without one in
-    /// time, the miss has no entry to compare with.
+    /// A real run's task doesn't wait. The explanation is polled once, which
+    /// ends it when the manifests it reads are in memory and name no result
+    /// to fetch. Otherwise the task starts with a miss that has no entry to
+    /// compare with, and the explanation goes on in the background, to
+    /// [`Missed::late_reason`], until
+    /// [`Self::wait_for_late_miss_reasons`] ends it.
     async fn explain_remote(
         &self,
-        endpoint: &Arc<RemoteEndpoint>,
+        wait: ReasonWait,
+        endpoint: Arc<RemoteEndpoint>,
         lookup: &Arc<Lookup>,
-        tried: &[Digest],
+        tried: Vec<Digest>,
         cancel_token: &CancellationToken,
-    ) -> CacheMiss {
-        let limit = (!self.envs.contains_key(EnvName::from_ref(OsStr::new(AWAIT_MISS_REASON_ENV))))
-            .then_some(MANIFEST_WAIT);
-        let explained =
-            within(limit, self.explain_from_manifests(endpoint, lookup, tried, cancel_token)).await;
-        match explained {
-            Some(Some(miss)) => miss,
-            Some(None) => CacheMiss::NotFound,
-            None => {
+    ) -> Missed {
+        let explanation = Explanation {
+            manifests: Arc::clone(&self.manifests),
+            store: Arc::clone(&self.store),
+            finish_order: Arc::clone(&self.finish_order),
+            endpoint,
+            lookup: Arc::clone(lookup),
+            tried,
+            cancel_token: cancel_token.clone(),
+        };
+        match waited(wait, explanation.reason()).await {
+            Ok(reason) => reason.unwrap_or(CacheMiss::NotFound).into(),
+            Err(rest) if wait == ReasonWait::None => Missed {
+                miss: CacheMiss::NotFound,
+                late_reason: Some(self.late_reasons.spawn(rest)),
+            },
+            Err(_) => {
                 tracing::debug!("the miss reason didn't arrive in time");
-                CacheMiss::NotFound
+                CacheMiss::NotFound.into()
             }
         }
     }
 
-    async fn explain_from_manifests(
-        &self,
-        endpoint: &Arc<RemoteEndpoint>,
-        lookup: &Arc<Lookup>,
-        tried: &[Digest],
-        cancel_token: &CancellationToken,
-    ) -> Option<CacheMiss> {
-        let accept = lookup.scope.accepted_remote();
-        for lineage in lookup.scope.read_lineages() {
-            let manifests = self.manifests.of(endpoint, &lineage, accept, cancel_token).await;
-            let Some(task) = manifests
-                .iter()
-                .find_map(|manifest| manifest.tasks.iter().find(|task| task.task == lookup.task))
-            else {
-                continue;
-            };
-            if task.key != lookup.key_bytes {
-                let old_key: CacheEntryKey = deserialize_cache(&task.key).ok()?;
-                return Some(CacheMiss::Changed(Comparison::of_key(&old_key, &lookup.key)));
-            }
-            if task.pre_run != lookup.pre_run {
-                return Some(CacheMiss::Changed(Comparison::of_input_files()));
-            }
-            if tried.contains(&task.strong) {
-                return None;
-            }
-            let key = model::result_key(&task.strong);
-            let entries = endpoint.fetch(&key, accept, cancel_token).await.ok()?;
-            let (store, lookup) = (Arc::clone(&self.store), Arc::clone(lookup));
-            return self
-                .run_off_thread(cancel_token, move || {
-                    let value = entries.iter().find_map(|entry| decode_value(&entry.value).ok())?;
-                    // The pre-run fingerprints match, so that run matched
-                    // the files this workspace holds under the input globs.
-                    let globbed_inputs = BTreeMap::clone(&lookup.validation.globbed_inputs);
-                    let value = value.into_value(globbed_inputs);
-                    let checked = lookup.validation.validate(&value).ok()?;
-                    if checked.changes.is_empty() {
-                        return None;
-                    }
-                    let baseline = Self::describe(
-                        lookup.validation.file_check,
-                        &lookup.key,
-                        &value,
-                        CacheHitSource::Remote,
-                        store.dir(),
-                    );
-                    Some(CacheMiss::Changed(
-                        Comparison::of_value(&value, checked).with_baseline(baseline),
-                    ))
-                })
-                .await
-                .flatten();
-        }
-        None
+    /// Wait for the miss reasons that were still being looked up when their
+    /// tasks started (see [`Missed::late_reason`]): up to [`MANIFEST_WAIT`]
+    /// for all of them together, or until `interrupt_token` is cancelled. A
+    /// reason that hasn't arrived by then is dropped, and the requests still
+    /// under way for it or for the run manifests stop.
+    pub async fn wait_for_late_miss_reasons(&self, interrupt_token: &CancellationToken) {
+        let limit = (!self.has_env(AWAIT_LATE_MISS_REASONS_ENV)).then_some(MANIFEST_WAIT);
+        self.late_reasons.finish(limit, interrupt_token).await;
+        self.manifests.stop();
+    }
+
+    /// Stop looking up miss reasons, for a run that shows none once its
+    /// tasks are done.
+    pub fn drop_late_miss_reasons(&self) {
+        drop(self.late_reasons.take());
+        self.manifests.stop();
     }
 
     /// Prepare to upload a result that was just recorded locally, with its
@@ -922,6 +1144,10 @@ impl ExecutionCache {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::sync::oneshot;
+
     use super::*;
 
     fn digest(byte: u8) -> Digest {
@@ -950,14 +1176,146 @@ mod tests {
         RemoteView::stores(Some(&view), &digest(selector), NOW)
     }
 
-    /// A task stops waiting for its miss reason at the limit, and waits
-    /// without one for as long as the reason takes.
+    /// A wait ends at its limit, and without one it lasts as long as the
+    /// future takes.
     #[tokio::test]
     async fn a_wait_ends_at_its_limit() {
         let limit = Some(Duration::from_millis(1));
         assert_eq!(within(limit, std::future::pending::<u8>()).await, None);
         assert_eq!(within(limit, std::future::ready(1)).await, Some(1));
         assert_eq!(within(None, std::future::ready(1)).await, Some(1));
+    }
+
+    /// A real run's task doesn't wait for its miss reason, a dry run's waits
+    /// up to the limit, and with the internal env either waits for as long
+    /// as the fetches take.
+    #[test]
+    fn a_real_runs_task_does_not_wait_for_its_miss_reason() {
+        assert_eq!(ReasonWait::of(RunKind::Real, false), ReasonWait::None);
+        assert_eq!(ReasonWait::of(RunKind::Dry, false), ReasonWait::UpTo(MANIFEST_WAIT));
+        assert_eq!(ReasonWait::of(RunKind::Real, true), ReasonWait::Unlimited);
+        assert_eq!(ReasonWait::of(RunKind::Dry, true), ReasonWait::Unlimited);
+    }
+
+    /// Without a wait, a task gets the reason that is ready when its lookup
+    /// ends. One that isn't ready goes on from where the lookup left it:
+    /// nothing is asked twice.
+    #[tokio::test]
+    async fn a_reason_that_is_not_ready_goes_on_after_one_poll() {
+        assert_eq!(waited(ReasonWait::None, std::future::ready(1)).await.ok(), Some(1));
+
+        let (sender, receiver) = oneshot::channel();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let explanation = {
+            let starts = Arc::clone(&starts);
+            async move {
+                starts.fetch_add(1, Ordering::Relaxed);
+                receiver.await.unwrap_or(0)
+            }
+        };
+        let Err(rest) = waited(ReasonWait::None, explanation).await else {
+            panic!("the reason isn't ready");
+        };
+        // The one poll started the explanation.
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        sender.send(7).unwrap();
+        assert_eq!(rest.await, 7);
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+    }
+
+    /// A limited wait hands back the rest at its limit, and an unlimited one
+    /// lasts until the answer comes.
+    #[tokio::test]
+    async fn a_limited_wait_for_a_reason_ends_at_its_limit() {
+        let limit = ReasonWait::UpTo(Duration::from_millis(1));
+        assert!(waited(limit, std::future::pending::<u8>()).await.is_err());
+        assert_eq!(waited(limit, std::future::ready(1)).await.ok(), Some(1));
+
+        // The answer comes from another task, so the first poll finds none.
+        let (sender, receiver) = oneshot::channel();
+        let slow = async move { receiver.await.unwrap_or(0) };
+        let answer = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = sender.send(1);
+        });
+        assert_eq!(waited(ReasonWait::Unlimited, slow).await.ok(), Some(1));
+        answer.await.unwrap();
+    }
+
+    fn changed() -> CacheMiss {
+        CacheMiss::Changed(Comparison::of_input_files())
+    }
+
+    /// A reason that arrives after its task started is in its slot once the
+    /// run has waited for the late reasons. An explanation that finds none
+    /// leaves the slot empty.
+    #[tokio::test]
+    async fn a_late_reason_arrives_in_its_slot() {
+        let reasons = LateReasons::default();
+        let (sender, receiver) = oneshot::channel::<CacheMiss>();
+        let late = reasons.spawn(async move { receiver.await.ok() });
+        let none = reasons.spawn(async { None });
+        assert!(late.get().is_none());
+
+        sender.send(changed()).unwrap();
+        reasons.finish(None, &CancellationToken::new()).await;
+        assert!(matches!(late.get(), Some(CacheMiss::Changed(_))));
+        assert!(none.get().is_none());
+        // The run starts again without them.
+        assert!(reasons.take().is_empty());
+    }
+
+    /// The run waits for its late reasons up to the limit, once for all of
+    /// them. One that hasn't arrived by then is dropped, and so is the work
+    /// that looks it up.
+    #[tokio::test]
+    async fn a_late_reason_past_the_limit_is_dropped() {
+        let reasons = LateReasons::default();
+        let arrived = reasons.spawn(async { Some(changed()) });
+        // Dropped with the explanation, which closes `stopped`.
+        let (running, stopped) = oneshot::channel::<()>();
+        let pending = reasons.spawn(async move {
+            let _running = running;
+            std::future::pending::<Option<CacheMiss>>().await
+        });
+
+        let start = Instant::now();
+        reasons.finish(Some(Duration::from_millis(1)), &CancellationToken::new()).await;
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(arrived.get().is_some());
+        assert!(pending.get().is_none());
+        assert!(stopped.await.is_err());
+    }
+
+    /// Ctrl-C ends the wait for the late reasons, whatever its limit, and
+    /// stops the work that looks them up.
+    #[tokio::test]
+    async fn an_interrupt_drops_the_late_reasons() {
+        let reasons = LateReasons::default();
+        let (running, stopped) = oneshot::channel::<()>();
+        let pending = reasons.spawn(async move {
+            let _running = running;
+            std::future::pending::<Option<CacheMiss>>().await
+        });
+        let interrupt = CancellationToken::new();
+        interrupt.cancel();
+        reasons.finish(None, &interrupt).await;
+        assert!(pending.get().is_none());
+        assert!(stopped.await.is_err());
+    }
+
+    /// A run without a summary stops looking up its miss reasons.
+    #[tokio::test]
+    async fn dropped_late_reasons_stop() {
+        let reasons = LateReasons::default();
+        let (running, stopped) = oneshot::channel::<()>();
+        let pending = reasons.spawn(async move {
+            let _running = running;
+            std::future::pending::<Option<CacheMiss>>().await
+        });
+        drop(reasons.take());
+        assert!(stopped.await.is_err());
+        assert!(pending.get().is_none());
     }
 
     /// An entry's time comes from the remote cache. One that no run would

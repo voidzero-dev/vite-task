@@ -55,7 +55,7 @@ use self::{
     model::{Digest, Origin},
     owned::{OutputFilter, OwnedOutputs, RunWrites},
     remote::{ManifestTask, ReadError, RemoteClients, RemoteUploads, UploadError},
-    remote_lookup::{RemoteView, RunManifests},
+    remote_lookup::{LateReasons, RemoteView, RunManifests},
     scope::{RunScope, Stores},
     store::{Candidate, LastRun, Limits, LocalStore, Record, StoredResult, Used},
 };
@@ -226,6 +226,44 @@ pub enum CacheMiss {
     /// Reading the remote cache failed, and the local cache has no entry for
     /// the task.
     RemoteReadFailed(Arc<ReadError>),
+}
+
+/// A lookup that found no result to use.
+#[derive(Debug)]
+pub struct Missed {
+    /// Why, as far as the lookup knows when it ends.
+    pub miss: CacheMiss,
+    /// Set when `miss` has no entry to compare with and the remote cache's
+    /// run manifests may still name one: the task starts while they are
+    /// read.
+    pub late_reason: Option<LateMissReason>,
+}
+
+impl From<CacheMiss> for Missed {
+    fn from(miss: CacheMiss) -> Self {
+        Self { miss, late_reason: None }
+    }
+}
+
+/// Where the reason of a miss arrives when its task started without it.
+///
+/// The reason is read from the run manifests of the remote cache in the
+/// background. It is final once
+/// [`ExecutionCache::wait_for_late_miss_reasons`] returns: still unset then,
+/// the miss has no entry to compare with.
+#[derive(Debug, Clone, Default)]
+pub struct LateMissReason(Arc<OnceLock<CacheMiss>>);
+
+impl LateMissReason {
+    /// The reason, once it has arrived.
+    pub fn get(&self) -> Option<&CacheMiss> {
+        self.0.get()
+    }
+
+    /// Set the reason. The first one stays.
+    pub fn set(&self, reason: CacheMiss) {
+        let _ = self.0.set(reason);
+    }
 }
 
 /// How the current execution differs from the cached run a lookup compared
@@ -592,7 +630,11 @@ async fn run_off_thread<T: Send + 'static>(
     }));
     // The job sends a result unless the receiver is dropped first.
     let mut finished = cancel_token.run_until_cancelled(receiver).await?.ok()?;
-    cancel_token.run_until_cancelled(future::poll_fn(|cx| finished.take_turn(cx))).await?;
+    // The wait borrows the order and the ticket, and leaves the result alone:
+    // a future that waits for its turn can then move to another thread
+    // whatever the result holds.
+    let (order, ticket) = (&finished.order, finished.ticket);
+    cancel_token.run_until_cancelled(future::poll_fn(|cx| order.take_turn(ticket, cx))).await?;
     match finished.result.take()? {
         Ok(output) => Some(output),
         Err(panic) => panic::resume_unwind(panic),
@@ -628,6 +670,19 @@ impl FinishOrder {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Ready once the turn of the result with `ticket` has come, which ends
+    /// it.
+    fn take_turn(&self, ticket: u64, cx: &Context<'_>) -> Poll<()> {
+        let mut state = self.lock();
+        if state.next == ticket {
+            Self::end_turn(state);
+            return Poll::Ready(());
+        }
+        state.waiting.push(cx.waker().clone());
+        drop(state);
+        Poll::Pending
+    }
+
     /// Ends the current turn and wakes the waiting tasks to check whether
     /// theirs has come.
     fn end_turn(mut guard: std::sync::MutexGuard<'_, FinishOrderState>) {
@@ -660,18 +715,6 @@ impl<T> Finished<T> {
             state.tickets - 1
         };
         Self { order, ticket, result: Some(result) }
-    }
-
-    /// Ready once this result's turn has come, which ends it.
-    fn take_turn(&self, cx: &Context<'_>) -> Poll<()> {
-        let mut state = self.order.lock();
-        if state.next == self.ticket {
-            FinishOrder::end_turn(state);
-            return Poll::Ready(());
-        }
-        state.waiting.push(cx.waker().clone());
-        drop(state);
-        Poll::Pending
     }
 }
 
@@ -841,8 +884,11 @@ pub struct ExecutionCache {
     /// What this run's lookups read of the remote index, by weak
     /// fingerprint, until the task's result is stored.
     views: StdMutex<FxHashMap<Digest, Arc<RemoteView>>>,
-    /// What this run's manifests will list, per remote cache.
-    manifests: RunManifests,
+    /// What this run's manifests will list, per remote cache, and the
+    /// manifests it fetched.
+    manifests: Arc<RunManifests>,
+    /// The miss reasons still being looked up when their tasks started.
+    late_reasons: LateReasons,
     /// See [`Self::wrote_remote_without_branch`].
     wrote_without_branch: AtomicBool,
 }
@@ -906,7 +952,8 @@ impl ExecutionCache {
             finish_order: Arc::default(),
             used: StdMutex::default(),
             views: StdMutex::default(),
-            manifests: RunManifests::default(),
+            manifests: Arc::default(),
+            late_reasons: LateReasons::default(),
             wrote_without_branch: AtomicBool::new(false),
         })
     }
@@ -940,14 +987,16 @@ impl ExecutionCache {
     /// selector, observed in the workspace, gives the strong fingerprint a
     /// matching result is stored under. A task without inference skips the
     /// first phase: its one selector is the empty one.
-    /// Returns `Ok(Some(Ok(cache_hit)))` on cache hit, `Ok(Some(Err(cache_miss)))`
+    /// Returns `Ok(Some(Ok(cache_hit)))` on cache hit, `Ok(Some(Err(missed)))`
     /// on miss.
     ///
     /// After a local miss, the remote cache is queried if the task has one. A
     /// remote hit has its output archive downloaded into the local store, is
     /// recorded locally by [`Self::restore`], and is never uploaded. If this
     /// worktree has a run of the task to compare with, its miss reason is
-    /// kept. Otherwise the reason comes from the remote cache.
+    /// kept. Otherwise the reason comes from the remote cache. A real run's
+    /// task doesn't wait for that reason: one that isn't ready when the
+    /// lookup ends arrives in [`Missed::late_reason`].
     ///
     /// Selectors are observed and results checked on rayon's pool, as
     /// [`Self::run_off_thread`] describes, so other tasks' lookups don't wait for
@@ -970,7 +1019,7 @@ impl ExecutionCache {
         run_kind: RunKind,
         file_check: FileCheck,
         cancel_token: &CancellationToken,
-    ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
+    ) -> anyhow::Result<Option<Result<CacheHit, Missed>>> {
         let key = CacheEntryKey::from_metadata(cache_metadata);
         let key_bytes = serialize_cache(&key)?;
         // Part of the key, so the same as when a result was recorded.
@@ -1033,7 +1082,7 @@ impl ExecutionCache {
                     ..
                 },
             ) => remote_config,
-            None => return Ok(Some(Err(local_miss))),
+            None => return Ok(Some(Err(local_miss.into()))),
         };
         let start = Instant::now();
         let remote_lookup = self
@@ -1046,22 +1095,25 @@ impl ExecutionCache {
             )
             .await;
         tracing::debug!(
-            outcome = match &remote_lookup {
+            outcome = match remote_lookup.as_ref().map_err(|missed| &missed.miss) {
                 Ok(_) => "hit",
                 Err(CacheMiss::NotFound) => "not_found",
                 Err(CacheMiss::Changed(_)) => "mismatch",
                 Err(CacheMiss::RemoteReadFailed(_)) => "read_failed",
             },
+            late_reason = matches!(&remote_lookup, Err(missed) if missed.late_reason.is_some()),
             elapsed = ?start.elapsed(),
             "looked up the remote cache"
         );
         let remote_miss = match remote_lookup {
             Ok(hit) => return Ok(Some(Ok(hit))),
-            Err(miss) => miss,
+            Err(missed) => missed,
         };
+        // The remote lookup explains a miss only when the local one has no
+        // entry to compare with, so a late reason belongs to such a miss.
         Ok(Some(Err(match local_miss {
             CacheMiss::NotFound => remote_miss,
-            local_miss => local_miss,
+            local_miss => local_miss.into(),
         })))
     }
 

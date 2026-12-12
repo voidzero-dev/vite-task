@@ -8,7 +8,7 @@ use std::{
 use vt_server::Error as IpcServerError;
 use vt_str::Str;
 
-use super::cache::{BaselineDetails, CacheHitSource, CacheMiss, remote::UploadError};
+use super::cache::{BaselineDetails, CacheHitSource, CacheMiss, Missed, remote::UploadError};
 
 /// The cache operation that failed.
 #[derive(Debug)]
@@ -150,8 +150,10 @@ pub enum CacheUpdateOutcome {
 /// spawn one in a dry run).
 #[derive(Debug)]
 pub enum LiveSpawnCacheStatus {
-    /// Cache lookup missed.
-    Miss(CacheMiss),
+    /// Cache lookup missed. `start()` got the reason the lookup knew. A
+    /// reason that was still on its way then is read from
+    /// [`Missed::late_reason`] once the run's tasks are done.
+    Miss(Missed),
     /// Caching was disabled for this task (no cache metadata).
     Disabled,
 }

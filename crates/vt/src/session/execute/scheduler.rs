@@ -4,7 +4,11 @@
 
 use std::{cell::RefCell, ffi::OsStr, io::Write as _, num::NonZeroUsize, sync::Arc, time::Instant};
 
-use futures_util::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{LocalBoxFuture, join},
+    stream::FuturesUnordered,
+};
 use petgraph::Direction;
 use rustc_hash::FxHashMap;
 use tokio::sync::Semaphore;
@@ -388,7 +392,13 @@ impl Session<'_> {
             }
             vt_pty_terminal_test_client::mark_milestone("uploads-pending");
         }
-        cache.wait_for_uploads(&interrupt_token).await;
+        // While the uploads finish, the reasons of the misses whose tasks
+        // started without them get their last wait, so the summary has them.
+        join(
+            cache.wait_for_uploads(&interrupt_token),
+            cache.wait_for_late_miss_reasons(&interrupt_token),
+        )
+        .await;
 
         // Leaf-level errors, non-zero exit statuses, and failed uploads are
         // tracked internally by the reporter.

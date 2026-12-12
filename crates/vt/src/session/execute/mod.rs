@@ -38,8 +38,7 @@ use self::{
 };
 use super::{
     cache::{
-        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck,
-        owned::Stamps,
+        BaselineDetails, CacheHit, CacheHitSource, ExecutionCache, FileCheck, Missed, owned::Stamps,
     },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
@@ -532,9 +531,11 @@ async fn run(
                 program_name,
             ));
         }
-        CacheLookup::Miss { miss, globbed_inputs } => {
-            let stdio_config = reporter.start(&CacheStatus::Miss(miss.clone()));
-            (stdio_config, LiveSpawnCacheStatus::Miss(miss), globbed_inputs)
+        CacheLookup::Miss { missed, globbed_inputs } => {
+            // The task starts with the reason the lookup has. One still on
+            // its way goes with the outcome, for the run's summary.
+            let stdio_config = reporter.start(&CacheStatus::Miss(missed.miss.clone()));
+            (stdio_config, LiveSpawnCacheStatus::Miss(missed), globbed_inputs)
         }
         CacheLookup::Disabled => {
             let stdio_config =
@@ -659,8 +660,8 @@ enum CacheLookup<'a> {
     /// metadata that looked it up.
     Hit { hit: Box<CacheHit>, metadata: &'a CacheMetadata },
     /// Cache miss — the detailed reason (`NotFound`, `Changed`, or a failed
-    /// remote read).
-    Miss { miss: CacheMiss, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
+    /// remote read), and where a later one arrives.
+    Miss { missed: Missed, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
     /// Caching is disabled for this task (no cache metadata).
     Disabled,
 }
@@ -726,8 +727,8 @@ async fn lookup_cache<'a>(
         Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit: Box::new(hit), metadata: cache_metadata }),
         // Unless the lookup was cancelled, its checks have finished and
         // dropped their references, so the inputs aren't copied.
-        Ok(Some(Err(miss))) => {
-            Ok(CacheLookup::Miss { miss, globbed_inputs: Arc::unwrap_or_clone(globbed_inputs) })
+        Ok(Some(Err(missed))) => {
+            Ok(CacheLookup::Miss { missed, globbed_inputs: Arc::unwrap_or_clone(globbed_inputs) })
         }
         Ok(None) => Err(SpawnReport::Cancelled),
         Err(err) => Err(SpawnReport::FailedBeforeStart(ExecutionError::Cache {

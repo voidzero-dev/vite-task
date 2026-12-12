@@ -21,7 +21,7 @@ use super::{
     LeafPath, StdioConfig,
 };
 use crate::session::{
-    cache::remote::UploadError,
+    cache::{LateMissReason, remote::UploadError},
     event::{CacheStatus, LeafOutcome, RunKind},
     reporter::summary::{
         LastRunSummary, LeafSummaryOutcome, SavedError, SpawnOutcome, TaskResult, TaskSummary,
@@ -80,13 +80,16 @@ impl GraphExecutionReporterBuilder for SummaryReporterBuilder {
     }
 }
 
-/// A finished task's summary, without the result of its upload to the remote
-/// cache, which may still be running.
+/// A finished task's summary, without what may still be on its way: the
+/// result of its upload to the remote cache, and the reason of its miss.
 struct RecordedTask {
     summary: TaskSummary,
     /// Where the upload's error is set if it fails. `None` if the task didn't
     /// update the cache.
     upload_error: Option<Arc<OnceLock<UploadError>>>,
+    /// Where the reason of the task's miss arrives when the task started
+    /// without it.
+    late_miss_reason: Option<LateMissReason>,
 }
 
 struct SummaryGraphReporter {
@@ -126,8 +129,9 @@ impl GraphExecutionReporter for SummaryGraphReporter {
         let _ = self.writer.flush();
     }
 
-    /// Called after the uploads to the remote cache finish, so their errors
-    /// are in the summary, and in the saved one.
+    /// Called after the uploads to the remote cache finish and the run has
+    /// waited for its late miss reasons, so the uploads' errors and those
+    /// reasons are in the summary, and in the saved one.
     fn finish(self: Box<Self>) -> Result<(), ExitStatus> {
         // Let inner reporter finish first (flushes any pending output).
         let inner_result = self.inner.finish();
@@ -136,9 +140,12 @@ impl GraphExecutionReporter for SummaryGraphReporter {
             .tasks
             .take()
             .into_iter()
-            .map(|RecordedTask { mut summary, upload_error }| {
+            .map(|RecordedTask { mut summary, upload_error, late_miss_reason }| {
                 if let Some(error) = upload_error.as_deref().and_then(OnceLock::get) {
                     summary.result.set_upload_error(SavedError::new(error));
+                }
+                if let Some(miss) = late_miss_reason.as_ref().and_then(LateMissReason::get) {
+                    summary.result.set_late_miss_reason(miss);
                 }
                 summary
             })
@@ -219,7 +226,7 @@ impl LeafExecutionReporter for SummaryLeafReporter {
     fn finish(self: Box<Self>, outcome: LeafOutcome) {
         // Record task summary before forwarding to inner.
         match LeafSummaryOutcome::from_leaf_outcome(&outcome) {
-            LeafSummaryOutcome::Recorded { result, upload_error } => {
+            LeafSummaryOutcome::Recorded { result, upload_error, late_miss_reason } => {
                 let cwd_relative =
                     if let Ok(Some(rel)) = self.display.cwd.strip_prefix(&self.workspace_path) {
                         Str::from(rel.as_str())
@@ -234,7 +241,11 @@ impl LeafExecutionReporter for SummaryLeafReporter {
                     cwd: cwd_relative,
                     result,
                 };
-                self.tasks.borrow_mut().push(RecordedTask { summary, upload_error });
+                self.tasks.borrow_mut().push(RecordedTask {
+                    summary,
+                    upload_error,
+                    late_miss_reason,
+                });
             }
             LeafSummaryOutcome::FailedBeforeStart => {
                 self.failed_before_start.set(true);
@@ -252,7 +263,7 @@ mod tests {
 
     use super::*;
     use crate::session::{
-        cache::CacheMiss,
+        cache::{CacheMiss, Change, Comparison, Missed},
         event::{
             CacheErrorKind, CacheUpdateOutcome, ExecutionError, LiveSpawnCacheStatus,
             SpawnLeafOutcome,
@@ -298,7 +309,7 @@ mod tests {
         let mut leaf = reporter.new_leaf_execution(&[], &item.execution_item_display, leaf_kind);
         leaf.start(&CacheStatus::Miss(CacheMiss::NotFound));
         leaf.finish(LeafOutcome::Spawned {
-            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
+            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound.into()),
             outcome: SpawnLeafOutcome::Success {
                 cache_update: CacheUpdateOutcome::Updated {
                     upload_error: Arc::clone(&upload_error),
@@ -316,6 +327,67 @@ mod tests {
             output.text().as_str(),
             vt_str::format!("Waiting for 1 remote cache upload to finish...\n{summary}").as_str()
         );
+    }
+
+    /// A miss reason that arrives after its task finished is in the full
+    /// summary, and in the saved one. The task's own line showed the miss
+    /// without it.
+    #[test]
+    fn miss_reason_set_after_the_task_finishes_is_in_the_summary() {
+        let task = spawn_task("build");
+        let item = &task.items[0];
+        let ExecutionItemKind::Leaf(leaf_kind) = &item.kind else {
+            panic!("test fixture item must be a Leaf");
+        };
+        let lines = SharedBuffer::default();
+        let output = SharedBuffer::default();
+        let saved = SharedBuffer::default();
+        let write_summary: WriteSummaryFn = Box::new({
+            let mut saved = saved.clone();
+            move |summary| {
+                saved.write_all(&format_full_summary(summary, RunKind::Real)).unwrap();
+            }
+        });
+        let mut reporter = Box::new(SummaryReporterBuilder::new(
+            Box::new(InterleavedReporterBuilder::new(
+                test_path(),
+                Box::new(lines.clone()),
+                ColorSupport::uniform(false),
+                RunKind::Real,
+            )),
+            test_path(),
+            Box::new(output.clone()),
+            true,
+            Some(write_summary),
+            Str::from("vp"),
+            RunKind::Real,
+        ))
+        .build();
+
+        let late_reason = LateMissReason::default();
+        let mut leaf = reporter.new_leaf_execution(&[], &item.execution_item_display, leaf_kind);
+        leaf.start(&CacheStatus::Miss(CacheMiss::NotFound));
+        leaf.finish(LeafOutcome::Spawned {
+            cache_status: LiveSpawnCacheStatus::Miss(Missed {
+                miss: CacheMiss::NotFound,
+                late_reason: Some(late_reason.clone()),
+            }),
+            outcome: SpawnLeafOutcome::Success {
+                cache_update: CacheUpdateOutcome::Updated { upload_error: Arc::default() },
+            },
+        });
+        late_reason.set(CacheMiss::Changed(Comparison {
+            changes: vec![Change::InputFiles],
+            baseline_duration: None,
+            changes_partial: true,
+            baseline: None,
+        }));
+        reporter.finish().unwrap();
+
+        let reason = "Cache miss: input files changed";
+        assert!(!lines.text().contains(reason), "{}", lines.text());
+        assert!(output.text().contains(reason), "{}", output.text());
+        assert_eq!(saved.text(), output.text());
     }
 
     /// A task whose cache can't be checked fails before it starts, so it isn't

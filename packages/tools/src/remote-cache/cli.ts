@@ -21,7 +21,7 @@ import {
 } from './state.ts';
 
 const usage =
-  'Usage: remote-cache-server start [--entries-per-key N] [--pull-requests] [--old-server] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
+  'Usage: remote-cache-server start [--entries-per-key N] [--pull-requests] [--old-server] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--hold-manifests-until PATH] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
 const directory = resolve(stateDirectory);
 
 function fail(message: string): never {
@@ -166,6 +166,7 @@ async function run(argv: string[]): Promise<void> {
   const requiredHeaders: RequiredHeader[] = [];
   let holdStores = 0;
   let releaseAfterFetches = 0;
+  let holdManifestsUntil: string | null = null;
   let summary = false;
   let index = 0;
   while (index < argv.length) {
@@ -188,6 +189,12 @@ async function run(argv: string[]): Promise<void> {
     } else if (arg === '--release-after-fetches') {
       releaseAfterFetches = parsePositiveInt(argv[index + 1]);
       index += 2;
+    } else if (arg === '--hold-manifests-until') {
+      const path = argv[index + 1];
+      if (path === undefined) fail(usage);
+      // The backend runs in another directory.
+      holdManifestsUntil = resolve(path);
+      index += 2;
     } else if (arg === '--summary') {
       summary = true;
       index += 1;
@@ -206,6 +213,7 @@ async function run(argv: string[]): Promise<void> {
     alwaysFail.length > 0 ||
     requiredHeaders.length > 0 ||
     holdStores > 0 ||
+    holdManifestsUntil !== null ||
     summary;
   if (hasRunConfig) {
     const config: RunConfig = {
@@ -214,14 +222,19 @@ async function run(argv: string[]): Promise<void> {
       requiredHeaders,
       holdStores,
       releaseAfterFetches,
+      holdManifestsUntil,
       summary,
     };
     await control(info, '/configure', 'unknown request', config);
   }
   const env: NodeJS.ProcessEnv = {
     // A task waits for its miss reason however long this machine takes, so
-    // the reason a snapshot shows doesn't depend on its speed.
-    VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_MISS_REASON: '1',
+    // the reason a snapshot shows doesn't depend on its speed. With held
+    // manifests the tasks start without their reasons, as outside the tests,
+    // and the run waits for them when it ends, however long that takes.
+    ...(holdManifestsUntil === null
+      ? { VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_MISS_REASON: '1' }
+      : { VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_LATE_MISS_REASONS: '1' }),
     ...process.env,
     VP_REMOTE_CACHE_URL: info.url,
   };

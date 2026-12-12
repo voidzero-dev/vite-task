@@ -26,7 +26,7 @@ use super::{CACHE_MISS_STYLE, COMMAND_STYLE, ColorizeExt};
 use crate::session::{
     cache::{
         BaselineDetails, BaselineOutputs, BaselinePath, CacheHitSource, CacheMiss, Change,
-        InputChangeKind, format_change, remote::UploadError,
+        InputChangeKind, LateMissReason, Missed, format_change, remote::UploadError,
     },
     event::{
         CacheNotUpdatedReason, CacheUpdateOutcome, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -350,8 +350,14 @@ impl SavedCacheNotUpdatedReason {
 /// How [`SummaryLeafReporter`](super::summary_reporter) records a finished leaf.
 pub enum LeafSummaryOutcome {
     /// The leaf started and produced a [`TaskResult`] for the summary, along
-    /// with an optional handle for an in-flight remote-cache upload error.
-    Recorded { result: TaskResult, upload_error: Option<Arc<OnceLock<UploadError>>> },
+    /// with an optional handle for an in-flight remote-cache upload error,
+    /// and one for a miss reason that was still on its way when the leaf
+    /// started.
+    Recorded {
+        result: TaskResult,
+        upload_error: Option<Arc<OnceLock<UploadError>>>,
+        late_miss_reason: Option<LateMissReason>,
+    },
     /// The leaf failed before `start()` (e.g., cache lookup failed): it is not
     /// added to `LastRunSummary::tasks`, but it fails the run.
     FailedBeforeStart,
@@ -370,6 +376,7 @@ impl LeafSummaryOutcome {
                     baseline: baseline.as_deref().cloned(),
                 },
                 upload_error: None,
+                late_miss_reason: None,
             },
             LeafOutcome::RestoreFailed { source, error } => Self::Recorded {
                 result: TaskResult::RestoreFailed {
@@ -377,16 +384,20 @@ impl LeafSummaryOutcome {
                     error: SavedError::new(error),
                 },
                 upload_error: None,
+                late_miss_reason: None,
             },
-            LeafOutcome::InProcess => {
-                Self::Recorded { result: TaskResult::InProcess, upload_error: None }
-            }
+            LeafOutcome::InProcess => Self::Recorded {
+                result: TaskResult::InProcess,
+                upload_error: None,
+                late_miss_reason: None,
+            },
             LeafOutcome::Spawned { cache_status, outcome } => {
-                let saved_cache_status = match cache_status {
-                    LiveSpawnCacheStatus::Miss(miss) => {
-                        SpawnedCacheStatus::Miss(SavedCacheMissReason::from_cache_miss(miss))
-                    }
-                    LiveSpawnCacheStatus::Disabled => SpawnedCacheStatus::Disabled,
+                let (saved_cache_status, late_miss_reason) = match cache_status {
+                    LiveSpawnCacheStatus::Miss(Missed { miss, late_reason }) => (
+                        SpawnedCacheStatus::Miss(SavedCacheMissReason::from_cache_miss(miss)),
+                        late_reason.clone(),
+                    ),
+                    LiveSpawnCacheStatus::Disabled => (SpawnedCacheStatus::Disabled, None),
                 };
                 let (saved_outcome, upload_error) = match outcome {
                     SpawnLeafOutcome::Success { cache_update } => {
@@ -419,6 +430,7 @@ impl LeafSummaryOutcome {
                         outcome: saved_outcome,
                     },
                     upload_error,
+                    late_miss_reason,
                 }
             }
             LeafOutcome::FailedBeforeStart(_) => Self::FailedBeforeStart,
@@ -439,6 +451,19 @@ impl TaskResult {
         } = self
         {
             *upload_error = Some(error);
+        }
+    }
+
+    /// Record the reason of a miss that arrived after its task started.
+    /// Only a spawned task that missed with no entry to compare with has one
+    /// on its way, so other results are left as they are.
+    pub fn set_late_miss_reason(&mut self, miss: &CacheMiss) {
+        if let Self::Spawned {
+            cache_status: SpawnedCacheStatus::Miss(reason @ SavedCacheMissReason::NotFound),
+            ..
+        } = self
+        {
+            *reason = SavedCacheMissReason::from_cache_miss(miss);
         }
     }
 }
@@ -1229,7 +1254,7 @@ mod tests {
     use vt_path::RelativePathBuf;
 
     use super::*;
-    use crate::session::event::ExecutionError;
+    use crate::session::{cache::Comparison, event::ExecutionError};
 
     fn saved_error(message: &str, causes: &[&str]) -> SavedError {
         SavedError {
@@ -1708,6 +1733,7 @@ mod tests {
                     baseline: None,
                 },
                 upload_error: None,
+                late_miss_reason: None,
             }
         ));
 
@@ -1723,13 +1749,18 @@ mod tests {
             LeafSummaryOutcome::Recorded {
                 result: TaskResult::RestoreFailed { source: CacheHitSource::Local, .. },
                 upload_error: None,
+                late_miss_reason: None,
             }
         ));
 
         let in_process = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::InProcess);
         assert!(matches!(
             in_process,
-            LeafSummaryOutcome::Recorded { result: TaskResult::InProcess, upload_error: None }
+            LeafSummaryOutcome::Recorded {
+                result: TaskResult::InProcess,
+                upload_error: None,
+                late_miss_reason: None,
+            }
         ));
 
         let failed_before_start =
@@ -1745,7 +1776,7 @@ mod tests {
     #[test]
     fn from_leaf_outcome_maps_spawned_variants() {
         let updated = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
-            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
+            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound.into()),
             outcome: SpawnLeafOutcome::Success {
                 cache_update: CacheUpdateOutcome::Updated {
                     upload_error: Arc::new(OnceLock::new()),
@@ -1762,6 +1793,7 @@ mod tests {
                     }),
                 },
                 upload_error: Some(_),
+                late_miss_reason: None,
             }
         ));
 
@@ -1781,19 +1813,23 @@ mod tests {
                     )),
                 },
                 upload_error: None,
+                late_miss_reason: None,
             }
         ));
 
         let update_failed = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
-            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
+            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound.into()),
             outcome: SpawnLeafOutcome::Success {
                 cache_update: CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(
                     anyhow::anyhow!("hash failed"),
                 )),
             },
         });
-        let LeafSummaryOutcome::Recorded { result: update_failed_result, upload_error: None } =
-            update_failed
+        let LeafSummaryOutcome::Recorded {
+            result: update_failed_result,
+            upload_error: None,
+            late_miss_reason: None,
+        } = update_failed
         else {
             panic!("expected recorded result without upload handle");
         };
@@ -1807,7 +1843,7 @@ mod tests {
         assert!(update_failed_result.error().is_some());
 
         let exited_non_zero = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
-            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
+            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound.into()),
             outcome: SpawnLeafOutcome::Failed { exit_code: NonZeroI32::new(2).unwrap() },
         });
         assert!(matches!(
@@ -1815,11 +1851,12 @@ mod tests {
             LeafSummaryOutcome::Recorded {
                 result: TaskResult::Spawned { outcome: SpawnOutcome::Failed { exit_code }, .. },
                 upload_error: None,
+                late_miss_reason: None,
             } if exit_code.get() == 2
         ));
 
         let dry_run = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
-            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
+            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound.into()),
             outcome: SpawnLeafOutcome::WouldSpawn,
         });
         assert!(matches!(
@@ -1827,6 +1864,7 @@ mod tests {
             LeafSummaryOutcome::Recorded {
                 result: TaskResult::Spawned { outcome: SpawnOutcome::WouldSpawn, .. },
                 upload_error: None,
+                late_miss_reason: None,
             }
         ));
     }
@@ -1859,6 +1897,71 @@ mod tests {
         };
         dry_run.set_upload_error(err);
         assert!(dry_run.upload_error().is_none());
+    }
+
+    /// A miss whose reason is still on its way keeps the handle to it.
+    #[test]
+    fn from_leaf_outcome_keeps_the_late_miss_reason() {
+        let late = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
+            cache_status: LiveSpawnCacheStatus::Miss(Missed {
+                miss: CacheMiss::NotFound,
+                late_reason: Some(LateMissReason::default()),
+            }),
+            outcome: SpawnLeafOutcome::Failed { exit_code: NonZeroI32::new(2).unwrap() },
+        });
+        assert!(matches!(
+            late,
+            LeafSummaryOutcome::Recorded {
+                result: TaskResult::Spawned {
+                    cache_status: SpawnedCacheStatus::Miss(SavedCacheMissReason::NotFound),
+                    ..
+                },
+                upload_error: None,
+                late_miss_reason: Some(_),
+            }
+        ));
+    }
+
+    /// A reason that arrives after its task started replaces a miss that had
+    /// no entry to compare with, and nothing else.
+    #[test]
+    fn set_late_miss_reason_only_applies_to_a_miss_without_a_reason() {
+        let miss_of = |change| {
+            CacheMiss::Changed(Comparison {
+                changes: vec![change],
+                baseline_duration: None,
+                changes_partial: true,
+                baseline: None,
+            })
+        };
+        let reason = miss_of(Change::InputFiles);
+        let shown = |result: &TaskResult| match result {
+            TaskResult::Spawned {
+                cache_status:
+                    SpawnedCacheStatus::Miss(SavedCacheMissReason::Changed { changes, .. }),
+                ..
+            } => Some(changes.clone()),
+            _ => None,
+        };
+
+        let mut missed = cache_miss_task("a").result;
+        missed.set_late_miss_reason(&reason);
+        assert_eq!(shown(&missed), Some(vec![Change::InputFiles]));
+
+        // The reason the lookup gave stays.
+        missed.set_late_miss_reason(&miss_of(Change::InputConfig));
+        assert_eq!(shown(&missed), Some(vec![Change::InputFiles]));
+
+        let mut disabled = cache_disabled_task("b").result;
+        disabled.set_late_miss_reason(&reason);
+        assert!(matches!(
+            disabled,
+            TaskResult::Spawned { cache_status: SpawnedCacheStatus::Disabled, .. }
+        ));
+
+        let mut hit = cache_hit_task("c", CacheHitSource::Local).result;
+        hit.set_late_miss_reason(&reason);
+        assert!(matches!(hit, TaskResult::CacheHit { .. }));
     }
 
     #[test]

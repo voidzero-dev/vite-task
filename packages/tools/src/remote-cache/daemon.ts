@@ -12,6 +12,7 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startBackend } from './backend.ts';
 import { createSigningKey, defaultRequestToken, repository } from './github.ts';
 import {
@@ -92,6 +93,11 @@ interface StoreGate {
 }
 
 let storeGate: StoreGate | undefined;
+/**
+ * The file whose appearance releases the answers that this run holds: those to
+ * fetches that find only entries without a blob, as a run manifest's does.
+ */
+let manifestHold: { path: string; released: boolean } | undefined;
 let summaryMode = false;
 let lastUse = Date.now();
 let stopping = false;
@@ -129,7 +135,16 @@ function resetRunConfig(): void {
     for (const wake of storeGate.waiters.splice(0)) wake();
     storeGate = undefined;
   }
+  if (manifestHold !== undefined) {
+    manifestHold.released = true;
+    manifestHold = undefined;
+  }
   summaryMode = false;
+}
+
+/** Wait until the file of `hold` exists, or the run that holds answers is over. */
+async function untilReleased(hold: { path: string; released: boolean }): Promise<void> {
+  while (!hold.released && !existsSync(hold.path)) await sleep(10);
 }
 
 function hasAllRequiredHeaders(headers: IncomingHttpHeaders): boolean {
@@ -282,6 +297,8 @@ interface Answer {
   body: Uint8Array;
   /** The request's line, without its label. */
   line: string;
+  /** Whether a fetch found entries, none of them with a blob. */
+  blobless?: boolean;
 }
 
 function textAnswer(status: number, text: string): Answer {
@@ -332,6 +349,7 @@ async function partitionedFetch(url: string, payload: Buffer): Promise<Answer> {
     status: 200,
     body: encode({ kind: 'exact', entries }),
     line: `200 exact ${entryBlobs(entries)}`,
+    blobless: entries.every((entry) => entry.blob_id === null),
   };
 }
 
@@ -535,6 +553,7 @@ function pass(
         return;
       }
       if (answer.status >= 500) anomalies.push(`${label} got ${answer.status} from the backend`);
+      if (answer.blobless === true && manifestHold !== undefined) await untilReleased(manifestHold);
       // As below, before the headers go out.
       releaseInFlight();
       if (clientGone) return;
@@ -638,6 +657,9 @@ const control = createServer((request, response) => {
       }
       for (const header of config.requiredHeaders) {
         requiredHeaders.set(header.name, header.value);
+      }
+      if (config.holdManifestsUntil !== null) {
+        manifestHold = { path: config.holdManifestsUntil, released: false };
       }
       if (config.holdStores > 0) {
         storeGate = {

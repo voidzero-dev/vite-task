@@ -905,8 +905,10 @@ impl<'a> Session<'a> {
         )
         .await;
         // Nothing interrupts the upload, if any. The plain reporter has no
-        // summary, so it isn't told about the upload or its result.
+        // summary, so it isn't told about the upload or its result, and a
+        // miss reason still on its way has nowhere to show.
         let uninterrupted = tokio_util::sync::CancellationToken::new();
+        cache.drop_late_miss_reasons();
         cache.finish_run(&uninterrupted).await;
         cache.wait_for_uploads(&uninterrupted).await;
         self.warn_about_the_remote_cache(cache);
