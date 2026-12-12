@@ -197,6 +197,8 @@ The local store keeps, for each task in each worktree, the files the task put th
 
 A file that the runner never saw the task write stays where it is: [Costs and risks](#costs-and-risks) lists the cases.
 
+`output: []` turns restoring off, as today. Its result holds no files: a hit skips the task and writes nothing, and the task owns no files, so the hit removes none either. Files that such a task writes anyway stay as its last run in the worktree left them.
+
 ### Walkthrough
 
 `@acme/ui` has `build: tsdown`. The build reads `src/index.ts` and `src/button.tsx`.
@@ -385,6 +387,7 @@ Every key carries the cache version, so old and new clients share no entries and
 - Running `vp run` in a second worktree hits results the first worktree produced.
 - A local miss no longer deletes the previous state's result.
 - A hit removes the files that the task wrote into the worktree on another input state and that the restored result doesn't have. Today a hit unpacks over what is there.
+- A task with `output: []` that still writes files can hit a state other than its last run in the checkout. The files it wrote then come from that last run. Today a local hit is the last run's state, and a remote hit leaves the files as they are, as it does here.
 - On a cold machine, a miss's reason comes from the run manifest. The task waits up to 300 ms for it, and a later reason appears in the full summary alone.
 - On a cold machine, a miss caused by a file that an input glob matched says that those files changed, without naming one. A machine that ran the task before names the file, as today.
 - A default-branch run after a merge still runs the tasks the pull request changed, unless a merge queue built that commit or config lets `protected` runs accept `shared` results.
