@@ -1107,6 +1107,51 @@ mod tests {
         );
     }
 
+    /// A version 2 server answers a fetch in the shape the client of protocol
+    /// version 1 decodes, whose types these are. That client requires
+    /// `kind`, and it ignores each entry's `class`.
+    #[test]
+    fn a_version_1_client_reads_a_version_2_fetch_response() {
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        struct Version1Entry {
+            #[serde(with = "serde_bytes")]
+            value: Vec<u8>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            blob_id: Option<Str>,
+        }
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Version1Fetched {
+            Exact { entries: Vec<Version1Entry> },
+        }
+
+        let entry = |value: &[u8], blob_id: ciborium::Value| {
+            cbor_value(vec![
+                ("value", ciborium::Value::Bytes(value.to_vec())),
+                ("blob_id", blob_id),
+                ("class", "protected".into()),
+            ])
+        };
+        let entries = vec![entry(b"newest", "2".into()), entry(b"older", ciborium::Value::Null)];
+        let fetched: Version1Fetched =
+            ciborium::from_reader(exact(entries.clone()).as_slice()).unwrap();
+        assert_eq!(
+            fetched,
+            Version1Fetched::Exact {
+                entries: vec![
+                    Version1Entry { value: b"newest".to_vec(), blob_id: Some(Str::from("2")) },
+                    Version1Entry { value: b"older".to_vec(), blob_id: None },
+                ]
+            }
+        );
+
+        // The same entries without `kind`, which this client reads, are no
+        // response to that one.
+        let unnamed = cbor_map(vec![("entries", ciborium::Value::Array(entries))]);
+        assert!(matches!(decode_fetched(&unnamed).unwrap(), Fetched::Exact { .. }));
+        assert!(ciborium::from_reader::<Version1Fetched, _>(unnamed.as_slice()).is_err());
+    }
+
     #[test]
     fn rejects_malformed_fetch_responses() {
         for body in [
