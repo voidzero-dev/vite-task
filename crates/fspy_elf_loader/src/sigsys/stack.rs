@@ -8,10 +8,6 @@
 //! A `vfork` child that successfully execs from the handler never returns
 //! its stack, which stays mapped in the parent until a later trap frees it
 //! (see `reclaim`).
-//!
-//! The kernel writes its signal frame before the handler switches stacks,
-//! so the initial thread also gets an alternate signal stack, which a
-//! `vfork` child inherits.
 
 use core::{
     ptr,
@@ -19,12 +15,10 @@ use core::{
 };
 
 use fspy_nostd::mm::{self, MapFlags, ProtFlags};
-use linux_raw_sys::general::stack_t;
-use syscalls::Sysno;
 
 /// Unoptimized builds of an exec callback, which resolves the program and
 /// rebuilds its arguments, need more than 128 KiB.
-const STACK_SIZE: usize = 256 * 1024;
+pub const STACK_SIZE: usize = 256 * 1024;
 const SLOTS: usize = 16;
 
 /// Tops of cached stacks; `0` marks an empty slot.
@@ -43,29 +37,31 @@ pub extern "C" fn acquire() -> usize {
             return top;
         }
     }
+    map(STACK_SIZE).map_or(0, |bottom| bottom + STACK_SIZE)
+}
+
+/// Maps `size` writable bytes above a guard and returns their address.
+pub fn map(size: usize) -> Option<usize> {
     // SAFETY: a fresh anonymous mapping aliases nothing.
-    let Ok(base) = (unsafe {
+    let base = unsafe {
         mm::mmap_anonymous(
             ptr::null_mut(),
-            GUARD_SIZE + STACK_SIZE,
+            GUARD_SIZE + size,
             ProtFlags::empty(),
             MapFlags::PRIVATE,
         )
-    }) else {
-        return 0;
-    };
-    let stack = base.cast::<u8>().wrapping_add(GUARD_SIZE).cast();
-    // SAFETY: `stack..stack + STACK_SIZE` lies in the mapping above.
-    if unsafe {
-        mm::mprotect(stack, STACK_SIZE, mm::MprotectFlags::READ | mm::MprotectFlags::WRITE)
     }
-    .is_err()
+    .ok()?;
+    let stack = base.cast::<u8>().wrapping_add(GUARD_SIZE).cast();
+    // SAFETY: `stack..stack + size` lies in the mapping above.
+    if unsafe { mm::mprotect(stack, size, mm::MprotectFlags::READ | mm::MprotectFlags::WRITE) }
+        .is_err()
     {
         // SAFETY: the mapping is unused.
-        let _ = unsafe { mm::munmap(base, GUARD_SIZE + STACK_SIZE) };
-        return 0;
+        let _ = unsafe { mm::munmap(base, GUARD_SIZE + size) };
+        return None;
     }
-    stack.expose_provenance() + STACK_SIZE
+    Some(stack.expose_provenance())
 }
 
 /// Returns a stack from [`acquire`] to the cache, or unmaps it when the
@@ -79,22 +75,4 @@ pub extern "C" fn release(top: usize) {
     let base = ptr::with_exposed_provenance_mut(top - STACK_SIZE - GUARD_SIZE);
     // SAFETY: the handler that used this stack has switched back off it.
     let _ = unsafe { mm::munmap(base, GUARD_SIZE + STACK_SIZE) };
-}
-
-/// Gives the calling thread an alternate signal stack, so the kernel's
-/// `SIGSYS` frame fits: musl's `posix_spawn` child runs on a few KiB, less
-/// than an `AArch64` frame, and shares its parent's alternate stack.
-pub fn install_altstack() {
-    let top = acquire();
-    if top == 0 {
-        return;
-    }
-    let stack = stack_t {
-        ss_sp: ptr::with_exposed_provenance_mut(top - STACK_SIZE),
-        ss_flags: 0,
-        ss_size: STACK_SIZE as _,
-    };
-    // SAFETY: `stack` describes a mapping that is never released. Without
-    // it, frames stay on the current stack.
-    let _ = unsafe { syscalls::syscall!(Sysno::sigaltstack, &raw const stack, 0) };
 }

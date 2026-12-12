@@ -15,10 +15,14 @@
 //! - Blocking `SIGSYS`. The kernel kills a process whose trap raises a
 //!   blocked `SIGSYS`, so neither `rt_sigprocmask` nor the mask of another
 //!   signal's handler blocks it.
+//! - The alternate signal stack, where the kernel writes each `SIGSYS`
+//!   frame. The kernel gets a stack of the runtime's own, since the target
+//!   may unmap its own while it is still registered (see `altstack`).
 //! - This process's `exe` link, such as `/proc/self/exe`, which names the
 //!   launcher. `readlink` returns the target's path, and trapped syscalls
 //!   that follow the link get the target's path instead.
 
+mod altstack;
 mod arch;
 mod filter;
 mod reclaim;
@@ -249,12 +253,18 @@ pub unsafe fn install<A: Allocator>(
         syscalls::syscall!(Sysno::rt_sigprocmask, SIG_UNBLOCK, &raw const sigsys, 0, SIGSET_SIZE)
     }
     .expect("cannot unblock SIGSYS");
-    stack::install_altstack();
+    altstack::install();
 
     if !install_filter {
         return Ok(());
     }
-    let trapped = [Sysno::rt_sigaction, Sysno::rt_sigprocmask, readlink_sysno(), Sysno::readlinkat];
+    let trapped = [
+        Sysno::rt_sigaction,
+        Sysno::rt_sigprocmask,
+        Sysno::sigaltstack,
+        readlink_sysno(),
+        Sysno::readlinkat,
+    ];
     let syscalls = trapped
         .into_iter()
         .chain(interceptor.syscalls.iter().copied().filter(|sysno| !trapped.contains(sysno)));
@@ -364,6 +374,8 @@ extern "C" fn dispatch(
         Sysno::rt_sigaction => unsafe { sigaction(args) },
         // SAFETY: these are the target's `rt_sigprocmask` arguments.
         Sysno::rt_sigprocmask => unsafe { sigprocmask(context, args) },
+        // SAFETY: these are the target's `sigaltstack` arguments.
+        Sysno::sigaltstack => unsafe { altstack::sigaltstack(context, args) },
         // SAFETY: the target passed `args[0]` to `readlink` as its path.
         #[cfg(target_arch = "x86_64")]
         Sysno::readlink if unsafe { names_exe(CWD_ARG, args[0]) } => {
