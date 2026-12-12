@@ -282,6 +282,68 @@ steps = [
 ]
 
 [[e2e]]
+name = "developer_on_a_stack_reads_the_branch_below"
+comment = "On a developer machine, `gh stack`'s record names the branch below the checked-out one. The run reads that branch's index and accepts the results its pull request stored."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    ".git/HEAD",
+    "ref: refs/heads/stacked",
+  ], comment = "The checkout is on branch `stacked`." },
+  { argv = [
+    "vtt",
+    "write-file",
+    ".git/gh-stack",
+    '{"schemaVersion":1,"stacks":[{"trunk":{"branch":"main"},"branches":[{"branch":"feature"},{"branch":"stacked"}]}]}',
+  ], comment = "`gh stack` recorded a stack on `main`: `feature`, then `stacked` on top of it." },
+  { argv = [
+    "remote-cache-server",
+    "start",
+    "--pull-requests",
+  ] },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "read",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "CI builds the pull request of `feature` and stores its result." },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "As on another machine: the local store is empty." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "read",
+  ], comment = "The run reads the index of `stacked`, of `feature` and of `main`, names `protected`, `shared:stacked` and `shared:feature` in its fetch, and restores the result that the pull request of `feature` stored." },
+  { argv = [
+    "remote-cache-server",
+    "stop",
+  ] },
+]
+
+[[e2e]]
 name = "protected_branch_ignores_shared_results"
 comment = "A run on a protected branch restores only what pushes to protected branches built."
 cfg = 'not(target_env = "musl")'
