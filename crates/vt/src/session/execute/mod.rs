@@ -37,7 +37,10 @@ use self::{
     spawn::{ChildOutcome, ChildWait, PipedChild, PipedMode, spawn_inherited, spawn_piped},
 };
 use super::{
-    cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
+    cache::{
+        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck,
+        owned::Stamps,
+    },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
         CacheUpdateOutcome, ExecutionError, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -112,6 +115,10 @@ struct CacheState<'a> {
     /// output inference needs it. Parts are borrowed in place during the
     /// wait/join; the struct is never moved out.
     tracking: Tracking<'a>,
+    /// The files the task's output globs matched before it started, to tell
+    /// the files it writes from those (see
+    /// [`cache_update::stamp_globbed_outputs`]).
+    outputs_before: Option<Stamps>,
 }
 
 /// The IPC server's driver future: resolves with the recorded reports after
@@ -168,6 +175,7 @@ impl<'a> ExecutionMode<'a> {
         cache_metadata: Option<&'a CacheMetadata>,
         stdio_config: StdioConfig,
         globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+        workspace_root: &AbsolutePath,
     ) -> Result<Self, ExecutionError> {
         let Some(metadata) = cache_metadata else {
             return Ok(Self::Uncached {
@@ -197,9 +205,18 @@ impl<'a> ExecutionMode<'a> {
         let tracking =
             Tracking { fspy, ipc_envs: ipc_envs.collect(), ipc_server_fut: driver, stop_accepting };
 
+        // Last, so nothing comes between this and the task's start.
+        let outputs_before = cache_update::stamp_globbed_outputs(metadata, workspace_root);
+
         Ok(Self::Cached {
             pipe_writers: stdio_config.writers,
-            state: CacheState { metadata, globbed_inputs, std_outputs: Vec::new(), tracking },
+            state: CacheState {
+                metadata,
+                globbed_inputs,
+                std_outputs: Vec::new(),
+                tracking,
+                outputs_before,
+            },
         })
     }
 
@@ -538,10 +555,11 @@ async fn run(
     };
 
     // 4. Fold the cache/fspy/stdio decisions into the typed mode.
-    let mode = match ExecutionMode::build(cache_metadata, stdio_config, globbed_inputs) {
-        Ok(mode) => mode,
-        Err(err) => return Err(spawn_err(spawn_cache_status, err)),
-    };
+    let mode =
+        match ExecutionMode::build(cache_metadata, stdio_config, globbed_inputs, workspace_root) {
+            Ok(mode) => mode,
+            Err(err) => return Err(spawn_err(spawn_cache_status, err)),
+        };
 
     // Measure end-to-end duration here — spawn doesn't track time.
     let start = Instant::now();
@@ -557,12 +575,10 @@ async fn run(
 
     // Non-zero exit: cache is never updated.
     let exit_status = run_outcome.exit_status();
-    if !exit_status.success() {
-        return Ok(SpawnReport::Spawned {
-            cache_status: spawn_cache_status,
-            outcome: SpawnLeafOutcome::Failed { exit_code: non_zero_exit_code(exit_status) },
-        });
-    }
+    let failed = |cache_status| SpawnReport::Spawned {
+        cache_status,
+        outcome: SpawnLeafOutcome::Failed { exit_code: non_zero_exit_code(exit_status) },
+    };
 
     // 7. Decide the cache update (only when we were in `Cached` mode). Cache
     //    update errors do not affect `SpawnOutcome` or fast-fail (the process
@@ -572,6 +588,20 @@ async fn run(
         RunOutcome::Cached { state, outcome, ipc_result } => {
             #[cfg(not(fspy))]
             let _ = outcome;
+            // The files a failed run wrote are the task's too, so what the
+            // run left is read before its exit status is looked at.
+            let observed = cache_update::observe(
+                cache,
+                workspace_root,
+                cache_dir,
+                &state,
+                #[cfg(fspy)]
+                outcome.path_accesses.as_ref(),
+                ipc_result.as_ref().ok(),
+            );
+            if !exit_status.success() {
+                return Ok(failed(spawn_cache_status));
+            }
             // Extract reports, or short-circuit when the IPC server failed. An
             // Err here means reports may be incomplete: caching this run would
             // risk stale inputs/outputs, so skip all cache-related computation.
@@ -599,10 +629,14 @@ async fn run(
                 #[cfg(fspy)]
                 outcome.path_accesses.as_ref(),
                 Some(&reports),
+                observed,
                 duration,
                 &stop_token,
             )
             .await
+        }
+        RunOutcome::Uncached { .. } if !exit_status.success() => {
+            return Ok(failed(spawn_cache_status));
         }
         RunOutcome::Uncached { .. } => {
             // Caching was disabled for this task.

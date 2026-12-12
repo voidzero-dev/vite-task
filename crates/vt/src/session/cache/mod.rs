@@ -5,6 +5,7 @@ pub mod display;
 pub mod git;
 pub mod location;
 pub mod model;
+pub mod owned;
 pub mod remote;
 mod remote_lookup;
 pub mod scope;
@@ -52,6 +53,7 @@ use self::{
     git::GitRepository,
     location::Project,
     model::{Digest, Origin},
+    owned::{OutputFilter, OwnedOutputs, RunWrites},
     remote::{ManifestTask, ReadError, RemoteClients, RemoteUploads, UploadError},
     remote_lookup::{RemoteView, RunManifests},
     scope::{RunScope, Stores},
@@ -1282,7 +1284,62 @@ impl ExecutionCache {
         self.store_manifests(interrupt_token).await;
     }
 
-    /// Restore the output files of `hit` into `workspace_root`.
+    /// The files that the task named by `task` put into this worktree (see
+    /// [`owned`]): none if they can't be read.
+    fn owned_outputs(&self, task: &[u8]) -> OwnedOutputs {
+        let stored = self.store.owned_outputs(self.worktree.as_str(), task);
+        match stored.and_then(|files| files.as_deref().map(OwnedOutputs::decode).transpose()) {
+            Ok(owned) => owned.unwrap_or_default(),
+            Err(err) => {
+                tracing::warn!(?err, "failed to read the files the task put into the worktree");
+                OwnedOutputs::default()
+            }
+        }
+    }
+
+    /// Keep `next` as the files that the task named by `task` put into this
+    /// worktree, unless they are `previous`, which the store already holds.
+    fn save_owned_outputs(&self, task: &[u8], previous: &OwnedOutputs, next: &OwnedOutputs) {
+        if next == previous {
+            return;
+        }
+        let files = if next.is_empty() { Ok(None) } else { next.encode().map(Some) };
+        let saved = files.and_then(|files| {
+            let worktree = self.worktree.as_str();
+            self.store.set_owned_outputs(worktree, task, files.as_deref(), store::now())
+        });
+        if let Err(err) = saved {
+            // A file that isn't recorded stays where it is.
+            tracing::warn!(?err, "failed to record the files the task put into the worktree");
+        }
+    }
+
+    /// Record the files that a finished run of the task put into
+    /// `workspace_root` (see [`owned`]), whatever its exit status, so that a
+    /// later hit can remove the ones its result doesn't have.
+    pub fn record_owned_outputs(
+        &self,
+        cache_metadata: &CacheMetadata,
+        writes: &RunWrites<'_>,
+        workspace_root: &AbsolutePath,
+    ) {
+        let recorded = (|| {
+            let task = serialize_cache(&cache_metadata.execution_cache_key)?;
+            let filter = OutputFilter::new(&cache_metadata.output_config)?;
+            let previous = self.owned_outputs(&task);
+            let next = previous.after_run(&filter, writes, workspace_root);
+            self.save_owned_outputs(&task, &previous, &next);
+            anyhow::Ok(())
+        })();
+        if let Err(err) = recorded {
+            tracing::warn!(?err, "failed to record the files the task put into the worktree");
+        }
+    }
+
+    /// Restore the output files of `hit` into `workspace_root`, which leaves
+    /// the task's outputs there as the cached run left them: the files that
+    /// the task put there earlier and that `hit` doesn't have are removed
+    /// first (see [`owned`]).
     ///
     /// A remote hit is recorded locally once its outputs are restored. If
     /// they can't be, its downloaded archive is removed instead, so the next
@@ -1297,37 +1354,61 @@ impl ExecutionCache {
         cache_dir: &AbsolutePath,
     ) -> anyhow::Result<()> {
         let start = Instant::now();
-        if let Some(archive_name) = &hit.value.output_archive {
-            let archive_path = cache_dir.join(archive_name.as_str());
-            if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
-                match hit.source {
-                    CacheHitSource::Remote => {
-                        // Best-effort: the file may already be missing.
-                        let _ = std::fs::remove_file(archive_path.as_path());
-                    }
-                    CacheHitSource::Local => {
-                        // The archive went after the lookup saw it, as when
-                        // another worktree's run trims the store. Without
-                        // its result, the next run's task runs.
-                        if !archive_path.as_path().exists() {
-                            let used = &hit.located.used;
-                            let _ = self.store.remove_result(used.trust, &used.strong, &used.envs);
-                        }
+        let task = serialize_cache(&cache_metadata.execution_cache_key)?;
+        let archive_path =
+            hit.value.output_archive.as_ref().map(|name| cache_dir.join(name.as_str()));
+        let unpack_failed = |archive_path: &AbsolutePath, err: anyhow::Error| {
+            match hit.source {
+                CacheHitSource::Remote => {
+                    // Best-effort: the file may already be missing.
+                    let _ = std::fs::remove_file(archive_path.as_path());
+                }
+                CacheHitSource::Local => {
+                    // The archive went after the lookup saw it, as when
+                    // another worktree's run trims the store. Without
+                    // its result, the next run's task runs.
+                    if !archive_path.as_path().exists() {
+                        let used = &hit.located.used;
+                        let _ = self.store.remove_result(used.trust, &used.strong, &used.envs);
                     }
                 }
-                return Err(err.context("failed to extract the output archive"));
             }
+            err.context("failed to extract the output archive")
+        };
+
+        let archive_files = match &archive_path {
+            Some(archive_path) => archive::list_output_files(archive_path)
+                .map_err(|err| unpack_failed(archive_path, err.into()))?
+                .iter()
+                .filter_map(|path| RelativePathBuf::new(path.as_str()).ok())
+                .collect(),
+            None => Vec::new(),
+        };
+        let owned = self.owned_outputs(&task);
+        let value = &hit.value;
+        let restoring = owned.begin_restore(
+            &OutputFilter::new(&cache_metadata.output_config)?,
+            archive_files,
+            |path| {
+                value.globbed_inputs.contains_key(path)
+                    || value.post_run_fingerprint.inferred_inputs.contains_key(path)
+            },
+            workspace_root,
+        )?;
+        if let Some(archive_path) = &archive_path {
+            archive::extract_output_archive(workspace_root, archive_path)
+                .map_err(|err| unpack_failed(archive_path, err))?;
             tracing::debug!(
-                bytes = archive::file_size(&archive_path),
+                bytes = archive::file_size(archive_path),
                 elapsed = ?start.elapsed(),
                 "extracted the output archive"
             );
         }
+        self.save_owned_outputs(&task, &owned, &restoring.finish(workspace_root));
 
         let Located { used, pre_run, selector, view } = &hit.located;
         self.used.lock().unwrap_or_else(PoisonError::into_inner).push(*used);
         let key_bytes = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
-        let task = serialize_cache(&cache_metadata.execution_cache_key)?;
         let includes_auto = cache_metadata.input_config.includes_auto;
         if hit.source == CacheHitSource::Remote {
             let recorded =

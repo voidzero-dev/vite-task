@@ -1,5 +1,6 @@
-//! Post-run cache update: decide whether a finished spawn may be cached and,
-//! if so, store its fingerprint, captured output, and output archive.
+//! Post-run cache update: record the files a finished spawn put into the
+//! workspace, decide whether the spawn may be cached and, if so, store its
+//! fingerprint, captured output, and output archive.
 
 use std::{
     collections::BTreeMap,
@@ -30,6 +31,7 @@ use crate::{
         cache::{
             CacheEntryValue, ExecutionCache, archive,
             model::{self, Origin},
+            owned::{self, RunWrites, Stamps},
         },
         event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
     },
@@ -48,6 +50,9 @@ struct TrackingOutcome {
     /// archived as folders: all of them when `output_config.includes_auto`,
     /// otherwise those a positive output glob matches.
     empty_folders: FxHashSet<RelativePathBuf>,
+    /// The `path_writes` that the task also read, listed or looked at,
+    /// whatever its input config leaves out.
+    read_writes: FxHashSet<RelativePathBuf>,
     /// What the task can rebuild, from every write, rename target and mkdir
     /// fspy recorded before output exclusions and `ignoreOutput` paths are
     /// applied, with the files under a renamed folder in place of the folder.
@@ -57,6 +62,113 @@ struct TrackingOutcome {
 type TrackedEnvValues = BTreeMap<Str, Option<EnvValueHash>>;
 type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>;
 
+/// The stamps of the files that the task's output globs match now, taken
+/// before the task starts: a file that has the same stamp after the run is
+/// one the task didn't write. `None` for a task without output globs, or if
+/// the files can't be listed.
+pub(super) fn stamp_globbed_outputs(
+    metadata: &CacheMetadata,
+    workspace_root: &AbsolutePath,
+) -> Option<Stamps> {
+    let output_config = &metadata.output_config;
+    if output_config.positive_globs.is_empty() {
+        return None;
+    }
+    let paths = glob::collect_glob_paths(
+        workspace_root,
+        &output_config.positive_globs,
+        &output_config.negative_globs,
+    )
+    .inspect_err(|err| tracing::debug!(?err, "failed to list the outputs before the run"))
+    .ok()?;
+    Some(owned::stamps(workspace_root, &paths))
+}
+
+/// What a finished spawn left, read once: [`observe`] records the files the
+/// task owns from it, and [`update_cache`] stores the run's result from it.
+pub(super) struct Observed {
+    /// Tool-reported paths to exclude from auto input tracking.
+    ignored_input_rels: FxHashSet<RelativePathBuf>,
+    /// Every schema version's folder is in the task cache, not only this one.
+    cache_root: Option<RelativePathBuf>,
+    /// `None` when the task wasn't tracked, when tracking couldn't record
+    /// everything, and when the tools' reports didn't arrive.
+    fspy_outcome: Option<TrackingOutcome>,
+    /// The files the task's output globs match, if it has output globs.
+    globbed_outputs: Option<anyhow::Result<Vec<RelativePathBuf>>>,
+}
+
+/// Read what a finished spawn in cached mode left, and record the files it
+/// put into the workspace as the task's (see [`owned`]). This doesn't depend
+/// on the spawn's exit status or on whether its result is stored: the files a
+/// failed run wrote are the task's too.
+///
+/// `reports` is `None` when the tools' reports didn't arrive. The paths they
+/// asked to leave out are then unknown, so the tracked writes aren't used.
+pub(super) fn observe(
+    cache: &ExecutionCache,
+    workspace_root: &AbsolutePath,
+    cache_dir: &AbsolutePath,
+    state: &CacheState<'_>,
+    #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
+    reports: Option<&Reports>,
+) -> Observed {
+    let metadata = state.metadata;
+    // Absolute paths are normalized to workspace-relative; anything outside
+    // is dropped.
+    let ignored_input_rels: FxHashSet<RelativePathBuf> = reports
+        .map(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root))
+        .unwrap_or_default();
+    let ignored_output_rels: FxHashSet<RelativePathBuf> = reports
+        .map(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root))
+        .unwrap_or_default();
+    let cache_root = relative_cache_root(cache_dir, workspace_root);
+
+    // Accesses that tracking couldn't record in full are a subset of what
+    // the task touched, and aren't used.
+    #[cfg(fspy)]
+    let path_accesses = match path_accesses {
+        Some(TrackedAccesses::Recorded(accesses)) if reports.is_some() => Some(accesses),
+        _ => None,
+    };
+    let fspy_outcome = observe_fspy(
+        #[cfg(fspy)]
+        path_accesses,
+        metadata,
+        state.tracking.fspy.as_ref(),
+        &ignored_input_rels,
+        &ignored_output_rels,
+        workspace_root,
+        cache_root.as_deref(),
+    );
+
+    let output_config = &metadata.output_config;
+    let globbed_outputs = (!output_config.positive_globs.is_empty()).then(|| {
+        glob::collect_glob_paths(
+            workspace_root,
+            &output_config.positive_globs,
+            &output_config.negative_globs,
+        )
+    });
+
+    let globbed = state
+        .outputs_before
+        .as_ref()
+        .zip(globbed_outputs.as_ref().and_then(|outputs| outputs.as_ref().ok()));
+    cache.record_owned_outputs(
+        metadata,
+        &RunWrites {
+            globbed: globbed.map(|(before, outputs)| (before, &outputs[..])),
+            tracked: fspy_outcome
+                .as_ref()
+                .map(|outcome| (&outcome.path_writes, &outcome.read_writes)),
+        },
+        workspace_root,
+    );
+
+    Observed { ignored_input_rels, cache_root, fspy_outcome, globbed_outputs }
+}
+
 /// Decide whether a finished, exit-0 spawn may be cached, and store it if so.
 ///
 /// Returns a single [`CacheUpdateOutcome`] for the caller's `finish()` call;
@@ -64,12 +176,9 @@ type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHas
 /// order — each names the reason the run is *not* cached, and only a run that
 /// passes them all is stored. A run cancelled by Ctrl-C or fast-fail
 /// (`stop_token`) isn't cached.
-#[cfg_attr(
-    fspy,
-    expect(
-        clippy::too_many_arguments,
-        reason = "the run's full context is genuinely needed to decide and store the cache entry"
-    )
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the run's full context is genuinely needed to decide and store the cache entry"
 )]
 pub(super) async fn update_cache(
     cache: &ExecutionCache,
@@ -78,10 +187,11 @@ pub(super) async fn update_cache(
     state: CacheState<'_>,
     #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
     reports: Option<&Reports>,
+    observed: Observed,
     duration: Duration,
     stop_token: &CancellationToken,
 ) -> CacheUpdateOutcome {
-    let CacheState { metadata, globbed_inputs, std_outputs, tracking } = state;
+    let CacheState { metadata, globbed_inputs, std_outputs, tracking, outputs_before: _ } = state;
     let fspy = tracking.fspy.as_ref();
 
     if let Some(reports) = reports
@@ -92,27 +202,16 @@ pub(super) async fn update_cache(
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::ToolRequested);
     }
 
-    // Tool-reported paths to exclude from auto input tracking. Absolute paths
-    // are normalized to workspace-relative; anything outside is dropped.
-    let ignored_input_rels: FxHashSet<RelativePathBuf> = reports
-        .map(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root))
-        .unwrap_or_default();
-    let ignored_output_rels: FxHashSet<RelativePathBuf> = reports
-        .map(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root))
-        .unwrap_or_default();
-
     if stop_token.is_cancelled() {
         // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled);
     }
 
-    // The accesses, or `None` when the task was not tracked at all. An
-    // `Err` means tracking could not record everything it did, so what
-    // arrived is a subset of what it touched, and an entry
-    // built from a subset would replay with inputs and outputs missing.
+    // Tracking that could not record everything the task did leaves a subset
+    // of what it touched, and an entry built from a subset would replay with
+    // inputs and outputs missing.
     #[cfg(fspy)]
-    let path_accesses = match path_accesses {
-        Some(TrackedAccesses::Recorded(accesses)) => Some(accesses),
+    match path_accesses {
         Some(TrackedAccesses::Incomplete(reason)) => {
             return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
                 reason.clone(),
@@ -121,22 +220,10 @@ pub(super) async fn update_cache(
         Some(TrackedAccesses::NestedTracking) => {
             return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking);
         }
-        None => None,
-    };
+        Some(TrackedAccesses::Recorded(_)) | None => {}
+    }
 
-    // Every schema version's folder is in the task cache, not only this one.
-    let cache_root = relative_cache_root(cache_dir, workspace_root);
-
-    let fspy_outcome = observe_fspy(
-        #[cfg(fspy)]
-        path_accesses,
-        metadata,
-        fspy,
-        &ignored_input_rels,
-        &ignored_output_rels,
-        workspace_root,
-        cache_root.as_deref(),
-    );
+    let Observed { ignored_input_rels, cache_root, fspy_outcome, globbed_outputs } = observed;
 
     if fspy_outcome.is_none() && fspy.is_some() {
         // Task requested fspy auto-inference but this binary was built without
@@ -180,6 +267,7 @@ pub(super) async fn update_cache(
     let output_archive = match collect_and_archive_outputs(
         metadata,
         fspy_outcome.as_ref(),
+        globbed_outputs,
         workspace_root,
         cache_dir,
     ) {
@@ -214,6 +302,8 @@ pub(super) async fn update_cache(
 /// requested (`tracking.fspy.is_some()`) and compiled in (`cfg(fspy)`). On a
 /// `cfg(not(fspy))` build this is always `None`, and [`update_cache`]
 /// short-circuits to `FspyUnsupported` when tracking was needed.
+///
+/// `read_writes` is taken from every read, before the input filters below.
 ///
 /// `path_reads` is gated on `input_config.includes_auto`, filtered by
 /// user-configured input negatives, and by tool-reported `ignoreInput` paths.
@@ -290,16 +380,23 @@ fn observe_fspy(
             } else {
                 rebuildable.with_folders(workspace_root, cache_root)
             };
+            // fspy can also be attached for auto-input-only tasks. In that
+            // mode writes must not become auto outputs.
+            let path_writes = if metadata.output_config.includes_auto {
+                filter_outputs(rebuildable.written())
+            } else {
+                FxHashSet::default()
+            };
+            let read_writes = path_writes
+                .iter()
+                .filter(|path| tracked.path_reads.contains_key(*path))
+                .cloned()
+                .collect();
             TrackingOutcome {
                 path_reads: filtered_path_reads,
-                // fspy can also be attached for auto-input-only tasks. In that
-                // mode writes must not become auto outputs.
-                path_writes: if metadata.output_config.includes_auto {
-                    filter_outputs(rebuildable.written())
-                } else {
-                    FxHashSet::default()
-                },
+                path_writes,
                 empty_folders: filter_outputs(rebuildable.empty_folders()),
+                read_writes,
                 rebuildable,
             }
         })
@@ -417,7 +514,8 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
 ///
 /// Output files are determined by:
 /// - fspy-tracked writes (already empty when `output_config.includes_auto` is false)
-/// - Positive output globs (always, if configured)
+/// - Positive output globs (always, if configured): the files they match are
+///   `globbed_outputs`, listed after the run
 /// - Negative output globs and tool-reported `ignoreOutput` paths filter
 ///   fspy-tracked writes before this function receives them
 ///
@@ -430,6 +528,7 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
 fn collect_and_archive_outputs(
     cache_metadata: &CacheMetadata,
     tracking: Option<&TrackingOutcome>,
+    globbed_outputs: Option<anyhow::Result<Vec<RelativePathBuf>>>,
     workspace_root: &AbsolutePath,
     cache_dir: &AbsolutePath,
 ) -> anyhow::Result<Option<Str>> {
@@ -450,13 +549,8 @@ fn collect_and_archive_outputs(
         }
     }
 
-    if !output_config.positive_globs.is_empty() {
-        let glob_paths = glob::collect_glob_paths(
-            workspace_root,
-            &output_config.positive_globs,
-            &output_config.negative_globs,
-        )?;
-        output_files.extend(glob_paths);
+    if let Some(glob_paths) = globbed_outputs {
+        output_files.extend(glob_paths?);
     }
 
     if output_files.is_empty() && output_folders.is_empty() {

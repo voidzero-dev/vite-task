@@ -7,6 +7,7 @@
 //! | `selectors`      | Selector digest                               | The compressed selector                 |
 //! | `results`        | Trust class, strong fingerprint, envs' digest | The result, created and last-used times |
 //! | `last_runs`      | Worktree, task identity                       | The run's key, selector and result      |
+//! | `owned_outputs`  | Worktree, task identity                       | The files the task put there            |
 //! | `last_summaries` | Worktree                                      | The last run's summary                  |
 //!
 //! Records hold paths relative to the workspace root, so one worktree's
@@ -50,7 +51,8 @@ pub struct Limits {
     /// Index entries, results and their archives go this long after their
     /// last use, unless a worktree's last run names them.
     pub record_age: Duration,
-    /// A worktree's last runs and summary go this long after its last run.
+    /// A worktree's last runs, owned outputs and summary go this long after
+    /// its last run.
     pub idle_worktree: Duration,
     /// A project's whole directory goes this long after its last run.
     pub idle_project: Duration,
@@ -169,6 +171,13 @@ const SCHEMA: &str = "
         trust INTEGER NOT NULL,
         strong BLOB NOT NULL,
         envs BLOB NOT NULL,
+        updated INTEGER NOT NULL,
+        PRIMARY KEY (worktree, task)
+    );
+    CREATE TABLE IF NOT EXISTS owned_outputs (
+        worktree TEXT NOT NULL,
+        task BLOB NOT NULL,
+        files BLOB NOT NULL,
         updated INTEGER NOT NULL,
         PRIMARY KEY (worktree, task)
     );
@@ -577,6 +586,48 @@ impl LocalStore {
         self.write(|tx| Self::upsert_last_run(tx, worktree, task, key, used, now))
     }
 
+    /// The encoded files that `task` put into `worktree` (see
+    /// `super::owned`), if it owns any.
+    pub fn owned_outputs(&self, worktree: &str, task: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+        self.read(|conn| {
+            conn.prepare_cached(
+                "SELECT files FROM owned_outputs WHERE worktree = ?1 AND task = ?2",
+            )?
+            .query_row(params![worktree, task], |row| row.get(0))
+            .optional()
+        })
+    }
+
+    /// Keep `files` as the encoded files that `task` put into `worktree`, or
+    /// forget them when it owns none. Returns whether that changed what the
+    /// store holds: files that are already there aren't written again.
+    pub fn set_owned_outputs(
+        &self,
+        worktree: &str,
+        task: &[u8],
+        files: Option<&[u8]>,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        if self.owned_outputs(worktree, task)?.as_deref() == files {
+            return Ok(false);
+        }
+        self.write(|tx| {
+            if let Some(files) = files {
+                tx.prepare_cached(
+                    "INSERT INTO owned_outputs (worktree, task, files, updated)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (worktree, task) DO UPDATE SET files = ?3, updated = ?4",
+                )?
+                .execute(params![worktree, task, files, now])?;
+            } else {
+                tx.prepare_cached("DELETE FROM owned_outputs WHERE worktree = ?1 AND task = ?2")?
+                    .execute(params![worktree, task])?;
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     /// Update the last-use time of the records that hits used, where the
     /// stored time is over an hour old.
     pub fn touch(&self, used: &[Used], now: i64) -> anyhow::Result<()> {
@@ -670,6 +721,7 @@ impl LocalStore {
             conn.prepare(
                 "SELECT worktree, MAX(updated) FROM (
                     SELECT worktree, updated FROM last_runs
+                    UNION ALL SELECT worktree, updated FROM owned_outputs
                     UNION ALL SELECT worktree, updated FROM last_summaries
                  ) GROUP BY worktree",
             )?
@@ -688,6 +740,7 @@ impl LocalStore {
         self.write(|tx| {
             for worktree in &gone {
                 tx.execute("DELETE FROM last_runs WHERE worktree = ?1", [worktree.as_str()])?;
+                tx.execute("DELETE FROM owned_outputs WHERE worktree = ?1", [worktree.as_str()])?;
                 tx.execute("DELETE FROM last_summaries WHERE worktree = ?1", [worktree.as_str()])?;
             }
             archives = tx
@@ -1042,6 +1095,50 @@ mod tests {
         assert_eq!(result(&store, TrustClass::Shared, &digest(3)), None);
         assert_eq!(result(&store, TrustClass::Shared, &digest(6)), None);
         assert!(result(&store, TrustClass::Shared, &digest(9)).is_some());
+    }
+
+    /// A task's owned outputs are kept for its worktree, and written only
+    /// when they change.
+    #[test]
+    fn owned_outputs_round_trip() {
+        let (_tmp, store) = temp_store();
+        let updated = |store: &LocalStore| -> i64 {
+            store
+                .conn()
+                .query_one("SELECT updated FROM owned_outputs", (), |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(store.owned_outputs("/w", b"task").unwrap(), None);
+        assert!(store.set_owned_outputs("/w", b"task", Some(b"files"), 10).unwrap());
+        assert_eq!(store.owned_outputs("/w", b"task").unwrap().as_deref(), Some(&b"files"[..]));
+        assert_eq!(store.owned_outputs("/other", b"task").unwrap(), None);
+        assert_eq!(store.owned_outputs("/w", b"other").unwrap(), None);
+
+        assert!(!store.set_owned_outputs("/w", b"task", Some(b"files"), 20).unwrap());
+        assert_eq!(updated(&store), 10);
+        assert!(store.set_owned_outputs("/w", b"task", Some(b"more"), 30).unwrap());
+        assert_eq!(store.owned_outputs("/w", b"task").unwrap().as_deref(), Some(&b"more"[..]));
+        assert_eq!(updated(&store), 30);
+
+        assert!(store.set_owned_outputs("/w", b"task", None, 40).unwrap());
+        assert_eq!(store.owned_outputs("/w", b"task").unwrap(), None);
+        assert!(!store.set_owned_outputs("/w", b"task", None, 50).unwrap());
+    }
+
+    /// A worktree's owned outputs go with its last runs. They keep a worktree
+    /// from being idle by themselves, as when every run of its tasks failed.
+    #[test]
+    fn trim_forgets_the_owned_outputs_of_gone_and_idle_worktrees() {
+        let (_tmp, store) = temp_store();
+        store.set_owned_outputs("/gone", b"task", Some(b"files"), 31 * DAY).unwrap();
+        store.set_owned_outputs("/idle", b"task", Some(b"files"), 0).unwrap();
+        store.set_owned_outputs("/live", b"task", Some(b"files"), 31 * DAY).unwrap();
+
+        assert!(store.trim(31 * DAY, &Limits::DEFAULT, |worktree| worktree != "/gone").unwrap());
+
+        assert_eq!(store.owned_outputs("/gone", b"task").unwrap(), None);
+        assert_eq!(store.owned_outputs("/idle", b"task").unwrap(), None);
+        assert!(store.owned_outputs("/live", b"task").unwrap().is_some());
     }
 
     /// An archive no result names goes once it's old enough, and a fresh one

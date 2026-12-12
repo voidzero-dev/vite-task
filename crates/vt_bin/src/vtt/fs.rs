@@ -28,6 +28,9 @@ const USAGE: &str = "Usage: vtt fs <op> <arg>... [<op> <arg>...]...";
 ///   `mkdir -p`.
 /// - `rename <from> <to>`: move the file or folder `<from>` to `<to>`, like
 ///   a tool writing under a temporary name and renaming it into place.
+/// - `copy <from> <to>`: copy the file, or the folder and everything in it,
+///   like `cp -r`, creating the folder `<to>` if it's missing. Files already
+///   in `<to>` stay, like a tool that writes its outputs without cleaning.
 ///
 /// Prints nothing. The first call that fails stops the sequence with an error
 /// naming the operation.
@@ -49,6 +52,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ["rm", path, rest @ ..] => (allow_missing(remove(path)), rest),
             ["mkdir", dir, rest @ ..] => (fs::create_dir_all(dir), rest),
             ["rename", from, to, rest @ ..] => (fs::rename(from, to), rest),
+            ["copy", from, to, rest @ ..] => (copy(Path::new(from), Path::new(to)), rest),
             _ => return Err(format!("{USAGE}\nunexpected arguments: {}", ops.join(" ")).into()),
         };
         let op = &ops[..ops.len() - rest.len()];
@@ -68,6 +72,20 @@ fn walk(dir: &Path) -> io::Result<()> {
         if entry.file_type()?.is_dir() {
             walk(&entry.path())?;
         }
+    }
+    Ok(())
+}
+
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.is_dir() {
+        // Read and write, so every platform opens `to` for writing.
+        // `fs::copy` clones the file on macOS, which opens neither.
+        return fs::write(to, fs::read(from)?);
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        copy(&entry.path(), &to.join(entry.file_name()))?;
     }
     Ok(())
 }
