@@ -19,9 +19,9 @@ a
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200 shared
-[remote-cache] POST /store 200 shared
-[remote-cache] POST /store 200 shared
+[remote-cache] POST /store 200 shared:feature
+[remote-cache] POST /store 200 shared:feature
+[remote-cache] POST /store 200 shared:feature
 ```
 
 ## `vtt write-file list.txt parts/b.txt`
@@ -219,8 +219,8 @@ a
 ---
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [-, -, -, -, -, -, -, -]
-[remote-cache] POST /fetch 200 exact [shared -]
-[remote-cache] POST /fetch 200 exact [shared -]
+[remote-cache] POST /fetch 200 exact [shared:feature -]
+[remote-cache] POST /fetch 200 exact [shared:feature -]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss

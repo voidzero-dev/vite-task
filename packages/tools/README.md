@@ -20,7 +20,7 @@ An E2E case starts its own backend in its first step and stops it in its last, s
 
 A backend whose case directory disappears stops by itself, as does one that has had no requests for ten minutes, e.g. because its case timed out before the stop step.
 
-The endpoint is a tap in front of the backend. It keeps the records of each trust class under a key of their own in the backend: a store gets the class its token earns under version 2's write policy (`protected` for a push to `main` or a run of its merge queue, `shared` for a pull request), and the tap passes it on with the token of a push to `main`, which the backend's own policy accepts. A fetch gets the entries of the classes it names, `protected` first. Blob downloads pass through unchanged. The tap records a line for each response, in the order of the responses. Each line has the method, the path below the base path, and the status. Successful fetch responses add their kind, and exact matches add their entries, newest first within a class, by the number of each entry's blob, or `-` for an entry without one, with `shared` before a `shared` entry. A store that the backend keeps as `shared` ends with `shared`. Blob IDs are random, so blob paths and entries show the blob's number in upload order instead, keeping snapshots deterministic. After the command exits, `run` prints the lines for the requests it caused to stderr, and `stop` prints any that are left:
+The endpoint is a tap in front of the backend. It keeps the records of each partition under a key of their own in the backend: a store gets the partition its token earns under version 2's write policy (`protected` for a push to `main`, `shared:<branch>` for a pull request of the branch, `queue:<commit>` for a run of the merge queue of `main` that builds the commit), and the tap passes it on with the token of a push to `main`, which the backend's own policy accepts. A store whose metadata names a blob and that has no blob part gets a copy of that blob, and a `404` if the backend holds none. A fetch gets the entries of the partitions it names, in the order it names them, with `shared:*` standing for every `shared` partition; without names it gets those of `protected`. Blob downloads pass through unchanged. The tap records a line for each response, in the order of the responses. Each line has the method, the path below the base path, and the status. Successful fetch responses add their kind, and exact matches add their entries, newest first within a partition, by the number of each entry's blob, or `-` for an entry without one, with the partition before an entry outside `protected`. A store that the backend keeps outside `protected` ends with the partition, with a commit cut to seven characters, and one that names a blob ends with `blob` and the blob's number. Blob IDs are random, so blob paths and entries show the blob's number in upload order instead, keeping snapshots deterministic. A copy shows the number of the blob it copies. After the command exits, `run` prints the lines for the requests it caused to stderr, and `stop` prints any that are left:
 
 ```text
 [remote-cache] POST /fetch 404
@@ -33,10 +33,19 @@ The backend is [Vite+'s Cloudflare remote cache](https://github.com/voidzero-dev
 
 It only accepts a store with a GitHub Actions token for a push to the main branch of the registered repository, whose audience is the endpoint. It answers other stores with `401` and `Invalid credentials` for a missing or invalid token, and `403` and `Write not permitted` for a token that the write policy doesn't allow. The Worker fetches GitHub's key set to verify tokens and gets the stand-in's key instead; any other outbound request fails. The stand-in signs tokens for the workflow run that the request token stands for:
 
-| Request token  | Workflow run                              |
-| -------------- | ----------------------------------------- |
-| `main-push`    | A push to `main` of `owner/repository`    |
-| `pull-request` | A pull request against `owner/repository` |
+| Request token                | Workflow run                                                            |
+| ---------------------------- | ----------------------------------------------------------------------- |
+| `main-push`                  | A push to `main` of `owner/repository`                                  |
+| `pull-request`               | A pull request of `feature` against `main`                              |
+| `stacked-pull-request`       | A pull request of `stacked` against `feature`                           |
+| `deeper-pull-request`        | A pull request of `deeper` against `stacked`                            |
+| `other-pull-request`         | A pull request of `other` against `main`                                |
+| `merge-queue`                | A run of the merge queue of `main`                                      |
+| `main-push-after-queue`      | The push that moves `main` to the commit that `merge-queue` builds      |
+| `scheduled-main`             | A scheduled run on `main`                                               |
+| `pull-request-claiming-push` | A pull request of `claiming` whose variables say it is a push to `main` |
+
+Each run states its commit in `GITHUB_SHA` and in its token's `sha` claim, and a pull request's token names its branches in `head_ref` and `base_ref`. `main-push` and `scheduled-main` build one commit, `merge-queue` and `main-push-after-queue` another, and every pull request one of its own.
 
 The Worker keeps its D1 database and R2 bucket in `remote-cache/state/`. Each `start` empties them first.
 

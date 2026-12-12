@@ -34,9 +34,10 @@ import {
 //
 // The backend implements protocol version 1. The tap answers fetches and
 // stores as a version 2 server does, with the backend's storage: it keeps the
-// entries of each trust class under a key of their own, takes a store's class
-// from its token, and applies version 2's write policy. Started with
-// `--old-server`, the tap forwards requests and responses unchanged.
+// entries of each partition under a key of their own, takes a store's
+// partition from its token, applies version 2's write policy, and gives a
+// store that names a blob in place of an upload a copy of that blob. Started
+// with `--old-server`, the tap forwards requests and responses unchanged.
 
 const directory = process.argv[2]!;
 /** The number of entries the namespace keeps per key, if not the Worker's default. */
@@ -73,6 +74,15 @@ const requests: string[] = [];
 const anomalies: string[] = [];
 /** The ID of each stored blob, in upload order. Blob number `n` is at `n - 1`. */
 const blobs: string[] = [];
+/**
+ * The blob that each copy stands for. A version 2 server lets entries share a
+ * blob. The backend keeps a blob per entry, so an entry stored with the ID of
+ * another's blob gets a copy, which request lines show by the original's
+ * number.
+ */
+const blobCopies = new Map<string, string>();
+/** The partitions that hold an entry, by name. */
+const partitions = new Set<string>();
 /** The blobs whose entries expire when the blob is next requested. */
 const expireBeforeDownload = new Set<string>();
 /** Per-run FIFO fault queues configured by `POST /configure`. */
@@ -200,10 +210,27 @@ function cborFields(body: Buffer): Record<string, unknown> {
   return {};
 }
 
+/** The number of the blob with ID `id`: its place in upload order, or that of the blob it copies. */
+function blobNumber(id: string): number | undefined {
+  const index = blobs.indexOf(blobCopies.get(id) ?? id);
+  return index === -1 ? undefined : index + 1;
+}
+
 /**
- * The blob numbers of an exact fetch's entries, newest first within a class,
- * e.g. `[3, 1]`. An entry without a blob shows `-`, and one in the `shared`
- * partition is marked, e.g. `[3, shared 2]`.
+ * `partition` as a request line shows it: nothing for `protected`, and a
+ * queue's commit cut to seven characters, e.g. `queue:2222222`.
+ */
+function partitionLabel(partition: string): string {
+  if (partition === 'protected') return '';
+  const commit = /^queue:(.+)$/.exec(partition)?.[1];
+  return commit === undefined ? partition : `queue:${commit.slice(0, 7)}`;
+}
+
+/**
+ * The blob numbers of an exact fetch's entries, in the order of the
+ * partitions the fetch names and newest first within one, e.g. `[3, 1]`. An
+ * entry without a blob shows `-`, and one outside `protected` shows its
+ * partition, e.g. `[3, shared:feature 2]`.
  */
 function entryBlobs(entries: unknown): string | undefined {
   if (!Array.isArray(entries)) return undefined;
@@ -211,9 +238,10 @@ function entryBlobs(entries: unknown): string | undefined {
     const fields =
       typeof entry === 'object' && entry !== null ? (entry as Record<string, unknown>) : {};
     const id = fields['blob_id'];
-    const index = typeof id === 'string' ? blobs.indexOf(id) : -1;
-    const number = id === null ? '-' : index === -1 ? '?' : String(index + 1);
-    return fields['class'] === 'shared' ? `shared ${number}` : number;
+    const number = id === null ? '-' : String((typeof id === 'string' && blobNumber(id)) || '?');
+    const partition = fields['class'];
+    const label = typeof partition === 'string' ? partitionLabel(partition) : '';
+    return label === '' ? number : `${label} ${number}`;
   });
   return `[${numbers.join(', ')}]`;
 }
@@ -221,13 +249,19 @@ function entryBlobs(entries: unknown): string | undefined {
 /** `route` with a stored blob's ID replaced by its number. */
 function numbered(route: string): string {
   const id = /^\/blob\/(.+)$/.exec(route)?.[1];
-  const index = id === undefined ? -1 : blobs.indexOf(id);
-  return index === -1 ? route : `/blob/${index + 1}`;
+  const number = id === undefined ? undefined : blobNumber(id);
+  return number === undefined ? route : `/blob/${number}`;
 }
 
-/** The trust classes of a version 2 server, in the order it answers a fetch. */
-const classes = ['protected', 'shared'] as const;
-type Class = (typeof classes)[number];
+/** The name that a fetch gives to every `shared` partition. */
+const anyShared = 'shared:*';
+
+/** Whether `name` names a partition: `protected`, `shared:<branch>` or `queue:<commit>`. */
+function isPartition(name: unknown): name is string {
+  return (
+    typeof name === 'string' && name !== anyShared && /^(protected|(shared|queue):.+)$/.test(name)
+  );
+}
 
 /**
  * `data` as a plain `Uint8Array`, which cbor2 encodes as a byte string. It
@@ -238,12 +272,14 @@ function bytes(data: Uint8Array): Uint8Array {
 }
 
 /**
- * The key under which the backend keeps the entries of `key` in the partition
- * of `trust`. The backend keeps the newest entries of each key, so each
- * partition keeps its own.
+ * The key under which the backend keeps the entries of `key` in `partition`.
+ * The backend keeps the newest entries of each key, so each partition keeps
+ * its own.
  */
-function partitionKey(key: Uint8Array, trust: Class): Uint8Array {
-  return bytes(trust === 'protected' ? key : Buffer.concat([key, Buffer.from('\0shared')]));
+function partitionKey(key: Uint8Array, partition: string): Uint8Array {
+  return bytes(
+    partition === 'protected' ? key : Buffer.concat([key, Buffer.from(`\0${partition}`)]),
+  );
 }
 
 /** The claims of a token that the stand-in token service signed. */
@@ -251,6 +287,10 @@ interface Claims {
   aud?: string;
   event_name?: string;
   ref?: string;
+  /** A pull request's head branch. */
+  head_ref?: string;
+  /** The commit the run builds. */
+  sha?: string;
 }
 
 /** The claims of the request's token, if it carries one this tool issued. */
@@ -266,27 +306,31 @@ function verifiedClaims(headers: IncomingHttpHeaders): Claims | undefined {
 }
 
 /**
- * The class of the entries that the run of `claims` stores, by version 2's
- * write policy, or none if the policy rejects the run: pushes to the
- * registered branch and runs of its merge queue store `protected` entries,
- * pull requests of any base `shared` ones, where the namespace takes them.
+ * The partition of the entries that the run of `claims` stores, by version
+ * 2's write policy, or none if the policy rejects the run. A push to the
+ * registered branch stores in `protected`. A run of that branch's merge queue
+ * stores in `queue:<commit>`, the commit its token states. A pull request of
+ * any base stores in `shared:<branch>`, the head branch its token states,
+ * where the namespace takes pull requests.
  */
-function writerClass(claims: Claims): Class | undefined {
+function writerPartition(claims: Claims): string | undefined {
   const branch = repository.branch.slice('refs/heads/'.length);
   const ref = claims.ref ?? '';
   if (claims.event_name === 'push' && ref === repository.branch) return 'protected';
   if (
     claims.event_name === 'merge_group' &&
-    ref.startsWith(`refs/heads/gh-readonly-queue/${branch}/`)
+    ref.startsWith(`refs/heads/gh-readonly-queue/${branch}/`) &&
+    claims.sha
   ) {
-    return 'protected';
+    return `queue:${claims.sha}`;
   }
   if (
     claims.event_name === 'pull_request' &&
     pullRequests &&
-    /^refs\/pull\/[1-9]\d*\/merge$/.test(ref)
+    /^refs\/pull\/[1-9]\d*\/merge$/.test(ref) &&
+    claims.head_ref
   ) {
-    return 'shared';
+    return `shared:${claims.head_ref}`;
   }
   return undefined;
 }
@@ -309,21 +353,39 @@ function textAnswer(status: number, text: string): Answer {
 interface WireEntry {
   value: Uint8Array;
   blob_id: string | null;
-  class?: Class;
+  /** The name of the entry's partition. */
+  class?: string;
 }
 
 /**
- * Answer a fetch from the partitions of the classes its `accept` field names,
- * and from `protected` alone without one, `protected` entries first.
+ * The partitions that hold an entry among those `named` names, each once, in
+ * the order it names them. `shared:*` names every `shared` partition, by
+ * name. A name of no partition is skipped.
+ */
+function namedPartitions(named: unknown[]): string[] {
+  const found = new Set<string>();
+  for (const name of named) {
+    if (name === anyShared) {
+      const shared = [...partitions].filter((partition) => partition.startsWith('shared:'));
+      for (const partition of shared.sort()) found.add(partition);
+    } else if (isPartition(name) && partitions.has(name)) {
+      found.add(name);
+    }
+  }
+  return [...found];
+}
+
+/**
+ * Answer a fetch from the partitions its `accept` field names, and from
+ * `protected` alone without one.
  */
 async function partitionedFetch(url: string, payload: Buffer): Promise<Answer> {
   const fields = cborFields(payload);
   const key = fields['key'];
   if (!(key instanceof Uint8Array)) return textAnswer(400, 'Invalid request');
   const named = Array.isArray(fields['accept']) ? (fields['accept'] as unknown[]) : ['protected'];
-  const accept = classes.filter((trust) => named.includes(trust));
   const replies = await Promise.all(
-    accept.map(async (trust) => {
+    namedPartitions(named).map(async (trust) => {
       const reply = await fetch(`${backend.origin}${url}`, {
         method: 'POST',
         headers: { 'content-type': 'application/cbor' },
@@ -371,10 +433,22 @@ function changeMetadata(
   return changed && Buffer.concat([payload.subarray(0, start + 4), changed, payload.subarray(end)]);
 }
 
+/** `payload`, a multipart body that ends with `boundary`'s closing line, with a `blob` part of `blob` added. */
+function withBlobPart(payload: Buffer, boundary: string, blob: Uint8Array): Buffer | undefined {
+  const end = payload.lastIndexOf(`\r\n--${boundary}--`);
+  if (end === -1) return undefined;
+  const part = `\r\n--${boundary}\r\nContent-Disposition: form-data; name="blob"\r\nContent-Type: application/octet-stream\r\n\r\n`;
+  return Buffer.concat([payload.subarray(0, end), Buffer.from(part), blob, payload.subarray(end)]);
+}
+
 /**
- * Store an entry in the partition of the class that the request's token
- * earns. The backend takes it with a token of a push to the registered
- * branch, the one run its write policy accepts.
+ * Store an entry in the partition that the request's token earns. The backend
+ * takes it with a token of a push to the registered branch, the one run its
+ * write policy accepts.
+ *
+ * A store that names a `blob_id` and uploads no blob shares the blob of that
+ * ID, which a fetch returned. The backend keeps a blob per entry, so the new
+ * entry gets a copy.
  */
 async function partitionedStore(
   url: string,
@@ -383,22 +457,35 @@ async function partitionedStore(
 ): Promise<Answer> {
   const claims = verifiedClaims(headers);
   if (claims?.aud === undefined) return textAnswer(401, 'Invalid credentials');
-  const trust = writerClass(claims);
-  if (trust === undefined) return textAnswer(403, 'Write not permitted');
+  const partition = writerPartition(claims);
+  if (partition === undefined) return textAnswer(403, 'Write not permitted');
   const contentType = headers['content-type'] ?? '';
-  const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/.exec(contentType);
-  const body = changeMetadata(payload, boundary?.[1] ?? boundary?.[2] ?? '', (metadata) => {
+  const matched = /boundary=(?:"([^"]+)"|([^;\s]+))/.exec(contentType);
+  const boundary = matched?.[1] ?? matched?.[2] ?? '';
+  let sharedBlob: string | undefined;
+  let body = changeMetadata(payload, boundary, (metadata) => {
     const fields = cborFields(metadata);
     const key = fields['key'];
     const value = fields['value'];
     if (!(key instanceof Uint8Array) || !(value instanceof Uint8Array)) return undefined;
+    if (typeof fields['blob_id'] === 'string') sharedBlob = fields['blob_id'];
     return encode({
-      key: partitionKey(key, trust),
+      key: partitionKey(key, partition),
       secondary_key: new Uint8Array(),
       value: bytes(value),
     });
   });
   if (body === undefined) return textAnswer(400, 'Invalid request');
+  if (sharedBlob !== undefined) {
+    if (payload.includes('name="blob"')) return textAnswer(400, 'Invalid request');
+    const blob = await fetch(`${backend.origin}${url.replace(/\/store$/, '')}/blob/${sharedBlob}`);
+    if (blob.status !== 200) {
+      await blob.arrayBuffer();
+      return textAnswer(404, 'Not found');
+    }
+    body = withBlobPart(body, boundary, new Uint8Array(await blob.arrayBuffer()));
+    if (body === undefined) return textAnswer(400, 'Invalid request');
+  }
   const token = signingKey.issue(defaultRequestToken, claims.aud);
   const reply = await fetch(`${backend.origin}${url}`, {
     method: 'POST',
@@ -408,9 +495,18 @@ async function partitionedStore(
   const answer = Buffer.from(await reply.arrayBuffer());
   if (reply.status !== 200)
     return { status: reply.status, body: answer, line: String(reply.status) };
+  partitions.add(partition);
   const blobId = cborFields(answer)['blob_id'];
-  if (typeof blobId === 'string') blobs.push(blobId);
-  return { status: 200, body: answer, line: trust === 'shared' ? '200 shared' : '200' };
+  if (typeof blobId === 'string') {
+    if (sharedBlob === undefined) blobs.push(blobId);
+    else blobCopies.set(blobId, blobCopies.get(sharedBlob) ?? sharedBlob);
+  }
+  const shared = sharedBlob === undefined ? undefined : `blob ${blobNumber(sharedBlob) ?? '?'}`;
+  return {
+    status: 200,
+    body: answer,
+    line: ['200', partitionLabel(partition), shared].filter(Boolean).join(' '),
+  };
 }
 
 const tap = createServer((request, response) => {

@@ -11,6 +11,11 @@
 //! lineage lists. A run stores an index entry, and the selector with it, for
 //! a selector that a lookup of its lineage wouldn't reach.
 //!
+//! A fetch names the partitions the run accepts, and each entry comes back
+//! with the partition that holds it. A run that restores a result from a
+//! partition it names, other than `protected` and its own, stores the result
+//! again in its own (see [`RunScope::endorses`]).
+//!
 //! A task without inference has one selector, the empty one, whose strong
 //! fingerprint follows from the pre-run fingerprint. Its lookup is one probe,
 //! hit or miss: it reads no index, and its run stores none.
@@ -49,7 +54,7 @@ use tracing::Instrument as _;
 use vt_casefold::EnvName;
 use vt_path::AbsolutePath;
 use vt_plan::remote_cache::ResolvedRemoteCacheConfig;
-use vt_remote_cache::{Class, Entry};
+use vt_remote_cache::{Accept, Entry};
 use vt_str::Str;
 
 use super::{
@@ -58,8 +63,8 @@ use super::{
     MAX_CANDIDATES, Missed, deserialize_cache, list_outputs,
     model::{self, Digest, TrustClass},
     remote::{
-        self, IndexEntry, Manifest, ManifestTask, ReadError, RemoteEndpoint, UploadError,
-        decode_value, encode_value,
+        self, IndexEntry, ListedEntry, Manifest, ManifestTask, ReadError, RemoteEndpoint,
+        StoreBlob, UploadError, decode_value, encode_value,
     },
     run_off_thread,
     scope::RunScope,
@@ -147,15 +152,20 @@ async fn waited<F: Future>(wait: ReasonWait, future: F) -> Result<F::Output, Pin
 /// doesn't retry it or report it.
 const MANIFEST_STORE_WAIT: Duration = Duration::from_secs(5);
 
+/// A lineage's list for a weak fingerprint, as a lookup read it: the
+/// lineage, and the entries of the partitions the run accepts.
+type LineageList = (Str, Vec<ListedEntry>);
+
 /// What a lookup read of the remote index: which selectors each lineage
 /// lists for the task, and which of them a lookup reaches. The run decides
 /// from it what to store afterwards.
 #[derive(Debug, Default)]
 pub(super) struct RemoteView {
-    /// The selectors the run's own lineage lists, with the time the newest
-    /// entry of each was stored.
+    /// The selectors the run's own lineage lists in the partitions that
+    /// count (see [`RunScope::lists`]), with the time the newest entry of
+    /// each was stored.
     own: FxHashMap<Digest, i64>,
-    /// The selectors the default branch lists.
+    /// The selectors the default branch lists in those partitions.
     default_branch: FxHashSet<Digest>,
     /// The selectors that a lookup of these lists reaches on a machine with
     /// an empty local store: the ones it tries (see [`listed_selectors`]),
@@ -166,12 +176,17 @@ pub(super) struct RemoteView {
 impl RemoteView {
     /// The view of `lists`. `missing` are the selectors that the lists name
     /// and the remote cache gave the lookup no usable form of.
-    fn new(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)], missing: &[Digest]) -> Self {
+    ///
+    /// An entry lists its selector for a lineage only from `protected` or
+    /// from the run's own partition. One that another run stored under the
+    /// lineage's key, such as a merge queue's for the push that follows it,
+    /// is a candidate for the lookup, and the run stores its own.
+    fn new(scope: &RunScope, lists: &[LineageList], missing: &[Digest]) -> Self {
         let mut view = Self::default();
         let own = scope.index_lineage();
         for (lineage, entries) in lists {
             let lineage = Some(lineage);
-            for entry in entries {
+            for entry in entries.iter().filter(|entry| scope.lists(entry.partition.as_ref())) {
                 if lineage == Some(&own) {
                     let created = view.own.entry(entry.selector).or_insert(entry.created);
                     *created = (*created).max(entry.created);
@@ -193,10 +208,12 @@ impl RemoteView {
     /// the run's own lineage, at the time `now`. It stores them when:
     ///
     /// - Neither the run's own lineage nor the default branch lists the
-    ///   selector. Every run reads the default branch's list, so a copy of
-    ///   an entry there would serve no reader. A hit through a selector the
-    ///   base alone lists stores them, which is how a pull request stacked
-    ///   on this one finds the selector.
+    ///   selector, in `protected` or in the run's own partition. Every run
+    ///   reads the default branch's list, so a copy of an entry there would
+    ///   serve no reader. A hit through a selector the base alone lists
+    ///   stores them, which is how a pull request stacked on this one finds
+    ///   the selector, and so does a push through one that its merge queue
+    ///   alone listed.
     /// - A list names the selector, and a lookup wouldn't reach it: it sits
     ///   past the candidates a lookup tries, or the remote cache no longer
     ///   has it. The new entry is the lineage's newest, so the next lookup
@@ -233,10 +250,11 @@ struct PendingManifest {
     endpoint: Arc<RemoteEndpoint>,
     lineage: Str,
     tasks: Vec<ManifestTask>,
-    /// Whether a task ran. A run whose tasks all hit built no state, so it
-    /// stores no manifest: a later miss is explained against the newest run
-    /// that built one.
-    ran: bool,
+    /// Whether the run stores a result: one that a task built, or one that
+    /// a hit endorses. A run that stores none added no state to the remote
+    /// cache, so it stores no manifest: a later miss is explained against
+    /// the newest run that did.
+    stores_result: bool,
     /// Set when one of the run's stores fails: the remote cache rejects the
     /// run's writes or is down, and would answer the manifest the same way.
     store_failed: Arc<AtomicBool>,
@@ -256,15 +274,16 @@ pub(super) struct RunManifests {
 type FetchedManifests = Arc<OnceCell<Arc<[Manifest]>>>;
 
 impl RunManifests {
-    /// List `task` in the manifest that the run stores for `lineage`. `ran`
-    /// says that the task ran, and `false` that it hit. Returns the flag to
-    /// set when a store of the task fails.
+    /// List `task` in the manifest that the run stores for `lineage`.
+    /// `stores_result` says that the run stores the task's result: the task
+    /// ran, or its hit endorses the result. Returns the flag to set when a
+    /// store of the task fails.
     fn add(
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lineage: &Str,
         task: ManifestTask,
-        ran: bool,
+        stores_result: bool,
     ) -> Arc<AtomicBool> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let manifest = pending.iter_mut().find(|manifest| {
@@ -272,7 +291,7 @@ impl RunManifests {
         });
         if let Some(manifest) = manifest {
             manifest.tasks.push(task);
-            manifest.ran |= ran;
+            manifest.stores_result |= stores_result;
             return Arc::clone(&manifest.store_failed);
         }
         let store_failed = Arc::default();
@@ -280,7 +299,7 @@ impl RunManifests {
             endpoint: Arc::clone(endpoint),
             lineage: lineage.clone(),
             tasks: vec![task],
-            ran,
+            stores_result,
             store_failed: Arc::clone(&store_failed),
         });
         store_failed
@@ -312,15 +331,16 @@ impl RunManifests {
         fetched: FetchedManifests,
         endpoint: &Arc<RemoteEndpoint>,
         lineage: &Str,
-        accept: &'static [Class],
+        accept: &[Accept],
         cancel_token: &CancellationToken,
     ) -> JoinHandle<Arc<[Manifest]>> {
         let (endpoint, lineage, cancel_token) =
             (Arc::clone(endpoint), lineage.clone(), cancel_token.clone());
+        let accept = accept.to_vec();
         let task = tokio::spawn(async move {
             let manifests = fetched.get_or_init(|| async {
                 let entries = endpoint
-                    .fetch(&model::manifest_key(&lineage), accept, &cancel_token)
+                    .fetch(&model::manifest_key(&lineage), &accept, &cancel_token)
                     .await
                     .inspect_err(|err| tracing::debug!(?err, "failed to fetch the run manifests"))
                     .unwrap_or_default();
@@ -344,7 +364,7 @@ impl RunManifests {
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lineages: &[Str],
-        accept: &'static [Class],
+        accept: &[Accept],
         cancel_token: &CancellationToken,
     ) {
         for lineage in lineages {
@@ -355,15 +375,15 @@ impl RunManifests {
         }
     }
 
-    /// The manifests of `lineage` that runs of the classes in `accept`
-    /// stored, newest first within a class. Empty when none is stored or the
+    /// The manifests of `lineage` in the partitions `accept` names, newest
+    /// first within a partition. Empty when none is stored or the
     /// fetch failed. They are in memory once a fetch has ended, and a fetch
     /// that is under way is waited for.
     async fn of(
         &self,
         endpoint: &Arc<RemoteEndpoint>,
         lineage: &Str,
-        accept: &'static [Class],
+        accept: &[Accept],
         cancel_token: &CancellationToken,
     ) -> Arc<[Manifest]> {
         let (fetched, _) = self.fetched(endpoint, lineage);
@@ -429,20 +449,20 @@ impl LateReasons {
     }
 }
 
-/// The result entries stored for one candidate by runs of the classes the
-/// run accepts, `protected` ones first.
+/// The result entries stored for one candidate in the partitions the run
+/// accepts, `protected` ones first.
 struct Probe {
     candidate: Computed,
     entries: Result<Vec<Entry>, ReadError>,
 }
 
-/// Fetch the results stored for each of `candidates` by runs of the classes
-/// in `accept`, in parallel: one request per candidate. The probes come back
-/// in the order a hit is picked in, by candidate.
+/// Fetch the results stored for each of `candidates` in the partitions
+/// `accept` names, in parallel: one request per candidate. The probes come
+/// back in the order a hit is picked in, by candidate.
 async fn probe(
     endpoint: &RemoteEndpoint,
     candidates: &[Computed],
-    accept: &[Class],
+    accept: &[Accept],
     cancel_token: &CancellationToken,
 ) -> Vec<Probe> {
     join_all(candidates.iter().map(|candidate| async move {
@@ -463,6 +483,21 @@ struct Found {
     used: Used,
     /// The compressed selector the result was found through.
     selector: Arc<[u8]>,
+    /// The entry as fetched, if the run stores it again in its own
+    /// partition.
+    endorsement: Option<Endorsement>,
+}
+
+/// A remote result that a run stores again in its own partition, under the
+/// same key (see [`RunScope::endorses`]): the entry as its fetch returned
+/// it. The run checked it against the workspace as it checks every hit.
+#[derive(Debug, Clone)]
+pub(super) struct Endorsement {
+    /// The value's bytes.
+    value: Arc<[u8]>,
+    /// The ID of the result's blob, which the new entry shares in place of
+    /// an upload.
+    blob_id: Option<Str>,
 }
 
 /// The first of `probes`' entries that matches the workspace, in the order
@@ -500,16 +535,16 @@ fn check_probes(
 /// its key names, and pass its checks: the envs its tools asked for have the
 /// values they have now, and its self-written paths match the workspace. An
 /// entry that can't be checked is a read failure, so a remote entry never
-/// fails the task. The result keeps the class the server states for the
-/// entry.
+/// fails the task. The result keeps the class of the partition the server
+/// states for the entry.
 fn check_result(
     lookup: &Lookup,
     dir: &AbsolutePath,
     candidate: &Computed,
-    Entry { value, blob_id, class }: Entry,
+    Entry { value: bytes, blob_id, class }: Entry,
 ) -> Result<Found, CacheMiss> {
-    let trust = TrustClass::of_remote(class);
-    let value = decode_value(&value).map_err(|err| ReadError::CorruptValue(err).into_miss())?;
+    let trust = TrustClass::of_remote(class.as_ref());
+    let value = decode_value(&bytes).map_err(|err| ReadError::CorruptValue(err).into_miss())?;
     if value.output_archive.is_some() != blob_id.is_some() {
         return Err(ReadError::MismatchedBlob.into_miss());
     }
@@ -546,7 +581,12 @@ fn check_result(
                 strong: candidate.strong,
                 envs,
             };
-            Ok(Found { value, blob_id, baseline, used, selector: Arc::clone(&candidate.selector) })
+            let endorsement = lookup
+                .scope
+                .endorses(class.as_ref())
+                .then(|| Endorsement { value: bytes.into(), blob_id: blob_id.clone() });
+            let selector = Arc::clone(&candidate.selector);
+            Ok(Found { value, blob_id, baseline, used, selector, endorsement })
         }
         Ok(checked) => {
             let baseline = describe(&value);
@@ -564,11 +604,11 @@ fn check_result(
 /// however many newer entries another one lists: sorted by time across the
 /// lineages, eight new selectors of the default branch would leave no place
 /// for the one a pull request's own branch lists.
-fn listed_selectors(lists: &[(Str, Vec<IndexEntry>)], known: &[Computed]) -> Vec<Digest> {
+fn listed_selectors(lists: &[LineageList], known: &[Computed]) -> Vec<Digest> {
     let mut queues: Vec<_> = lists
         .iter()
         .map(|(_, entries)| {
-            let mut entries: Vec<&IndexEntry> = entries.iter().collect();
+            let mut entries: Vec<&ListedEntry> = entries.iter().collect();
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.created));
             entries.into_iter()
         })
@@ -598,7 +638,7 @@ fn listed_selectors(lists: &[(Str, Vec<IndexEntry>)], known: &[Computed]) -> Vec
 /// each list, its first entry that names the selector and carries it. A list
 /// has its `protected` entries first, so what such a writer stored is tried
 /// before another's.
-fn carried_selectors(lists: &[(Str, Vec<IndexEntry>)], digest: &Digest) -> Vec<Vec<u8>> {
+fn carried_selectors(lists: &[LineageList], digest: &Digest) -> Vec<Vec<u8>> {
     let mut carried: Vec<Vec<u8>> = Vec::new();
     for (_, entries) in lists {
         let inline = entries
@@ -713,9 +753,9 @@ impl Explanation {
     /// strong fingerprint, one of `tried`, and found none to compare with.
     async fn reason(self) -> Option<CacheMiss> {
         let Self { manifests, store, finish_order, endpoint, lookup, tried, cancel_token } = self;
-        let accept = lookup.scope.accepted_remote();
+        let accept = lookup.scope.accepted_remote().to_vec();
         for lineage in lookup.scope.read_lineages() {
-            let manifests = manifests.of(&endpoint, &lineage, accept, &cancel_token).await;
+            let manifests = manifests.of(&endpoint, &lineage, &accept, &cancel_token).await;
             let Some(task) = manifests
                 .iter()
                 .find_map(|manifest| manifest.tasks.iter().find(|task| task.task == lookup.task))
@@ -733,7 +773,7 @@ impl Explanation {
                 return None;
             }
             let key = model::result_key(&task.strong);
-            let entries = endpoint.fetch(&key, accept, &cancel_token).await.ok()?;
+            let entries = endpoint.fetch(&key, &accept, &cancel_token).await.ok()?;
             let compare = move || {
                 let value = entries.iter().find_map(|entry| decode_value(&entry.value).ok())?;
                 // The pre-run fingerprints match, so that run matched the
@@ -861,7 +901,8 @@ impl ExecutionCache {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(lookup.weak, Arc::clone(view));
         }
-        let Some(Found { mut value, blob_id, mut baseline, used, selector }) = found else {
+        let Some(Found { mut value, blob_id, mut baseline, used, selector, endorsement }) = found
+        else {
             return Err(match miss {
                 Some(miss) => miss.into(),
                 None if explain => {
@@ -870,15 +911,16 @@ impl ExecutionCache {
                 None => CacheMiss::NotFound.into(),
             });
         };
-        let located = Located { used, pre_run: lookup.pre_run, selector, view };
+        let name =
+            blob_id.is_some().then(|| model::archive_name(&used.trust, &used.strong, &used.envs));
+        let located = Located { used, pre_run: lookup.pre_run, selector, view, endorsement };
         // A result has an archive exactly when it has a blob to download, so
         // the hit a dry run shows says whether it restores outputs.
         if lookup.run_kind == RunKind::Dry {
             return Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located });
         }
 
-        if let Some(blob_id) = blob_id {
-            let name = model::archive_name(used.trust, &used.strong, &used.envs);
+        if let (Some(blob_id), Some(name)) = (blob_id, name) {
             let archive_path = self.store.dir().join(name.as_str());
             endpoint
                 .download_archive(&blob_id, &archive_path, cancel_token)
@@ -934,9 +976,9 @@ impl ExecutionCache {
     async fn listed(
         &self,
         endpoint: &RemoteEndpoint,
-        lists: &[(Str, Vec<IndexEntry>)],
+        lists: &[LineageList],
         known: &[Computed],
-        accept: &[Class],
+        accept: &[Accept],
         miss: &mut Option<CacheMiss>,
         cancel_token: &CancellationToken,
     ) -> (Vec<Listed>, Vec<Digest>) {
@@ -1077,9 +1119,10 @@ impl ExecutionCache {
         let result_key = model::result_key(&used.strong);
         Ok(async move {
             let stored = async {
-                endpoint.store(&result_key, &value, archive.as_deref()).await?;
+                let blob = archive.as_deref().map_or(StoreBlob::None, StoreBlob::File);
+                endpoint.store(&result_key, &value, blob).await?;
                 for (key, value) in small {
-                    endpoint.store(&key, &value, None).await?;
+                    endpoint.store(&key, &value, StoreBlob::None).await?;
                 }
                 Ok(())
             }
@@ -1116,54 +1159,71 @@ impl ExecutionCache {
     }
 
     /// What a run that writes to the remote cache does after a hit: list the
-    /// task in the manifest that the run stores if one of its tasks runs,
-    /// and after a remote hit store the index entry that a lookup of its
-    /// lineage wouldn't reach, with the selector it names, in the
-    /// background. A local hit read no index, so it stores neither.
-    #[expect(clippy::too_many_arguments, reason = "everything one hit may store")]
+    /// task in the manifest that the run stores if it stores a result, and
+    /// after a remote hit store, in the background:
+    ///
+    /// - The result again, in the run's own partition, if the hit endorses
+    ///   it (see [`RunScope::endorses`]): the value as fetched, with the ID
+    ///   of its blob in place of the archive. The next lookup of the run's
+    ///   lineage, and of a pull request stacked on it, finds the copy.
+    /// - The index entry that a lookup of its lineage wouldn't reach, with
+    ///   the selector it names.
+    ///
+    /// The result goes first, as in [`Self::prepare_upload`]. A local hit
+    /// read no remote record, so it stores none.
     pub(super) fn after_hit(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
         scope: &RunScope,
-        used: &Used,
-        selector: &Arc<[u8]>,
-        view: Option<&RemoteView>,
+        located: &Located,
         skip_index: bool,
         manifest_task: ManifestTask,
     ) {
         let Ok(endpoint) = self.remote_clients.endpoint(remote_config) else {
             return;
         };
+        let Located { used, selector, view, endorsement, .. } = located;
+        let endorsement = endorsement.clone();
+        let lineage = scope.index_lineage();
         let store_failed =
-            self.manifests.add(&endpoint, &scope.index_lineage(), manifest_task, false);
-        let Some(view) = view else {
+            self.manifests.add(&endpoint, &lineage, manifest_task, endorsement.is_some());
+        // A hit without a view read no index: a local one, or a remote one
+        // whose index reads failed.
+        let small = view.as_deref().map_or_else(Vec::new, |view| {
+            Self::index_stores(scope, used, selector, Some(view), skip_index)
+                .inspect_err(|err| tracing::debug!(?err, "failed to encode an index entry"))
+                .unwrap_or_default()
+        });
+        if endorsement.is_none() && small.is_empty() {
             return;
-        };
-        let small = match Self::index_stores(scope, used, selector, Some(view), skip_index) {
-            Ok(small) if small.is_empty() => return,
-            Ok(small) => small,
-            Err(err) => {
-                tracing::debug!(?err, "failed to encode an index entry");
-                return;
-            }
-        };
+        }
+        let result_key = model::result_key(&used.strong);
         let upload = async move {
-            for (key, value) in small {
-                if let Err(err) = endpoint.store(&key, &value, None).await {
-                    store_failed.store(true, Ordering::Relaxed);
-                    return Err(err);
+            let stored = async {
+                if let Some(Endorsement { value, blob_id }) = &endorsement {
+                    let blob = blob_id.as_deref().map_or(StoreBlob::None, StoreBlob::Shared);
+                    endpoint.store(&result_key, value, blob).await?;
                 }
+                for (key, value) in small {
+                    endpoint.store(&key, &value, StoreBlob::None).await?;
+                }
+                Ok(())
             }
-            Ok(())
+            .await;
+            if let Err(err) = &stored {
+                tracing::debug!(?err, "failed to store what a remote cache hit adds");
+                store_failed.store(true, Ordering::Relaxed);
+            }
+            stored
         };
         // The task hit, so no summary line waits for this upload's error.
         self.uploads.spawn(upload, Arc::default());
     }
 
-    /// Store one manifest per remote cache and lineage in which a task of
-    /// this run ran, listing the tasks it ran or hit. Call it once the run's
-    /// other stores are done: a manifest goes to a remote cache that took
-    /// them. The run
+    /// Store one manifest per remote cache and lineage in which this run
+    /// stored a result, one that a task built or one that a hit endorsed,
+    /// listing the tasks it ran or hit. Call it once the run's other stores
+    /// are done: a manifest goes to a remote cache that took them. The run
     /// waits for the manifests up to [`MANIFEST_STORE_WAIT`], or until
     /// `interrupt_token` is cancelled, and a manifest that isn't stored by
     /// then is dropped.
@@ -1175,8 +1235,9 @@ impl ExecutionCache {
             return;
         }
         let stores = pending.into_iter().filter_map(|manifest| {
-            let PendingManifest { endpoint, lineage, tasks, ran, store_failed } = manifest;
-            if !ran || store_failed.load(Ordering::Relaxed) {
+            let PendingManifest { endpoint, lineage, tasks, stores_result, store_failed } =
+                manifest;
+            if !stores_result || store_failed.load(Ordering::Relaxed) {
                 return None;
             }
             // A manifest past the size limit isn't stored. That loses the
@@ -1186,7 +1247,7 @@ impl ExecutionCache {
                 .ok()?;
             let key = model::manifest_key(&lineage);
             Some(async move {
-                if let Err(err) = endpoint.store(&key, &value, None).await {
+                if let Err(err) = endpoint.store(&key, &value, StoreBlob::None).await {
                     tracing::debug!(?err, "failed to store the run manifest");
                 }
             })
@@ -1207,21 +1268,29 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use tokio::sync::oneshot;
+    use vt_graph::config::CacheSharingConfig;
+    use vt_remote_cache::Partition;
 
     use super::*;
-    use crate::session::execute::selector::PathSelector;
+    use crate::session::{cache::scope::GithubRun, execute::selector::PathSelector};
 
     fn digest(byte: u8) -> Digest {
         Digest::from_slice(&[byte; Digest::LEN]).unwrap()
     }
 
-    fn entry(selector: u8, created: i64) -> IndexEntry {
-        IndexEntry { selector: digest(selector), created, inline: None }
+    /// An entry from a server that states no partition.
+    fn entry(selector: u8, created: i64) -> ListedEntry {
+        ListedEntry { selector: digest(selector), created, inline: None, partition: None }
     }
 
     /// An entry that carries `form` as its selector.
-    fn carrying(selector: u8, created: i64, form: &[u8]) -> IndexEntry {
-        IndexEntry { inline: Some(form.to_vec()), ..entry(selector, created) }
+    fn carrying(selector: u8, created: i64, form: &[u8]) -> ListedEntry {
+        ListedEntry { inline: Some(form.to_vec()), ..entry(selector, created) }
+    }
+
+    /// An entry that the server keeps in `partition`.
+    fn held(selector: u8, partition: Partition) -> ListedEntry {
+        ListedEntry { partition: Some(partition), ..entry(selector, NOW) }
     }
 
     /// The selector that reads `path`, compressed, with its digest.
@@ -1244,7 +1313,7 @@ mod tests {
 
     /// Whether a run stores the selector and an index entry for it, after a
     /// lookup that read `lists` and found every selector's record.
-    fn stores(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)], selector: u8) -> bool {
+    fn stores(scope: &RunScope, lists: &[LineageList], selector: u8) -> bool {
         let view = RemoteView::new(scope, lists, &[]);
         RemoteView::stores(Some(&view), &digest(selector), NOW)
     }
@@ -1427,6 +1496,72 @@ mod tests {
         assert!(!stores(&scope, &lists, 2));
     }
 
+    /// The push that follows a merge queue reads the entry that the queue
+    /// stored under the branch's key, in the partition of its commit. The
+    /// entry leads the push to the queue's result and lists nothing for it,
+    /// so the push stores the entry in `protected`, where every run reads
+    /// it.
+    #[test]
+    fn an_entry_the_merge_queue_alone_stored_is_copied() {
+        let push = GithubRun {
+            event: "push".into(),
+            git_ref: "refs/heads/main".into(),
+            default_branch: Some("main".into()),
+            commit: Some("c1".into()),
+            ..GithubRun::default()
+        };
+        let scope = RunScope::resolve(Some(&push), None, &CacheSharingConfig::default());
+        let queue = Partition::Queue("c1".into());
+        let lists = [("main".into(), vec![held(1, queue), held(2, Partition::Protected)])];
+        assert!(stores(&scope, &lists, 1));
+        assert!(!stores(&scope, &lists, 2));
+        // Both stay candidates for the lookup.
+        assert_eq!(listed_selectors(&lists, &[]), [digest(1), digest(2)]);
+
+        // The queue's own run finds its entry stored.
+        let queued = GithubRun {
+            event: "merge_group".into(),
+            git_ref: "refs/heads/gh-readonly-queue/main/pr-1-c1".into(),
+            ..push
+        };
+        let scope = RunScope::resolve(Some(&queued), None, &CacheSharingConfig::default());
+        assert!(!stores(&scope, &lists, 1));
+        assert!(!stores(&scope, &lists, 2));
+        // Another commit's queue stored none of them.
+        let lists = [("main".into(), vec![held(1, Partition::Queue("c0".into()))])];
+        assert!(stores(&scope, &lists, 1));
+    }
+
+    /// An index key holds what any run stored under it, each in its own
+    /// partition. An entry that another branch's pull request stored under
+    /// this lineage's key, or the default branch's, lists nothing for the
+    /// run: it stores its own.
+    #[test]
+    fn an_entry_of_another_branch_does_not_stop_a_copy() {
+        let pull_request = GithubRun {
+            event: "pull_request".into(),
+            git_ref: "refs/pull/7/merge".into(),
+            head_ref: Some("feat".into()),
+            base_ref: Some("main".into()),
+            default_branch: Some("main".into()),
+            ..GithubRun::default()
+        };
+        // The run reads every `shared` partition.
+        let config =
+            CacheSharingConfig { trust_all_branches: true, ..CacheSharingConfig::default() };
+        let scope = RunScope::resolve(Some(&pull_request), None, &config);
+        let (own, other) = (Partition::Shared("feat".into()), Partition::Shared("other".into()));
+        let lists = [
+            ("feat".into(), vec![held(1, other.clone()), held(2, own.clone())]),
+            ("main".into(), vec![held(3, other), held(4, Partition::Protected), held(5, own)]),
+        ];
+        assert!(stores(&scope, &lists, 1));
+        assert!(!stores(&scope, &lists, 2));
+        assert!(stores(&scope, &lists, 3));
+        assert!(!stores(&scope, &lists, 4));
+        assert!(!stores(&scope, &lists, 5));
+    }
+
     /// A selector that a list names past the candidates a lookup tries is
     /// stored again in the run's own lineage, where it becomes the newest
     /// entry: otherwise every run of the lineage would miss it.
@@ -1434,13 +1569,13 @@ mod tests {
     fn a_selector_past_the_candidates_is_stored_again() {
         let scope = scope("feat", None);
         let own = |extra: Option<u8>| {
-            let mut entries: Vec<IndexEntry> =
+            let mut entries: Vec<ListedEntry> =
                 (10..14).map(|byte| entry(byte, NOW - i64::from(byte))).collect();
             entries.extend(extra.map(|byte| entry(byte, NOW - 100)));
             entries
         };
         let main = |extra: Option<u8>| {
-            let mut entries: Vec<IndexEntry> =
+            let mut entries: Vec<ListedEntry> =
                 (20..24).map(|byte| entry(byte, NOW - i64::from(byte))).collect();
             entries.extend(extra.map(|byte| entry(byte, NOW - 100)));
             entries
@@ -1547,7 +1682,7 @@ mod tests {
         let used = Used {
             weak: digest(9),
             selector: digest(1),
-            trust: TrustClass::Shared,
+            trust: TrustClass::Shared("feat".into()),
             strong: digest(8),
             envs: digest(7),
         };
@@ -1592,13 +1727,13 @@ mod tests {
         assert_eq!(listed_selectors(&lists, &[computed(4)]), [digest(1), digest(3), digest(2)]);
 
         // A lineage keeps its turns however many newer entries another lists.
-        let main: Vec<IndexEntry> = (1..=8).map(|byte| entry(byte, i64::from(byte))).collect();
+        let main: Vec<ListedEntry> = (1..=8).map(|byte| entry(byte, i64::from(byte))).collect();
         let lists = [("feat".into(), vec![entry(0, 0)]), ("main".into(), main)];
         let listed = listed_selectors(&lists, &[]);
         assert_eq!(listed.len(), MAX_CANDIDATES);
         assert_eq!(listed[..3], [digest(0), digest(8), digest(7)]);
 
-        let many: Vec<IndexEntry> = (0..20).map(|byte| entry(byte, i64::from(byte))).collect();
+        let many: Vec<ListedEntry> = (0..20).map(|byte| entry(byte, i64::from(byte))).collect();
         let lists = [("main".into(), many)];
         assert_eq!(listed_selectors(&lists, &[]).len(), MAX_CANDIDATES);
     }
