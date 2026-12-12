@@ -31,7 +31,6 @@ $ vtt print-file src/a.txt
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `remote-cache-server stop`

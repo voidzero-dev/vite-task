@@ -9,7 +9,7 @@ A lookup tries eight selectors, and the lineages it reads take turns. The select
 
 ## `VP_REMOTE_CACHE=read-write ACTIONS_ID_TOKEN_REQUEST_TOKEN=pull-request VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run listed`
 
-The pull request builds branch `feature` for `main`. Its run stores the result, the selector for `parts/a.txt`, and an index entry for `feature`.
+The pull request builds branch `feature` for `main`. Its run stores the result and an index entry for `feature`, which carries the selector for `parts/a.txt`.
 
 ```
 $ vtt print-listed list.txt
@@ -19,7 +19,6 @@ a
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200 shared
 [remote-cache] POST /store 200 shared
 [remote-cache] POST /store 200 shared
 [remote-cache] POST /store 200 shared
@@ -43,7 +42,6 @@ b
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt write-file list.txt parts/c.txt`
@@ -60,7 +58,6 @@ c
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -81,7 +78,6 @@ d
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -106,7 +102,6 @@ e
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt write-file list.txt parts/f.txt`
@@ -126,7 +121,6 @@ f
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -153,7 +147,6 @@ g
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt write-file list.txt parts/h.txt`
@@ -175,7 +168,6 @@ h
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -204,7 +196,6 @@ i
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt write-file list.txt parts/a.txt`
@@ -228,14 +219,6 @@ a
 ---
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [-, -, -, -, -, -, -, -]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [shared -]
 [remote-cache] POST /fetch 200 exact [shared -]
 [remote-cache] POST /fetch 200 exact [shared -]
 [remote-cache] POST /fetch miss

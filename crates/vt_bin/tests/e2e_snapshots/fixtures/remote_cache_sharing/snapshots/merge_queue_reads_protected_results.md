@@ -19,7 +19,6 @@ $ vtt print-file src/a.txt
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vt cache clean`
@@ -38,7 +37,6 @@ $ vtt print-file src/a.txt ◉ remote cache hit, replaying
 1
 ---
 vt run: remote cache hit.
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 ```
