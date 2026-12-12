@@ -18,7 +18,6 @@ a
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt write-file list.txt parts/b.txt`
@@ -36,7 +35,6 @@ b
 
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -62,8 +60,6 @@ c
 
 [remote-cache] POST /fetch 200 exact [-, -]
 [remote-cache] POST /fetch 200 exact [-, -]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss

@@ -9,7 +9,7 @@ The files that `listed` reads depend on `list.txt`, so each list gives the task 
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run listed`
 
-The run stores the result, its selector, an index entry for the main branch, and its manifest.
+The run stores the result, an index entry for the main branch, which carries the selector, and its manifest.
 
 ```
 $ vtt print-listed list.txt
@@ -17,7 +17,6 @@ a
 
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -41,7 +40,6 @@ b
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vt cache clean`
@@ -51,7 +49,7 @@ b
 
 ## `remote-cache-server run vt run listed`
 
-The index lists two selectors. Both are fetched and observed here, and the result under the one that matches is a hit.
+The index lists two selectors and carries both, so the lookup fetches neither. Both are observed here, and the result under the one that matches is a hit.
 
 ```
 $ vtt print-listed list.txt ◉ remote cache hit, replaying
@@ -60,8 +58,6 @@ b
 ---
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [-, -]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss

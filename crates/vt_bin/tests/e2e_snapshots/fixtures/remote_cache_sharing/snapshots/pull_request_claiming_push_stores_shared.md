@@ -19,7 +19,6 @@ $ vtt print-file src/a.txt
 [remote-cache] POST /store 200 shared
 [remote-cache] POST /store 200 shared
 [remote-cache] POST /store 200 shared
-[remote-cache] POST /store 200 shared
 ```
 
 ## `vt cache clean`
@@ -38,7 +37,6 @@ $ vtt print-file src/a.txt
 1
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200

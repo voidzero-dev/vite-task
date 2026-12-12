@@ -19,7 +19,6 @@ $ tsc --incremental
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt replace-file-content src/b.ts 'a + 1' 'a + 2'`
@@ -38,7 +37,6 @@ $ tsc --incremental ○ cache miss: 'src/b.ts' modified, executing
 
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -75,8 +73,6 @@ $ tsc --incremental ◉ remote cache hit, replaying
 ---
 vt run: remote cache hit.
 [remote-cache] POST /fetch 200 exact [-, -]
-[remote-cache] POST /fetch 200 exact [-]
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [2]
 [remote-cache] POST /fetch miss
 [remote-cache] GET /blob/2 200
