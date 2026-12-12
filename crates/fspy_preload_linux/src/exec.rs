@@ -16,7 +16,7 @@ use fspy_nostd::{
 };
 use fspy_nostd_alloc::{CString, pooled_bump};
 use fspy_shared::ipc::AccessMode;
-use fspy_shared_unix::linux::{LAUNCH_ENV_NAME, Launch, MODE_NESTED};
+use fspy_shared_unix::linux::{LAUNCH_ENV_NAME, Launch, LaunchMode};
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use syscalls::Sysno;
 
@@ -113,13 +113,15 @@ pub unsafe fn handle(
 
     let runtime = runtime();
     let launch = Launch {
-        mode: MODE_NESTED,
-        sigmask: Some(sigmask),
-        bootstrap: runtime.bootstrap,
-        program: &exec.program,
+        mode: LaunchMode::Nested { sigmask },
+        channel: runtime.channel,
+        program: c_program.as_c_str().as_thin(),
     }
     .encode_in(&bump);
-    exec.envs.push((SliceExt::to_vec_in(LAUNCH_ENV_NAME, &bump), Some(launch)));
+    exec.envs.push((
+        SliceExt::to_vec_in(LAUNCH_ENV_NAME, &bump),
+        Some(SliceExt::to_vec_in(launch, &bump)),
+    ));
     exec.program = SliceExt::to_vec_in(runtime.launcher, &bump);
     let raw = RawExec::from_exec(exec);
     // SAFETY: `from_exec` built a C string and NULL-terminated arrays of C
