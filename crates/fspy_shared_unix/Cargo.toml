@@ -8,6 +8,7 @@ publish = false
 [target.'cfg(any(unix, target_os = "none"))'.dependencies]
 allocator-api2 = { workspace = true, features = ["alloc"] }
 base64 = { workspace = true }
+fspy_nostd = { workspace = true }
 fspy_shared = { workspace = true }
 wincode = { workspace = true, features = ["derive"] }
 
@@ -20,7 +21,6 @@ nix = { workspace = true, features = ["fs"] }
 anyhow = { workspace = true }
 bstr = { workspace = true, features = ["alloc", "std"] }
 fspy_exec = { workspace = true }
-fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 phf = { workspace = true, features = ["macros"] }
