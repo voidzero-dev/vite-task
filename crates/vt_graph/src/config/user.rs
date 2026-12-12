@@ -498,7 +498,9 @@ pub struct UserCacheSharingConfig {
     pub branch: Option<Str>,
 
     /// The branch this run's pull request targets. Defaults to the pull
-    /// request's base branch in GitHub Actions, and to none elsewhere.
+    /// request's base branch in GitHub Actions. Elsewhere it defaults to the
+    /// branch that `gh stack` records below the run's branch, and to none
+    /// for a branch of no stack.
     pub base_branch: Option<Str>,
 
     /// The repository's default branch. Defaults to the one GitHub Actions
