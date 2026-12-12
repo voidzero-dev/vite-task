@@ -314,6 +314,11 @@ pub enum Change {
     /// A file was added, removed, or changed. `added` also covers a new file in a directory
     /// the task listed.
     File { path: Str, change: HowChanged },
+
+    /// Files that the task's `input` globs match were added, removed, or changed. They
+    /// aren't named: the cached run comes from the remote cache, which keeps a digest of
+    /// those files without their paths.
+    InputFiles,
 }
 
 /// A task setting that affects caching.

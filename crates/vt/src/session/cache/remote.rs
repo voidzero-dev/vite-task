@@ -1,59 +1,69 @@
-//! The remote cache tier. After a local miss, the entry is fetched from the
-//! remote cache, and after a local update in `read-write` mode, the entry is
-//! uploaded to it. Entries are opaque bytes to the remote cache:
+//! The remote cache tier. After a local miss, a run looks its task up in the
+//! remote cache, and a run that writes to it uploads what it recorded
+//! locally. The remote cache holds four kinds of record, each under a
+//! 256-bit key (see [`super::model`]). Keys, values and blobs are opaque bytes
+//! to the server:
 //!
-//! | Field           | Contents                              |
-//! | --------------- | ------------------------------------- |
-//! | `key`           | Header + wincode(`CacheEntryKey`)     |
-//! | `secondary_key` | Header + wincode(`ExecutionCacheKey`) |
-//! | `value`         | zstd(wincode(`CacheEntryValue`))      |
-//! | blob            | The `.tar.zst` output archive         |
+//! | Record      | Value                                   | Blob               |
+//! | ----------- | --------------------------------------- | ------------------ |
+//! | Index entry | wincode([`IndexEntry`])                 |                    |
+//! | Selector    | zstd(wincode(`Selector`))               |                    |
+//! | Result      | zstd(wincode([`RemoteValue`]))          | The output archive |
+//! | Manifest    | zstd(wincode([`Manifest`]))             |                    |
 //!
-//! Both keys start with a header containing the cache schema version, the
-//! remote value format, and the target OS and architecture. Platforms share an
-//! endpoint's namespace, but their keys differ.
+//! A key keeps its newest entries. Under a result's key those are the states
+//! of the envs the task's tools asked for, which no key covers: a lookup
+//! takes the first entry whose envs match the current ones. Requests still carry an empty
+//! `secondary_key`, which servers that predate these records require, and a
+//! `fallback` response is a miss.
 
 mod retry;
 
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, Read as _, Write as _},
     sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
+use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument as _;
-use vt_path::AbsolutePath;
-use vt_plan::{
-    cache_metadata::ExecutionCacheKey,
-    remote_cache::{HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig},
+use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
+use vt_plan::remote_cache::{
+    HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig,
 };
 use vt_remote_cache::{
-    Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
-    RetryHint, TlsConfig,
+    Class, Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
+    PROTOCOL_VERSION, RetryHint, TlsConfig,
     auth::{Anonymous, Auth, GithubOidc},
 };
 use vt_str::Str;
-use wincode::{
-    SchemaWrite,
-    error::{WriteError, WriteResult},
-};
+use wincode::{SchemaRead, SchemaReadOwned, SchemaWrite, error::WriteError};
 
 use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableError};
 use super::{
-    BaselineDetails, CACHE_SCHEMA_VERSION, CacheEntryKey, CacheEntryValue, CacheMiss, Checked,
-    Comparison, TaskCacheConfig, archive, deserialize_cache, serialize_cache,
+    CacheEntryValue, CacheMiss, TaskCacheConfig, archive, deserialize_cache,
+    model::{Digest, Origin},
+    serialize_cache,
 };
+use crate::session::execute::{fingerprint::PostRunFingerprint, pipe::StdOutput};
 
 /// If set, remote cache retries use zero backoff delay while keeping
 /// production attempt counts and circuit-breaker thresholds. Internal: tests
 /// set this so retry and circuit-breaker scenarios run deterministically
 /// without sleeping.
 pub const NO_BACKOFF_ENV: &str = "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF";
+
+/// Maximum number of fetches in flight per endpoint. A lookup sends its index,
+/// selector and result fetches in parallel, and so do the other tasks that
+/// start with it. The reference server admits 32 reads per isolate and holds
+/// the rest for up to 10 seconds, which is also the fetch timeout.
+const MAX_CONCURRENT_FETCHES: usize = 16;
 
 /// Maximum number of concurrent remote cache uploads in flight per endpoint.
 ///
@@ -114,8 +124,10 @@ pub enum ReadError {
     Download(#[source] vt_remote_cache::Error),
     #[error("remote cache value is corrupt")]
     CorruptValue(#[source] DecodeValueError),
-    #[error("remote cache key is corrupt")]
-    CorruptKey(#[source] Option<wincode::error::ReadError>),
+    /// The value isn't the one its key names: a selector with another
+    /// digest, or a result whose recorded inputs give another fingerprint.
+    #[error("remote cache entry doesn't match its key")]
+    MismatchedKey,
     /// The value has an output archive but the entry has no blob, or the
     /// other way around.
     #[error("remote cache entry's blob doesn't match its value")]
@@ -148,7 +160,7 @@ impl RetryableError for ReadError {
             // so the endpoint is healthy and should close a half-open probe.
             Self::WriteArchive(_)
             | Self::CorruptValue(_)
-            | Self::CorruptKey(_)
+            | Self::MismatchedKey
             | Self::MismatchedBlob
             | Self::CorruptArchive(_)
             | Self::Validate(_) => RetryAction::Failed(RetryHint::Permanent),
@@ -181,84 +193,6 @@ pub enum DecodeValueError {
     Decode(wincode::error::ReadError),
 }
 
-/// An exact entry that passed validation. It's a hit once its blob, if any,
-/// is downloaded.
-#[derive(Debug)]
-pub(super) struct Restore {
-    pub value: CacheEntryValue,
-    pub blob_id: Option<Str>,
-    /// With `vp run -vv`, what the entry depends on.
-    pub baseline: Option<Arc<BaselineDetails>>,
-}
-
-/// Turn the result of a fetch into an entry to restore or a miss. An exact
-/// match's entries are checked newest first, and the first that passes is
-/// restored. `validate` checks an entry against the current execution, and
-/// `describe` describes it for `vp run -vv`. If no entry passes, the miss is
-/// the newest entry's: the changes it found, or a read failure if it doesn't
-/// decode, its blob doesn't match its value, or it can't be validated. A
-/// fallback's miss reason compares its key with `cache_key`, and no match is
-/// a miss without an entry. A failed fetch is a read failure.
-pub(super) fn resolve(
-    fetched: Result<Option<Fetched>, ReadError>,
-    cache_key: &CacheEntryKey,
-    mut validate: impl FnMut(&CacheEntryValue) -> anyhow::Result<Checked>,
-    mut describe: impl FnMut(&CacheEntryValue) -> Option<Arc<BaselineDetails>>,
-) -> Result<Restore, CacheMiss> {
-    let entries = match fetched.map_err(ReadError::into_miss)? {
-        Some(Fetched::Exact { entries }) => entries,
-        Some(Fetched::Fallback { key }) => {
-            let key = decode_key(&key).map_err(ReadError::into_miss)?;
-            return Err(CacheMiss::Changed(Comparison::of_key(&key, cache_key)));
-        }
-        None => return Err(CacheMiss::NotFound),
-    };
-    let mut newest_miss = None;
-    for (index, entry) in entries.into_iter().enumerate() {
-        let start = Instant::now();
-        let value_bytes = entry.value.len();
-        let checked = check_entry(entry, &mut validate, &mut describe);
-        tracing::debug!(
-            index,
-            value_bytes,
-            valid = checked.is_ok(),
-            elapsed = ?start.elapsed(),
-            "checked a remote cache entry"
-        );
-        match checked {
-            Ok(restore) => return Ok(restore),
-            Err(miss) => {
-                newest_miss.get_or_insert(miss);
-            }
-        }
-    }
-    // An exact match has at least one entry, so there is a newest miss.
-    Err(newest_miss.unwrap_or(CacheMiss::NotFound))
-}
-
-/// Check one entry of an exact match, as [`resolve`] describes.
-fn check_entry(
-    Entry { value, blob_id }: Entry,
-    validate: &mut impl FnMut(&CacheEntryValue) -> anyhow::Result<Checked>,
-    describe: &mut impl FnMut(&CacheEntryValue) -> Option<Arc<BaselineDetails>>,
-) -> Result<Restore, CacheMiss> {
-    let value = decode_value(&value).map_err(|err| ReadError::CorruptValue(err).into_miss())?;
-    if value.output_archive.is_some() != blob_id.is_some() {
-        return Err(ReadError::MismatchedBlob.into_miss());
-    }
-    match validate(&value) {
-        Ok(checked) if checked.changes.is_empty() => {
-            let baseline = describe(&value);
-            Ok(Restore { value, blob_id, baseline })
-        }
-        Ok(checked) => {
-            let baseline = describe(&value);
-            Err(CacheMiss::Changed(Comparison::of_value(&value, checked).with_baseline(baseline)))
-        }
-        Err(err) => Err(ReadError::Validate(err).into_miss()),
-    }
-}
-
 /// An endpoint, its auth, and its custom headers. Each has its own client.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ClientKey {
@@ -270,8 +204,10 @@ struct ClientKey {
 /// Per-endpoint client and session resilience state (upload concurrency cap,
 /// `429` cooldown gates, and read/store outage circuit breakers).
 #[derive(Debug)]
-struct RemoteEndpoint {
+pub(super) struct RemoteEndpoint {
     client: Client,
+    /// Bounds the fetches in flight for this endpoint.
+    fetch_permits: Semaphore,
     /// Bounds concurrent uploads in flight for this endpoint.
     store_permits: Semaphore,
     /// Shared cooldown for `429 Too Many Requests` on read operations so
@@ -301,6 +237,7 @@ impl RemoteEndpoint {
             Client::new(&remote_config.url, build_auth(&remote_config.auth), headers, tls)?;
         Ok(Self {
             client,
+            fetch_permits: Semaphore::new(MAX_CONCURRENT_FETCHES),
             store_permits: Semaphore::new(MAX_CONCURRENT_STORES),
             read_rate_limit: RateLimit::default(),
             store_rate_limit: RateLimit::default(),
@@ -310,13 +247,22 @@ impl RemoteEndpoint {
         })
     }
 
-    async fn fetch(
+    /// Fetch the entries stored under `key` by runs of the classes in
+    /// `accept`: those of the first class first, newest first within a
+    /// class. None when the server has no such entry. Stops when
+    /// `cancel_token` is cancelled.
+    pub(super) async fn fetch(
         &self,
-        key: &[u8],
-        secondary_key: &[u8],
+        key: &Digest,
+        accept: &[Class],
         cancel_token: &CancellationToken,
-    ) -> Result<Option<Fetched>, ReadError> {
-        retry::run(
+    ) -> Result<Vec<Entry>, ReadError> {
+        let permit = cancel_token
+            .run_until_cancelled(self.fetch_permits.acquire())
+            .await
+            .ok_or(ReadError::Cancelled)?
+            .expect("fetch semaphore is never closed");
+        let fetched = retry::run(
             "fetch",
             self.retry.read,
             &self.read_rate_limit,
@@ -324,13 +270,20 @@ impl RemoteEndpoint {
             cancel_token,
             || async {
                 cancel_token
-                    .run_until_cancelled(self.client.fetch(key, secondary_key))
+                    .run_until_cancelled(self.client.fetch(key.as_bytes(), accept))
                     .await
                     .ok_or(ReadError::Cancelled)?
                     .map_err(ReadError::Fetch)
             },
         )
-        .await
+        .await;
+        drop(permit);
+        Ok(match fetched? {
+            Some(Fetched::Exact { entries }) => entries,
+            // A server that still associates keys answers a miss with the
+            // key last stored for the empty `secondary_key`.
+            Some(Fetched::Fallback { .. }) | None => Vec::new(),
+        })
     }
 
     async fn download_checked(
@@ -353,10 +306,18 @@ impl RemoteEndpoint {
         .await
     }
 
-    async fn store(
+    /// The protocol version the server implements, going by its answers so
+    /// far. `None` before the first.
+    pub(super) fn server_protocol(&self) -> Option<u32> {
+        self.client.server_protocol()
+    }
+
+    /// Add an entry holding `value`, and the file at `blob` if any, to the
+    /// entries stored under `key`. The server puts it in the partition of
+    /// the class it takes from the run's credentials.
+    pub(super) async fn store(
         &self,
-        key: &[u8],
-        secondary_key: &[u8],
+        key: &Digest,
         value: &[u8],
         blob: Option<&AbsolutePath>,
     ) -> Result<(), UploadError> {
@@ -374,10 +335,7 @@ impl RemoteEndpoint {
             &self.store_outage,
             &never_cancel,
             || async {
-                self.client
-                    .store(key, secondary_key, value, blob)
-                    .await
-                    .map_err(UploadError::Remote)
+                self.client.store(key.as_bytes(), value, blob).await.map_err(UploadError::Remote)
             },
         )
         .await;
@@ -418,7 +376,8 @@ impl RemoteClients {
         }
     }
 
-    fn endpoint(
+    /// The client for the remote cache that `remote_config` configures.
+    pub(super) fn endpoint(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
     ) -> Result<Arc<RemoteEndpoint>, vt_remote_cache::Error> {
@@ -438,44 +397,36 @@ impl RemoteClients {
         Ok(endpoint)
     }
 
-    /// Fetch the entries stored under `cache_key` in the remote cache that
-    /// `remote_config` configures, falling back to the key last stored for
-    /// `execution_cache_key`. Returns `None` if neither key matched. Stops
-    /// when `cancel_token` is cancelled.
-    pub(super) async fn fetch(
-        &self,
-        remote_config: &ResolvedRemoteCacheConfig,
-        cache_key: &CacheEntryKey,
-        execution_cache_key: &ExecutionCacheKey,
-        cancel_token: &CancellationToken,
-    ) -> Result<Option<Fetched>, ReadError> {
-        let endpoint = self.endpoint(remote_config).map_err(ReadError::Fetch)?;
-        let key = encode_key(cache_key)?;
-        let secondary_key = encode_key(execution_cache_key)?;
-        endpoint.fetch(&key, &secondary_key, cancel_token).await
+    /// The protocol version of the oldest server that answered this run, if
+    /// that is below [`PROTOCOL_VERSION`], the one this client speaks.
+    pub(super) fn old_server_protocol(&self) -> Option<u32> {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(|endpoint| endpoint.server_protocol())
+            .min()
+            .filter(|version| *version < PROTOCOL_VERSION)
     }
+}
 
-    /// Download the blob `blob_id` from the remote cache that `remote_config`
-    /// configures into `cache_dir`, checking that it decodes as an output
-    /// archive as it arrives. It's downloaded to a `.tmp` file, which is
-    /// renamed once the check passes and removed otherwise, such as when
-    /// `cancel_token` is cancelled. Returns the archive's file name.
+impl RemoteEndpoint {
+    /// Download the blob `blob_id` to `archive_path` in the local store,
+    /// checking that it decodes as an output archive as it arrives. It's
+    /// downloaded to a `.tmp` file next to it, which is renamed once the
+    /// check passes and removed otherwise, such as when `cancel_token` is
+    /// cancelled.
     pub(super) async fn download_archive(
         &self,
-        remote_config: &ResolvedRemoteCacheConfig,
         blob_id: &str,
-        cache_dir: &AbsolutePath,
+        archive_path: &AbsolutePath,
         cancel_token: &CancellationToken,
-    ) -> Result<Str, ReadError> {
+    ) -> Result<(), ReadError> {
         let start = Instant::now();
-        let endpoint = self.endpoint(remote_config).map_err(ReadError::Download)?;
-        let archive_name = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
-        let archive_path = cache_dir.join(archive_name.as_str());
-        let temp_path = cache_dir.join(vt_str::format!("{archive_name}.tmp").as_str());
+        let temp_path = temp_archive_path(archive_path).map_err(ReadError::WriteArchive)?;
         let result =
-            endpoint.download_checked(blob_id, &temp_path, cancel_token).await.and_then(|()| {
-                std::fs::rename(temp_path.as_path(), archive_path.as_path())
-                    .map_err(ReadError::WriteArchive)
+            self.download_checked(blob_id, &temp_path, cancel_token).await.and_then(|()| {
+                super::place_archive(&temp_path, archive_path).map_err(ReadError::WriteArchive)
             });
         if result.is_err() {
             // Best-effort cleanup: the file may not have been created.
@@ -483,41 +434,21 @@ impl RemoteClients {
         }
         tracing::debug!(
             ok = result.is_ok(),
-            bytes = result.as_ref().ok().and_then(|&()| archive::file_size(&archive_path)),
+            bytes = result.as_ref().ok().and_then(|&()| archive::file_size(archive_path)),
             elapsed = ?start.elapsed(),
             "downloaded an output archive"
         );
-        result.map(|()| archive_name)
+        result
     }
+}
 
-    /// Prepare to upload an entry that was just recorded locally, along with
-    /// its output archive in `cache_dir`, to the remote cache that
-    /// `remote_config` configures: get its client and encode the entry.
-    /// Nothing is sent until the returned future is polled, so an invalid
-    /// endpoint or an entry that doesn't encode fails here. The future owns
-    /// everything the upload needs, so it can run in a spawned task.
-    pub(super) fn prepare_upload(
-        &self,
-        remote_config: &ResolvedRemoteCacheConfig,
-        cache_key: &CacheEntryKey,
-        execution_cache_key: &ExecutionCacheKey,
-        cache_value: &CacheEntryValue,
-        cache_dir: &AbsolutePath,
-    ) -> Result<impl Future<Output = Result<(), UploadError>> + Send + use<>, UploadError> {
-        let start = Instant::now();
-        let endpoint = self.endpoint(remote_config)?;
-        let key = encode_key(cache_key)?;
-        let secondary_key = encode_key(execution_cache_key)?;
-        let value = encode_value(cache_value)?;
-        let archive = cache_value.output_archive.as_ref().map(|name| cache_dir.join(name.as_str()));
-        tracing::debug!(
-            value_bytes = value.len(),
-            archive = archive.is_some(),
-            elapsed = ?start.elapsed(),
-            "prepared a remote cache upload"
-        );
-        Ok(async move { endpoint.store(&key, &secondary_key, &value, archive.as_deref()).await })
-    }
+/// A new path next to `archive_path` to write the archive to before it takes
+/// its name, in a folder created for it. Trimming removes one that a stopped
+/// run left behind.
+pub(super) fn temp_archive_path(archive_path: &AbsolutePath) -> io::Result<AbsolutePathBuf> {
+    let folder = archive_path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(folder.as_path())?;
+    Ok(folder.join(vt_str::format!("{}.tmp", uuid::Uuid::new_v4()).as_str()))
 }
 
 /// Convert custom headers into a `reqwest` [`HeaderMap`] with every value
@@ -733,19 +664,26 @@ const VALUE_COMPRESSION_LEVEL: i32 = zstd::DEFAULT_COMPRESSION_LEVEL;
 /// no client would read them back.
 const MAX_VALUE_SIZE: u64 = 32 << 20;
 
-/// Encode a value as it's stored in the remote cache.
-fn encode_value(value: &CacheEntryValue) -> Result<Vec<u8>, UploadError> {
-    let serialized = serialize_cache(value)?;
+/// Compress an encoded record as the remote cache and the local store's
+/// `selectors` table hold it.
+pub(super) fn compress_record<T>(record: &T) -> Result<Vec<u8>, UploadError>
+where
+    T: SchemaWrite<TaskCacheConfig, Src = T>,
+{
+    let serialized = serialize_cache(record)?;
     if u64::try_from(serialized.len()).map_or(true, |len| len > MAX_VALUE_SIZE) {
         return Err(UploadError::TooLarge);
     }
     zstd::bulk::compress(&serialized, VALUE_COMPRESSION_LEVEL).map_err(UploadError::Compress)
 }
 
-/// Decode a value stored in the remote cache. It's decompressed through a
-/// reader that stops after [`MAX_VALUE_SIZE`] bytes, whatever size its frame
-/// declares.
-fn decode_value(bytes: &[u8]) -> Result<CacheEntryValue, DecodeValueError> {
+/// Decode a record that [`compress_record`] compressed. It's decompressed
+/// through a reader that stops after [`MAX_VALUE_SIZE`] bytes, whatever size
+/// its frame declares.
+pub(super) fn decompress_record<T>(bytes: &[u8]) -> Result<T, DecodeValueError>
+where
+    T: SchemaReadOwned<TaskCacheConfig, Dst = T>,
+{
     let decoder = zstd::Decoder::with_buffer(bytes).map_err(DecodeValueError::Decompress)?;
     let mut reader = decoder.take(MAX_VALUE_SIZE + 1);
     let mut decompressed = Vec::new();
@@ -756,69 +694,127 @@ fn decode_value(bytes: &[u8]) -> Result<CacheEntryValue, DecodeValueError> {
     deserialize_cache(&decompressed).map_err(DecodeValueError::Decode)
 }
 
-/// Bump this whenever the remote value encoding changes incompatibly. Both
-/// keys carry it, so clients that encode values differently never share
-/// entries, and never push out each other's.
-const REMOTE_VALUE_FORMAT: u32 = 1;
-
-#[derive(SchemaWrite)]
-struct KeyHeader {
-    cache_schema_version: u32,
-    remote_value_format: u32,
-    os: Str,
-    arch: Str,
+/// A result as the remote cache holds it: a [`CacheEntryValue`] without the
+/// list of files that matched the input globs.
+///
+/// The result's key covers those files through the pre-run fingerprint, so a
+/// run that finds the result matched the same ones. The list would cost every
+/// reader a few bytes for each file a glob matches, whether the task reads
+/// the file or not.
+#[derive(Debug, SchemaWrite, SchemaRead)]
+pub(super) struct RemoteValue {
+    pub post_run_fingerprint: PostRunFingerprint,
+    pub std_outputs: Arc<[StdOutput]>,
+    pub duration: Duration,
+    /// As [`CacheEntryValue::output_archive`], in the store of the run that
+    /// stored the result. A reader only takes from it whether the result has
+    /// an archive.
+    pub output_archive: Option<Str>,
+    pub origin: Origin,
 }
 
-/// The key header for this build.
-fn encode_header() -> WriteResult<Vec<u8>> {
-    serialize_cache(&KeyHeader {
-        cache_schema_version: CACHE_SCHEMA_VERSION,
-        remote_value_format: REMOTE_VALUE_FORMAT,
-        os: Str::from(std::env::consts::OS),
-        arch: Str::from(std::env::consts::ARCH),
+impl RemoteValue {
+    /// The result with `globbed_inputs`, the files matching the input globs
+    /// of the execution that found it.
+    pub(super) fn into_value(
+        self,
+        globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+    ) -> CacheEntryValue {
+        let Self { post_run_fingerprint, std_outputs, duration, output_archive, origin } = self;
+        CacheEntryValue {
+            post_run_fingerprint,
+            std_outputs,
+            duration,
+            globbed_inputs,
+            output_archive,
+            origin,
+        }
+    }
+}
+
+/// Encode a result as it's stored in the remote cache: without the files
+/// that matched its input globs.
+pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadError> {
+    let CacheEntryValue {
+        post_run_fingerprint,
+        std_outputs,
+        duration,
+        globbed_inputs: _,
+        output_archive,
+        origin,
+    } = value;
+    compress_record(&RemoteValue {
+        post_run_fingerprint,
+        std_outputs,
+        duration,
+        output_archive,
+        origin,
     })
 }
 
-/// Encode a key with the header for this build.
-fn encode_key<K: SchemaWrite<TaskCacheConfig, Src = K>>(key: &K) -> WriteResult<Vec<u8>> {
-    let mut bytes = encode_header()?;
-    bytes.extend(serialize_cache(key)?);
-    Ok(bytes)
+/// Decode a result stored in the remote cache.
+pub(super) fn decode_value(bytes: &[u8]) -> Result<RemoteValue, DecodeValueError> {
+    decompress_record(bytes)
 }
 
-/// Decode a key stored with the header for this build.
-fn decode_key(bytes: &[u8]) -> Result<CacheEntryKey, ReadError> {
-    let header = encode_header()?;
-    let key = bytes.strip_prefix(header.as_slice()).ok_or(ReadError::CorruptKey(None))?;
-    deserialize_cache(key).map_err(|err| ReadError::CorruptKey(Some(err)))
+/// One entry of a lineage's list for a weak fingerprint: a selector that a
+/// run of that lineage recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]
+pub(super) struct IndexEntry {
+    pub selector: Digest,
+    /// When the entry was stored, in seconds since the Unix epoch. The
+    /// client stores a fresh entry once the newest is half the retention old.
+    pub created: i64,
+}
+
+impl IndexEntry {
+    pub(super) fn encode(&self) -> Result<Vec<u8>, UploadError> {
+        Ok(serialize_cache(self)?)
+    }
+
+    /// The entries of a fetched list that decode, newest first.
+    pub(super) fn decode_all(entries: &[Entry]) -> Vec<Self> {
+        entries.iter().filter_map(|entry| deserialize_cache(&entry.value).ok()).collect()
+    }
+}
+
+/// What one run of a lineage did, for explaining a miss on a machine that
+/// has no run of its own to compare with.
+#[derive(Debug, Clone, PartialEq, Eq, SchemaWrite, SchemaRead, Serialize)]
+pub(super) struct Manifest {
+    /// When the run ended, in seconds since the Unix epoch.
+    pub created: i64,
+    pub tasks: Vec<ManifestTask>,
+}
+
+/// One task of a run manifest.
+#[derive(Debug, Clone, PartialEq, Eq, SchemaWrite, SchemaRead, Serialize)]
+pub(super) struct ManifestTask {
+    /// The encoded task identity.
+    pub task: Vec<u8>,
+    /// The encoded `CacheEntryKey`: the run's weak-fingerprint fields.
+    pub key: Vec<u8>,
+    /// The run's pre-run fingerprint. With an equal `key`, another one says
+    /// that the files matching the task's input globs changed.
+    pub pre_run: Digest,
+    pub selector: Digest,
+    pub strong: Digest,
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap,
         net::TcpListener,
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
 
     use tokio::sync::oneshot;
-    use vt_glob::path::PathGlobSet;
-    use vt_graph::config::ResolvedGlobConfig;
-    use vt_path::{AbsolutePathBuf, RelativePathBuf};
-    use vt_plan::{
-        cache_metadata::{EnvValueHash, SpawnFingerprint},
-        remote_cache::{GithubOidcAuth, RemoteCacheAccess, Secret},
-    };
+    use vt_plan::remote_cache::{GithubOidcAuth, RemoteCacheAccess, Secret};
+    use vt_str::Str;
 
     use super::{retry::RetryPolicy, *};
-    use crate::session::{
-        cache::{Change, FileCheck, InputChangeKind},
-        execute::{
-            fingerprint::{PostRunFingerprint, TrackedEnvQuery},
-            pipe::{OutputKind, StdOutput},
-        },
-    };
+    use crate::session::execute::selector::Selector;
 
     /// Zero-delay retry config with production attempt counts so tests
     /// exercise the full retry loop without sleeping.
@@ -831,385 +827,119 @@ mod tests {
         ..FAST_RETRY
     };
 
-    /// A key whose spawn fingerprint runs `vtt build`. `SpawnFingerprint`'s
-    /// fields are private to `vt_plan`, so it's decoded from types with the
-    /// same encoding. Update them if `SpawnFingerprint` changes.
-    fn cache_key(input_config: ResolvedGlobConfig) -> CacheEntryKey {
-        #[derive(SchemaWrite)]
-        enum ProgramFingerprintLayout {
-            OutsideWorkspace { program_name: Str },
-        }
-        #[derive(SchemaWrite)]
-        struct SpawnFingerprintLayout {
-            cwd: RelativePathBuf,
-            program_fingerprint: ProgramFingerprintLayout,
-            args: Arc<[Str]>,
-            fingerprinted_envs: BTreeMap<Str, EnvValueHash>,
-            untracked_env_config: Arc<[Str]>,
-        }
+    /// The key the tests fetch and store under.
+    fn key() -> Digest {
+        Digest::from_slice(&[7; Digest::LEN]).unwrap()
+    }
 
-        let layout = SpawnFingerprintLayout {
-            cwd: RelativePathBuf::default(),
-            program_fingerprint: ProgramFingerprintLayout::OutsideWorkspace {
-                program_name: Str::from("vtt"),
-            },
-            args: Arc::from([Str::from("build")]),
-            fingerprinted_envs: BTreeMap::new(),
-            untracked_env_config: Arc::from([]),
+    /// Where the tests download an archive to, in the store folder `dir`.
+    fn archive_path(dir: &AbsolutePath) -> AbsolutePathBuf {
+        dir.join("archives/07/archive.tar.zst")
+    }
+
+    /// The number of files next to [`archive_path`], or 0 without its folder.
+    fn archive_files(dir: &AbsolutePath) -> usize {
+        let folder = dir.join("archives/07");
+        std::fs::read_dir(folder.as_path()).map_or(0, Iterator::count)
+    }
+
+    #[test]
+    fn selector_round_trips() {
+        let selector = Selector::default();
+        let encoded = compress_record(&selector).unwrap();
+        assert_eq!(decompress_record::<Selector>(&encoded).unwrap(), selector);
+    }
+
+    /// A result in the remote cache goes without the files that matched its
+    /// input globs, and the reader fills them in from its workspace.
+    #[test]
+    fn a_remote_result_leaves_out_the_matched_files() {
+        let files = |count: u64| -> BTreeMap<RelativePathBuf, u64> {
+            (0..count)
+                .map(|index| {
+                    let path = vt_str::format!("src/components/file-{index}.tsx");
+                    (RelativePathBuf::new(path.as_str()).unwrap(), index)
+                })
+                .collect()
         };
-        let spawn_fingerprint: SpawnFingerprint =
-            deserialize_cache(&serialize_cache(&layout).unwrap()).unwrap();
-        CacheEntryKey {
-            spawn_fingerprint,
-            input_config,
-            output_config: ResolvedGlobConfig::default_auto(),
-        }
-    }
-
-    fn cache_value() -> CacheEntryValue {
-        CacheEntryValue {
+        let result = |globbed_inputs| CacheEntryValue {
             post_run_fingerprint: PostRunFingerprint::default(),
-            std_outputs: Arc::new([StdOutput {
-                kind: OutputKind::StdOut,
-                content: b"built\n".to_vec(),
-            }]),
-            duration: Duration::from_millis(5),
-            globbed_inputs: BTreeMap::new(),
-            output_archive: Some(Str::from("uploader.tar.zst")),
-        }
-    }
+            std_outputs: Arc::new([]),
+            duration: Duration::from_millis(7),
+            globbed_inputs,
+            output_archive: Some(Str::from("archives/ab/result.tar.zst")),
+            origin: Origin::unknown(),
+        };
+        let encoded = encode_value(result(files(1000))).unwrap();
+        assert_eq!(encoded, encode_value(result(BTreeMap::new())).unwrap());
 
-    /// An entry with `value`, encoded as uploads encode it, and the blob
-    /// `blob_id`.
-    fn entry(value: &CacheEntryValue, blob_id: &str) -> Entry {
-        Entry { value: encode_value(value).unwrap(), blob_id: Some(Str::from(blob_id)) }
-    }
-
-    fn exact(value: &CacheEntryValue) -> Fetched {
-        Fetched::Exact { entries: vec![entry(value, "1")] }
-    }
-
-    /// `cache_value()` with `inputs` as its globbed inputs, each with hash 1.
-    fn with_inputs(inputs: &[&str]) -> CacheEntryValue {
-        let globbed_inputs =
-            inputs.iter().map(|path| (RelativePathBuf::new(*path).unwrap(), 1)).collect();
-        CacheEntryValue { globbed_inputs, ..cache_value() }
-    }
-
-    fn inputs(paths: &[&str]) -> BTreeMap<RelativePathBuf, u64> {
-        with_inputs(paths).globbed_inputs
-    }
-
-    /// The path of an added input, which `miss` must be.
-    fn added_input(miss: &CacheMiss) -> &str {
-        match miss {
-            CacheMiss::Changed(comparison) => match comparison.changes.as_slice() {
-                [Change::File { kind: InputChangeKind::Added, path }] => path.as_str(),
-                changes => panic!("expected an added input, got {changes:?}"),
-            },
-            miss => panic!("expected an added input, got {miss:?}"),
-        }
-    }
-
-    /// Validate as `try_hit_remote` does, with no envs and `globbed_inputs` as
-    /// the current inputs.
-    fn validate_against(
-        globbed_inputs: BTreeMap<RelativePathBuf, u64>,
-    ) -> impl FnMut(&CacheEntryValue) -> anyhow::Result<Checked> {
-        move |value| {
-            let workspace_root = vt_path::current_dir().unwrap();
-            value.validate(
-                &FxHashMap::default(),
-                &globbed_inputs,
-                &PathGlobSet::default(),
-                &workspace_root,
-                None,
-                FileCheck::First,
-            )
-        }
-    }
-
-    const fn no_baseline(_: &CacheEntryValue) -> Option<Arc<BaselineDetails>> {
-        None
-    }
-
-    fn not_validated(_: &CacheEntryValue) -> anyhow::Result<Checked> {
-        panic!("only exact entries that decode and match their blob are validated")
-    }
-
-    fn read_failure(miss: CacheMiss) -> Str {
-        match miss {
-            CacheMiss::RemoteReadFailed(error) => vt_str::format!("{error}"),
-            miss => panic!("expected a read failure, got {miss:?}"),
-        }
-    }
-
-    /// The read failure of an exact match whose only entry is `value`, without
-    /// a blob. It must be "remote cache value is corrupt".
-    fn corrupt_value(value: Vec<u8>) -> Arc<ReadError> {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let fetched = Ok(Some(Fetched::Exact { entries: vec![Entry { value, blob_id: None }] }));
-        match resolve(fetched, &key, not_validated, no_baseline).unwrap_err() {
-            CacheMiss::RemoteReadFailed(error) => {
-                assert_eq!(vt_str::format!("{error}"), "remote cache value is corrupt");
-                error
-            }
-            miss => panic!("expected a read failure, got {miss:?}"),
-        }
+        let decoded = decode_value(&encoded).unwrap().into_value(files(2));
+        assert_eq!(decoded.globbed_inputs, files(2));
+        assert_eq!(decoded.duration, Duration::from_millis(7));
+        assert_eq!(decoded.output_archive.as_deref(), Some("archives/ab/result.tar.zst"));
     }
 
     #[test]
-    fn exact_entry_that_validates_is_restored() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let restore = resolve(
-            Ok(Some(exact(&cache_value()))),
-            &key,
-            validate_against(BTreeMap::new()),
-            no_baseline,
-        )
-        .unwrap();
-        assert_eq!(restore.blob_id.as_deref(), Some("1"));
-        assert_eq!(restore.value.std_outputs[0].content, b"built\n");
-        assert_eq!(restore.value.duration, Duration::from_millis(5));
-    }
-
-    #[test]
-    fn exact_entry_that_fails_validation_is_a_mismatch() {
-        let current_inputs = BTreeMap::from([(RelativePathBuf::new("src/a.txt").unwrap(), 1)]);
-        let miss = resolve(
-            Ok(Some(exact(&cache_value()))),
-            &cache_key(ResolvedGlobConfig::default_auto()),
-            validate_against(current_inputs),
-            no_baseline,
-        )
-        .unwrap_err();
-        let CacheMiss::Changed(comparison) = &miss else { panic!("{miss:?}") };
-        assert!(
-            matches!(
-                comparison.changes.as_slice(),
-                [Change::File { kind: InputChangeKind::Added, path }] if path.as_str() == "src/a.txt"
-            ),
-            "{miss:?}"
-        );
-    }
-
-    #[test]
-    fn newest_entry_that_validates_is_restored() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let entries = vec![entry(&cache_value(), "2"), entry(&cache_value(), "1")];
-        let restore = resolve(
-            Ok(Some(Fetched::Exact { entries })),
-            &key,
-            validate_against(BTreeMap::new()),
-            no_baseline,
-        )
-        .unwrap();
-        assert_eq!(restore.blob_id.as_deref(), Some("2"));
-    }
-
-    #[test]
-    fn older_entry_that_validates_is_restored_after_newer_ones_fail() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let entries = vec![
-            entry(&with_inputs(&["src/c.txt"]), "4"),
-            Entry { value: b"not a cache value".to_vec(), blob_id: Some(Str::from("3")) },
-            entry(&with_inputs(&["src/a.txt"]), "2"),
-            entry(&with_inputs(&["src/a.txt"]), "1"),
-        ];
-        let mut validated = 0;
-        let mut validate = validate_against(inputs(&["src/a.txt"]));
-        let restore = resolve(
-            Ok(Some(Fetched::Exact { entries })),
-            &key,
-            |value| {
-                validated += 1;
-                validate(value)
-            },
-            no_baseline,
-        )
-        .unwrap();
-        assert_eq!(restore.blob_id.as_deref(), Some("2"));
-        // The corrupt entry isn't validated, and the entry after the restored
-        // one isn't checked.
-        assert_eq!(validated, 2);
-    }
-
-    #[test]
-    fn newest_entry_explains_the_miss_when_none_validates() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let entries = vec![entry(&cache_value(), "2"), entry(&with_inputs(&["src/b.txt"]), "1")];
-        let miss = resolve(
-            Ok(Some(Fetched::Exact { entries })),
-            &key,
-            validate_against(inputs(&["src/a.txt"])),
-            no_baseline,
-        )
-        .unwrap_err();
-        assert_eq!(added_input(&miss), "src/a.txt");
-
-        let entries = vec![
-            Entry { value: b"not a cache value".to_vec(), blob_id: None },
-            entry(&cache_value(), "1"),
-        ];
-        let miss = resolve(
-            Ok(Some(Fetched::Exact { entries })),
-            &key,
-            validate_against(inputs(&["src/a.txt"])),
-            no_baseline,
-        )
-        .unwrap_err();
-        assert_eq!(read_failure(miss), "remote cache value is corrupt");
-    }
-
-    #[test]
-    fn exact_entry_that_cannot_be_validated_is_a_read_failure() {
-        // The stored env query isn't a valid glob, so validating it errors.
-        let mut value = cache_value();
-        value
-            .post_run_fingerprint
-            .tracked_env_queries
-            .insert(TrackedEnvQuery::Glob(Str::from("PROBE_[")), BTreeMap::new());
-        let miss = resolve(
-            Ok(Some(exact(&value))),
-            &cache_key(ResolvedGlobConfig::default_auto()),
-            validate_against(BTreeMap::new()),
-            no_baseline,
-        )
-        .unwrap_err();
-        assert_eq!(read_failure(miss), "remote cache entry couldn't be validated");
-    }
-
-    #[test]
-    fn fallback_is_a_mismatch_with_the_stored_key() {
-        let stored_key = encode_key(&cache_key(ResolvedGlobConfig::default_auto())).unwrap();
-        let mut input_config = ResolvedGlobConfig::default_auto();
-        input_config.positive_globs.insert(Str::from("src/**"));
-        let miss = resolve(
-            Ok(Some(Fetched::Fallback { key: stored_key })),
-            &cache_key(input_config),
-            not_validated,
-            no_baseline,
-        )
-        .unwrap_err();
-        // Only the keys are compared, so the files may have changed too, and
-        // there's no run to take a duration from.
-        assert!(
-            matches!(
-                &miss,
-                CacheMiss::Changed(comparison) if comparison.changes == [Change::InputConfig]
-                    && comparison.changes_partial
-                    && comparison.baseline_duration.is_none()
-            ),
-            "{miss:?}"
-        );
-    }
-
-    #[test]
-    fn no_match_is_a_miss_without_an_entry() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let miss = resolve(Ok(None), &key, not_validated, no_baseline).unwrap_err();
-        assert!(matches!(miss, CacheMiss::NotFound), "{miss:?}");
-    }
-
-    #[test]
-    fn failed_fetch_is_a_read_failure() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let fetched = Err(ReadError::Fetch(vt_remote_cache::Error::InvalidEndpoint(None)));
-        let miss = resolve(fetched, &key, not_validated, no_baseline).unwrap_err();
-        assert_eq!(read_failure(miss), "remote cache fetch failed");
-    }
-
-    #[test]
-    fn uploaded_value_round_trips() {
-        let value = cache_value();
-        let encoded = encode_value(&value).unwrap();
-        let serialized = serialize_cache(&value).unwrap();
-        assert_eq!(zstd::decode_all(encoded.as_slice()).unwrap(), serialized);
-        assert_eq!(serialize_cache(&decode_value(&encoded).unwrap()).unwrap(), serialized);
-    }
-
-    #[test]
-    fn value_that_is_not_zstd_is_corrupt() {
-        let uncompressed = serialize_cache(&cache_value()).unwrap();
-        let encoded = encode_value(&cache_value()).unwrap();
+    fn record_that_is_not_zstd_is_corrupt() {
+        let encoded = compress_record(&Selector::default()).unwrap();
         let truncated = encoded[..encoded.len() - 1].to_vec();
         let trailing = [encoded.as_slice(), b"\0"].concat();
-        for value in [b"not a cache value".to_vec(), uncompressed, truncated, trailing] {
-            let error = corrupt_value(value);
-            assert!(
-                matches!(*error, ReadError::CorruptValue(DecodeValueError::Decompress(_))),
-                "{error:?}"
-            );
+        for bytes in [b"not a record".to_vec(), truncated, trailing] {
+            let error = decompress_record::<Selector>(&bytes).unwrap_err();
+            assert!(matches!(error, DecodeValueError::Decompress(_)), "{error:?}");
         }
     }
 
     #[test]
-    fn value_past_the_limit_is_not_uploaded_and_reads_as_corrupt() {
-        let content = vec![b'a'; usize::try_from(MAX_VALUE_SIZE).unwrap()];
-        let value = CacheEntryValue {
-            std_outputs: Arc::new([StdOutput { kind: OutputKind::StdOut, content }]),
-            output_archive: None,
-            ..cache_value()
-        };
-        assert!(matches!(encode_value(&value), Err(UploadError::TooLarge)));
+    fn compressed_bytes_that_are_not_the_record_are_corrupt() {
+        let mut trailing = serialize_cache(&Selector::default()).unwrap();
+        trailing.push(0);
+        for bytes in [b"not a record".as_slice(), &trailing] {
+            let compressed = zstd::bulk::compress(bytes, VALUE_COMPRESSION_LEVEL).unwrap();
+            let error = decompress_record::<Selector>(&compressed).unwrap_err();
+            assert!(matches!(error, DecodeValueError::Decode(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn record_past_the_limit_is_not_stored_and_reads_as_corrupt() {
+        let content = vec![b'a'; usize::try_from(MAX_VALUE_SIZE).unwrap() + 1];
+        assert!(matches!(compress_record(&content), Err(UploadError::TooLarge)));
         // As a broken server could send it. It would decode if it weren't too
         // large.
         let compressed =
-            zstd::bulk::compress(&serialize_cache(&value).unwrap(), VALUE_COMPRESSION_LEVEL)
+            zstd::bulk::compress(&serialize_cache(&content).unwrap(), VALUE_COMPRESSION_LEVEL)
                 .unwrap();
-        let error = corrupt_value(compressed);
-        assert!(matches!(*error, ReadError::CorruptValue(DecodeValueError::TooLarge)), "{error:?}");
+        let error = decompress_record::<Vec<u8>>(&compressed).unwrap_err();
+        assert!(matches!(error, DecodeValueError::TooLarge), "{error:?}");
+    }
+
+    /// A lineage's list holds entries that any writer stored. One that
+    /// doesn't decode is skipped, and the rest still lead to their selectors.
+    #[test]
+    fn index_entries_that_do_not_decode_are_skipped() {
+        let entry = IndexEntry { selector: key(), created: 42 };
+        let entries = [
+            Entry { value: b"not an entry".to_vec(), blob_id: None, class: None },
+            Entry { value: entry.encode().unwrap(), blob_id: None, class: None },
+        ];
+        assert_eq!(IndexEntry::decode_all(&entries), [entry]);
     }
 
     #[test]
-    fn compressed_bytes_that_are_not_a_cache_value_are_corrupt() {
-        let mut trailing = serialize_cache(&cache_value()).unwrap();
-        trailing.push(0);
-        for bytes in [b"not a cache value".as_slice(), &trailing] {
-            let value = zstd::bulk::compress(bytes, VALUE_COMPRESSION_LEVEL).unwrap();
-            let error = corrupt_value(value);
-            assert!(
-                matches!(*error, ReadError::CorruptValue(DecodeValueError::Decode(_))),
-                "{error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn blob_that_does_not_match_the_value_is_a_read_failure() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let without_archive = CacheEntryValue { output_archive: None, ..cache_value() };
-        for (value, blob_id) in [(cache_value(), None), (without_archive, Some(Str::from("1")))] {
-            let value = encode_value(&value).unwrap();
-            let fetched = Ok(Some(Fetched::Exact { entries: vec![Entry { value, blob_id }] }));
-            let miss = resolve(fetched, &key, not_validated, no_baseline).unwrap_err();
-            assert_eq!(read_failure(miss), "remote cache entry's blob doesn't match its value");
-        }
-    }
-
-    #[test]
-    fn fallback_key_that_does_not_decode_is_a_corrupt_entry() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let other_header = |cache_schema_version, remote_value_format| {
-            let mut stored_key = serialize_cache(&KeyHeader {
-                cache_schema_version,
-                remote_value_format,
-                os: Str::from(std::env::consts::OS),
-                arch: Str::from(std::env::consts::ARCH),
-            })
-            .unwrap();
-            stored_key.extend(serialize_cache(&key).unwrap());
-            stored_key
+    fn manifest_round_trips() {
+        let manifest = Manifest {
+            created: 7,
+            tasks: vec![ManifestTask {
+                task: b"task".to_vec(),
+                key: b"key".to_vec(),
+                pre_run: key(),
+                selector: key(),
+                strong: key(),
+            }],
         };
-        let other_schema = other_header(CACHE_SCHEMA_VERSION + 1, REMOTE_VALUE_FORMAT);
-        let other_format = other_header(CACHE_SCHEMA_VERSION, REMOTE_VALUE_FORMAT + 1);
-        let mut garbage = encode_header().unwrap();
-        garbage.extend(b"not a cache key");
-        for stored_key in [b"not a cache key".to_vec(), other_schema, other_format, garbage] {
-            let fetched = Ok(Some(Fetched::Fallback { key: stored_key }));
-            let miss = resolve(fetched, &key, not_validated, no_baseline).unwrap_err();
-            assert_eq!(read_failure(miss), "remote cache key is corrupt");
-        }
+        let encoded = compress_record(&manifest).unwrap();
+        assert_eq!(decompress_record::<Manifest>(&encoded).unwrap(), manifest);
     }
 
     /// A `read-write` remote cache at `url` without credentials.
@@ -1259,22 +989,23 @@ mod tests {
         let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
 
         let error = RemoteClients::default()
-            .download_archive(&remote_config, "1", &cache_dir, &CancellationToken::new())
+            .endpoint(&remote_config)
+            .unwrap()
+            .download_archive("1", &archive_path(&cache_dir), &CancellationToken::new())
             .await
             .unwrap_err();
         assert!(matches!(error, ReadError::CorruptArchive(_)), "{error:?}");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(archive_files(&cache_dir), 0);
     }
 
     #[tokio::test]
     async fn cancelling_stops_a_fetch() {
         let (remote_config, requested) = serve_stalled(b"");
         let cancel_token = CancellationToken::new();
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let key = key();
 
-        let clients = RemoteClients::default();
-        let fetch = clients.fetch(&remote_config, &key, &execution_key, &cancel_token);
+        let endpoint = RemoteClients::default().endpoint(&remote_config).unwrap();
+        let fetch = endpoint.fetch(&key, BOTH, &cancel_token);
         let (fetched, ()) = tokio::join!(fetch, async {
             requested.await.unwrap();
             cancel_token.cancel();
@@ -1292,32 +1023,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
 
-        let clients = RemoteClients::default();
-        let download = clients.download_archive(&remote_config, "1", &cache_dir, &cancel_token);
+        let endpoint = RemoteClients::default().endpoint(&remote_config).unwrap();
+        let archive_path = archive_path(&cache_dir);
+        let download = endpoint.download_archive("1", &archive_path, &cancel_token);
         let (downloaded, ()) = tokio::join!(download, async {
             responded.await.unwrap();
             // Cancel once the `.tmp` file exists, so the download has started
             // writing it.
-            while std::fs::read_dir(dir.path()).unwrap().next().is_none() {
+            while archive_files(&cache_dir) == 0 {
                 tokio::task::yield_now().await;
             }
             cancel_token.cancel();
         });
         assert!(matches!(downloaded, Err(ReadError::Cancelled)), "{downloaded:?}");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(archive_files(&cache_dir), 0);
     }
 
-    /// Prepare to upload an entry without an output archive to the remote
-    /// cache that `remote_config` configures.
-    fn prepare_upload(
+    /// Store a small record without a blob in the remote cache that
+    /// `remote_config` configures. Nothing is sent until the returned future
+    /// is polled.
+    fn store_record(
         clients: &RemoteClients,
         remote_config: &ResolvedRemoteCacheConfig,
-    ) -> Result<impl Future<Output = Result<(), UploadError>> + use<>, UploadError> {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        let value = CacheEntryValue { output_archive: None, ..cache_value() };
-        let cache_dir = vt_path::current_dir().unwrap();
-        clients.prepare_upload(remote_config, &key, &execution_key, &value, &cache_dir)
+    ) -> impl Future<Output = Result<(), UploadError>> + Send + use<> {
+        let endpoint = clients.endpoint(remote_config).unwrap();
+        async move { endpoint.store(&key(), b"value", None).await }
     }
 
     fn upload_error(error: &OnceLock<UploadError>) -> Option<Str> {
@@ -1325,15 +1055,12 @@ mod tests {
     }
 
     #[test]
-    fn upload_to_an_invalid_endpoint_fails_before_it_starts() {
+    fn an_invalid_endpoint_has_no_client() {
         let remote_config = anonymous("cache.example/projects/test");
-        let Err(error) = prepare_upload(&RemoteClients::default(), &remote_config) else {
+        let Err(error) = RemoteClients::default().endpoint(&remote_config) else {
             panic!("an invalid endpoint should fail");
         };
-        assert!(
-            matches!(error, UploadError::Remote(vt_remote_cache::Error::InvalidEndpoint(_))),
-            "{error:?}"
-        );
+        assert!(matches!(error, vt_remote_cache::Error::InvalidEndpoint(_)), "{error:?}");
     }
 
     #[tokio::test]
@@ -1359,7 +1086,7 @@ mod tests {
             (github_oidc_unavailable, "failed to authenticate"),
         ] {
             let error = Arc::new(OnceLock::new());
-            uploads.spawn(prepare_upload(&clients, &remote_config).unwrap(), Arc::clone(&error));
+            uploads.spawn(store_record(&clients, &remote_config), Arc::clone(&error));
             uploads.wait(&CancellationToken::new()).await;
             assert_eq!(uploads.pending(), 0);
             assert_eq!(upload_error(&error).as_deref(), Some(message));
@@ -1431,6 +1158,80 @@ mod tests {
         encoder.finish().unwrap()
     }
 
+    /// The classes of a run that accepts every entry.
+    const BOTH: &[Class] = &[Class::Protected, Class::Shared];
+
+    /// A version 1 server refuses a fetch that names classes. It gets the
+    /// fetch again with an empty `secondary_key` and no classes, without a
+    /// retry's backoff. Its `fallback` answer is a miss, and its entries
+    /// state no class.
+    #[tokio::test]
+    async fn a_version_1_server_gets_an_empty_secondary_key_and_its_fallback_is_a_miss() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            let refused = serve_once(&listener, "HTTP/1.1 400 Bad Request", b"Invalid CBOR body");
+            // {"kind": "fallback", "key": h'6b'}
+            let fallback =
+                serve_once(&listener, "HTTP/1.1 200 OK", b"\xa2\x64kind\x68fallback\x63key\x41k");
+            // {"kind": "exact", "entries": [{"value": h'76', "blob_id": null}]}
+            let exact = serve_once(
+                &listener,
+                "HTTP/1.1 200 OK",
+                b"\xa2\x64kind\x65exact\x67entries\x81\xa2\x65value\x41v\x67blob_id\xf6",
+            );
+            (refused, fallback, exact)
+        });
+
+        let endpoint = RemoteClients::with_retry(NO_RETRY).endpoint(&remote_config).unwrap();
+        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.server_protocol(), Some(1));
+        assert_eq!(
+            endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(),
+            [Entry { value: b"v".to_vec(), blob_id: None, class: None }]
+        );
+        let (refused, fallback, exact) = server.join().unwrap();
+        assert!(refused.ends_with(b"\x66accept\x82\x69protected\x66shared"));
+        for request in [fallback, exact] {
+            assert!(contains(
+                &request,
+                &[b"\x63key\x58\x20".as_slice(), key().as_bytes()].concat()
+            ));
+            assert!(request.ends_with(b"\x6dsecondary_key\x40"));
+        }
+    }
+
+    /// A run knows a server as old from the first answer without a protocol
+    /// version, and a server that states the version this client speaks
+    /// isn't one.
+    #[tokio::test]
+    async fn a_server_that_states_no_protocol_version_is_old() {
+        let old = TcpListener::bind("127.0.0.1:0").unwrap();
+        let current = TcpListener::bind("127.0.0.1:0").unwrap();
+        let old_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", old.local_addr().unwrap()));
+        let current_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", current.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            serve_raw_once(
+                &current,
+                b"HTTP/1.1 404 Not Found\r\nvp-remote-cache-protocol: 2\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+            );
+            serve_once(&old, "HTTP/1.1 404 Not Found", b"");
+        });
+
+        let clients = RemoteClients::with_retry(NO_RETRY);
+        assert_eq!(clients.old_server_protocol(), None);
+        let endpoint = clients.endpoint(&current_config).unwrap();
+        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(clients.old_server_protocol(), None);
+        let endpoint = clients.endpoint(&old_config).unwrap();
+        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(clients.old_server_protocol(), Some(1));
+        server.join().unwrap();
+    }
+
     #[tokio::test]
     async fn fetch_retries_transient_statuses_and_network_errors() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1448,14 +1249,14 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
         });
 
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
         let start = Instant::now();
         let fetched = RemoteClients::with_retry(FAST_RETRY)
-            .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
+            .endpoint(&remote_config)
+            .unwrap()
+            .fetch(&key(), BOTH, &CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(fetched, None);
+        assert_eq!(fetched, []);
         assert!(start.elapsed() < Duration::from_secs(5), "503 Retry-After: 60 should be ignored");
         server.join().unwrap();
     }
@@ -1501,11 +1302,14 @@ mod tests {
             );
         });
 
-        let archive_name = RemoteClients::with_retry(FAST_RETRY)
-            .download_archive(&remote_config, "1", &cache_dir, &CancellationToken::new())
+        RemoteClients::with_retry(FAST_RETRY)
+            .endpoint(&remote_config)
+            .unwrap()
+            .download_archive("1", &archive_path(&cache_dir), &CancellationToken::new())
             .await
             .unwrap();
-        assert!(cache_dir.join(archive_name.as_str()).as_path().is_file());
+        assert!(archive_path(&cache_dir).as_path().is_file());
+        assert_eq!(archive_files(&cache_dir), 1);
         server.join().unwrap();
     }
 
@@ -1532,12 +1336,10 @@ mod tests {
             (first, third)
         });
 
-        let clients = RemoteClients::with_retry(FAST_RETRY);
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        clients
-            .prepare_upload(&remote_config, &key, &execution_key, &cache_value(), &cache_dir)
+        RemoteClients::with_retry(FAST_RETRY)
+            .endpoint(&remote_config)
             .unwrap()
+            .store(&key(), b"value", Some(&cache_dir.join("uploader.tar.zst")))
             .await
             .unwrap();
         let (first, third) = server.join().unwrap();
@@ -1547,14 +1349,18 @@ mod tests {
         assert!(contains(&third, blob_part));
     }
 
+    /// A 400 that states no protocol version may be a version 1 server
+    /// refusing the request's shape, so the request goes out once more in
+    /// version 1's. That isn't a retry: the same answer to it fails the
+    /// request.
     #[tokio::test]
     async fn non_retryable_statuses_fail_without_retrying() {
-        for status_line in [
-            "HTTP/1.1 400 Bad Request",
-            "HTTP/1.1 401 Unauthorized",
-            "HTTP/1.1 403 Forbidden",
-            "HTTP/1.1 413 Payload Too Large",
-            "HTTP/1.1 501 Not Implemented",
+        for (status_line, requests) in [
+            ("HTTP/1.1 400 Bad Request", 2),
+            ("HTTP/1.1 401 Unauthorized", 1),
+            ("HTTP/1.1 403 Forbidden", 1),
+            ("HTTP/1.1 413 Payload Too Large", 1),
+            ("HTTP/1.1 501 Not Implemented", 1),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let remote_config = anonymous(&vt_str::format!(
@@ -1563,11 +1369,15 @@ mod tests {
             ));
             let server = {
                 let listener = listener.try_clone().unwrap();
-                std::thread::spawn(move || serve_once(&listener, status_line, b"nope"))
+                std::thread::spawn(move || {
+                    for _ in 0..requests {
+                        serve_once(&listener, status_line, b"nope");
+                    }
+                })
             };
 
             let clients = RemoteClients::with_retry(FAST_RETRY);
-            let error = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
+            let error = store_record(&clients, &remote_config).await.unwrap_err();
             assert!(matches!(error, UploadError::Remote(_)), "{status_line}: {error:?}");
             server.join().unwrap();
             assert!(no_request_waiting(&listener), "{status_line} should not retry");
@@ -1596,7 +1406,7 @@ mod tests {
 
         let clients = RemoteClients::with_retry(retry);
         let start = Instant::now();
-        prepare_upload(&clients, &remote_config).unwrap().await.unwrap();
+        store_record(&clients, &remote_config).await.unwrap();
         assert!(
             start.elapsed() >= Duration::from_millis(60),
             "429 Retry-After cooldown was not respected: {:?}",
@@ -1627,21 +1437,14 @@ mod tests {
 
         let clients = RemoteClients::with_retry(retry);
         let rate_limited_at = Instant::now();
-        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
+        let err = store_record(&clients, &remote_config).await.unwrap_err();
         assert!(
             matches!(err, UploadError::Remote(ref r) if matches!(r.retry_hint(), RetryHint::RateLimited { .. })),
             "{err:?}"
         );
 
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        assert_eq!(
-            clients
-                .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-                .await
-                .unwrap(),
-            None
-        );
+        let endpoint = clients.endpoint(&remote_config).unwrap();
+        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
         // Fetch must complete well before the store's 200 ms cooldown elapses.
         assert!(
             rate_limited_at.elapsed() < Duration::from_millis(150),
@@ -1650,7 +1453,7 @@ mod tests {
         );
 
         // Peer store must wait until the full 200 ms cooldown measured from the 429.
-        prepare_upload(&clients, &remote_config).unwrap().await.unwrap();
+        store_record(&clients, &remote_config).await.unwrap();
         assert!(
             rate_limited_at.elapsed() >= Duration::from_millis(180),
             "peer store did not wait for shared 429 cooldown: {:?}",
@@ -1685,46 +1488,31 @@ mod tests {
         };
 
         let clients = RemoteClients::with_retry(retry);
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let endpoint = clients.endpoint(&remote_config).unwrap();
+        let fetch = || async { endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await };
 
-        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
+        let err = store_record(&clients, &remote_config).await.unwrap_err();
         assert!(
             matches!(err, UploadError::Remote(ref r) if r.retry_hint() == RetryHint::Outage),
             "{err:?}"
         );
         // A successful fetch must not reset consecutive store failures.
-        assert_eq!(
-            clients
-                .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-                .await
-                .unwrap(),
-            None
-        );
-        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
+        assert_eq!(fetch().await.unwrap(), []);
+        let err = store_record(&clients, &remote_config).await.unwrap_err();
         assert!(
             matches!(err, UploadError::Remote(ref r) if r.retry_hint() == RetryHint::Outage),
             "{err:?}"
         );
 
         // Store breaker is now open, but reads still reach the server.
-        assert_eq!(
-            clients
-                .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-                .await
-                .unwrap(),
-            None
-        );
-        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
+        assert_eq!(fetch().await.unwrap(), []);
+        let err = store_record(&clients, &remote_config).await.unwrap_err();
         assert!(matches!(err, UploadError::Unavailable), "{err:?}");
         assert_eq!(err.to_string(), "remote cache temporarily unavailable");
 
         // Two consecutive fetch failures open the read breaker as well.
         for _ in 0..2 {
-            let err = clients
-                .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-                .await
-                .unwrap_err();
+            let err = fetch().await.unwrap_err();
             assert!(
                 matches!(err, ReadError::Fetch(ref r) if r.retry_hint() == RetryHint::Outage),
                 "{err:?}"
@@ -1732,10 +1520,7 @@ mod tests {
         }
         server.join().unwrap();
 
-        let err = clients
-            .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-            .await
-            .unwrap_err();
+        let err = fetch().await.unwrap_err();
         assert!(matches!(err, ReadError::Unavailable), "{err:?}");
         assert_eq!(err.to_string(), "remote cache temporarily unavailable");
         assert!(no_request_waiting(&listener));
@@ -1812,8 +1597,7 @@ mod tests {
         let clients = RemoteClients::with_retry(FAST_RETRY);
         let mut tasks = Vec::with_capacity(total_stores);
         for _ in 0..total_stores {
-            let upload = prepare_upload(&clients, &remote_config).unwrap();
-            tasks.push(tokio::spawn(upload));
+            tasks.push(tokio::spawn(store_record(&clients, &remote_config)));
         }
 
         tokio::task::spawn_blocking(move || {
@@ -1868,7 +1652,7 @@ mod tests {
         let mut errors = Vec::with_capacity(total);
         for _ in 0..total {
             let error = Arc::new(OnceLock::new());
-            uploads.spawn(prepare_upload(&clients, &remote_config).unwrap(), Arc::clone(&error));
+            uploads.spawn(store_record(&clients, &remote_config), Arc::clone(&error));
             errors.push(error);
         }
         all_slots_filled_rx.await.unwrap();

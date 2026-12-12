@@ -13,7 +13,11 @@ read reads input.txt, and its entry is uploaded.
 $ vtt print-file input.txt
 input
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
+[remote-cache] POST /store 200
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -39,6 +43,9 @@ done
 ---
 vt run: 1/1 cache hit (100%, 1 remote), 6/6 successful. (Run `vt run --last-details` for full details)
 [remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

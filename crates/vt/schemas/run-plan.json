@@ -509,6 +509,19 @@
             "path",
             "change"
           ]
+        },
+        {
+          "description": "Files that the task's `input` globs match were added, removed, or changed. They aren't named: the cached run comes from the remote cache, which keeps a digest of those files without their paths.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "inputFiles"
+            }
+          },
+          "required": [
+            "kind"
+          ]
         }
       ]
     },

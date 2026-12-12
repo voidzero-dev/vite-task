@@ -21,6 +21,7 @@ pub fn format_change(change: &Change) -> Str {
         Change::UntrackedEnvRemoved { name } => vt_str::format!("untracked env '{name}' removed"),
         Change::Env { mismatch, .. } => vt_str::format!("{mismatch}"),
         Change::File { kind, path } => format_input_change_str(*kind, path.as_str()),
+        Change::InputFiles => Str::from("input files changed"),
     }
 }
 
@@ -177,6 +178,17 @@ mod tests {
         assert_eq!(
             format_cache_status_inline(&status, RunKind::Dry).as_deref(),
             Some("○ cache miss: env 'A' changed")
+        );
+    }
+
+    /// A cold machine learns from a run manifest that the files matching the
+    /// input globs changed, without their names.
+    #[test]
+    fn input_files_change_names_no_file() {
+        assert_eq!(format_change(&Change::InputFiles).as_str(), "input files changed");
+        assert_eq!(
+            format_cache_status_inline(&miss(vec![Change::InputFiles]), RunKind::Real).as_deref(),
+            Some("○ cache miss: input files changed, executing")
         );
     }
 

@@ -7,12 +7,14 @@
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run build`
 
-The fetch finds no entry. The new execution is uploaded with one store request, and vt run waits for it after the task finishes.
+The task names its inputs, so its lookup is one fetch, which finds no result. No run manifest explains the miss. The run stores the result alone, and then its manifest. vt run waits for both after the task finishes.
 
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 

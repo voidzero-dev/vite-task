@@ -33,16 +33,16 @@ steps = [
 ]
 
 [[e2e]]
-name = "output_globs___missing_archive_fails_cache_hit"
+name = "output_globs___missing_archive_reruns_task"
 comment = """
-When the archive of a cache hit is missing, its output files can't be restored. The run fails and suggests clearing the cache, after which the task executes again.
+When the archive of a stored result is missing, its output files can't be restored. The lookup drops the result and the task executes again, which stores the result and its archive anew.
 """
 steps = [
   { argv = [
     "vt",
     "run",
     "build",
-  ], comment = "first run — cache miss, writes the archive" },
+  ], comment = "first run: cache miss, writes the archive" },
   { argv = [
     "vtt",
     "rm",
@@ -54,35 +54,41 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "second run — cache hit, but restoring fails, so the run fails" },
+  ], comment = "second run: the result's archive is gone, so the task executes" },
   { argv = [
     "vt",
     "run",
     "--last-details",
-  ], comment = "the task is reported as failed, with its error" },
+  ], comment = "the task is reported as a cache miss" },
   { argv = [
-    "vt",
-    "cache",
-    "clean",
-  ], comment = "clear the cache, as the error suggests" },
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+  ], comment = "delete the outputs" },
   { argv = [
     "vt",
     "run",
     "build",
-  ], comment = "third run — cache miss, so the task executes" },
+  ], comment = "third run: cache hit, restored from the archive the second run wrote" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "dist/output.txt",
+  ], comment = "the outputs are back" },
 ]
 
 [[e2e]]
-name = "output_globs___old_archive_removed_on_rewrite"
+name = "output_globs___archive_kept_per_input_state"
 comment = """
-When a cached task re-runs (cache miss because an input changed), it writes a new archive and the previous archive file is cleaned up. After two cache-missing runs of the same task the cache directory still contains only one `.tar.zst` archive.
+When a cached task re-runs (cache miss because an input changed), it writes a new archive and keeps the previous one: each input state has its own result, and its archive is named by the result's key. After two cache-missing runs of the same task the cache directory contains two `.tar.zst` archives.
 """
 steps = [
   { argv = [
     "vt",
     "run",
     "build",
-  ], comment = "first run — cache miss, writes archive A" },
+  ], comment = "first run: cache miss, writes archive A" },
   { argv = [
     "vtt",
     "list-dir",
@@ -90,7 +96,7 @@ steps = [
     "--ext",
     ".tar.zst",
     "--recursive",
-  ], comment = "exactly one archive on disk" },
+  ], comment = "exactly one archive on disk", redact = { '[0-9a-f]{64}' = '<result key>' } },
   { argv = [
     "vtt",
     "write-file",
@@ -101,7 +107,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "second run — cache miss, writes archive B and removes A" },
+  ], comment = "second run: cache miss, writes archive B and keeps A" },
   { argv = [
     "vtt",
     "list-dir",
@@ -109,7 +115,7 @@ steps = [
     "--ext",
     ".tar.zst",
     "--recursive",
-  ], comment = "still exactly one archive — A was cleaned up" },
+  ], comment = "two archives, one per input state", redact = { '[0-9a-f]{64}' = '<result key>' } },
 ]
 
 [[e2e]]

@@ -487,6 +487,7 @@ fn change_of(change: &cache::Change) -> Change {
                 InputChangeKind::ContentModified => HowChanged::Changed,
             },
         },
+        cache::Change::InputFiles => Change::InputFiles,
     }
 }
 
