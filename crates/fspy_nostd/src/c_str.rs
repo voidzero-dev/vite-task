@@ -1,4 +1,13 @@
-use core::{iter::FusedIterator, marker::PhantomData, num::NonZeroUsize, ptr::NonNull, slice};
+use core::{
+    iter::FusedIterator, marker::PhantomData, mem::MaybeUninit, num::NonZeroUsize, ptr::NonNull,
+    slice,
+};
+
+use wincode::{
+    ReadError, ReadResult, SchemaRead, SchemaWrite, WriteResult,
+    config::Config,
+    io::{Reader, Writer},
+};
 
 mod private {
     pub trait Sealed {
@@ -257,9 +266,40 @@ impl<'a> From<&'a core::ffi::CStr> for CStr<'a, Fat> {
     }
 }
 
+// SAFETY: `size_of` and `write` describe the same byte slice, the string
+// with its NUL, so `size_of` returns exactly what `write` writes.
+unsafe impl<C: Config> SchemaWrite<C> for CStr<'_, Thin> {
+    type Src = Self;
+
+    fn size_of(src: &Self) -> WriteResult<usize> {
+        <[u8] as SchemaWrite<C>>::size_of(src.count().as_units_with_nul())
+    }
+
+    fn write(writer: impl Writer, src: &Self) -> WriteResult<()> {
+        <[u8] as SchemaWrite<C>>::write(writer, src.count().as_units_with_nul())
+    }
+}
+
+/// Borrows the string from the serialized bytes, which must hold exactly one
+/// NUL, at the end.
+// SAFETY: `read` initializes `dst` only when it returns `Ok`.
+unsafe impl<'de, C: Config> SchemaRead<'de, C> for CStr<'de, Thin> {
+    type Dst = Self;
+
+    fn read(reader: impl Reader<'de>, dst: &mut MaybeUninit<Self>) -> ReadResult<()> {
+        let units = <&'de [u8] as SchemaRead<'de, C>>::get(reader)?;
+        let c_str = CStr::<Fat>::from_units_with_nul(units)
+            .ok_or(ReadError::InvalidValue("C string without a single trailing NUL"))?;
+        dst.write(c_str.as_thin());
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::{mem::size_of, ptr::NonNull};
+
+    use wincode::{ReadError, config::DefaultConfig};
 
     use super::{CStr, Fat, Thin, WideCStr};
 
@@ -326,5 +366,33 @@ mod tests {
         assert_eq!(thin.count().as_units_with_nul(), units);
         assert_eq!(fat.as_units(), [u16::from(b'a'), u16::from(b'b')]);
         assert_eq!(fat.len_with_nul(), 3);
+    }
+
+    #[test]
+    fn thin_strings_round_trip_through_wincode_without_copying() {
+        for string in [c"", c"abc", c"/a:b/c", c"\xff\xfe"] {
+            let thin = CStr::<Thin>::from(string);
+            let bytes = wincode::serialize(&thin).unwrap();
+            assert_eq!(
+                bytes.len(),
+                <CStr<'_, Thin> as wincode::SchemaWrite<DefaultConfig>>::size_of(&thin).unwrap()
+            );
+
+            let decoded: CStr<'_, Thin> = wincode::deserialize(&bytes).unwrap();
+            assert_eq!(decoded.count().as_units_with_nul(), string.to_bytes_with_nul());
+            // The decoded string borrows the serialized bytes.
+            assert!(bytes.as_ptr_range().contains(&decoded.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn wincode_rejects_strings_without_a_single_trailing_nul() {
+        for units in [&b""[..], b"abc", b"a\0c\0", b"\0\0"] {
+            let bytes = wincode::serialize(units).unwrap();
+            assert!(matches!(
+                wincode::deserialize::<CStr<'_, Thin>>(&bytes),
+                Err(ReadError::InvalidValue(_))
+            ));
+        }
     }
 }
