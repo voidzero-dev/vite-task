@@ -24,6 +24,22 @@ pub struct Launch<'a> {
     pub channel: AccessChannelConf<'a>,
     /// The ELF file to load, with `#!` already resolved.
     pub program: CStr<'a, Thin>,
+    /// What the exec named, from which the launcher names the process as
+    /// the kernel's exec would have.
+    pub exec_name: ExecName<'a>,
+}
+
+/// What an exec named, which the kernel takes the process's name (`comm`)
+/// and `AT_EXECFN` from.
+#[derive(SchemaWrite, SchemaRead, Clone, Copy)]
+pub enum ExecName<'a> {
+    /// A path, as the kernel's exec takes it: the path given, or
+    /// `/dev/fd/<dirfd>/<path>` for a relative `execveat`. It is
+    /// `AT_EXECFN`, and its last component is `comm`.
+    Path(CStr<'a, Thin>),
+    /// `execveat(fd, "", AT_EMPTY_PATH)`. `AT_EXECFN` is `/dev/fd/<fd>`, and
+    /// `comm` is the name of the program's file.
+    EmptyPath { fd: u32 },
 }
 
 /// Who started a launcher.
@@ -69,7 +85,7 @@ mod tests {
     use fspy_nostd::{CStr, Thin};
     use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 
-    use super::{Launch, LaunchMode};
+    use super::{ExecName, Launch, LaunchMode};
 
     fn entry(value: &[u8]) -> Vec<u8> {
         [&b"FSPY_LAUNCH="[..], value].concat()
@@ -84,8 +100,12 @@ mod tests {
             LaunchMode::Nested { sigmask: 0, target_filter: false },
             LaunchMode::Nested { sigmask: u64::MAX, target_filter: true },
         ] {
-            for program in [c"/a:b/c", c"rel/\xff"] {
-                let launch = Launch { mode, channel, program: CStr::<Thin>::from(program) };
+            for (program, exec_name) in [
+                (c"/a:b/c", ExecName::Path(CStr::<Thin>::from(c"./a:b/c"))),
+                (c"rel/\xff", ExecName::EmptyPath { fd: 3 }),
+            ] {
+                let launch =
+                    Launch { mode, channel, program: CStr::<Thin>::from(program), exec_name };
                 let decoded = Launch::from_env_entry(&entry(launch.encode_in(Global)), Global)
                     .unwrap()
                     .unwrap();
@@ -98,6 +118,16 @@ mod tests {
                     decoded.program.count().as_units_with_nul(),
                     program.to_bytes_with_nul()
                 );
+                match (decoded.exec_name, exec_name) {
+                    (ExecName::Path(decoded), ExecName::Path(path)) => assert_eq!(
+                        decoded.count().as_units_with_nul(),
+                        path.count().as_units_with_nul()
+                    ),
+                    (ExecName::EmptyPath { fd: decoded }, ExecName::EmptyPath { fd }) => {
+                        assert_eq!(decoded, fd);
+                    }
+                    _ => panic!("the exec name changed kind"),
+                }
             }
         }
     }

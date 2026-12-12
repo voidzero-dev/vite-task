@@ -16,14 +16,14 @@ mod launcher {
     use allocator_api2::{SliceExt, vec::Vec};
     use fspy_elf_loader::sigsys::{self, Syscall, SyscallAction, SyscallInterceptor};
     use fspy_nostd::{
-        CStr, CWD, Thin,
+        CStr, CWD, Fat, Thin,
         env::InitialStack,
         fs::{Mode, OFlags, openat},
     };
     use fspy_nostd_alloc::{PageBump, page_bump};
     use fspy_shared::ipc::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss};
     use fspy_shared_unix::{
-        linux::{Launch, LaunchMode},
+        linux::{ExecName, Launch, LaunchMode},
         probe::{PROBE_REPLY, is_probe_call},
     };
     use linux_raw_sys::{
@@ -163,6 +163,33 @@ mod launcher {
         }
     }
 
+    /// Returns what the kernel's exec would have made `AT_EXECFN` and the
+    /// process name (`comm`) for `exec_name`. `exe_path` is the program's
+    /// resolved path.
+    fn exec_names(
+        exec_name: ExecName<'static>,
+        exe_path: &[u8],
+        bump: &'static PageBump,
+    ) -> (CStr<'static, Thin>, CStr<'static, Thin>) {
+        let last_component = |path: &[u8]| -> usize {
+            path.iter().rposition(|&unit| unit == b'/').map_or(0, |slash| slash + 1)
+        };
+        match exec_name {
+            ExecName::Path(path) => {
+                let units = path.count().as_units_with_nul();
+                let comm = CStr::<Fat>::from_units_with_nul(&units[last_component(units)..])
+                    .expect("a C string's tail is a C string")
+                    .as_thin();
+                (path, comm)
+            }
+            ExecName::EmptyPath { fd } => {
+                let mut digits = itoa::Buffer::new();
+                let execfn = exec::concat_c_str(bump, &[b"/dev/fd/", digits.format(fd).as_bytes()]);
+                (execfn, exec::concat_c_str(bump, &[&exe_path[last_component(exe_path)..]]))
+            }
+        }
+    }
+
     #[expect(clippy::needless_pass_by_value, reason = "signature required by main!")]
     fn run(stack: InitialStack<'_>) -> ! {
         // SAFETY: only this single-threaded startup uses the bump.
@@ -177,7 +204,7 @@ mod launcher {
                 None => envs.push(env),
             }
         }
-        let Some(Ok(Launch { mode, channel, program })) = launch else {
+        let Some(Ok(Launch { mode, channel, program, exec_name })) = launch else {
             panic!("usage: FSPY_LAUNCH=<launch> fspy_preload_linux ARGV0 [ARGS...]");
         };
         let args = stack.args();
@@ -200,6 +227,10 @@ mod launcher {
             .expect("cannot open the program");
         // `/proc/self/exe` names the program by its resolved path.
         let exe_path = report::fd_path(bump, file.as_raw_fd()).expect("cannot resolve the program");
+        let (execfn, comm) = exec_names(exec_name, &exe_path, bump);
+        // The kernel named the process after the launcher; name it as the
+        // program's exec would have.
+        let _ = fspy_nostd::thread::set_name(comm);
         if let LaunchMode::Nested { target_filter: true, .. } = mode {
             sigsys::set_target_filter();
         }
@@ -258,7 +289,7 @@ mod launcher {
         unsafe {
             fspy_elf_loader::exec_elf(
                 file,
-                program,
+                execfn,
                 args.iter().copied(),
                 envs.iter().copied(),
                 stack.auxv(),
