@@ -2,7 +2,8 @@
 //! processes must still see the process named after the file it exec'd, as
 //! untracked: `pgrep`, `pkill`, `killall` and `ps` find processes by that
 //! name. The kernel's records of the process under `/proc/<pid>` must
-//! describe the program too.
+//! describe the program too, and its `exe` link must name the program to
+//! tracked observers.
 #![cfg(target_os = "linux")]
 
 mod test_utils;
@@ -14,9 +15,13 @@ use std::{
     mem::{offset_of, size_of},
     os::{
         fd::AsRawFd as _,
-        unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{MetadataExt as _, PermissionsExt as _},
+            process::CommandExt as _,
+        },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr::{self, null},
 };
@@ -73,13 +78,25 @@ fn name_once_ready(pid: u32, stdout: impl Read) -> String {
     name
 }
 
-/// Runs `command`, a [`SHELL`], and returns its name while it runs.
-fn name_while_running(command: &mut Command) -> String {
+/// Runs `command`, a [`SHELL`], and returns what `inspect` returns for its
+/// process ID once it runs.
+fn while_running<T>(command: &mut Command, inspect: impl FnOnce(u32) -> T) -> T {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let name = name_once_ready(child.id(), child.stdout.take().unwrap());
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
+    let result = inspect(child.id());
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
-    name
+    result
+}
+
+/// Runs `command`, a [`SHELL`], and returns its name while it runs.
+fn name_while_running(command: &mut Command) -> String {
+    while_running(command, |pid| name_once_ready(pid, io::empty()))
+}
+
+/// Whether the file name of the `exe` link target `exe` is a launcher's.
+fn is_launcher(exe: &Path) -> bool {
+    exe.file_name().unwrap().as_bytes().starts_with(b"fspy_preload_")
 }
 
 /// Arguments for `execveat`: C strings and the null-terminated array of
@@ -166,7 +183,10 @@ async fn untracked_observers_see_the_name() -> anyhow::Result<()> {
         let mut command = fspy::Command::new(program);
         command.args(args).stdin(stdin).stdout(stdout);
         let (mut child, tracker) = command.spawn()?;
-        assert_eq!(name_once_ready(child.id().unwrap(), stdout_reader), expected);
+        let pid = child.id().unwrap();
+        assert_eq!(name_once_ready(pid, stdout_reader), expected);
+        // Only tracked observers see the program in the `exe` link.
+        assert!(is_launcher(&fs::read_link(format!("/proc/{pid}/exe"))?));
         drop(stdin_writer);
         assert!(child.wait().await?.success());
         tracker.finish()?;
@@ -357,7 +377,78 @@ async fn programs_run_where_proc_records_cannot_change() -> anyhow::Result<()> {
         command.args(["-c", SHELL]);
         // SAFETY: the closure only makes system calls.
         unsafe { command.pre_exec(deny_set_mm) };
-        assert_eq!(name_while_running(&mut command), "sh");
+        let (name, exe) = while_running(&mut command, |pid| {
+            (name_once_ready(pid, io::empty()), fs::read_link(format!("/proc/{pid}/exe")).unwrap())
+        });
+        assert_eq!(name, "sh");
+        // Without its records, a tracked observer can't find the program.
+        assert!(is_launcher(&exe), "{}", exe.display());
+    })
+    .await?;
+    Ok(())
+}
+
+/// Returns the `exe` link `name` at `dir`'s target, as `readlinkat` does.
+fn read_link_at(dir: &fs::File, name: &CStr) -> PathBuf {
+    let mut target = vec![0_u8; 4096];
+    // SAFETY: `name` is a C string and `target` is writable for its length.
+    let len = unsafe {
+        libc::readlinkat(dir.as_raw_fd(), name.as_ptr(), target.as_mut_ptr().cast(), target.len())
+    };
+    target.truncate(usize::try_from(len).unwrap());
+    PathBuf::from(OsStr::from_bytes(&target))
+}
+
+/// Returns the processes whose `exe` link names `program`, found as
+/// `pidof /path` and `killall /path` do.
+fn pids_running(program: &Path) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|pid| fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == program))
+        .collect()
+}
+
+/// Tracked processes see the `exe` links of other tracked processes name
+/// their programs, as untracked.
+#[test(tokio::test)]
+async fn exe_links_name_programs_to_tracked_observers() -> anyhow::Result<()> {
+    track_fn!((), |(): ()| {
+        let shell = fs::canonicalize("/bin/sh").unwrap();
+        while_running(Command::new("/bin/sh").args(["-c", SHELL]), |pid| {
+            let exe = format!("/proc/{pid}/exe");
+            for link in
+                [&exe, &format!("/proc/{pid}/task/{pid}/exe"), &format!("/proc//{pid}/./exe")]
+            {
+                assert_eq!(fs::read_link(link).unwrap(), shell, "{link}");
+            }
+            let dir = fs::File::open(format!("/proc/{pid}")).unwrap();
+            assert_eq!(read_link_at(&dir, c"exe"), shell);
+            assert_eq!(fs::canonicalize(&exe).unwrap(), shell);
+            // Following the link reaches the program.
+            let (link, file) = (fs::metadata(&exe).unwrap(), fs::metadata(&shell).unwrap());
+            assert_eq!((link.dev(), link.ino()), (file.dev(), file.ino()));
+            assert!(
+                fs::read(&exe).unwrap() == fs::read(&shell).unwrap(),
+                "{exe} reads another file"
+            );
+            let output = Command::new(&exe).arg0("sh").args(["-c", "echo works"]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "works\n");
+            assert!(pids_running(&shell).contains(&pid), "pidof {} misses {pid}", shell.display());
+        });
+
+        // A zombie has no program, so its link names nothing.
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        // SAFETY: `info` is writable, and `WNOWAIT` leaves the child a zombie.
+        let exited = unsafe {
+            let mut info = std::mem::zeroed::<libc::siginfo_t>();
+            libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        assert_eq!(exited, 0);
+        let error = fs::read_link(format!("/proc/{pid}/exe")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+        assert!(child.wait().unwrap().success());
     })
     .await?;
     Ok(())
