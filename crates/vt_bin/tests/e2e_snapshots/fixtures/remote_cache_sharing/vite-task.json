@@ -3,6 +3,19 @@
     "read": {
       "command": "vtt print-file src/a.txt",
       "cache": true
+    },
+    "copy": {
+      "command": "vtt cp src/a.txt output.txt",
+      "cache": {
+        "output": ["output.txt"]
+      }
+    },
+    "copy-named-inputs": {
+      "command": "vtt cp src/a.txt output.txt",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["output.txt"]
+      }
     }
   }
 }

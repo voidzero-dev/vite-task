@@ -4,9 +4,9 @@
 //! - **Lineage** is the branch a run belongs to. It decides which selector
 //!   lists the run reads and writes, and the run hashes it into their keys.
 //! - **Trust class** decides whose results the run accepts. A remote cache's
-//!   server assigns `protected` or `shared` to each entry from the
-//!   credentials of the run that stored it, and a fetch names the classes it
-//!   accepts.
+//!   server keeps each entry in the partition that the credentials of its
+//!   store earn: `protected`, `shared:<branch>` or `queue:<commit>`. A fetch
+//!   names the partitions it accepts.
 
 use std::{ffi::OsStr, io::Read as _, sync::Arc};
 
@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 use vt_casefold::EnvName;
 use vt_graph::config::CacheSharingConfig;
 use vt_path::AbsolutePath;
-use vt_remote_cache::Class;
+use vt_remote_cache::Partition;
 use vt_str::Str;
 
 use super::{
@@ -100,6 +100,27 @@ fn merge_queue_target(branch: &str) -> Option<&str> {
     (!target.is_empty()).then_some(target)
 }
 
+/// The `shared` partitions that a run names in a fetch: the one of a pull
+/// request first, whatever its head branch is called, since the server names
+/// it after the head, then those of `branches`.
+fn shared_partitions(
+    own: Option<&TrustClass>,
+    branches: impl Iterator<Item = Str>,
+) -> Vec<Partition> {
+    let head = match own {
+        Some(TrustClass::Shared(head)) => Some(head.clone()),
+        _ => None,
+    };
+    let mut accepts = Vec::new();
+    for branch in head.into_iter().chain(branches) {
+        let accept = Partition::Shared(branch);
+        if !accepts.contains(&accept) {
+            accepts.push(accept);
+        }
+    }
+    accepts
+}
+
 /// Which servers take the stores of a run that authenticates them with a
 /// GitHub Actions token, going by the reference server's write policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,8 +128,9 @@ pub enum Stores {
     /// None: the policy rejects the run's token.
     No,
     /// Servers of protocol version 2 and later. They keep the entries of a
-    /// pull request apart from a protected branch's. A version 1 server
-    /// would hand them to every reader, and rejects a merge queue's token.
+    /// pull request and of a merge queue run apart from a protected
+    /// branch's. A version 1 server would hand a pull request's to every
+    /// reader, and rejects a merge queue's token.
     Version2,
     /// Every server.
     Any,
@@ -125,11 +147,14 @@ pub struct RunScope {
     pub base: Option<Str>,
     /// The repository's default branch.
     pub default_branch: Option<Str>,
-    /// What the results the run builds count as in the local store.
+    /// The class of the results the run builds: what they count as in the
+    /// local store, and for a run that [`Stores`], the partition the
+    /// reference server gives them.
     pub produces: TrustClass,
-    /// Whether the run accepts `shared` results. Every run accepts
-    /// `protected` ones, and the `local` ones if it produces them.
-    pub accepts_shared: bool,
+    /// What the run accepts from a remote cache, in the order a lookup
+    /// tries it. The run accepts the same from the local store, after the
+    /// `local` results if it produces them.
+    pub accepts: Vec<Partition>,
     /// Which servers' write policy accepts this run's stores.
     pub stores: Stores,
     /// The commit the run builds, if the run knows it.
@@ -142,13 +167,13 @@ impl RunScope {
     /// A run on a developer machine that knows no branch.
     #[cfg(test)]
     #[must_use]
-    pub const fn developer() -> Self {
+    pub fn developer() -> Self {
         Self {
             lineage: None,
             base: None,
             default_branch: None,
             produces: TrustClass::Local,
-            accepts_shared: true,
+            accepts: vec![Partition::Protected],
             stores: Stores::No,
             commit: None,
             ci_run: None,
@@ -175,27 +200,33 @@ impl RunScope {
     /// The scope of a run: of the GitHub Actions job `github`, or else of a
     /// run on a developer machine or in a CI system this doesn't detect.
     ///
-    /// | Run                                              | Produces    | Accepts                        | Stores       |
-    /// | ------------------------------------------------ | ----------- | ------------------------------ | ------------ |
-    /// | Push to a protected branch                       | `protected` | `protected`                    | Yes          |
-    /// | The merge queue of a protected branch            | `protected` | `protected`                    | Version 2    |
-    /// | Any other run on a protected branch, or on a tag | `shared`    | `protected`                    | No           |
-    /// | Pull request                                     | `shared`    | `protected`, `shared`          | Version 2    |
-    /// | A run on any other branch                        | `shared`    | `protected`, `shared`          | No           |
-    /// | Outside GitHub Actions, on a protected branch    | `local`     | `local`, `protected`           | Not known    |
-    /// | Outside GitHub Actions, anywhere else            | `local`     | `local`, `protected`, `shared` | Not known    |
+    /// | Run                                              | Produces          | Accepts                                                  | Stores    |
+    /// | ------------------------------------------------ | ----------------- | -------------------------------------------------------- | --------- |
+    /// | Push to a protected branch                       | `protected`       | `protected`, `queue:<commit>`                            | Yes       |
+    /// | The merge queue of a protected branch            | `queue:<commit>`  | `protected`, `queue:<commit>`                            | Version 2 |
+    /// | Any other run on a protected branch, or on a tag | `shared:<branch>` | `protected`                                              | No        |
+    /// | Pull request                                     | `shared:<head>`   | `protected`, `shared:<head>`, `shared:<base>`            | Version 2 |
+    /// | A run on any other branch                        | `shared:<branch>` | `protected`, `shared:<branch>`                           | No        |
+    /// | Outside GitHub Actions, on a protected branch    | `local`           | `local`, `protected`                                     | Not known |
+    /// | Outside GitHub Actions, anywhere else            | `local`           | `local`, `protected`, `shared:<branch>`, `shared:<base>` | Not known |
     ///
     /// The protected branches are the default branch and those `config`
-    /// names. "Stores" is which servers' write policy
-    /// accepts the job's token, see [`Stores`]. Outside GitHub Actions the
-    /// run has no such token, and the remote cache's `access` decides.
+    /// names. `<commit>` is the commit the run builds, and the run names no
+    /// `queue` partition if it doesn't know it. A run accepts `shared:<base>`,
+    /// and one that is no pull request `shared:<branch>`, only if the branch
+    /// isn't protected: what a protected branch built is in `protected`.
+    ///
+    /// "Stores" is which servers' write policy accepts the job's token, see
+    /// [`Stores`]. Outside GitHub Actions the run has no such token, and the
+    /// remote cache's `access` decides.
     ///
     /// What a run accepts follows its ref, whatever started it. What it
     /// produces follows the event: `pull_request_target` runs on the default
     /// branch's ref and can build a pull request's code.
     ///
     /// "Produces" is the class of the results the run builds in the local
-    /// store. In a remote cache the server assigns the class.
+    /// store. In a remote cache the server assigns the partition, and gives
+    /// the runs that store the one this table names.
     #[must_use]
     pub fn resolve(
         github: Option<&GithubRun>,
@@ -216,13 +247,20 @@ impl RunScope {
         let mut scope = Self {
             lineage: None,
             base: None,
-            produces: TrustClass::Shared,
-            accepts_shared: true,
+            produces: TrustClass::Local,
+            accepts: Vec::new(),
             stores: Stores::No,
             commit: None,
             ci_run: None,
             default_branch: None,
         };
+        // Whether the run is on a protected branch, its merge queue, or a
+        // tag.
+        let mut protected_ref = false;
+        // The partition a server gives the run's stores.
+        let mut own: Option<TrustClass> = None;
+        // The commit whose merge queue results the run accepts.
+        let mut queue: Option<Str> = None;
         if let Some(github) = github {
             scope.commit.clone_from(&github.commit);
             scope.ci_run.clone_from(&github.run_id);
@@ -232,34 +270,39 @@ impl RunScope {
                 ("pull_request", _) => {
                     scope.lineage.clone_from(&github.head_ref);
                     scope.base.clone_from(&github.base_ref);
-                    scope.stores = Stores::Version2;
+                    if let Some(head) = &github.head_ref {
+                        own = Some(TrustClass::Shared(head.clone()));
+                        scope.stores = Stores::Version2;
+                    }
                 }
                 ("merge_group", _) if queue_target.is_some() => {
-                    // The run builds the commit that becomes the target
-                    // branch's head, so it counts as a push to it. A server
-                    // takes the stores of a protected branch's queue alone.
+                    // The run builds the commit that the target branch is
+                    // to move to. A server takes the stores of a protected
+                    // branch's queue alone, and keeps them by that commit,
+                    // where the push that moves the branch finds them.
                     let target = queue_target.unwrap_or_default();
                     scope.lineage = Some(Str::from(target));
                     if is_protected(target) {
-                        scope.produces = TrustClass::Protected;
-                        scope.accepts_shared = false;
-                        scope.stores = Stores::Version2;
+                        protected_ref = true;
+                        if let Some(commit) = &github.commit {
+                            own = Some(TrustClass::Queue(commit.clone()));
+                            queue = Some(commit.clone());
+                            scope.stores = Stores::Version2;
+                        }
                     }
                 }
                 (event, Some(branch)) => {
                     scope.lineage = Some(Str::from(branch));
                     if is_protected(branch) {
-                        scope.accepts_shared = false;
+                        protected_ref = true;
                         if event == "push" {
-                            scope.produces = TrustClass::Protected;
+                            own = Some(TrustClass::Protected);
+                            queue.clone_from(&github.commit);
                             scope.stores = Stores::Any;
                         }
                     }
                 }
-                (_, None) if github.git_ref.starts_with("refs/tags/") => {
-                    scope.accepts_shared = false;
-                }
-                (_, None) => {}
+                (_, None) => protected_ref = github.git_ref.starts_with("refs/tags/"),
             }
         } else {
             scope.lineage = repository.and_then(GitRepository::current_branch);
@@ -274,32 +317,85 @@ impl RunScope {
             // Nothing says what started the run, so its branch alone decides
             // what it accepts: a build of a protected branch takes no pull
             // request's result from the remote cache.
-            scope.produces = TrustClass::Local;
-            if scope.lineage.as_deref().is_some_and(is_protected) {
-                scope.accepts_shared = false;
-            }
+            protected_ref = scope.lineage.as_deref().is_some_and(is_protected);
         }
+
+        let mut accepts = vec![Partition::Protected];
+        accepts.extend(queue.map(Partition::Queue));
+        if !protected_ref {
+            let named = [&scope.lineage, &scope.base]
+                .into_iter()
+                .flatten()
+                .filter(|branch| !is_protected(branch))
+                .cloned();
+            accepts.extend(shared_partitions(own.as_ref(), named));
+        }
+        scope.accepts = accepts;
+        scope.produces = match (own, github) {
+            (Some(own), _) => own,
+            // A run in CI that stores nothing remotely: its results stay in
+            // the local store, under its branch.
+            (None, Some(_)) => TrustClass::Shared(scope.index_lineage()),
+            (None, None) => TrustClass::Local,
+        };
         scope.default_branch = Some(default_branch);
         scope
     }
 
-    /// The classes whose results the run accepts from the local store, in
-    /// the order a lookup tries them.
+    /// What the run accepts from the local store, in the order a lookup
+    /// tries it: what this machine built outside GitHub Actions, then what
+    /// the run accepts from a remote cache.
     #[must_use]
-    pub const fn accepted(&self) -> &'static [TrustClass] {
-        match (matches!(self.produces, TrustClass::Local), self.accepts_shared) {
-            (true, true) => &[TrustClass::Local, TrustClass::Protected, TrustClass::Shared],
-            (true, false) => &[TrustClass::Local, TrustClass::Protected],
-            (false, true) => &[TrustClass::Protected, TrustClass::Shared],
-            (false, false) => &[TrustClass::Protected],
+    pub fn accepted(&self) -> Vec<TrustClass> {
+        let local = matches!(self.produces, TrustClass::Local).then_some(TrustClass::Local);
+        let remote = self.accepts.iter().map(|partition| TrustClass::of_remote(Some(partition)));
+        local.into_iter().chain(remote).collect()
+    }
+
+    /// What a fetch from a remote cache names: the partitions whose entries
+    /// the run accepts, `protected` first.
+    #[must_use]
+    pub fn accepted_remote(&self) -> &[Partition] {
+        &self.accepts
+    }
+
+    /// The partition that the reference server gives the run's stores.
+    /// `None` for a run whose stores its write policy rejects, and outside
+    /// GitHub Actions, where the server's own policy decides.
+    #[must_use]
+    pub fn own_partition(&self) -> Option<Partition> {
+        if self.stores == Stores::No { None } else { self.produces.remote() }
+    }
+
+    /// Whether an index entry in `partition` counts as stored for the run's
+    /// lineage: one in `protected`, where every run reads it, or in the
+    /// run's own partition. An entry of another partition is a candidate
+    /// for the lookup and nothing more, so the run stores its own.
+    ///
+    /// Every entry counts for a run that doesn't know its partition, and
+    /// from a server that states none.
+    #[must_use]
+    pub fn lists(&self, partition: Option<&Partition>) -> bool {
+        match (self.own_partition(), partition) {
+            (None, _) | (_, None) => true,
+            (Some(own), Some(partition)) => *partition == Partition::Protected || *partition == own,
         }
     }
 
-    /// The classes a fetch from a remote cache names: those whose entries
-    /// the run accepts, `protected` first.
+    /// Whether the run stores a result it restored from `partition` again,
+    /// in its own partition: it does for a partition it names in its fetch,
+    /// other than `protected` and its own. A pull request endorses what its
+    /// base built, and a push to a protected branch what the merge queue
+    /// built for its commit.
+    ///
+    /// A run that stores nothing, or outside GitHub Actions, endorses
+    /// nothing.
     #[must_use]
-    pub const fn accepted_remote(&self) -> &'static [Class] {
-        if self.accepts_shared { &[Class::Protected, Class::Shared] } else { &[Class::Protected] }
+    pub fn endorses(&self, partition: Option<&Partition>) -> bool {
+        let (Some(own), Some(partition)) = (self.own_partition(), partition) else {
+            return false;
+        };
+        *partition != Partition::Protected && *partition != own && self.accepts.contains(partition)
     }
 
     /// The lineage whose index and manifests the run writes: its branch, or
@@ -366,73 +462,145 @@ mod tests {
         RunScope::resolve(Some(github), None, config)
     }
 
-    /// (lineage, base, produces, accepts shared, stores)
-    type Row<'a> = (Option<&'a str>, Option<&'a str>, TrustClass, bool, Stores);
+    /// The commit that [`github`] runs build.
+    const COMMIT: &str = "5aeb9d01";
 
-    fn row(scope: &RunScope) -> Row<'_> {
-        (
-            scope.lineage.as_deref(),
-            scope.base.as_deref(),
-            scope.produces,
-            scope.accepts_shared,
-            scope.stores,
-        )
+    /// (lineage, base, produces, stores)
+    type Row<'a> = (Option<&'a str>, Option<&'a str>, &'a str, Stores);
+
+    fn row<'a>(scope: &'a RunScope, produces: &'a mut Str) -> Row<'a> {
+        *produces = scope.produces.name();
+        (scope.lineage.as_deref(), scope.base.as_deref(), produces.as_str(), scope.stores)
     }
 
-    const PROTECTED: TrustClass = TrustClass::Protected;
-    const SHARED: TrustClass = TrustClass::Shared;
-    const LOCAL: TrustClass = TrustClass::Local;
+    /// Assert the row of `scope`, and what it accepts from a remote cache and
+    /// from the local store, by name.
+    #[track_caller]
+    fn assert_scope(scope: &RunScope, expected: Row<'_>, remote: &[&str], local: &[&str]) {
+        let mut produces = Str::default();
+        assert_eq!(row(scope, &mut produces), expected);
+        let names: Vec<Str> = scope.accepted_remote().iter().map(Partition::name).collect();
+        assert_eq!(names, remote, "accepted from a remote cache");
+        let names: Vec<Str> = scope.accepted().iter().map(TrustClass::name).collect();
+        assert_eq!(names, local, "accepted from the local store");
+    }
 
+    /// As [`assert_scope`], for a run in GitHub Actions: it accepts the same
+    /// from both.
+    #[track_caller]
+    fn assert_ci(scope: &RunScope, expected: Row<'_>, accepts: &[&str]) {
+        assert_scope(scope, expected, accepts, accepts);
+    }
+
+    fn pull_request(head: &str, base: &str) -> GithubRun {
+        GithubRun {
+            head_ref: Some(head.into()),
+            base_ref: Some(base.into()),
+            ..github("pull_request", "refs/pull/7/merge")
+        }
+    }
+
+    fn shared(branch: &str) -> Partition {
+        Partition::Shared(branch.into())
+    }
+
+    fn queue(commit: &str) -> Partition {
+        Partition::Queue(commit.into())
+    }
+
+    /// A push to a protected branch stores `protected` results, and also
+    /// accepts what the merge queue built for the commit it moves the branch
+    /// to.
     #[test]
     fn a_push_to_the_default_branch_is_protected() {
         let scope = resolve(&github("push", "refs/heads/main"), &CacheSharingConfig::default());
-        assert_eq!(row(&scope), (Some("main"), None, PROTECTED, false, Stores::Any));
+        assert_ci(
+            &scope,
+            (Some("main"), None, "protected", Stores::Any),
+            &["protected", "queue:5aeb9d01"],
+        );
         assert_eq!(scope.read_lineages(), [Str::from("main")]);
-        assert_eq!(scope.accepted(), [PROTECTED]);
-        assert_eq!(scope.accepted_remote(), [Class::Protected]);
-        assert_eq!(scope.origin().commit.as_deref(), Some("5aeb9d01"));
+        assert_eq!(scope.own_partition(), Some(Partition::Protected));
+        assert_eq!(scope.origin().commit.as_deref(), Some(COMMIT));
         assert_eq!(scope.origin().ci_run.as_deref(), Some("42"));
+
+        // A push that doesn't know its commit names no queue.
+        let run = GithubRun { commit: None, ..github("push", "refs/heads/main") };
+        let scope = resolve(&run, &CacheSharingConfig::default());
+        assert_ci(&scope, (Some("main"), None, "protected", Stores::Any), &["protected"]);
     }
 
-    /// A merge queue's run builds the commit that becomes its target's head.
-    /// A version 1 server rejects its token.
+    /// A merge queue's run builds the commit its target is to move to, and
+    /// the server keeps its results by that commit. A version 1 server
+    /// rejects its token.
     #[test]
-    fn a_merge_queue_run_counts_as_a_push_to_its_target() {
+    fn a_merge_queue_run_stores_by_its_commit() {
         let config = CacheSharingConfig::default();
-        let queue = |target: &str| {
+        let queue_of = |target: &str| {
             github(
                 "merge_group",
                 &vt_str::format!("refs/heads/gh-readonly-queue/{target}/pr-12-5aeb9d01"),
             )
         };
-        assert_eq!(
-            row(&resolve(&queue("main"), &config)),
-            (Some("main"), None, PROTECTED, false, Stores::Version2)
+        let scope = resolve(&queue_of("main"), &config);
+        assert_ci(
+            &scope,
+            (Some("main"), None, "queue:5aeb9d01", Stores::Version2),
+            &["protected", "queue:5aeb9d01"],
+        );
+        assert_eq!(scope.own_partition(), Some(queue(COMMIT)));
+        // A run that can't name its commit has no partition to read or
+        // write.
+        let run = GithubRun { commit: None, ..queue_of("main") };
+        assert_ci(
+            &resolve(&run, &config),
+            (Some("main"), None, "shared:main", Stores::No),
+            &["protected"],
         );
         // No server takes the stores of another branch's queue.
-        assert_eq!(
-            row(&resolve(&queue("feat/stack"), &config)),
-            (Some("feat/stack"), None, SHARED, true, Stores::No)
+        assert_ci(
+            &resolve(&queue_of("feat/stack"), &config),
+            (Some("feat/stack"), None, "shared:feat/stack", Stores::No),
+            &["protected", "shared:feat/stack"],
         );
     }
 
+    /// A pull request accepts the `shared` results of its own branch and of
+    /// its base, and no other branch's.
     #[test]
-    fn a_pull_request_shares_with_its_base_and_the_default_branch() {
-        let run = GithubRun {
-            head_ref: Some("feat-b".into()),
-            base_ref: Some("feat-a".into()),
-            ..github("pull_request", "refs/pull/7/merge")
-        };
-        let scope = resolve(&run, &CacheSharingConfig::default());
+    fn a_pull_request_shares_with_its_own_branch_and_its_base() {
+        let scope = resolve(&pull_request("feat-b", "feat-a"), &CacheSharingConfig::default());
         // A version 1 server would hand a pull request's entries to every
         // reader.
-        assert_eq!(row(&scope), (Some("feat-b"), Some("feat-a"), SHARED, true, Stores::Version2));
+        assert_ci(
+            &scope,
+            (Some("feat-b"), Some("feat-a"), "shared:feat-b", Stores::Version2),
+            &["protected", "shared:feat-b", "shared:feat-a"],
+        );
         assert_eq!(
             scope.read_lineages(),
             [Str::from("feat-b"), Str::from("feat-a"), Str::from("main")]
         );
-        assert_eq!(scope.accepted(), [PROTECTED, SHARED]);
-        assert_eq!(scope.accepted_remote(), [Class::Protected, Class::Shared]);
+        assert_eq!(scope.own_partition(), Some(shared("feat-b")));
+
+        // What a protected base built is in `protected`.
+        let scope = resolve(&pull_request("feat", "main"), &CacheSharingConfig::default());
+        assert_ci(
+            &scope,
+            (Some("feat"), Some("main"), "shared:feat", Stores::Version2),
+            &["protected", "shared:feat"],
+        );
+        // The server names a pull request's partition after its head, also
+        // where the head has a protected branch's name.
+        let config = CacheSharingConfig {
+            protected_branches: vec!["release".into()],
+            ..CacheSharingConfig::default()
+        };
+        assert_ci(
+            &resolve(&pull_request("release", "main"), &config),
+            (Some("release"), Some("main"), "shared:release", Stores::Version2),
+            &["protected", "shared:release"],
+        );
     }
 
     /// A scheduled or manual run on the default branch, `pull_request_target`
@@ -442,11 +610,12 @@ mod tests {
         let config = CacheSharingConfig::default();
         for event in ["schedule", "workflow_dispatch", "pull_request_target"] {
             let scope = resolve(&github(event, "refs/heads/main"), &config);
-            assert_eq!(row(&scope), (Some("main"), None, SHARED, false, Stores::No), "{event}");
+            assert_ci(&scope, (Some("main"), None, "shared:main", Stores::No), &["protected"]);
+            assert_eq!(scope.own_partition(), None, "{event}");
         }
         for event in ["push", "release"] {
             let scope = resolve(&github(event, "refs/tags/v1.0.0"), &config);
-            assert_eq!(row(&scope), (None, None, SHARED, false, Stores::No), "{event}");
+            assert_ci(&scope, (None, None, "shared:(no branch)", Stores::No), &["protected"]);
             // A run without a branch reads the index such runs share, and
             // the default branch's.
             assert_eq!(scope.read_lineages(), [Str::from(NO_BRANCH_LINEAGE), Str::from("main")]);
@@ -454,11 +623,15 @@ mod tests {
     }
 
     #[test]
-    fn a_run_on_another_branch_reads_everything_and_stores_nothing() {
+    fn a_run_on_another_branch_reads_its_branch_and_stores_nothing() {
         let config = CacheSharingConfig::default();
         for event in ["push", "workflow_dispatch"] {
             let scope = resolve(&github(event, "refs/heads/feat"), &config);
-            assert_eq!(row(&scope), (Some("feat"), None, SHARED, true, Stores::No), "{event}");
+            assert_ci(
+                &scope,
+                (Some("feat"), None, "shared:feat", Stores::No),
+                &["protected", "shared:feat"],
+            );
         }
     }
 
@@ -469,13 +642,21 @@ mod tests {
             ..CacheSharingConfig::default()
         };
         let scope = resolve(&github("push", "refs/heads/release/1.x"), &config);
-        assert_eq!(row(&scope), (Some("release/1.x"), None, PROTECTED, false, Stores::Any));
+        assert_ci(
+            &scope,
+            (Some("release/1.x"), None, "protected", Stores::Any),
+            &["protected", "queue:5aeb9d01"],
+        );
         assert_eq!(scope.read_lineages(), [Str::from("release/1.x"), Str::from("main")]);
         // What the default branch produces doesn't change.
         let scope = resolve(&github("push", "refs/heads/main"), &config);
-        assert_eq!(row(&scope), (Some("main"), None, PROTECTED, false, Stores::Any));
+        assert_ci(
+            &scope,
+            (Some("main"), None, "protected", Stores::Any),
+            &["protected", "queue:5aeb9d01"],
+        );
         let scope = resolve(&github("schedule", "refs/heads/main"), &config);
-        assert_eq!(row(&scope), (Some("main"), None, SHARED, false, Stores::No));
+        assert_ci(&scope, (Some("main"), None, "shared:main", Stores::No), &["protected"]);
     }
 
     #[test]
@@ -488,20 +669,38 @@ mod tests {
         };
         // Outside GitHub Actions, where nothing else names them.
         let scope = RunScope::resolve(None, None, &config);
-        assert_eq!(row(&scope), (Some("mr-7"), Some("develop"), LOCAL, true, Stores::No));
+        assert_scope(
+            &scope,
+            (Some("mr-7"), Some("develop"), "local", Stores::No),
+            &["protected", "shared:mr-7", "shared:develop"],
+            &["local", "protected", "shared:mr-7", "shared:develop"],
+        );
         assert_eq!(scope.default_branch.as_deref(), Some("trunk"));
         // A push to the branch config calls the default is protected.
         let scope = resolve(
             &github("push", "refs/heads/trunk"),
-            &CacheSharingConfig { branch: None, base_branch: None, ..config },
+            &CacheSharingConfig { branch: None, base_branch: None, ..config.clone() },
         );
-        assert_eq!(row(&scope), (Some("trunk"), None, PROTECTED, false, Stores::Any));
+        assert_ci(
+            &scope,
+            (Some("trunk"), None, "protected", Stores::Any),
+            &["protected", "queue:5aeb9d01"],
+        );
+        // The server names a pull request's partition after its head, so the
+        // run accepts that one first, whatever config calls its branch.
+        let scope = resolve(&pull_request("feat", "trunk"), &config);
+        assert_ci(
+            &scope,
+            (Some("mr-7"), Some("develop"), "shared:feat", Stores::Version2),
+            &["protected", "shared:feat", "shared:mr-7", "shared:develop"],
+        );
     }
 
     /// Outside GitHub Actions nothing says what started a run, so its branch
     /// decides what it accepts from the remote cache: on a protected branch,
-    /// no pull request's result. What the machine built itself is `local`,
-    /// which it accepts on every branch.
+    /// no pull request's result, and on another, those of its own branch.
+    /// What the machine built itself is `local`, which it accepts on every
+    /// branch.
     #[test]
     fn a_run_outside_github_actions_accepts_by_its_branch() {
         let on = |branch: &str, config: &CacheSharingConfig| {
@@ -514,14 +713,94 @@ mod tests {
         };
         for branch in ["main", "release/1.x"] {
             let scope = on(branch, &config);
-            assert_eq!(row(&scope), (Some(branch), None, LOCAL, false, Stores::No));
-            assert_eq!(scope.accepted(), [LOCAL, PROTECTED]);
-            assert_eq!(scope.accepted_remote(), [Class::Protected]);
+            assert_scope(
+                &scope,
+                (Some(branch), None, "local", Stores::No),
+                &["protected"],
+                &["local", "protected"],
+            );
         }
         let scope = on("feat", &config);
-        assert_eq!(row(&scope), (Some("feat"), None, LOCAL, true, Stores::No));
-        assert_eq!(scope.accepted(), [LOCAL, PROTECTED, SHARED]);
-        assert_eq!(scope.accepted_remote(), [Class::Protected, Class::Shared]);
+        assert_scope(
+            &scope,
+            (Some("feat"), None, "local", Stores::No),
+            &["protected", "shared:feat"],
+            &["local", "protected", "shared:feat"],
+        );
+        assert_eq!(scope.own_partition(), None);
+        // A base that config names counts if it isn't protected.
+        let based =
+            |base: &str| CacheSharingConfig { base_branch: Some(base.into()), ..config.clone() };
+        assert_eq!(
+            on("feat", &based("below")).accepted_remote(),
+            [Partition::Protected, shared("feat"), shared("below")]
+        );
+        assert_eq!(
+            on("feat", &based("release/1.x")).accepted_remote(),
+            [Partition::Protected, shared("feat")]
+        );
+    }
+
+    /// An index entry counts as stored for a run's lineage if it is in
+    /// `protected` or in the run's own partition.
+    #[test]
+    fn an_index_entry_counts_in_protected_and_in_the_runs_own_partition() {
+        let config = CacheSharingConfig::default();
+        let stacked = resolve(&pull_request("stacked", "feature"), &config);
+        assert!(stacked.lists(Some(&Partition::Protected)));
+        assert!(stacked.lists(Some(&shared("stacked"))));
+        assert!(!stacked.lists(Some(&shared("feature"))));
+        assert!(!stacked.lists(Some(&queue(COMMIT))));
+
+        // The push that follows a merge queue copies what the queue listed.
+        let push = resolve(&github("push", "refs/heads/main"), &config);
+        assert!(push.lists(Some(&Partition::Protected)));
+        assert!(!push.lists(Some(&queue(COMMIT))));
+
+        // A server of version 1 states no partition, and a run outside
+        // GitHub Actions doesn't know its own: every entry counts.
+        assert!(stacked.lists(None));
+        let developer = RunScope::resolve(None, None, &config);
+        assert!(developer.lists(Some(&shared("feature"))));
+    }
+
+    /// A run endorses a result from a partition it names, other than
+    /// `protected` and its own.
+    #[test]
+    fn a_run_endorses_what_its_base_or_its_queue_built() {
+        let config = CacheSharingConfig::default();
+        let stacked = resolve(&pull_request("stacked", "feature"), &config);
+        assert!(stacked.endorses(Some(&shared("feature"))));
+        assert!(!stacked.endorses(Some(&shared("stacked"))));
+        assert!(!stacked.endorses(Some(&Partition::Protected)));
+        // A partition the run doesn't name, and a server that states none.
+        assert!(!stacked.endorses(Some(&shared("other"))));
+        assert!(!stacked.endorses(None));
+
+        let push = resolve(&github("push", "refs/heads/main"), &config);
+        assert!(push.endorses(Some(&queue(COMMIT))));
+        assert!(!push.endorses(Some(&queue("another"))));
+        assert!(!push.endorses(Some(&Partition::Protected)));
+        let queued = resolve(
+            &github("merge_group", "refs/heads/gh-readonly-queue/main/pr-12-5aeb9d01"),
+            &config,
+        );
+        assert!(!queued.endorses(Some(&queue(COMMIT))));
+
+        // A run that stores nothing endorses nothing: another branch in CI,
+        // and a developer machine.
+        let branch = resolve(&github("push", "refs/heads/feat"), &config);
+        assert!(!branch.endorses(Some(&shared("feat"))));
+        let developer = RunScope::resolve(
+            None,
+            None,
+            &CacheSharingConfig {
+                branch: Some("stacked".into()),
+                base_branch: Some("feature".into()),
+                ..config
+            },
+        );
+        assert!(!developer.endorses(Some(&shared("feature"))));
     }
 
     /// A workspace outside a repository knows no branch and reads `main`'s
@@ -529,7 +808,12 @@ mod tests {
     #[test]
     fn a_run_outside_a_repository_reads_the_main_index() {
         let scope = RunScope::resolve(None, None, &CacheSharingConfig::default());
-        assert_eq!(row(&scope), (None, None, LOCAL, true, Stores::No));
+        assert_scope(
+            &scope,
+            (None, None, "local", Stores::No),
+            &["protected"],
+            &["local", "protected"],
+        );
         assert_eq!(scope.read_lineages(), [Str::from(NO_BRANCH_LINEAGE), Str::from("main")]);
     }
 

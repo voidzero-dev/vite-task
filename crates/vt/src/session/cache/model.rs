@@ -9,9 +9,9 @@
 //! | Result      | Strong fingerprint        |
 //! | Manifest    | Lineage                   |
 //!
-//! Each record also has the trust class of the run that stored it. The local
-//! store keys results by it, and a remote cache's server keeps the entries
-//! of each class in a partition of their own.
+//! Each record also has the trust class of the run that stored it: whose
+//! build it is. The local store keys results by it, and a remote cache's
+//! server keeps the entries of each class in a partition of their own.
 //!
 //! A weak fingerprint covers a task's config. With the files that match its
 //! input globs it gives the pre-run fingerprint: what `vp run` knows before
@@ -29,7 +29,7 @@ use std::{collections::BTreeMap, fmt};
 use serde::{Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use vt_path::RelativePathBuf;
-use vt_remote_cache::Class;
+use vt_remote_cache::Partition;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite, error::WriteResult};
 
@@ -181,63 +181,70 @@ pub fn envs_digest(fingerprint: &PostRunFingerprint) -> WriteResult<Digest> {
         .finish())
 }
 
-/// Whose results a run accepts, and what its own results count as in the
-/// local store.
+/// Whose build a result is. A run accepts the results of some classes and
+/// of no other, and each class has a partition of its own in the local
+/// store.
 ///
-/// The remote cache's server assigns `protected` or `shared` to each entry
-/// from the credentials of the run that stored it, and a result fetched from
-/// it keeps that class in the local store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The remote cache's server assigns `protected`, `shared:<branch>` or
+/// `queue:<commit>` to each entry from the credentials of the run that stored
+/// it, and a result fetched from it keeps that class in the local store.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TrustClass {
-    /// Built by a push to a protected branch, or by its merge queue.
+    /// `protected`: built by a push to a protected branch.
     Protected,
-    /// Built by any other run in CI: a pull request, another branch, a
-    /// scheduled or manual run.
-    Shared,
-    /// Built by this machine outside GitHub Actions. Such a result is in no
-    /// remote cache under this class: the server assigns the class of what
-    /// the machine stores there.
+    /// `shared:<branch>`: built in CI by a run of the branch that is no push
+    /// to a protected branch, such as a pull request whose head the branch
+    /// is, or a scheduled run.
+    Shared(Str),
+    /// `queue:<commit>`: built by a merge queue run of the commit.
+    Queue(Str),
+    /// `local`: built by this machine outside GitHub Actions. Such a result
+    /// is in no remote cache under this class: the server assigns the class
+    /// of what the machine stores there.
     Local,
 }
 
+/// The name of [`TrustClass::Local`].
+const LOCAL: &str = "local";
+
 impl TrustClass {
-    /// How the local store's `results` table spells the class.
+    /// The class's name: how the local store spells it, and for a class a
+    /// server assigns, the name of the server's partition.
     #[must_use]
-    pub const fn as_column(self) -> i64 {
+    pub fn name(&self) -> Str {
+        self.remote().map_or_else(|| Str::from(LOCAL), |partition| partition.name())
+    }
+
+    /// The class `name` names.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name == LOCAL {
+            return Some(Self::Local);
+        }
+        Partition::from_name(name).map(|partition| Self::of_remote(Some(&partition)))
+    }
+
+    /// The class of a remote entry that the server keeps in `partition`. An
+    /// entry without one comes from a server that keeps no partitions, and
+    /// counts as `protected`.
+    #[must_use]
+    pub fn of_remote(partition: Option<&Partition>) -> Self {
+        match partition {
+            Some(Partition::Protected) | None => Self::Protected,
+            Some(Partition::Shared(branch)) => Self::Shared(branch.clone()),
+            Some(Partition::Queue(commit)) => Self::Queue(commit.clone()),
+        }
+    }
+
+    /// The server's partition for the class. `None` for `local`, which no
+    /// server assigns.
+    #[must_use]
+    pub fn remote(&self) -> Option<Partition> {
         match self {
-            Self::Protected => 0,
-            Self::Shared => 1,
-            Self::Local => 2,
-        }
-    }
-
-    #[must_use]
-    pub const fn from_column(column: i64) -> Option<Self> {
-        match column {
-            0 => Some(Self::Protected),
-            1 => Some(Self::Shared),
-            2 => Some(Self::Local),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Protected => "protected",
-            Self::Shared => "shared",
-            Self::Local => "local",
-        }
-    }
-
-    /// The class of a remote entry that the server put in the partition
-    /// `class`. An entry without one comes from a server that keeps no
-    /// partitions, and counts as `protected`.
-    #[must_use]
-    pub const fn of_remote(class: Option<Class>) -> Self {
-        match class {
-            Some(Class::Protected) | None => Self::Protected,
-            Some(Class::Shared) => Self::Shared,
+            Self::Protected => Some(Partition::Protected),
+            Self::Shared(branch) => Some(Partition::Shared(branch.clone())),
+            Self::Queue(commit) => Some(Partition::Queue(commit.clone())),
+            Self::Local => None,
         }
     }
 }
@@ -274,9 +281,9 @@ pub fn result_key(strong: &Digest) -> Digest {
 /// `strong` in the class `trust`, from a run whose tools got the envs that
 /// `envs` digests.
 #[must_use]
-pub fn archive_key(trust: TrustClass, strong: &Digest, envs: &Digest) -> Digest {
+pub fn archive_key(trust: &TrustClass, strong: &Digest, envs: &Digest) -> Digest {
     KeyHasher::new("archive")
-        .field(trust.as_str().as_bytes())
+        .field(trust.name().as_bytes())
         .field(strong.as_bytes())
         .field(envs.as_bytes())
         .finish()
@@ -310,7 +317,7 @@ pub const ARCHIVES_DIR: &str = "archives";
 /// states of a task keep two archives, as do two states of the envs its
 /// tools asked for.
 #[must_use]
-pub fn archive_name(trust: TrustClass, strong: &Digest, envs: &Digest) -> Str {
+pub fn archive_name(trust: &TrustClass, strong: &Digest, envs: &Digest) -> Str {
     let hex = archive_key(trust, strong, envs).to_hex();
     vt_str::format!("{ARCHIVES_DIR}/{}/{hex}.tar.zst", &hex[..2])
 }
@@ -325,10 +332,12 @@ mod tests {
         let envs = envs_digest(&PostRunFingerprint::default()).unwrap();
         let keys = [
             result_key(&digest),
-            archive_key(TrustClass::Protected, &digest, &envs),
-            archive_key(TrustClass::Shared, &digest, &envs),
-            archive_key(TrustClass::Local, &digest, &envs),
-            archive_key(TrustClass::Local, &digest, &digest),
+            archive_key(&TrustClass::Protected, &digest, &envs),
+            archive_key(&TrustClass::Shared("feat".into()), &digest, &envs),
+            archive_key(&TrustClass::Shared("main".into()), &digest, &envs),
+            archive_key(&TrustClass::Queue("main".into()), &digest, &envs),
+            archive_key(&TrustClass::Local, &digest, &envs),
+            archive_key(&TrustClass::Local, &digest, &digest),
             pre_run_fingerprint(&digest, &BTreeMap::new()).unwrap(),
             index_key("main", &digest),
             index_key("feat", &digest),
@@ -353,11 +362,34 @@ mod tests {
     #[test]
     fn archive_name_fans_out_by_the_key_prefix() {
         let (strong, envs) = (Digest([0xab; Digest::LEN]), Digest([0xcd; Digest::LEN]));
-        let name = archive_name(TrustClass::Local, &strong, &envs);
-        let hex = archive_key(TrustClass::Local, &strong, &envs).to_hex();
+        let name = archive_name(&TrustClass::Local, &strong, &envs);
+        let hex = archive_key(&TrustClass::Local, &strong, &envs).to_hex();
         assert_eq!(name, vt_str::format!("archives/{}/{hex}.tar.zst", &hex[..2]));
-        assert_ne!(name, archive_name(TrustClass::Shared, &strong, &envs));
-        assert_ne!(name, archive_name(TrustClass::Local, &strong, &strong));
+        assert_ne!(name, archive_name(&TrustClass::Shared("feat".into()), &strong, &envs));
+        assert_ne!(name, archive_name(&TrustClass::Local, &strong, &strong));
+    }
+
+    /// A class is stored by its name, which is the name of the server's
+    /// partition for the classes a server assigns.
+    #[test]
+    fn a_trust_class_is_read_from_its_name() {
+        for (name, trust) in [
+            ("local", TrustClass::Local),
+            ("protected", TrustClass::Protected),
+            ("shared:feat/a", TrustClass::Shared("feat/a".into())),
+            ("queue:5aeb9d01", TrustClass::Queue("5aeb9d01".into())),
+        ] {
+            assert_eq!(trust.name(), name);
+            assert_eq!(TrustClass::from_name(name), Some(trust.clone()));
+            assert_eq!(trust.remote().map(|partition| partition.name()).as_deref(), {
+                (name != "local").then_some(name)
+            });
+        }
+        for name in ["", "shared", "shared:", "queue:", "release"] {
+            assert_eq!(TrustClass::from_name(name), None, "{name}");
+        }
+        // An entry of a server that keeps no partitions counts as `protected`.
+        assert_eq!(TrustClass::of_remote(None), TrustClass::Protected);
     }
 
     /// The files an input glob matches are part of the pre-run fingerprint,

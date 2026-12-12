@@ -9,7 +9,7 @@ A version 1 server keeps the records of every run together, so a pull request re
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run read`
 
-The server refuses the first fetch, which names the classes it accepts, with a `400` that states no version. vt sends it again in version 1's shape, and the rest of its requests in that shape. A push to `main` stores its result.
+The server refuses the first fetch, which names the partitions it accepts, with a `400` that states no version. vt sends it again in version 1's shape, and the rest of its requests in that shape. A push to `main` stores its result.
 
 ```
 $ vtt print-file src/a.txt

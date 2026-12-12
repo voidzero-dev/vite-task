@@ -41,9 +41,10 @@ use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_plan::remote_cache::{
     HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig,
 };
+pub(super) use vt_remote_cache::StoreBlob;
 use vt_remote_cache::{
-    Class, Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
-    PROTOCOL_VERSION, RetryHint, TlsConfig,
+    Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
+    PROTOCOL_VERSION, Partition, RetryHint, TlsConfig,
     auth::{Anonymous, Auth, GithubOidc},
 };
 use vt_str::Str;
@@ -251,14 +252,14 @@ impl RemoteEndpoint {
         })
     }
 
-    /// Fetch the entries stored under `key` by runs of the classes in
-    /// `accept`: those of the first class first, newest first within a
-    /// class. None when the server has no such entry. Stops when
+    /// Fetch the entries stored under `key` in the partitions `accept`
+    /// names: those of the first name first, newest first within a
+    /// partition. None when the server has no such entry. Stops when
     /// `cancel_token` is cancelled.
     pub(super) async fn fetch(
         &self,
         key: &Digest,
-        accept: &[Class],
+        accept: &[Partition],
         cancel_token: &CancellationToken,
     ) -> Result<Vec<Entry>, ReadError> {
         let permit = cancel_token
@@ -316,14 +317,14 @@ impl RemoteEndpoint {
         self.client.server_protocol()
     }
 
-    /// Add an entry holding `value`, and the file at `blob` if any, to the
-    /// entries stored under `key`. The server puts it in the partition of
-    /// the class it takes from the run's credentials.
+    /// Add an entry holding `value`, with `blob` as its blob, to the entries
+    /// stored under `key`. The server puts it in the partition that the
+    /// run's credentials earn.
     pub(super) async fn store(
         &self,
         key: &Digest,
         value: &[u8],
-        blob: Option<&AbsolutePath>,
+        blob: StoreBlob<'_>,
     ) -> Result<(), UploadError> {
         let queue_start = Instant::now();
         let permit = self.store_permits.acquire().await.expect("store semaphore is never closed");
@@ -765,7 +766,7 @@ pub(super) fn decode_value(bytes: &[u8]) -> Result<RemoteValue, DecodeValueError
 /// about 250 paths. A lookup reads such a selector with the list that names
 /// it, and saves the round trip that fetches a selector's own record.
 ///
-/// A list holds up to 8 entries of each class and a lookup reads 3 lists, so
+/// A list holds up to 8 entries of each partition and a lookup reads 3 lists, so
 /// the bound keeps what a lookup downloads again on each run small. A reader
 /// takes a carried selector of any size, so a later version can change the
 /// bound without changing the record.
@@ -796,10 +797,26 @@ impl IndexEntry {
         Ok(serialize_cache(self)?)
     }
 
-    /// The entries of a fetched list that decode, newest first.
-    pub(super) fn decode_all(entries: &[Entry]) -> Vec<Self> {
-        entries.iter().filter_map(|entry| deserialize_cache(&entry.value).ok()).collect()
+    /// The entries of a fetched list that decode, in the order of the
+    /// partitions the fetch named and newest first within one.
+    pub(super) fn decode_all(entries: &[Entry]) -> Vec<ListedEntry> {
+        let decode = |entry: &Entry| {
+            let Self { selector, created, inline } = deserialize_cache(&entry.value).ok()?;
+            Some(ListedEntry { selector, created, inline, partition: entry.class.clone() })
+        };
+        entries.iter().filter_map(decode).collect()
     }
+}
+
+/// An [`IndexEntry`] as a lookup read it: with the partition that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ListedEntry {
+    pub selector: Digest,
+    pub created: i64,
+    pub inline: Option<Vec<u8>>,
+    /// The partition the server keeps the entry in: whose run stored it.
+    /// `None` from a server that states none.
+    pub partition: Option<Partition>,
 }
 
 /// What one run of a lineage did, for explaining a miss on a machine that
@@ -945,8 +962,15 @@ mod tests {
         let small = vec![1; INLINE_SELECTOR_MAX];
         let entry = IndexEntry::new(key(), &small, 42);
         assert_eq!(entry.inline.as_deref(), Some(small.as_slice()));
-        let stored = [Entry { value: entry.encode().unwrap(), blob_id: None, class: None }];
-        assert_eq!(IndexEntry::decode_all(&stored), [entry]);
+        // A decoded entry keeps the partition the server states for it.
+        let partition = Some(Partition::Shared("feature".into()));
+        let stored =
+            [Entry { value: entry.encode().unwrap(), blob_id: None, class: partition.clone() }];
+        let IndexEntry { selector, created, inline } = entry;
+        assert_eq!(
+            IndexEntry::decode_all(&stored),
+            [ListedEntry { selector, created, inline, partition }]
+        );
 
         let large = vec![1; INLINE_SELECTOR_MAX + 1];
         assert_eq!(IndexEntry::new(key(), &large, 42).inline, None);
@@ -961,7 +985,11 @@ mod tests {
             Entry { value: b"not an entry".to_vec(), blob_id: None, class: None },
             Entry { value: entry.encode().unwrap(), blob_id: None, class: None },
         ];
-        assert_eq!(IndexEntry::decode_all(&entries), [entry]);
+        let IndexEntry { selector, created, inline } = entry;
+        assert_eq!(
+            IndexEntry::decode_all(&entries),
+            [ListedEntry { selector, created, inline, partition: None }]
+        );
     }
 
     #[test]
@@ -1041,9 +1069,10 @@ mod tests {
         let (remote_config, requested) = serve_stalled(b"");
         let cancel_token = CancellationToken::new();
         let key = key();
+        let accept = both();
 
         let endpoint = RemoteClients::default().endpoint(&remote_config).unwrap();
-        let fetch = endpoint.fetch(&key, BOTH, &cancel_token);
+        let fetch = endpoint.fetch(&key, &accept, &cancel_token);
         let (fetched, ()) = tokio::join!(fetch, async {
             requested.await.unwrap();
             cancel_token.cancel();
@@ -1085,7 +1114,7 @@ mod tests {
         remote_config: &ResolvedRemoteCacheConfig,
     ) -> impl Future<Output = Result<(), UploadError>> + Send + use<> {
         let endpoint = clients.endpoint(remote_config).unwrap();
-        async move { endpoint.store(&key(), b"value", None).await }
+        async move { endpoint.store(&key(), b"value", StoreBlob::None).await }
     }
 
     fn upload_error(error: &OnceLock<UploadError>) -> Option<Str> {
@@ -1196,13 +1225,16 @@ mod tests {
         encoder.finish().unwrap()
     }
 
-    /// The classes of a run that accepts every entry.
-    const BOTH: &[Class] = &[Class::Protected, Class::Shared];
+    /// What a pull request of `feature` names: `protected` and the partition
+    /// of its branch.
+    fn both() -> [Partition; 2] {
+        [Partition::Protected, Partition::Shared("feature".into())]
+    }
 
-    /// A version 1 server refuses a fetch that names classes. It gets the
-    /// fetch again with an empty `secondary_key` and no classes, without a
+    /// A version 1 server refuses a fetch that names partitions. It gets the
+    /// fetch again with an empty `secondary_key` and no names, without a
     /// retry's backoff. Its `fallback` answer is a miss, and its entries
-    /// state no class.
+    /// state no partition.
     #[tokio::test]
     async fn a_version_1_server_gets_an_empty_secondary_key_and_its_fallback_is_a_miss() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1223,14 +1255,14 @@ mod tests {
         });
 
         let endpoint = RemoteClients::with_retry(NO_RETRY).endpoint(&remote_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(), []);
         assert_eq!(endpoint.server_protocol(), Some(1));
         assert_eq!(
-            endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(),
+            endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(),
             [Entry { value: b"v".to_vec(), blob_id: None, class: None }]
         );
         let (refused, fallback, exact) = server.join().unwrap();
-        assert!(refused.ends_with(b"\x66accept\x82\x69protected\x66shared"));
+        assert!(refused.ends_with(b"\x66accept\x82\x69protected\x6eshared:feature"));
         for request in [fallback, exact] {
             assert!(contains(
                 &request,
@@ -1262,10 +1294,10 @@ mod tests {
         let clients = RemoteClients::with_retry(NO_RETRY);
         assert_eq!(clients.old_server_protocol(), None);
         let endpoint = clients.endpoint(&current_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(), []);
         assert_eq!(clients.old_server_protocol(), None);
         let endpoint = clients.endpoint(&old_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(), []);
         assert_eq!(clients.old_server_protocol(), Some(1));
         server.join().unwrap();
     }
@@ -1291,7 +1323,7 @@ mod tests {
         let fetched = RemoteClients::with_retry(FAST_RETRY)
             .endpoint(&remote_config)
             .unwrap()
-            .fetch(&key(), BOTH, &CancellationToken::new())
+            .fetch(&key(), &both(), &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(fetched, []);
@@ -1377,7 +1409,7 @@ mod tests {
         RemoteClients::with_retry(FAST_RETRY)
             .endpoint(&remote_config)
             .unwrap()
-            .store(&key(), b"value", Some(&cache_dir.join("uploader.tar.zst")))
+            .store(&key(), b"value", StoreBlob::File(&cache_dir.join("uploader.tar.zst")))
             .await
             .unwrap();
         let (first, third) = server.join().unwrap();
@@ -1482,7 +1514,7 @@ mod tests {
         );
 
         let endpoint = clients.endpoint(&remote_config).unwrap();
-        assert_eq!(endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await.unwrap(), []);
+        assert_eq!(endpoint.fetch(&key(), &both(), &CancellationToken::new()).await.unwrap(), []);
         // Fetch must complete well before the store's 200 ms cooldown elapses.
         assert!(
             rate_limited_at.elapsed() < Duration::from_millis(150),
@@ -1527,7 +1559,7 @@ mod tests {
 
         let clients = RemoteClients::with_retry(retry);
         let endpoint = clients.endpoint(&remote_config).unwrap();
-        let fetch = || async { endpoint.fetch(&key(), BOTH, &CancellationToken::new()).await };
+        let fetch = || async { endpoint.fetch(&key(), &both(), &CancellationToken::new()).await };
 
         let err = store_record(&clients, &remote_config).await.unwrap_err();
         assert!(
