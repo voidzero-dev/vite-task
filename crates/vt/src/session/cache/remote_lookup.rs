@@ -6,6 +6,11 @@
 //! the local phase already computed, so a machine that knows the task's
 //! selector hits in one round trip.
 //!
+//! The lineages take turns in naming the selectors a lookup tries, so a
+//! branch's own entries keep their place however many newer ones another
+//! lineage lists. A run stores an index entry, and the selector with it, for
+//! a selector that a lookup of its lineage wouldn't reach.
+//!
 //! A task without inference has one selector, the empty one, whose strong
 //! fingerprint follows from the pre-run fingerprint. Its lookup is one probe,
 //! hit or miss: it reads no index, and its run stores none.
@@ -74,29 +79,25 @@ async fn within<T>(limit: Option<Duration>, future: impl Future<Output = T>) -> 
 const MANIFEST_STORE_WAIT: Duration = Duration::from_secs(5);
 
 /// What a lookup read of the remote index: which selectors each lineage
-/// lists for the task. The run decides from it what to store afterwards.
+/// lists for the task, and which of them a lookup reaches. The run decides
+/// from it what to store afterwards.
 #[derive(Debug, Default)]
 pub(super) struct RemoteView {
     /// The selectors the run's own lineage lists, with the time the newest
     /// entry of each was stored.
     own: FxHashMap<Digest, i64>,
-    /// The selectors the base branch lists.
-    base: FxHashSet<Digest>,
     /// The selectors the default branch lists.
     default_branch: FxHashSet<Digest>,
-}
-
-/// The small records a run stores next to a result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct IndexWrites {
-    /// The selector itself.
-    pub selector: bool,
-    /// An index entry in the run's own lineage.
-    pub index: bool,
+    /// The selectors that a lookup of these lists reaches on a machine with
+    /// an empty local store: the ones it tries (see [`listed_selectors`]),
+    /// without those whose record the remote cache no longer has.
+    reachable: FxHashSet<Digest>,
 }
 
 impl RemoteView {
-    fn new(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)]) -> Self {
+    /// The view of `lists`. `missing` are the selectors the lookup asked the
+    /// remote cache for and got no record of.
+    fn new(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)], missing: &[Digest]) -> Self {
         let mut view = Self::default();
         let own = scope.index_lineage();
         for (lineage, entries) in lists {
@@ -106,34 +107,42 @@ impl RemoteView {
                     let created = view.own.entry(entry.selector).or_insert(entry.created);
                     *created = (*created).max(entry.created);
                 }
-                if lineage == scope.base.as_ref() {
-                    view.base.insert(entry.selector);
-                }
                 if lineage == scope.default_branch.as_ref() {
                     view.default_branch.insert(entry.selector);
                 }
             }
         }
+        view.reachable = listed_selectors(lists, &[])
+            .into_iter()
+            .filter(|selector| !missing.contains(selector))
+            .collect();
         view
     }
 
-    /// What a run stores for the selector `selector`, which a task that ran
-    /// recorded or a remote hit went through, at the time `now`:
+    /// Whether a run stores the selector `selector`, which a task that ran
+    /// recorded or a remote hit went through, and an index entry for it in
+    /// the run's own lineage, at the time `now`. It stores them when:
     ///
-    /// - An index entry when neither the run's own lineage nor the default
-    ///   branch lists the selector. Every run reads the default branch's
-    ///   list, so a copy of an entry there would serve no reader. A hit
-    ///   through a selector the base alone lists stores one, which is how a
-    ///   pull request stacked on this one finds it.
-    /// - The selector when no list the run read names it.
-    /// - Both again once the own lineage's newest entry is half the
+    /// - Neither the run's own lineage nor the default branch lists the
+    ///   selector. Every run reads the default branch's list, so a copy of
+    ///   an entry there would serve no reader. A hit through a selector the
+    ///   base alone lists stores them, which is how a pull request stacked
+    ///   on this one finds the selector.
+    /// - A list names the selector, and a lookup wouldn't reach it: it sits
+    ///   past the candidates a lookup tries, or the remote cache no longer
+    ///   has its record. The new entry is the lineage's newest, so the next
+    ///   lookup tries it first.
+    /// - The own lineage's newest entry for the selector is half the
     ///   retention old. The server doesn't extend retention on reads, and an
     ///   entry that expired before the results it leads to would cost a hit.
     ///
-    /// A run without a view, whose index reads failed, stores both.
-    pub(super) fn writes(view: Option<&Self>, selector: &Digest, now: i64) -> IndexWrites {
+    /// The selector goes with every index entry, so no entry names a
+    /// selector that expires before it.
+    ///
+    /// A run without a view, whose index reads failed, stores them.
+    pub(super) fn stores(view: Option<&Self>, selector: &Digest, now: i64) -> bool {
         let Some(view) = view else {
-            return IndexWrites { selector: true, index: true };
+            return true;
         };
         let half_retention = i64::try_from(RETENTION.as_secs() / 2).unwrap_or(i64::MAX);
         let own = view.own.get(selector);
@@ -141,10 +150,7 @@ impl RemoteView {
         // overflow on a value no run would store.
         let stale = own.is_some_and(|created| now.saturating_sub(*created) > half_retention);
         let listed = own.is_some() || view.default_branch.contains(selector);
-        IndexWrites {
-            selector: stale || !(listed || view.base.contains(selector)),
-            index: stale || !listed,
-        }
+        stale || !listed || !view.reachable.contains(selector)
     }
 }
 
@@ -390,21 +396,39 @@ fn check_result(
     }
 }
 
-/// The selectors that `lists` name, newest first across the lineages, each
-/// once, without those in `known`: at most [`MAX_CANDIDATES`].
+/// The selectors a lookup tries of those `lists` name, each once, without
+/// those in `known`: at most [`MAX_CANDIDATES`].
+///
+/// The lineages take turns, in the order of `lists`, and each gives its
+/// newest entry that isn't a candidate yet. A lineage so keeps its turns
+/// however many newer entries another one lists: sorted by time across the
+/// lineages, eight new selectors of the default branch would leave no place
+/// for the one a pull request's own branch lists.
 fn listed_selectors(lists: &[(Str, Vec<IndexEntry>)], known: &[Computed]) -> Vec<Digest> {
-    let mut entries: Vec<IndexEntry> =
-        lists.iter().flat_map(|(_, entries)| entries.iter().copied()).collect();
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.created));
+    let mut queues: Vec<_> = lists
+        .iter()
+        .map(|(_, entries)| {
+            let mut entries = entries.clone();
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.created));
+            entries.into_iter()
+        })
+        .collect();
     let mut selectors: Vec<Digest> = Vec::new();
-    for entry in entries {
-        if selectors.len() == MAX_CANDIDATES {
-            break;
-        }
-        if !selectors.contains(&entry.selector)
-            && !known.iter().any(|known| known.digest == entry.selector)
-        {
-            selectors.push(entry.selector);
+    let mut gave = true;
+    while gave {
+        gave = false;
+        for queue in &mut queues {
+            if selectors.len() == MAX_CANDIDATES {
+                return selectors;
+            }
+            let next = queue.find(|entry| {
+                !selectors.contains(&entry.selector)
+                    && !known.iter().any(|known| known.digest == entry.selector)
+            });
+            if let Some(entry) = next {
+                selectors.push(entry.selector);
+                gave = true;
+            }
         }
     }
     selectors
@@ -510,18 +534,11 @@ impl ExecutionCache {
                 }
             }
         }
-        // A list that couldn't be read says nothing about what it names, so
-        // the run then stores as if it had read none.
-        let view = index_read.then(|| Arc::new(RemoteView::new(&lookup.scope, &lists)));
-        if let Some(view) = &view {
-            self.views
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(lookup.weak, Arc::clone(view));
-        }
-
+        // The selectors the lists name, whose records the remote cache lacks.
+        let mut missing = Vec::new();
         if found.is_none() {
-            let listed =
+            let listed;
+            (listed, missing) =
                 self.listed(&endpoint, &lists, &computed, accept, &mut miss, cancel_token).await;
             if !listed.is_empty() {
                 let (store, shared) = (Arc::clone(&self.store), Arc::clone(lookup));
@@ -536,6 +553,15 @@ impl ExecutionCache {
         }
         if cancel_token.is_cancelled() {
             return Err(ReadError::Cancelled.into_miss());
+        }
+        // A list that couldn't be read says nothing about what it names, so
+        // the run then stores as if it had read none.
+        let view = index_read.then(|| Arc::new(RemoteView::new(&lookup.scope, &lists, &missing)));
+        if let Some(view) = &view {
+            self.views
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(lookup.weak, Arc::clone(view));
         }
         let Some(Found { mut value, blob_id, mut baseline, used, selector }) = found else {
             return Err(match miss {
@@ -603,7 +629,9 @@ impl ExecutionCache {
 
     /// The selectors that `lists` name and the local phase didn't try, each
     /// with its compressed form: from the local store, or else fetched from
-    /// the remote cache, in parallel.
+    /// the remote cache, in parallel. The second list holds those the remote
+    /// cache has no record of, which expired before the entry that names
+    /// them or were never stored.
     async fn listed(
         &self,
         endpoint: &RemoteEndpoint,
@@ -612,32 +640,31 @@ impl ExecutionCache {
         accept: &[Class],
         miss: &mut Option<CacheMiss>,
         cancel_token: &CancellationToken,
-    ) -> Vec<Listed> {
+    ) -> (Vec<Listed>, Vec<Digest>) {
         let fetches = listed_selectors(lists, known).into_iter().map(|digest| async move {
             // A read that fails here only costs a fetch.
             if let Ok(Some(selector)) = self.store.selector(&digest) {
-                return Ok(Some(Listed { digest, selector, fetched: false }));
+                return Ok(Ok(Listed { digest, selector, fetched: false }));
             }
             let entries =
                 endpoint.fetch(&model::selector_key(&digest), accept, cancel_token).await?;
             // The entries of a selector's key all hold the same selector.
-            Ok(entries.into_iter().next().map(|entry| Listed {
-                digest,
-                selector: entry.value,
-                fetched: true,
-            }))
+            let fetched = entries.into_iter().next();
+            Ok(fetched
+                .map(|entry| Listed { digest, selector: entry.value, fetched: true })
+                .ok_or(digest))
         });
-        let mut listed = Vec::new();
+        let (mut listed, mut missing) = (Vec::new(), Vec::new());
         for fetched in join_all(fetches).await {
             match fetched {
-                Ok(Some(selector)) => listed.push(selector),
-                Ok(None) => {}
+                Ok(Ok(selector)) => listed.push(selector),
+                Ok(Err(digest)) => missing.push(digest),
                 Err(err) => {
                     miss.get_or_insert_with(|| ReadError::into_miss(err));
                 }
             }
         }
-        listed
+        (listed, missing)
     }
 
     /// Why a lookup that found no result anywhere misses, from the newest
@@ -740,9 +767,9 @@ impl ExecutionCache {
     ///
     /// The result goes first, without the files that matched its input
     /// globs. Its selector and an index entry follow when
-    /// [`RemoteView::writes`] says the lists the lookup read lack them, so
-    /// an index entry never names a selector or a state that isn't stored
-    /// yet. `skip_index` leaves both out, for a task without inference: a
+    /// [`RemoteView::stores`] says a lookup of the lists wouldn't reach the
+    /// selector, so an index entry never names a selector or a state that
+    /// isn't stored yet. `skip_index` leaves both out, for a task without inference: a
     /// lookup tries its one selector, the empty one, without an index.
     #[expect(clippy::too_many_arguments, reason = "everything one upload stores")]
     pub(super) fn prepare_upload(
@@ -787,7 +814,7 @@ impl ExecutionCache {
     }
 
     /// The selector and the index entry to store for `used`, each with its
-    /// key, as [`RemoteView::writes`] decides.
+    /// key, when [`RemoteView::stores`] says so. The selector goes first.
     fn index_stores(
         scope: &RunScope,
         used: &Used,
@@ -795,27 +822,22 @@ impl ExecutionCache {
         view: Option<&RemoteView>,
         skip_index: bool,
     ) -> Result<Vec<KeyedRecord>, UploadError> {
-        let mut stores = Vec::new();
-        if skip_index {
-            return Ok(stores);
-        }
         let now = store::now();
-        let writes = RemoteView::writes(view, &used.selector, now);
-        if writes.selector {
-            stores.push((model::selector_key(&used.selector), Arc::clone(selector)));
+        if skip_index || !RemoteView::stores(view, &used.selector, now) {
+            return Ok(Vec::new());
         }
-        if writes.index {
-            let entry = IndexEntry { selector: used.selector, created: now };
-            let lineage = scope.index_lineage();
-            stores.push((model::index_key(&lineage, &used.weak), entry.encode()?.into()));
-        }
-        Ok(stores)
+        let entry = IndexEntry { selector: used.selector, created: now };
+        let lineage = scope.index_lineage();
+        Ok(vec![
+            (model::selector_key(&used.selector), Arc::clone(selector)),
+            (model::index_key(&lineage, &used.weak), entry.encode()?.into()),
+        ])
     }
 
     /// What a run that writes to the remote cache does after a hit: list the
-    /// task in the run's manifest, and after a remote hit store the index
-    /// entry and the selector its own lineage lacks, in the background.
-    /// A local hit read no index, so it stores neither.
+    /// task in the run's manifest, and after a remote hit store the selector
+    /// and the index entry that a lookup of its lineage wouldn't reach, in
+    /// the background. A local hit read no index, so it stores neither.
     #[expect(clippy::too_many_arguments, reason = "everything one hit may store")]
     pub(super) fn after_hit(
         &self,
@@ -921,10 +943,11 @@ mod tests {
 
     const NOW: i64 = 1_000_000;
 
-    fn writes(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)], selector: u8) -> (bool, bool) {
-        let view = RemoteView::new(scope, lists);
-        let writes = RemoteView::writes(Some(&view), &digest(selector), NOW);
-        (writes.selector, writes.index)
+    /// Whether a run stores the selector and an index entry for it, after a
+    /// lookup that read `lists` and found every selector's record.
+    fn stores(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)], selector: u8) -> bool {
+        let view = RemoteView::new(scope, lists, &[]);
+        RemoteView::stores(Some(&view), &digest(selector), NOW)
     }
 
     /// A task stops waiting for its miss reason at the limit, and waits
@@ -943,7 +966,7 @@ mod tests {
     fn an_entry_with_an_impossible_time_is_refreshed() {
         let scope = scope("feat", None);
         let lists = [("feat".into(), vec![entry(1, i64::MIN)])];
-        assert_eq!(writes(&scope, &lists, 1), (true, true));
+        assert!(stores(&scope, &lists, 1));
     }
 
     /// A path set that's new to the branch and to the default branch costs a
@@ -952,14 +975,15 @@ mod tests {
     fn a_new_selector_is_stored_with_an_index_entry() {
         let scope = scope("feat", None);
         let lists = [("feat".into(), vec![entry(1, NOW)]), ("main".into(), vec![entry(2, NOW)])];
-        assert_eq!(writes(&scope, &lists, 3), (true, true));
-        assert_eq!(writes(&scope, &lists, 1), (false, false));
-        assert_eq!(writes(&scope, &lists, 2), (false, false));
+        assert!(stores(&scope, &lists, 3));
+        assert!(!stores(&scope, &lists, 1));
+        assert!(!stores(&scope, &lists, 2));
     }
 
     /// A stacked pull request copies the entry its base alone lists into its
     /// own lineage, so the pull request stacked on it finds the selector.
-    /// The selector itself is already stored.
+    /// The selector goes with every index entry, so it never expires before
+    /// an entry that names it.
     #[test]
     fn an_entry_the_base_alone_lists_is_copied() {
         let scope = scope("feat-b", Some("feat-a"));
@@ -968,8 +992,37 @@ mod tests {
             ("feat-a".into(), vec![entry(1, NOW)]),
             ("main".into(), vec![entry(2, NOW)]),
         ];
-        assert_eq!(writes(&scope, &lists, 1), (false, true));
-        assert_eq!(writes(&scope, &lists, 2), (false, false));
+        assert!(stores(&scope, &lists, 1));
+        assert!(!stores(&scope, &lists, 2));
+    }
+
+    /// A selector that a list names past the candidates a lookup tries is
+    /// stored again in the run's own lineage, where it becomes the newest
+    /// entry: otherwise every run of the lineage would miss it.
+    #[test]
+    fn a_selector_past_the_candidates_is_stored_again() {
+        let scope = scope("feat", None);
+        let own = |extra: Option<u8>| {
+            let mut entries: Vec<IndexEntry> =
+                (10..14).map(|byte| entry(byte, NOW - i64::from(byte))).collect();
+            entries.extend(extra.map(|byte| entry(byte, NOW - 100)));
+            entries
+        };
+        let main = |extra: Option<u8>| {
+            let mut entries: Vec<IndexEntry> =
+                (20..24).map(|byte| entry(byte, NOW - i64::from(byte))).collect();
+            entries.extend(extra.map(|byte| entry(byte, NOW - 100)));
+            entries
+        };
+        // The lookup tries four entries of each lineage: eight candidates.
+        let lists = [("feat".into(), own(Some(1))), ("main".into(), main(None))];
+        assert!(!stores(&scope, &lists, 13));
+        assert!(!stores(&scope, &lists, 23));
+        // The fifth entry of the own lineage is past them.
+        assert!(stores(&scope, &lists, 1));
+        // So is the fifth entry of the default branch.
+        let lists = [("feat".into(), own(None)), ("main".into(), main(Some(2)))];
+        assert!(stores(&scope, &lists, 2));
     }
 
     /// An entry half the retention old is stored again with its selector, so
@@ -979,12 +1032,12 @@ mod tests {
         let scope = scope("main", None);
         let half = i64::try_from(RETENTION.as_secs() / 2).unwrap();
         let fresh = [("main".into(), vec![entry(1, NOW - half)])];
-        assert_eq!(writes(&scope, &fresh, 1), (false, false));
+        assert!(!stores(&scope, &fresh, 1));
         let old = [("main".into(), vec![entry(1, NOW - half - 1)])];
-        assert_eq!(writes(&scope, &old, 1), (true, true));
+        assert!(stores(&scope, &old, 1));
         // The newest entry of a selector counts.
         let both = [("main".into(), vec![entry(1, NOW), entry(1, NOW - half - 1)])];
-        assert_eq!(writes(&scope, &both, 1), (false, false));
+        assert!(!stores(&scope, &both, 1));
     }
 
     /// The runs that know no branch write one lineage's index, and read it.
@@ -994,29 +1047,53 @@ mod tests {
         let own = scope.index_lineage();
         assert_eq!(scope.read_lineages(), [own.clone(), Str::from("main")]);
         let lists = [(own, vec![entry(1, NOW)]), ("main".into(), Vec::new())];
-        assert_eq!(writes(&scope, &lists, 1), (false, false));
-        assert_eq!(writes(&scope, &lists, 2), (true, true));
+        assert!(!stores(&scope, &lists, 1));
+        assert!(stores(&scope, &lists, 2));
     }
 
     #[test]
     fn a_run_that_read_no_index_stores_both() {
-        let writes = RemoteView::writes(None, &digest(1), NOW);
-        assert_eq!((writes.selector, writes.index), (true, true));
+        assert!(RemoteView::stores(None, &digest(1), NOW));
+    }
+
+    /// A list names the selector among the candidates, and the remote cache
+    /// no longer has its record: it expired before the entry, or its store
+    /// failed. The run stores it again with a new index entry.
+    #[test]
+    fn a_selector_without_its_record_is_stored_again() {
+        let scope = scope("feat", None);
+        let lists = [("feat".into(), vec![entry(1, NOW)]), ("main".into(), vec![entry(2, NOW)])];
+        let stores = |missing: &[Digest], selector: u8| {
+            let view = RemoteView::new(&scope, &lists, missing);
+            RemoteView::stores(Some(&view), &digest(selector), NOW)
+        };
+        assert!(!stores(&[], 1));
+        assert!(stores(&[digest(1)], 1));
+        assert!(stores(&[digest(2)], 2));
+        // The other selector's record is still there.
+        assert!(!stores(&[digest(2)], 1));
     }
 
     fn computed(byte: u8) -> Computed {
         Computed { digest: digest(byte), selector: Arc::from(Vec::new()), strong: digest(byte) }
     }
 
-    /// Candidates are the newest entries across the lineages' lists, each
-    /// selector once, without those the local phase already tried.
+    /// The lineages take turns, each giving its newest entry that isn't a
+    /// candidate yet, without those the local phase already tried.
     #[test]
-    fn listed_selectors_are_newest_first_and_distinct() {
+    fn listed_selectors_take_turns_and_are_distinct() {
         let lists = [
-            ("feat".into(), vec![entry(1, 30), entry(2, 10)]),
+            ("feat".into(), vec![entry(2, 10), entry(1, 30)]),
             ("main".into(), vec![entry(3, 40), entry(1, 20), entry(4, 5)]),
         ];
-        assert_eq!(listed_selectors(&lists, &[computed(4)]), [digest(3), digest(1), digest(2)]);
+        assert_eq!(listed_selectors(&lists, &[computed(4)]), [digest(1), digest(3), digest(2)]);
+
+        // A lineage keeps its turns however many newer entries another lists.
+        let main: Vec<IndexEntry> = (1..=8).map(|byte| entry(byte, i64::from(byte))).collect();
+        let lists = [("feat".into(), vec![entry(0, 0)]), ("main".into(), main)];
+        let listed = listed_selectors(&lists, &[]);
+        assert_eq!(listed.len(), MAX_CANDIDATES);
+        assert_eq!(listed[..3], [digest(0), digest(8), digest(7)]);
 
         let many: Vec<IndexEntry> = (0..20).map(|byte| entry(byte, i64::from(byte))).collect();
         let lists = [("main".into(), many)];

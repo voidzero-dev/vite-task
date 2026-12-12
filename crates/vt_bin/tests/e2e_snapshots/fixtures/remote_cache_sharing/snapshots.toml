@@ -141,7 +141,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "A pull request stacked on `feature` reads the index of its own branch `stacked`, of `feature` and of `main`, and restores the result the first pull request stored. It stores an index entry for `stacked`, so a pull request stacked on this one finds the selector, and its manifest." },
+  ], comment = "A pull request stacked on `feature` reads the index of its own branch `stacked`, of `feature` and of `main`, and restores the result the first pull request stored. It stores the selector again with an index entry for `stacked`, so a pull request stacked on this one finds the selector, and its manifest." },
   { argv = [
     "remote-cache-server",
     "stop",
