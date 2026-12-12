@@ -1,4 +1,4 @@
-//! The calling thread's clear-tid address.
+//! The calling thread's clear-tid address and name.
 //!
 //! When a thread exits, or execs while another task shares its memory, the
 //! kernel writes 0 to the address registered for it and wakes a futex waiter
@@ -7,10 +7,10 @@
 
 use core::sync::atomic::AtomicI32;
 
-use linux_raw_sys::prctl::PR_GET_TID_ADDRESS;
+use linux_raw_sys::prctl::{PR_GET_TID_ADDRESS, PR_SET_NAME};
 use syscalls::Sysno;
 
-use crate::{Error, Result};
+use crate::{CStr, Error, Result, Thin};
 
 /// Registers `word` as the calling thread's clear-tid address, or none.
 ///
@@ -41,4 +41,19 @@ pub fn tid_address() -> Result<usize> {
     }
     .map_err(Error::from)?;
     Ok(address)
+}
+
+/// Names the calling thread, the `comm` that `/proc` shows. The kernel keeps
+/// the first 15 bytes.
+///
+/// # Errors
+///
+/// Returns the error `prctl(PR_SET_NAME)` fails with.
+pub fn set_name(name: CStr<'_, Thin>) -> Result<()> {
+    // SAFETY: the kernel reads `name` as a C string, which it is.
+    unsafe {
+        syscalls::syscall2(Sysno::prctl, PR_SET_NAME as usize, name.as_ptr().expose_provenance())
+    }
+    .map_err(Error::from)?;
+    Ok(())
 }
