@@ -46,6 +46,11 @@ reserved ranges.
 - Optional `PT_INTERP`, including padded interpreter paths.
 - Startup stack: contiguous argv/envp strings, rebuilt auxv, copied
   `AT_RANDOM` / platform strings, inherited scalars and resident vDSO.
+- `/proc` records: one unprivileged `PR_SET_MM_MAP` points `cmdline`,
+  `environ`, `auxv`, the `stat` code and stack addresses, and the `[stack]`
+  label in `maps` at the target. Best effort: without
+  `CONFIG_CHECKPOINT_RESTORE`, or under a filter that denies the call, they
+  keep describing the launcher.
 - Naked enter stubs: install SP, clear dirty GPRs, jump (no return address).
 - [`fspy_elf_loader_tests`](../fspy_elf_loader_tests/README.md): dynamic and
   static PIE/`ET_EXEC` runtimes, overlap rejection, malformed images. An
@@ -58,9 +63,10 @@ Do not try to close these in this crate unless a real target requires it:
 - **`brk` / `start_brk`.** The kernel's brk belongs to the high launcher
   mapping. It cannot be moved to a Linux-faithful image end. glibc malloc
   still works via mmap; leave brk alone.
-- **`/proc` identity.** Parent-visible `/proc/<pid>/exe` still names the
-  launcher. It is not a JS/Chromium identity gate. The SIGSYS runtime
-  virtualizes the process's own view, which is.
+- **`/proc` identity.** The `exe` link still names the launcher to other
+  processes, since changing it needs privilege. It is not a JS/Chromium
+  identity gate. The SIGSYS runtime virtualizes the process's own view,
+  which is. The process name is the caller's to set.
 - GNU properties, executable stacks, ELF32, other arches, growable stack
   (fixed 8 MiB + guard), fd/signal/personality cleanup.
 
