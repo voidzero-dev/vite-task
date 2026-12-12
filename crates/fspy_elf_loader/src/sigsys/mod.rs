@@ -10,8 +10,9 @@
 //!
 //! - The `SIGSYS` disposition. The target sees the one it set, while ours
 //!   stays installed.
-//! - Blocking `SIGSYS`. The kernel kills a thread whose trap raises a blocked
-//!   `SIGSYS`, so `rt_sigprocmask` never blocks it.
+//! - Blocking `SIGSYS`. The kernel kills a process whose trap raises a
+//!   blocked `SIGSYS`, so neither `rt_sigprocmask` nor the mask of another
+//!   signal's handler blocks it.
 //! - `readlink` of `/proc/self/exe`, which names the target instead of the
 //!   launcher.
 
@@ -200,7 +201,7 @@ pub unsafe fn install<A: Allocator>(
     if !install_filter {
         return Ok(());
     }
-    let trapped = [Sysno::rt_sigprocmask, readlink_sysno(), Sysno::readlinkat];
+    let trapped = [Sysno::rt_sigaction, Sysno::rt_sigprocmask, readlink_sysno(), Sysno::readlinkat];
     let syscalls = trapped
         .into_iter()
         .chain(interceptor.syscalls.iter().copied().filter(|sysno| !trapped.contains(sysno)));
@@ -324,8 +325,9 @@ const fn neg_errno(errno: u32) -> isize {
     -(errno.cast_signed() as isize)
 }
 
-/// `rt_sigaction(SIGSYS, act, oldact, sigsetsize)` on the virtual
-/// disposition. The filter traps no other signal.
+/// `rt_sigaction(signal, act, oldact, sigsetsize)`. `SIGSYS` uses the
+/// virtual disposition; other signals' handlers are installed with `SIGSYS`
+/// left out of their masks.
 ///
 /// # Safety
 ///
@@ -334,6 +336,14 @@ const fn neg_errno(errno: u32) -> isize {
 unsafe fn sigaction(args: [usize; 6]) -> isize {
     if args[3] != SIGSET_SIZE {
         return neg_errno(EINVAL);
+    }
+    // The kernel reads `signal` as an `int`.
+    #[expect(clippy::cast_possible_truncation, reason = "takes the low word")]
+    let signal = args[0] as u32;
+    if signal != SIGSYS {
+        // SAFETY: the caller passes `act` as NULL or a readable kernel
+        // `sigaction`.
+        return unsafe { install_sigaction(args) };
     }
     let old = SIGSYS_ACTION.load();
     if args[1] != 0 {
@@ -346,6 +356,29 @@ unsafe fn sigaction(args: [usize; 6]) -> isize {
         unsafe { core::ptr::with_exposed_provenance_mut::<kernel_sigaction>(args[2]).write(old) };
     }
     0
+}
+
+/// Issues `rt_sigaction` for a signal other than `SIGSYS`, with `SIGSYS`
+/// removed from the handler's mask. `oldact` then reads back without it.
+///
+/// # Safety
+///
+/// `act` must be NULL or a readable kernel `sigaction`.
+unsafe fn install_sigaction(args: [usize; 6]) -> isize {
+    let action = (args[1] != 0).then(|| {
+        // SAFETY: the caller passes `act` as a readable kernel `sigaction`.
+        let mut action =
+            unsafe { core::ptr::with_exposed_provenance::<kernel_sigaction>(args[1]).read() };
+        action.sa_mask.sig[0] &= !signal_bit(SIGSYS);
+        action
+    });
+    let act = action.as_ref().map_or(0, |action| core::ptr::from_ref(action).expose_provenance());
+    // SAFETY: `act` is NULL or points at `action`, which outlives the call,
+    // and the rest are the target's arguments.
+    unsafe {
+        syscalls::raw::syscall4(Sysno::rt_sigaction as usize, args[0], act, args[2], args[3])
+            .cast_signed()
+    }
 }
 
 /// `rt_sigprocmask(how, set, oldset, sigsetsize)`, applied to the mask the
