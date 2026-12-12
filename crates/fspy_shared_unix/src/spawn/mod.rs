@@ -13,7 +13,6 @@ use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;
-pub use os_specific::PreExec;
 
 use crate::payload::EncodedPayload;
 
@@ -61,7 +60,7 @@ pub(crate) fn absolute<A: Allocator>(path: &Path, allocator: A) -> nix::Result<V
 /// Handles exec command resolution and injection
 ///
 /// Resolves the program path and prepares the command for execution with
-/// appropriate environment variables and hooks.
+/// the environment variables that inject the preload library.
 ///
 /// # Errors
 ///
@@ -78,7 +77,7 @@ pub fn handle_exec<A: Allocator + Clone>(
     config: ExecResolveConfig,
     encoded_payload: &EncodedPayload,
     mut on_path_read: impl FnMut(&Path),
-) -> nix::Result<Option<PreExec>> {
+) -> nix::Result<()> {
     let allocator = command.allocator().clone();
     let mut on_path_read = |path: &Path| {
         if path.is_absolute() {
