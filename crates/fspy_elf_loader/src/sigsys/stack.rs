@@ -18,7 +18,7 @@ use fspy_nostd::mm::{self, MapFlags, ProtFlags};
 
 /// Unoptimized builds of an exec callback, which resolves the program and
 /// rebuilds its arguments, need more than 128 KiB.
-const STACK_SIZE: usize = 256 * 1024;
+pub const STACK_SIZE: usize = 256 * 1024;
 const SLOTS: usize = 16;
 
 /// Tops of cached stacks; `0` marks an empty slot.
@@ -37,29 +37,31 @@ pub extern "C" fn acquire() -> usize {
             return top;
         }
     }
+    map(STACK_SIZE).map_or(0, |bottom| bottom + STACK_SIZE)
+}
+
+/// Maps `size` writable bytes above a guard and returns their address.
+pub fn map(size: usize) -> Option<usize> {
     // SAFETY: a fresh anonymous mapping aliases nothing.
-    let Ok(base) = (unsafe {
+    let base = unsafe {
         mm::mmap_anonymous(
             ptr::null_mut(),
-            GUARD_SIZE + STACK_SIZE,
+            GUARD_SIZE + size,
             ProtFlags::empty(),
             MapFlags::PRIVATE,
         )
-    }) else {
-        return 0;
-    };
-    let stack = base.cast::<u8>().wrapping_add(GUARD_SIZE).cast();
-    // SAFETY: `stack..stack + STACK_SIZE` lies in the mapping above.
-    if unsafe {
-        mm::mprotect(stack, STACK_SIZE, mm::MprotectFlags::READ | mm::MprotectFlags::WRITE)
     }
-    .is_err()
+    .ok()?;
+    let stack = base.cast::<u8>().wrapping_add(GUARD_SIZE).cast();
+    // SAFETY: `stack..stack + size` lies in the mapping above.
+    if unsafe { mm::mprotect(stack, size, mm::MprotectFlags::READ | mm::MprotectFlags::WRITE) }
+        .is_err()
     {
         // SAFETY: the mapping is unused.
-        let _ = unsafe { mm::munmap(base, GUARD_SIZE + STACK_SIZE) };
-        return 0;
+        let _ = unsafe { mm::munmap(base, GUARD_SIZE + size) };
+        return None;
     }
-    stack.expose_provenance() + STACK_SIZE
+    Some(stack.expose_provenance())
 }
 
 /// Returns a stack from [`acquire`] to the cache, or unmaps it when the

@@ -16,6 +16,7 @@ mod imp {
     const REG_RSI: usize = 9;
     const REG_RDX: usize = 12;
     const REG_RAX: usize = 13;
+    const REG_RSP: usize = 15;
 
     #[repr(C)]
     struct Mcontext {
@@ -61,6 +62,12 @@ mod imp {
         /// returns.
         pub const fn set_result(&mut self, result: isize) {
             self.uc_mcontext.gregs[REG_RAX] = result.cast_unsigned() as u64;
+        }
+
+        /// The interrupted stack pointer.
+        #[expect(clippy::cast_possible_truncation, reason = "64-bit registers")]
+        pub const fn sp(&self) -> usize {
+            self.uc_mcontext.gregs[REG_RSP] as usize
         }
     }
 
@@ -220,6 +227,12 @@ mod imp {
         /// returns.
         pub const fn set_result(&mut self, result: isize) {
             self.uc_mcontext.regs[0] = result.cast_unsigned() as u64;
+        }
+
+        /// The interrupted stack pointer.
+        #[expect(clippy::cast_possible_truncation, reason = "64-bit registers")]
+        pub const fn sp(&self) -> usize {
+            self.uc_mcontext.sp as usize
         }
     }
 

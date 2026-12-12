@@ -80,6 +80,9 @@ working under the target:
   signals' handlers are installed with `SIGSYS` left out of their masks.
 - `rt_sigprocmask` is applied to the interrupted context's mask with `SIGSYS`
   left unblocked, since a trap with `SIGSYS` blocked kills the process.
+- `sigaltstack` reads and writes a virtual alternate stack. The kernel, which
+  writes each `SIGSYS` frame there, gets a stack of the runtime's own, since
+  the target may unmap its own while it is still registered.
 - A `SIGSYS` the runtime didn't raise, from the target's own seccomp filter or
   from `kill`, goes to the virtual disposition: the target's handler runs, or
   an unhandled trap kills the process. A syscall both filters trap reaches the
