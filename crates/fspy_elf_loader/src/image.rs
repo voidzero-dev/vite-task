@@ -70,6 +70,10 @@ pub struct Image {
     /// Address of the program-header table inside the mapped image, if present.
     pub phdr: Option<usize>,
     pub phnum: usize,
+    /// The file bytes of the executable segments, from the lowest to the
+    /// highest, which the kernel's exec records as `start_code` and
+    /// `end_code`.
+    pub code: Range<usize>,
 }
 
 impl Image {
@@ -79,7 +83,14 @@ impl Image {
 
     #[cfg(test)]
     pub fn test_stub(page: usize) -> Self {
-        Self { mapping: Mapping::reserve(page), bias: 0, entry: 0x1000, phdr: Some(0x40), phnum: 1 }
+        Self {
+            mapping: Mapping::reserve(page),
+            bias: 0,
+            entry: 0x1000,
+            phdr: Some(0x40),
+            phnum: 1,
+            code: 0x1000..0x2000,
+        }
     }
 }
 
@@ -223,6 +234,8 @@ impl File {
         };
         let mut phdr = None;
         let mut executable_entry = false;
+        #[expect(clippy::reversed_empty_ranges, reason = "the executable segments widen it")]
+        let mut code = usize::MAX..0;
         // All segments share one bias, preserving their relative addresses.
         // The executable and interpreter each get their own reservation/bias.
         for segment in
@@ -240,7 +253,13 @@ impl File {
                     sub(self.headers.start, file_start),
                 ));
             }
-            executable_entry |= segment.p_flags & abi::PF_X != 0
+            let executable = segment.p_flags & abi::PF_X != 0;
+            if executable {
+                let start = add(bias, word(segment.p_vaddr));
+                code.start = code.start.min(start);
+                code.end = code.end.max(add(start, word(segment.p_filesz)));
+            }
+            executable_entry |= executable
                 && self.header.e_entry >= segment.p_vaddr
                 && self.header.e_entry
                     < segment
@@ -258,6 +277,7 @@ impl File {
             entry: add(bias, word(self.header.e_entry)),
             phdr,
             phnum: usize::from(self.header.e_phnum),
+            code,
         }
     }
 
