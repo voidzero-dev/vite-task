@@ -18,4 +18,16 @@ steps = [
     "run",
     "test",
   ], comment = "cache hit", redact = { '\(\d+ ms\)' = '(<ms>)', '(Time: +)[\d.]+ s' = '$1<s>', '√' = '✓' } },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "remove-console.test.js",
+    "removed by the SWC plugin",
+    "also removed by the SWC plugin",
+  ], comment = "change the test file" },
+  { argv = [
+    "vt",
+    "run",
+    "test",
+  ], comment = "cache miss: the test file changed", redact = { '\(\d+ ms\)' = '(<ms>)', '(Time: +)[\d.]+ s' = '$1<s>', '√' = '✓' } },
 ]
