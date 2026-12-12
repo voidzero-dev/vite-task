@@ -21,9 +21,9 @@ mod launcher {
         fs::{Mode, OFlags, openat},
     };
     use fspy_nostd_alloc::{PageBump, page_bump};
-    use fspy_shared::ipc::{AccessSender, IpcStr, TrackingLoss};
+    use fspy_shared::ipc::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss};
     use fspy_shared_unix::{
-        linux::{Launch, MODE_NESTED, decode_bootstrap},
+        linux::{Launch, LaunchMode},
         probe::{PROBE_REPLY, is_probe_call},
     };
     use linux_raw_sys::{
@@ -48,8 +48,8 @@ mod launcher {
 
     /// What the `SIGSYS` handler needs from startup.
     pub struct Runtime {
-        /// This launcher's bootstrap argument, passed on to nested launchers.
-        pub bootstrap: &'static [u8],
+        /// This launcher's access channel, passed on to nested launchers.
+        pub channel: AccessChannelConf<'static>,
         /// The path this launcher was exec'd by, which nested execs reuse.
         pub launcher: &'static [u8],
         /// `None` when the channel is already closed.
@@ -158,22 +158,18 @@ mod launcher {
         let mut launch = None;
         let mut envs = Vec::with_capacity_in(stack.envs().len(), bump);
         for &env in stack.envs() {
-            match Launch::from_env_entry(env.count().as_units()) {
+            // The decoded launch lives in `bump`, not on the initial stack,
+            // which the program may overwrite.
+            match Launch::from_env_entry(env.count().as_units(), bump) {
                 Some(found) => launch = Some(found),
                 None => envs.push(env),
             }
         }
-        let Some(Launch { mode, sigmask, bootstrap, program }) = launch else {
-            panic!(
-                "usage: FSPY_LAUNCH=MODE:SIGMASK:BOOTSTRAP:PROGRAM fspy_preload_linux ARGV0 [ARGS...]"
-            );
+        let Some(Ok(Launch { mode, channel, program })) = launch else {
+            panic!("usage: FSPY_LAUNCH=<launch> fspy_preload_linux ARGV0 [ARGS...]");
         };
-        // SAFETY: `program` ends its environment entry, a C string on the
-        // initial stack.
-        let program = unsafe { CStr::<Thin>::from_ptr(program.as_ptr()) };
         let args = stack.args();
 
-        let bootstrap = SliceExt::to_vec_in(bootstrap, bump).leak();
         let execfn = stack
             .auxv()
             .iter()
@@ -184,9 +180,9 @@ mod launcher {
         // stack, which is intact during startup.
         let launcher = unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(execfn)) };
         let launcher = SliceExt::to_vec_in(launcher.count().as_units(), bump).leak();
-        let sender = decode_bootstrap(bootstrap, bump).expect("invalid bootstrap").sender(bump);
+        let sender = channel.sender(bump);
         // SAFETY: single-threaded, before the filter traps anything.
-        unsafe { *RUNTIME.0.get() = Some(Runtime { bootstrap, launcher, sender }) };
+        unsafe { *RUNTIME.0.get() = Some(Runtime { channel, launcher, sender }) };
 
         let file = openat(CWD, program, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
             .expect("cannot open the program");
@@ -195,7 +191,13 @@ mod launcher {
         // SAFETY: this fresh single-threaded launcher has not entered the
         // target, and the kernel's auxv describes it.
         let installed = unsafe {
-            sigsys::install(stack.auxv(), &exe_path, &INTERCEPTOR, mode != MODE_NESTED, page_bump())
+            sigsys::install(
+                stack.auxv(),
+                &exe_path,
+                &INTERCEPTOR,
+                mode == LaunchMode::Root,
+                page_bump(),
+            )
         };
         if let Err(error) = installed {
             // Run untracked, and say so, so the run is not cached.
@@ -221,7 +223,7 @@ mod launcher {
             };
             panic!("cannot exec the program untracked: {error:?}");
         }
-        if let Some(sigmask) = sigmask {
+        if let LaunchMode::Nested { sigmask } = mode {
             // `SIGSYS` stays unblocked: a trap with it blocked kills the thread.
             let sigmask = kernel_sigset_t { sig: [sigmask & !(1 << (SIGSYS - 1))] };
             // SAFETY: `sigmask` is a valid kernel `sigset_t`.
