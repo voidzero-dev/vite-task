@@ -227,10 +227,6 @@ mod launcher {
             .expect("cannot open the program");
         // `/proc/self/exe` names the program by its resolved path.
         let exe_path = report::fd_path(bump, file.as_raw_fd()).expect("cannot resolve the program");
-        let (execfn, comm) = exec_names(exec_name, &exe_path, bump);
-        // The kernel named the process after the launcher; name it as the
-        // program's exec would have.
-        let _ = fspy_nostd::thread::set_name(comm);
         if let LaunchMode::Nested { target_filter: true, .. } = mode {
             sigsys::set_target_filter();
         }
@@ -269,6 +265,12 @@ mod launcher {
             };
             panic!("cannot exec the program untracked: {error:?}");
         }
+        let (execfn, comm) = exec_names(exec_name, &exe_path, bump);
+        // The kernel named the process after the launcher; name it as the
+        // program's exec would have. Under a filter that traps `prctl`, the
+        // installed handler fails the call instead of the trap killing the
+        // process.
+        let _ = fspy_nostd::thread::set_name(comm);
         if let LaunchMode::Nested { sigmask, .. } = mode {
             // `SIGSYS` stays unblocked: a trap with it blocked kills the thread.
             let sigmask = kernel_sigset_t { sig: [sigmask & !(1 << (SIGSYS - 1))] };

@@ -174,6 +174,54 @@ async fn untracked_observers_see_the_name() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Installs a seccomp filter that answers `prctl(option, …)` with `action`,
+/// as a sandbox may.
+fn filter_prctl(option: i32, action: u32) -> io::Result<()> {
+    let ld = u16::try_from(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS).unwrap();
+    let jeq = u16::try_from(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K).unwrap();
+    let ret = u16::try_from(libc::BPF_RET | libc::BPF_K).unwrap();
+    let nr = u32::try_from(offset_of!(libc::seccomp_data, nr)).unwrap();
+    // The low half of the first argument, on little-endian machines.
+    let first = u32::try_from(offset_of!(libc::seccomp_data, args)).unwrap();
+    let mut filter = [
+        libc::sock_filter { code: ld, jt: 0, jf: 0, k: nr },
+        libc::sock_filter { code: jeq, jt: 0, jf: 3, k: u32::try_from(libc::SYS_prctl).unwrap() },
+        libc::sock_filter { code: ld, jt: 0, jf: 0, k: first },
+        libc::sock_filter { code: jeq, jt: 0, jf: 1, k: u32::try_from(option).unwrap() },
+        libc::sock_filter { code: ret, jt: 0, jf: 0, k: action },
+        libc::sock_filter { code: ret, jt: 0, jf: 0, k: libc::SECCOMP_RET_ALLOW },
+    ];
+    let program =
+        libc::sock_fprog { len: u16::try_from(filter.len()).unwrap(), filter: filter.as_mut_ptr() };
+    // SAFETY: `program` points at `filter`, which outlives the calls.
+    let installed = unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+            && libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                0,
+                &raw const program,
+            ) == 0
+    };
+    if installed { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Where a filter traps renaming, the program still runs.
+#[test(tokio::test)]
+async fn programs_run_where_renaming_traps() -> anyhow::Result<()> {
+    track_fn!((), |(): ()| {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo ran"]);
+        // SAFETY: the closure only makes system calls.
+        unsafe { command.pre_exec(|| filter_prctl(libc::PR_SET_NAME, libc::SECCOMP_RET_TRAP)) };
+        let output = command.stderr(Stdio::inherit()).output().unwrap();
+        assert!(output.status.success(), "{}", output.status);
+        assert_eq!(output.stdout, b"ran\n");
+    })
+    .await?;
+    Ok(())
+}
+
 /// The program gets `AT_EXECFN` and its name from what the exec named, as
 /// the kernel gives them.
 #[test(tokio::test)]
