@@ -184,6 +184,20 @@ fn maps_unordered_non_overlapping_loads() {
 }
 
 #[test]
+fn records_the_file_bytes_of_executable_segments_as_code() {
+    let page = fspy_nostd::param::page_size();
+    let mut bytes = std::vec![0; 3 * page];
+    write_header(&mut bytes, 3, 0x200);
+    // A writable segment above two executable ones, listed between them.
+    load(&mut bytes, 0, page, 0x80, page, abi::PF_R | abi::PF_X, page);
+    load(&mut bytes, 1, 2 * page, 0x40, 0x40, abi::PF_R | abi::PF_W, page);
+    load(&mut bytes, 2, 0, 0x300, 0x300, abi::PF_R | abi::PF_X, page);
+    let image = map_bytes(&bytes);
+    // Only file bytes count, as in the kernel's exec.
+    assert_eq!(image.code, image.bias..image.bias + page + 0x80);
+}
+
+#[test]
 fn accepts_page_congruent_segment_incongruent_with_large_p_align() {
     let page = fspy_nostd::param::page_size();
     let mut bytes = std::vec![0; 3 * page];
