@@ -159,13 +159,13 @@ pub(super) struct RemoteView {
     default_branch: FxHashSet<Digest>,
     /// The selectors that a lookup of these lists reaches on a machine with
     /// an empty local store: the ones it tries (see [`listed_selectors`]),
-    /// without those whose record the remote cache no longer has.
+    /// without those the remote cache no longer has.
     reachable: FxHashSet<Digest>,
 }
 
 impl RemoteView {
-    /// The view of `lists`. `missing` are the selectors the lookup asked the
-    /// remote cache for and got no record of.
+    /// The view of `lists`. `missing` are the selectors that the lists name
+    /// and the remote cache gave the lookup no usable form of.
     fn new(scope: &RunScope, lists: &[(Str, Vec<IndexEntry>)], missing: &[Digest]) -> Self {
         let mut view = Self::default();
         let own = scope.index_lineage();
@@ -199,14 +199,15 @@ impl RemoteView {
     ///   on this one finds the selector.
     /// - A list names the selector, and a lookup wouldn't reach it: it sits
     ///   past the candidates a lookup tries, or the remote cache no longer
-    ///   has its record. The new entry is the lineage's newest, so the next
-    ///   lookup tries it first.
+    ///   has it. The new entry is the lineage's newest, so the next lookup
+    ///   tries it first.
     /// - The own lineage's newest entry for the selector is half the
     ///   retention old. The server doesn't extend retention on reads, and an
     ///   entry that expired before the results it leads to would cost a hit.
     ///
-    /// The selector goes with every index entry, so no entry names a
-    /// selector that expires before it.
+    /// An index entry carries a small selector, and the record of a larger
+    /// one goes with every entry that names it, so no entry names a selector
+    /// that expires before it.
     ///
     /// A run without a view, whose index reads failed, stores them.
     pub(super) fn stores(view: Option<&Self>, selector: &Digest, now: i64) -> bool {
@@ -567,7 +568,7 @@ fn listed_selectors(lists: &[(Str, Vec<IndexEntry>)], known: &[Computed]) -> Vec
     let mut queues: Vec<_> = lists
         .iter()
         .map(|(_, entries)| {
-            let mut entries = entries.clone();
+            let mut entries: Vec<&IndexEntry> = entries.iter().collect();
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.created));
             entries.into_iter()
         })
@@ -593,12 +594,49 @@ fn listed_selectors(lists: &[(Str, Vec<IndexEntry>)], known: &[Computed]) -> Vec
     selectors
 }
 
+/// The compressed forms that `lists` carry of the selector `digest`: from
+/// each list, its first entry that names the selector and carries it. A list
+/// has its `protected` entries first, so what such a writer stored is tried
+/// before another's.
+fn carried_selectors(lists: &[(Str, Vec<IndexEntry>)], digest: &Digest) -> Vec<Vec<u8>> {
+    let mut carried: Vec<Vec<u8>> = Vec::new();
+    for (_, entries) in lists {
+        let inline = entries
+            .iter()
+            .filter(|entry| entry.selector == *digest)
+            .find_map(|entry| entry.inline.as_ref());
+        if let Some(inline) = inline
+            && !carried.contains(inline)
+        {
+            carried.push(inline.clone());
+        }
+    }
+    carried
+}
+
 /// A selector the remote index names, with its compressed form.
 struct Listed {
     digest: Digest,
-    selector: Vec<u8>,
-    /// Fetched from the remote cache, so not yet checked against its digest.
-    fetched: bool,
+    /// The forms to try, in order: the one the local store has, the ones the
+    /// lists carry, or the ones under the selector's own key.
+    forms: Vec<Vec<u8>>,
+    /// From the remote cache, so not yet checked against its digest.
+    remote: bool,
+}
+
+/// The first of `forms` that decodes, with the selector it holds. A form
+/// from the remote cache also has to hold the selector that `digest` names:
+/// any writer of the run's classes stores under a key or in a list.
+fn named_selector(
+    digest: &Digest,
+    forms: Vec<Vec<u8>>,
+    remote: bool,
+) -> Option<(Vec<u8>, Selector)> {
+    forms.into_iter().find_map(|form| {
+        let selector = remote::decompress_record::<Selector>(&form).ok()?;
+        let named = !remote || model::selector_digest(&selector).ok().as_ref() == Some(digest);
+        named.then_some((form, selector))
+    })
 }
 
 /// Decode `listed` and compute the strong fingerprint each gives in the
@@ -607,19 +645,27 @@ struct Listed {
 /// another digest than its key names, names a path outside the workspace, or
 /// can't be observed is skipped and not kept: a lookup of the local store
 /// fails on a selector it can't observe.
-fn compute_listed(store: &LocalStore, lookup: &Lookup, listed: Vec<Listed>) -> Vec<Computed> {
+///
+/// The second list holds the selectors that no form from the remote cache
+/// decodes to. The remote cache has none of them to give, as if their
+/// records were gone.
+fn compute_listed(
+    store: &LocalStore,
+    lookup: &Lookup,
+    listed: Vec<Listed>,
+) -> (Vec<Computed>, Vec<Digest>) {
     let mut computed = Vec::with_capacity(listed.len());
-    for Listed { digest, selector: selector_bytes, fetched } in listed {
-        let Ok(selector) = remote::decompress_record::<Selector>(&selector_bytes) else {
-            tracing::debug!(%digest, "a selector doesn't decode");
+    let mut unusable = Vec::new();
+    for Listed { digest, forms, remote } in listed {
+        let Some((selector_bytes, selector)) = named_selector(&digest, forms, remote) else {
+            tracing::debug!(%digest, remote, "no form of a selector decodes to it");
+            if remote {
+                unusable.push(digest);
+            }
             continue;
         };
-        if fetched && model::selector_digest(&selector).ok() != Some(digest) {
-            tracing::debug!(%digest, "a fetched selector doesn't match its key");
-            continue;
-        }
-        if fetched && !selector.is_confined() {
-            tracing::debug!(%digest, "a fetched selector names a path outside the workspace");
+        if remote && !selector.is_confined() {
+            tracing::debug!(%digest, "a selector names a path outside the workspace");
             continue;
         }
         let strong = match lookup.strong(&digest, &selector) {
@@ -637,7 +683,7 @@ fn compute_listed(store: &LocalStore, lookup: &Lookup, listed: Vec<Listed>) -> V
         }
         computed.push(Computed { digest, selector: selector_bytes.into(), strong });
     }
-    computed
+    (computed, unusable)
 }
 
 /// What explains a miss from the run manifests. It owns what it reads, so it
@@ -784,7 +830,8 @@ impl ExecutionCache {
                 }
             }
         }
-        // The selectors the lists name, whose records the remote cache lacks.
+        // The selectors the lists name that the remote cache has no usable
+        // form of.
         let mut missing = Vec::new();
         if found.is_none() {
             let listed;
@@ -792,10 +839,11 @@ impl ExecutionCache {
                 self.listed(&endpoint, &lists, &computed, accept, &mut miss, cancel_token).await;
             if !listed.is_empty() {
                 let (store, shared) = (Arc::clone(&self.store), Arc::clone(lookup));
-                let computed = self
+                let (computed, unusable) = self
                     .run_off_thread(cancel_token, move || compute_listed(&store, &shared, listed))
                     .await
                     .ok_or_else(|| ReadError::Cancelled.into_miss())?;
+                missing.extend(unusable);
                 tried.extend(computed.iter().map(|listed| listed.strong));
                 let probes = probe(&endpoint, &computed, accept, cancel_token).await;
                 found = self.check(lookup, probes, &mut miss, cancel_token).await?;
@@ -878,10 +926,11 @@ impl ExecutionCache {
     }
 
     /// The selectors that `lists` name and the local phase didn't try, each
-    /// with its compressed form: from the local store, or else fetched from
-    /// the remote cache, in parallel. The second list holds those the remote
-    /// cache has no record of, which expired before the entry that names
-    /// them or were never stored.
+    /// with its compressed form: from the local store, or else from the
+    /// entries that carry it, or else fetched from its own record, in
+    /// parallel. The second list holds those the remote cache has no record
+    /// of, which expired before the entry that names them or were never
+    /// stored.
     async fn listed(
         &self,
         endpoint: &RemoteEndpoint,
@@ -894,15 +943,21 @@ impl ExecutionCache {
         let fetches = listed_selectors(lists, known).into_iter().map(|digest| async move {
             // A read that fails here only costs a fetch.
             if let Ok(Some(selector)) = self.store.selector(&digest) {
-                return Ok(Ok(Listed { digest, selector, fetched: false }));
+                return Ok(Ok(Listed { digest, forms: vec![selector], remote: false }));
+            }
+            let carried = carried_selectors(lists, &digest);
+            if !carried.is_empty() {
+                return Ok(Ok(Listed { digest, forms: carried, remote: true }));
             }
             let entries =
                 endpoint.fetch(&model::selector_key(&digest), accept, cancel_token).await?;
-            // The entries of a selector's key all hold the same selector.
-            let fetched = entries.into_iter().next();
-            Ok(fetched
-                .map(|entry| Listed { digest, selector: entry.value, fetched: true })
-                .ok_or(digest))
+            // The entries of a selector's key should all hold that selector.
+            let forms: Vec<_> = entries.into_iter().map(|entry| entry.value).collect();
+            Ok(if forms.is_empty() {
+                Err(digest)
+            } else {
+                Ok(Listed { digest, forms, remote: true })
+            })
         });
         let (mut listed, mut missing) = (Vec::new(), Vec::new());
         for fetched in join_all(fetches).await {
@@ -988,11 +1043,12 @@ impl ExecutionCache {
     /// needs, so it can run in a spawned task.
     ///
     /// The result goes first, without the files that matched its input
-    /// globs. Its selector and an index entry follow when
-    /// [`RemoteView::stores`] says a lookup of the lists wouldn't reach the
-    /// selector, so an index entry never names a selector or a state that
-    /// isn't stored yet. `skip_index` leaves both out, for a task without inference: a
-    /// lookup tries its one selector, the empty one, without an index.
+    /// globs. An index entry follows when [`RemoteView::stores`] says a
+    /// lookup of the lists wouldn't reach the selector, after the selector's
+    /// own record when the entry doesn't carry it, so an index entry never
+    /// names a selector or a state that isn't stored yet. `skip_index` leaves
+    /// them out, for a task without inference: a lookup tries its one
+    /// selector, the empty one, without an index.
     #[expect(clippy::too_many_arguments, reason = "everything one upload stores")]
     pub(super) fn prepare_upload(
         &self,
@@ -1035,8 +1091,9 @@ impl ExecutionCache {
         })
     }
 
-    /// The selector and the index entry to store for `used`, each with its
-    /// key, when [`RemoteView::stores`] says so. The selector goes first.
+    /// The index entry to store for `used`, with its key, when
+    /// [`RemoteView::stores`] says so. A selector that the entry doesn't
+    /// carry goes first, under its own key.
     fn index_stores(
         scope: &RunScope,
         used: &Used,
@@ -1048,19 +1105,21 @@ impl ExecutionCache {
         if skip_index || !RemoteView::stores(view, &used.selector, now) {
             return Ok(Vec::new());
         }
-        let entry = IndexEntry { selector: used.selector, created: now };
+        let entry = IndexEntry::new(used.selector, selector, now);
         let lineage = scope.index_lineage();
-        Ok(vec![
-            (model::selector_key(&used.selector), Arc::clone(selector)),
-            (model::index_key(&lineage, &used.weak), entry.encode()?.into()),
-        ])
+        let mut records = Vec::with_capacity(2);
+        if entry.inline.is_none() {
+            records.push((model::selector_key(&used.selector), Arc::clone(selector)));
+        }
+        records.push((model::index_key(&lineage, &used.weak), entry.encode()?.into()));
+        Ok(records)
     }
 
     /// What a run that writes to the remote cache does after a hit: list the
     /// task in the manifest that the run stores if one of its tasks runs,
-    /// and after a remote hit store the selector and the index entry that a
-    /// lookup of its lineage wouldn't reach, in the background. A local hit
-    /// read no index, so it stores neither.
+    /// and after a remote hit store the index entry that a lookup of its
+    /// lineage wouldn't reach, with the selector it names, in the
+    /// background. A local hit read no index, so it stores neither.
     #[expect(clippy::too_many_arguments, reason = "everything one hit may store")]
     pub(super) fn after_hit(
         &self,
@@ -1150,13 +1209,26 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::session::execute::selector::PathSelector;
 
     fn digest(byte: u8) -> Digest {
         Digest::from_slice(&[byte; Digest::LEN]).unwrap()
     }
 
     fn entry(selector: u8, created: i64) -> IndexEntry {
-        IndexEntry { selector: digest(selector), created }
+        IndexEntry { selector: digest(selector), created, inline: None }
+    }
+
+    /// An entry that carries `form` as its selector.
+    fn carrying(selector: u8, created: i64, form: &[u8]) -> IndexEntry {
+        IndexEntry { inline: Some(form.to_vec()), ..entry(selector, created) }
+    }
+
+    /// The selector that reads `path`, compressed, with its digest.
+    fn compressed(path: &str) -> (Digest, Vec<u8>) {
+        let path = vt_path::RelativePathBuf::new(path).unwrap();
+        let selector = Selector { paths: [(path, PathSelector::Read)].into() };
+        (model::selector_digest(&selector).unwrap(), remote::compress_record(&selector).unwrap())
     }
 
     fn scope(lineage: &str, base: Option<&str>) -> RunScope {
@@ -1431,6 +1503,78 @@ mod tests {
         assert!(stores(&[digest(2)], 2));
         // The other selector's record is still there.
         assert!(!stores(&[digest(2)], 1));
+    }
+
+    /// Each list gives the first form it carries of a selector, and equal
+    /// forms count once.
+    #[test]
+    fn carried_selectors_are_one_per_list_and_distinct() {
+        let lists = vec![
+            (
+                Str::from("feat"),
+                vec![entry(1, 30), carrying(1, 20, b"first"), carrying(1, 10, b"second")],
+            ),
+            (Str::from("base"), vec![carrying(1, 5, b"first"), carrying(2, 5, b"other")]),
+            (Str::from("main"), vec![carrying(1, 1, b"third")]),
+        ];
+        assert_eq!(carried_selectors(&lists, &digest(1)), [b"first".to_vec(), b"third".to_vec()]);
+        assert!(carried_selectors(&lists, &digest(3)).is_empty());
+    }
+
+    /// Any writer of a class the run reads can store another selector under
+    /// a key or in an entry. A lookup passes over it and takes the form that
+    /// holds the selector the digest names.
+    #[test]
+    fn a_form_that_holds_another_selector_is_passed_over() {
+        let (digest, form) = compressed("src/a.txt");
+        let (_, other) = compressed("src/b.txt");
+        let forms = vec![b"not a selector".to_vec(), other.clone(), form.clone()];
+        let (taken, selector) = named_selector(&digest, forms, true).unwrap();
+        assert_eq!(taken, form);
+        assert_eq!(model::selector_digest(&selector).unwrap(), digest);
+
+        assert!(named_selector(&digest, vec![other.clone()], true).is_none());
+        // The local store keeps a selector it checked, so its form is taken
+        // as it is.
+        assert!(named_selector(&digest, vec![other], false).is_some());
+    }
+
+    /// The index entry carries a small selector, in one store. A larger one
+    /// is stored under its own key first.
+    #[test]
+    fn a_small_selector_is_stored_in_its_index_entry() {
+        let scope = scope("feat", Some("main"));
+        let used = Used {
+            weak: digest(9),
+            selector: digest(1),
+            trust: TrustClass::Shared,
+            strong: digest(8),
+            envs: digest(7),
+        };
+        let index_key = model::index_key(&scope.index_lineage(), &used.weak);
+
+        let small: Arc<[u8]> = vec![1; remote::INLINE_SELECTOR_MAX].into();
+        let stores = ExecutionCache::index_stores(&scope, &used, &small, None, false).unwrap();
+        let [(key, value)] = stores.as_slice() else {
+            panic!("expected one store, got {}", stores.len());
+        };
+        assert_eq!(*key, index_key);
+        let entry: IndexEntry = deserialize_cache(value).unwrap();
+        assert_eq!(entry.inline.as_deref(), Some(&*small));
+
+        let large: Arc<[u8]> = vec![1; remote::INLINE_SELECTOR_MAX + 1].into();
+        let stores = ExecutionCache::index_stores(&scope, &used, &large, None, false).unwrap();
+        let [(selector_key, selector), (key, value)] = stores.as_slice() else {
+            panic!("expected two stores, got {}", stores.len());
+        };
+        assert_eq!(*selector_key, model::selector_key(&used.selector));
+        assert_eq!(selector, &large);
+        assert_eq!(*key, index_key);
+        let entry: IndexEntry = deserialize_cache(value).unwrap();
+        assert_eq!(
+            entry,
+            IndexEntry { selector: used.selector, created: entry.created, inline: None }
+        );
     }
 
     fn computed(byte: u8) -> Computed {

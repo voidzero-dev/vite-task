@@ -11,6 +11,10 @@
 //! | Result      | zstd(wincode([`RemoteValue`]))          | The output archive |
 //! | Manifest    | zstd(wincode([`Manifest`]))             |                    |
 //!
+//! An index entry carries a selector of at most [`INLINE_SELECTOR_MAX`]
+//! bytes, in the form its own record would hold, and such a selector has no
+//! record of its own.
+//!
 //! A key keeps its newest entries. Under a result's key those are the states
 //! of the envs the task's tools asked for, which no key covers: a lookup
 //! takes the first entry whose envs match the current ones. Requests still carry an empty
@@ -757,17 +761,37 @@ pub(super) fn decode_value(bytes: &[u8]) -> Result<RemoteValue, DecodeValueError
     decompress_record(bytes)
 }
 
+/// The largest compressed selector that an index entry carries, in bytes:
+/// about 250 paths. A lookup reads such a selector with the list that names
+/// it, and saves the round trip that fetches a selector's own record.
+///
+/// A list holds up to 8 entries of each class and a lookup reads 3 lists, so
+/// the bound keeps what a lookup downloads again on each run small. A reader
+/// takes a carried selector of any size, so a later version can change the
+/// bound without changing the record.
+pub(super) const INLINE_SELECTOR_MAX: usize = 2 << 10;
+
 /// One entry of a lineage's list for a weak fingerprint: a selector that a
 /// run of that lineage recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]
+#[derive(Debug, Clone, PartialEq, Eq, SchemaWrite, SchemaRead)]
 pub(super) struct IndexEntry {
     pub selector: Digest,
     /// When the entry was stored, in seconds since the Unix epoch. The
     /// client stores a fresh entry once the newest is half the retention old.
     pub created: i64,
+    /// The compressed selector, when it is at most [`INLINE_SELECTOR_MAX`]
+    /// bytes. A larger one has a record of its own, under its digest.
+    pub inline: Option<Vec<u8>>,
 }
 
 impl IndexEntry {
+    /// The entry that lists `selector`, whose digest is `digest`, from
+    /// `created` on. It carries the selector when that is small enough.
+    pub(super) fn new(digest: Digest, selector: &[u8], created: i64) -> Self {
+        let inline = (selector.len() <= INLINE_SELECTOR_MAX).then(|| selector.to_vec());
+        Self { selector: digest, created, inline }
+    }
+
     pub(super) fn encode(&self) -> Result<Vec<u8>, UploadError> {
         Ok(serialize_cache(self)?)
     }
@@ -914,11 +938,25 @@ mod tests {
         assert!(matches!(error, DecodeValueError::TooLarge), "{error:?}");
     }
 
+    /// An index entry carries a selector up to the bound, and names a larger
+    /// one by its digest alone.
+    #[test]
+    fn an_index_entry_carries_a_small_selector() {
+        let small = vec![1; INLINE_SELECTOR_MAX];
+        let entry = IndexEntry::new(key(), &small, 42);
+        assert_eq!(entry.inline.as_deref(), Some(small.as_slice()));
+        let stored = [Entry { value: entry.encode().unwrap(), blob_id: None, class: None }];
+        assert_eq!(IndexEntry::decode_all(&stored), [entry]);
+
+        let large = vec![1; INLINE_SELECTOR_MAX + 1];
+        assert_eq!(IndexEntry::new(key(), &large, 42).inline, None);
+    }
+
     /// A lineage's list holds entries that any writer stored. One that
     /// doesn't decode is skipped, and the rest still lead to their selectors.
     #[test]
     fn index_entries_that_do_not_decode_are_skipped() {
-        let entry = IndexEntry { selector: key(), created: 42 };
+        let entry = IndexEntry { selector: key(), created: 42, inline: Some(b"selector".to_vec()) };
         let entries = [
             Entry { value: b"not an entry".to_vec(), blob_id: None, class: None },
             Entry { value: entry.encode().unwrap(), blob_id: None, class: None },

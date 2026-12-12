@@ -20,7 +20,6 @@ a
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 MODE=b remote-cache-server run --github-actions vt run listed`
@@ -32,7 +31,6 @@ $ vtt print-listed list.txt ○ cache miss: env 'MODE' changed, executing
 a
 
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
@@ -56,7 +54,6 @@ b
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt write-file list.txt parts/a.txt`
@@ -77,7 +74,6 @@ The index for `MODE` b only lists the selector for `parts/b.txt`, so the run mis
 $ vtt print-listed list.txt ○ cache miss: 'list.txt' modified, executing
 a
 
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
