@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "find": {
+      "command": "node find.mjs",
+      "cache": true
+    }
+  }
+}

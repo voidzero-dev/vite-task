@@ -88,7 +88,7 @@ pub unsafe fn publish(code: &Range<usize>, sp: *const usize, strings: &Strings) 
 
 /// Reads the numeric fields `wanted`, numbered as in `proc_pid_stat(5)` and
 /// from 3 on, from the `stat` file open as `fd`.
-fn stat_fields<const N: usize>(fd: BorrowedFd<'_>, wanted: [usize; N]) -> Option<[u64; N]> {
+pub fn stat_fields<const N: usize>(fd: BorrowedFd<'_>, wanted: [usize; N]) -> Option<[u64; N]> {
     let mut parser = StatParser::new(wanted);
     let mut chunk = [0_u8; 64];
     loop {

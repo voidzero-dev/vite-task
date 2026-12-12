@@ -63,10 +63,11 @@ Do not try to close these in this crate unless a real target requires it:
 - **`brk` / `start_brk`.** The kernel's brk belongs to the high launcher
   mapping. It cannot be moved to a Linux-faithful image end. glibc malloc
   still works via mmap; leave brk alone.
-- **`/proc` identity.** The `exe` link still names the launcher to other
-  processes, since changing it needs privilege. It is not a JS/Chromium
-  identity gate. The SIGSYS runtime virtualizes the process's own view,
-  which is. The process name is the caller's to set.
+- **`/proc` identity.** The `exe` link still names the launcher to untracked
+  processes, since changing it needs privilege. That is not a JS/Chromium
+  identity gate. The process's own view is, and the SIGSYS runtime
+  virtualizes it, along with other tracked processes' view. The process name
+  is the caller's to set.
 - GNU properties, executable stacks, ELF32, other arches, growable stack
   (fixed 8 MiB + guard), fd/signal/personality cleanup.
 
@@ -96,5 +97,9 @@ working under the target:
 - The process's own `exe` link, such as `/proc/self/exe` or
   `/proc/<pid>/exe`, names the target: `readlink` returns the target's path,
   and trapped syscalls that follow the link get the target's path instead.
+- Another tracked process's `exe` link names that process's target, the file
+  mapped at its `startcode` in `/proc/<pid>/maps`, which `exec_elf` points at
+  the target's code. `readlink` returns its path, and trapped syscalls that
+  follow the link get that path instead.
 - `clone3` and `io_uring_setup` fail with `ENOSYS`, so callers fall back to
   `clone` (which cannot clear signal handlers) and plain syscalls.
