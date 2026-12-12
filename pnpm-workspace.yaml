@@ -50,6 +50,7 @@ catalog:
   # The e2e tests run this pnpm; keep it in sync with `packageManager`.
   pnpm: 11.24.0
   postject: 1.0.0-alpha.6
+  ps-list: 9.0.0
   react: 19.3.1
   react-dom: 19.3.1
   tsdown: 0.23.3
