@@ -1,7 +1,7 @@
 [[e2e]]
 name = "hit_removes_the_outputs_of_another_state"
 comment = """
-The task removes `out` and copies `src` into it, like a build tool that cleans its output folder. Its outputs are inferred. A hit leaves `out` as a run of the task would: without the file that the run on the other state wrote.
+The task removes `out` and copies `src` into it, like a build tool that cleans its output folder. Its outputs are inferred. A result tells what its run did to the files that the task wrote before: the run on the second state removed `out/a.txt`, so a hit of its result does too. The first run met no such file, so the task runs once more on the first state, and from then on a hit of either state leaves `out` as a run would.
 """
 steps = [
   [
@@ -32,7 +32,41 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "the hit restores `out/a.txt` and removes `out/b.txt`, which the last run wrote and this result doesn't have" },
+  ], comment = "the first result tells nothing about `out/b.txt`: the task runs, and removes the file" },
+  [
+    "vtt",
+    "list-dir",
+    "out",
+  ],
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/a.txt",
+    "src/b.txt",
+  ], comment = "the second state again" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the hit restores `out/b.txt` and removes `out/a.txt`, as its run did" },
+  [
+    "vtt",
+    "list-dir",
+    "out",
+  ],
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/b.txt",
+    "src/a.txt",
+  ], comment = "back to the first state" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the hit restores `out/a.txt` and removes `out/b.txt`, as its run did" },
   [
     "vtt",
     "list-dir",
@@ -74,7 +108,41 @@ steps = [
     "vt",
     "run",
     "build-globs",
-  ], comment = "the hit restores `dist/a.txt` and removes `dist/b.txt`" },
+  ], comment = "the first result tells nothing about `dist/b.txt`: the task runs, and removes the file" },
+  [
+    "vtt",
+    "list-dir",
+    "dist",
+  ],
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/a.txt",
+    "src/b.txt",
+  ], comment = "the second state again" },
+  { argv = [
+    "vt",
+    "run",
+    "build-globs",
+  ], comment = "the hit restores `dist/b.txt` and removes `dist/a.txt`, as its run did" },
+  [
+    "vtt",
+    "list-dir",
+    "dist",
+  ],
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/b.txt",
+    "src/a.txt",
+  ], comment = "back to the first state" },
+  { argv = [
+    "vt",
+    "run",
+    "build-globs",
+  ], comment = "the hit restores `dist/a.txt` and removes `dist/b.txt`, as its run did" },
   [
     "vtt",
     "list-dir",
@@ -83,9 +151,9 @@ steps = [
 ]
 
 [[e2e]]
-name = "hit_keeps_files_the_task_did_not_write"
+name = "hit_keeps_the_files_of_a_task_that_cleans_nothing"
 comment = """
-The task copies `src` into `gen` without cleaning it, and its output glob matches every file in `gen`. A hit removes the files that the task wrote there and the restored result doesn't have. A file that was in `gen` before the task ran stays, though the glob matches it and an archive holds it.
+The task copies `src` into `gen` without cleaning it, and its output glob matches every file in `gen`. A run on the first state leaves the `gen/b.txt` of the second state where it is, so a hit does too. The first result comes from a run that met no such file and tells nothing about it: next to `gen/b.txt` the task runs once more. A file that something else put into `gen` stays as well, though the glob matches it and an archive holds it.
 """
 steps = [
   [
@@ -110,7 +178,7 @@ steps = [
     "vt",
     "run",
     "copy",
-  ], comment = "the task writes `gen/b.txt`. The archive holds every file the glob matches: `a.txt`, `b.txt` and `notes.txt`" },
+  ], comment = "the task writes `gen/b.txt` and leaves `gen/a.txt`. The archive holds every file the glob matches: `a.txt`, `b.txt` and `notes.txt`" },
   { argv = [
     "vtt",
     "fs",
@@ -122,7 +190,7 @@ steps = [
     "vt",
     "run",
     "copy",
-  ], comment = "the hit removes `gen/b.txt` and keeps `gen/notes.txt`" },
+  ], comment = "the first result tells nothing about `gen/b.txt`: the task runs, and leaves the file" },
   [
     "vtt",
     "list-dir",
@@ -139,7 +207,7 @@ steps = [
     "vt",
     "run",
     "copy",
-  ], comment = "the hit restores `a.txt`, `b.txt` and `notes.txt`. `notes.txt` was there before the restore, so the task still doesn't own it" },
+  ], comment = "a hit of the second state's result. `notes.txt` was there before the restore, so the task still doesn't own it" },
   { argv = [
     "vtt",
     "fs",
@@ -151,7 +219,7 @@ steps = [
     "vt",
     "run",
     "copy",
-  ], comment = "the hit removes `gen/b.txt` again and keeps `gen/notes.txt`" },
+  ], comment = "a hit of the last result keeps `gen/b.txt` and `gen/notes.txt`" },
   [
     "vtt",
     "list-dir",
@@ -220,7 +288,7 @@ steps = [
 [[e2e]]
 name = "hit_removes_what_a_failed_run_left"
 comment = """
-The task copies `src` into `tmp` and renames `tmp/a.txt`. On the second state `src` has no `a.txt`, so the task fails after it wrote `tmp/b.txt`. A failed run stores no result, and the files it wrote are still the task's: the next hit removes them.
+The task copies `src` into `tmp` and renames `tmp/a.txt`. On the second state `src` has no `a.txt`, so the task fails after it wrote `tmp/b.txt`. A failed run stores no result, and the files it wrote are still the task's. The first result tells nothing about `tmp/b.txt`, so the task runs once more on the first state and removes the file. A hit of that run's result removes what the next failed run leaves.
 """
 steps = [
   [
@@ -251,7 +319,36 @@ steps = [
     "vt",
     "run",
     "flaky",
-  ], comment = "the hit restores `tmp/done.txt` and removes `tmp/b.txt`" },
+  ], comment = "the first result tells nothing about `tmp/b.txt`: the task runs, and removes `tmp`" },
+  [
+    "vtt",
+    "list-dir",
+    "tmp",
+  ],
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/a.txt",
+    "src/b.txt",
+  ], comment = "the second state again" },
+  { argv = [
+    "vt",
+    "run",
+    "flaky",
+  ], comment = "the task writes `tmp/b.txt` and fails again" },
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/b.txt",
+    "src/a.txt",
+  ], comment = "back to the first state" },
+  { argv = [
+    "vt",
+    "run",
+    "flaky",
+  ], comment = "the hit restores `tmp/done.txt` and removes `tmp/b.txt`, as the last run did" },
   [
     "vtt",
     "list-dir",

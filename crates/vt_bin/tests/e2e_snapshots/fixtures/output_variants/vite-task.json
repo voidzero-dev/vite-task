@@ -16,6 +16,10 @@
       "command": "vtt fs rm site/{STALE} copy layouts/{TARGET} site",
       "cache": { "env": ["TARGET", "STALE"] }
     },
+    "site": {
+      "command": "vtt fs rm site/{STALE} copy layouts/{TARGET} site",
+      "cache": { "env": ["TARGET", "STALE"], "input": ["layouts/**"] }
+    },
     "log": {
       "command": "vtt fs copy state logs rename logs/ok.txt logs/done.txt",
       "cache": true
@@ -35,6 +39,19 @@
     "empty": {
       "command": "vtt fs mkdir web clean web write web/index.txt {MODE} write web/{MODE}.txt {MODE}",
       "cache": { "env": ["MODE"], "input": [{ "auto": true }, "!web", "!web/**"] }
+    },
+    "pick": {
+      "command": "vtt fs copy-listed target.txt picked",
+      "cache": true
+    },
+    "optional": {
+      "command": "vtt fs rm maps copy-listed emit.txt maps",
+      "cache": { "input": ["emit.txt", "sources/**"], "output": ["maps/**"] }
+    },
+    "after-optional": {
+      "command": "vtt print checked",
+      "dependsOn": ["optional"],
+      "cache": { "input": ["maps/**"] }
     }
   }
 }

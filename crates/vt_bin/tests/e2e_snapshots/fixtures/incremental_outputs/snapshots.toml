@@ -879,9 +879,9 @@ steps = [
 ]
 
 [[e2e]]
-name = "incremental_run_after_a_cleaned_store_stays_whole_with_output_globs"
+name = "incremental_run_after_a_cleaned_store_is_bound_to_its_tree_with_output_globs"
 comment = """
-The task names its inputs, so the compiler's build info isn't one of them, and its output globs match everything the compiler writes besides the build info. After `vt cache clean` the cache no longer knows which outputs the compiler made earlier, and the archive of an incremental run still holds them: the globs match them. So the result isn't tied to the build info of its tree, and a later hit restores every output with the build info they go with.
+As `incremental_run_after_a_cleaned_store_is_bound_to_its_tree_explicit`, for a task whose `output` also names `dist/**`. The globs match the outputs that the compiler made earlier. They don't show that those files go with the build info of the tree, so the result of an incremental run is still used only where the build info is as its run left it.
 """
 ignore = true
 steps = [
@@ -906,7 +906,7 @@ steps = [
     "vt",
     "run",
     "build-explicit-globs",
-  ], comment = "the build writes `dist/b.js`, and its archive takes `dist/a.js` too, which the globs match" },
+  ], comment = "the build writes `dist/b.js` and leaves `dist/a.js`, which the cache doesn't know" },
   [
     "node",
     "dist/b.js",
@@ -938,7 +938,7 @@ steps = [
     "vt",
     "run",
     "build-explicit-globs",
-  ], comment = "a hit of the second build's result, which holds both outputs and the build info" },
+  ], comment = "the build info isn't the one the second build left: the task runs" },
   { argv = [
     "vtt",
     "list-dir",
@@ -1096,4 +1096,246 @@ steps = [
     "run",
     "--last-details",
   ], comment = "nothing about the build info" },
+]
+
+[[e2e]]
+name = "output_glob_for_some_outputs_leaves_an_incremental_result_bound_to_its_tree"
+comment = """
+Two tasks run the compiler on one project, so each builds on the build info and the outputs that the other left. The task names its inputs, and its `output` adds `dist/b.js` to the files it writes. Its first run writes `dist/b.js` and skips `dist/a.js`. The glob matches every file of that result, and it doesn't show which `dist/a.js` the result goes with: the result is used only where the build info is as that run left it.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "check-mixed",
+  ], comment = "another task builds first: the compiler writes `dist/a.js`, `dist/b.js` and its build info" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 1",
+    "a + 2",
+  ], comment = "only `src/b.ts` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build-mixed",
+  ], comment = "the compiler writes `dist/b.js` and skips `dist/a.js`, going by build info that this task didn't make" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 2",
+    "a + 3",
+  ], comment = "`src/b.ts` changes again" },
+  [
+    "vt",
+    "run",
+    "build-mixed",
+  ],
+  [
+    "node",
+    "dist/b.js",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/a.ts",
+    "10",
+    "20",
+  ], comment = "`src/a.ts` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "check-mixed",
+  ], comment = "the other task builds, and writes `dist/a.js`" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  [
+    "vtt",
+    "replace-file-content",
+    "src/a.ts",
+    "20",
+    "10",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 3",
+    "a + 2",
+  ], comment = "back to the sources of the first run of `build-mixed`" },
+  { argv = [
+    "vt",
+    "run",
+    "build-mixed",
+  ], comment = "the build info is the one the other task left: the task runs" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "both outputs are there" },
+  { argv = [
+    "node",
+    "dist/b.js",
+  ], comment = "`dist/a.js` is the one of these sources" },
+]
+
+[[e2e]]
+name = "output_globs_for_every_output_leave_an_incremental_result_bound_to_its_tree"
+comment = """
+As `output_glob_for_some_outputs_leaves_an_incremental_result_bound_to_its_tree`, for a task whose `output` names `dist/**` and the build info. The globs match `dist/a.js` as the other task made it, and nothing vouches for the build info that the run went by: the result is used only where the build info is as that run left it.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "check-full",
+  ], comment = "another task builds first: the compiler writes `dist/a.js`, `dist/b.js` and its build info" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 1",
+    "a + 2",
+  ], comment = "only `src/b.ts` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build-full",
+  ], comment = "the compiler writes `dist/b.js` and skips `dist/a.js`, going by build info that this task didn't make" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 2",
+    "a + 3",
+  ], comment = "`src/b.ts` changes again" },
+  [
+    "vt",
+    "run",
+    "build-full",
+  ],
+  [
+    "node",
+    "dist/b.js",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/a.ts",
+    "10",
+    "20",
+  ], comment = "`src/a.ts` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "check-full",
+  ], comment = "the other task builds, and writes `dist/a.js`" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  [
+    "vtt",
+    "replace-file-content",
+    "src/a.ts",
+    "20",
+    "10",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 3",
+    "a + 2",
+  ], comment = "back to the sources of the first run of `build-full`" },
+  { argv = [
+    "vt",
+    "run",
+    "build-full",
+  ], comment = "the build info is the one the other task left: the task runs" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "both outputs are there" },
+  { argv = [
+    "node",
+    "dist/b.js",
+  ], comment = "`dist/a.js` is the one of these sources" },
+]
+
+[[e2e]]
+name = "result_of_a_run_that_wrote_nothing_is_not_used_after_a_full_build_explicit"
+comment = """
+The task names its inputs, so the compiler's build info isn't one of them. Another task built the project, so the first run of this task finds everything up to date and writes nothing: its result holds no file. After the outputs and the build info are gone, a full build makes new build info, which that result doesn't hold. Next to it the result isn't used: the task runs.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "check-explicit",
+  ], comment = "another task builds first: the compiler writes `dist/a.js`, `dist/b.js` and its build info" },
+  { argv = [
+    "vt",
+    "run",
+    "build-explicit",
+  ], comment = "nothing changed: the compiler writes nothing" },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+  ], comment = "the outputs are removed" },
+  { argv = [
+    "vtt",
+    "rm",
+    "tsconfig.tsbuildinfo",
+  ], comment = "and the build info" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/a.ts",
+    "10",
+    "20",
+  ], comment = "`src/a.ts` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build-explicit",
+  ], comment = "a full build: the compiler writes both outputs and new build info" },
+  [
+    "node",
+    "dist/b.js",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/a.ts",
+    "20",
+    "10",
+  ], comment = "back to the first sources" },
+  { argv = [
+    "vt",
+    "run",
+    "build-explicit",
+  ], comment = "the result of the run that wrote nothing doesn't hold the build info that is in the tree: the task runs" },
+  { argv = [
+    "node",
+    "dist/b.js",
+  ], comment = "`dist/a.js` is the one of these sources" },
 ]

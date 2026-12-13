@@ -390,3 +390,81 @@ steps = [
     "dist-mode/assets/main-a.js",
   ],
 ]
+
+[[e2e]]
+name = "vite_build_that_keeps_its_folder_keeps_the_scripts_of_older_builds"
+comment = """
+With `emptyOutDir: false` Vite leaves what is in the output folder. The file name of the script follows `label.txt`, an input, like a name that carries a content hash: each build adds a script next to the older ones. A hit does the same. The first build met no other script, so its result tells nothing about one: the task builds once more next to `main-b.js`, and from then on a hit of either build keeps the other's script.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    "label.txt",
+    "a",
+  ], comment = "the config names the script `main-a.js`" },
+  { argv = [
+    "vt",
+    "run",
+    "build-keep",
+  ], comment = "writes `dist-keep/assets/main-a.js`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "label.txt",
+    "b",
+  ], comment = "the config names the script `main-b.js`" },
+  { argv = [
+    "vt",
+    "run",
+    "build-keep",
+  ], comment = "writes `assets/main-b.js` and leaves `assets/main-a.js`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "label.txt",
+    "a",
+  ], comment = "the config names the script `main-a.js`" },
+  { argv = [
+    "vt",
+    "run",
+    "build-keep",
+  ], comment = "the first result tells nothing about `assets/main-b.js`: the task runs, and Vite leaves the file" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist-keep/assets",
+  ], comment = "both scripts are there" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "label.txt",
+    "b",
+  ], comment = "the config names the script `main-b.js`" },
+  { argv = [
+    "vt",
+    "run",
+    "build-keep",
+  ], comment = "a hit of the second build" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "label.txt",
+    "a",
+  ], comment = "the config names the script `main-a.js`" },
+  { argv = [
+    "vt",
+    "run",
+    "build-keep",
+  ], comment = "a hit of the last build" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist-keep/assets",
+  ], comment = "both scripts are there" },
+  [
+    "node",
+    "dist-keep/assets/main-a.js",
+  ],
+]

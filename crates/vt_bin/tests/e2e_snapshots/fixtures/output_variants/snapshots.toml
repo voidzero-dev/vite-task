@@ -13,19 +13,23 @@
 # `empty` looks at each entry of `web`, removes it, and writes
 # `web/index.txt` and `web/<MODE>.txt`, like a bundler that empties its
 # output folder before it writes. The env is part of each task's
-# configuration, so each value has results of its own.
+# configuration, so each value has results of its own. `pick` copies the
+# folder that `target.txt` names into `picked`, like a build tool whose
+# config file picks the output folder. `optional` removes `maps` and copies
+# there what `emit.txt` lists, like a build tool that writes a source map
+# only when its config asks for one. Their files are inputs, so their states
+# are results of one configuration.
 #
-# A result tells what its run did to the outputs of the task's other
-# configurations: removed them from a folder, or left them there. A hit does
-# the same. The first run of a configuration meets no such output, so its
-# result tells nothing. Where that result would put a file next to another
-# configuration's output, the task runs instead, and the result of that run
-# tells.
+# A result tells what its run did to the files that runs of the task wrote
+# before it, in any configuration: removed them, or left them there. A hit
+# does the same. The first run of a state meets no such file, so its result
+# tells nothing. Next to a file that a result tells nothing about, the task
+# runs instead, and the result of that run tells.
 
 [[e2e]]
 name = "hit_keeps_the_outputs_of_another_target"
 comment = """
-A run of one target leaves the other target's folder alone, so a hit does too.
+A run of one target leaves the other target's folder alone, and its result says so: a hit does too. The client's first run met no file of the server, so the client builds once more next to `dist/server` before a result of it is used there.
 """
 steps = [
   { argv = [
@@ -57,7 +61,27 @@ steps = [
       "TARGET",
       "client",
     ],
-  ], comment = "a hit of the client's result" },
+  ], comment = "the client's first result tells nothing about `dist/server/index.txt`: the task runs, and leaves the file" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "TARGET",
+      "server",
+    ],
+  ], comment = "a hit of the server's result" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "TARGET",
+      "client",
+    ],
+  ], comment = "a hit of the client's last result" },
   { argv = [
     "vtt",
     "list-dir",
@@ -560,9 +584,9 @@ steps = [
 ]
 
 [[e2e]]
-name = "hit_keeps_another_target_below_the_folder_a_run_cleaned"
+name = "hit_keeps_another_target_below_the_folder_a_run_removed_a_file_from"
 comment = """
-The server's build writes `site/stats.txt` and `site/server/index.txt`. The client's build removes `site/stats.txt` and never touches `site/server`. It cleans `site` itself and spares the folder below it, so a hit of either keeps the other's folder.
+The server's build writes `site/stats.txt` and `site/server/index.txt`. The client's build removes `site/stats.txt` by name and never touches `site/server`. Its result names the file it removed and tells that it left the folder below, so a hit of the client keeps the server's folder. The server's first run met no file of the client, so the server builds once more next to `site/client`, and a hit of that run's result keeps the client's folder.
 """
 steps = [
   { argv = [
@@ -630,7 +654,26 @@ steps = [
       "STALE",
       "none.txt",
     ],
-  ], comment = "a hit of the server's result brings `site/stats.txt` back" },
+  ], comment = "the server's first result tells nothing about `site/client/index.txt`: the task runs, and leaves the file" },
+  [
+    "vtt",
+    "rm",
+    "site/stats.txt",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "layout",
+  ], envs = [
+    [
+      "TARGET",
+      "server",
+    ],
+    [
+      "STALE",
+      "none.txt",
+    ],
+  ], comment = "a hit of the server's last result brings `site/stats.txt` back" },
   { argv = [
     "vtt",
     "list-dir",
@@ -641,6 +684,239 @@ steps = [
     "print-file",
     "site/client/index.txt",
   ],
+]
+
+[[e2e]]
+name = "removing_one_file_by_name_does_not_clean_its_folder"
+comment = """
+The app's build removes `site/stats.txt` by name. One removal doesn't show that the build empties `site`: its result names the file it removed, and tells nothing about a file that came later. Next to the docs' `site/robots.txt`, which no run of the app has met, the app builds once more, and the file stays. The result of that run tells that the build left it, so a hit keeps it.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "layout",
+  ], envs = [
+    [
+      "TARGET",
+      "server",
+    ],
+    [
+      "STALE",
+      "none.txt",
+    ],
+  ], comment = "writes `site/stats.txt` and `site/server/index.txt`" },
+  { argv = [
+    "vt",
+    "run",
+    "layout",
+  ], envs = [
+    [
+      "TARGET",
+      "app",
+    ],
+    [
+      "STALE",
+      "stats.txt",
+    ],
+  ], comment = "removes `site/stats.txt`, and writes `site/app.txt` and `site/app/index.txt`" },
+  { argv = [
+    "vt",
+    "run",
+    "layout",
+  ], envs = [
+    [
+      "TARGET",
+      "docs",
+    ],
+    [
+      "STALE",
+      "none.txt",
+    ],
+  ], comment = "writes `site/stats.txt`, `site/robots.txt` and `site/docs/index.txt`" },
+  { argv = [
+    "vtt",
+    "rm",
+    "site/stats.txt",
+  ], comment = "the file that the app's build removes is gone already" },
+  { argv = [
+    "vt",
+    "run",
+    "layout",
+  ], envs = [
+    [
+      "TARGET",
+      "app",
+    ],
+    [
+      "STALE",
+      "stats.txt",
+    ],
+  ], comment = "the app's result tells nothing about the docs' files: the task runs" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "site",
+  ], comment = "`site/robots.txt` is still there" },
+  { argv = [
+    "vt",
+    "run",
+    "layout",
+  ], envs = [
+    [
+      "TARGET",
+      "app",
+    ],
+    [
+      "STALE",
+      "stats.txt",
+    ],
+  ], comment = "a hit of the app's last result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "site",
+  ], comment = "with `site/robots.txt`" },
+  [
+    "vtt",
+    "print-file",
+    "site/robots.txt",
+  ],
+]
+
+[[e2e]]
+name = "file_that_a_run_left_tells_nothing_about_another_file_of_its_folder"
+comment = """
+`site` lists its inputs, so no read of the output folder reaches its fingerprint. The app's build removes `site/stats.txt` by name. In a tree without that file the removal leaves no trace: the run's result tells that the build left the docs' `site/robots.txt`, and nothing about `site/stats.txt`. Once a hit of the docs has put `site/stats.txt` back, the app builds again and removes it, where a hit that kept every file of the folder would leave a file that no build of the app leaves.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "site",
+  ], envs = [
+    [
+      "TARGET",
+      "server",
+    ],
+    [
+      "STALE",
+      "none.txt",
+    ],
+  ], comment = "writes `site/stats.txt` and `site/server/index.txt`" },
+  { argv = [
+    "vt",
+    "run",
+    "site",
+  ], envs = [
+    [
+      "TARGET",
+      "app",
+    ],
+    [
+      "STALE",
+      "stats.txt",
+    ],
+  ], comment = "removes `site/stats.txt`, and writes `site/app.txt` and `site/app/index.txt`" },
+  { argv = [
+    "vt",
+    "run",
+    "site",
+  ], envs = [
+    [
+      "TARGET",
+      "docs",
+    ],
+    [
+      "STALE",
+      "none.txt",
+    ],
+  ], comment = "writes `site/stats.txt`, `site/robots.txt` and `site/docs/index.txt`" },
+  { argv = [
+    "vtt",
+    "rm",
+    "site/stats.txt",
+  ], comment = "the file that the app's build removes is gone already" },
+  { argv = [
+    "vt",
+    "run",
+    "site",
+  ], envs = [
+    [
+      "TARGET",
+      "app",
+    ],
+    [
+      "STALE",
+      "stats.txt",
+    ],
+  ], comment = "runs next to the docs' files, and finds no `site/stats.txt` to remove" },
+  { argv = [
+    "vt",
+    "run",
+    "site",
+  ], envs = [
+    [
+      "TARGET",
+      "docs",
+    ],
+    [
+      "STALE",
+      "none.txt",
+    ],
+  ], comment = "a hit, which puts `site/stats.txt` back" },
+  { argv = [
+    "vt",
+    "run",
+    "site",
+  ], envs = [
+    [
+      "TARGET",
+      "app",
+    ],
+    [
+      "STALE",
+      "stats.txt",
+    ],
+  ], comment = "the app's result tells nothing about `site/stats.txt`: the task runs" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "site",
+  ], comment = "without `site/stats.txt`" },
+  { argv = [
+    "vt",
+    "run",
+    "site",
+  ], envs = [
+    [
+      "TARGET",
+      "docs",
+    ],
+    [
+      "STALE",
+      "none.txt",
+    ],
+  ], comment = "a hit again" },
+  { argv = [
+    "vt",
+    "run",
+    "site",
+  ], envs = [
+    [
+      "TARGET",
+      "app",
+    ],
+    [
+      "STALE",
+      "stats.txt",
+    ],
+  ], comment = "a hit: its run removed `site/stats.txt`" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "site",
+  ], comment = "without `site/stats.txt`" },
 ]
 
 [[e2e]]
@@ -862,9 +1138,9 @@ steps = [
 ]
 
 [[e2e]]
-name = "hit_leaves_a_folder_its_result_never_wrote_to"
+name = "task_runs_next_to_a_folder_its_result_tells_nothing_of"
 comment = """
-`bundle` removes `dist/<TARGET>` and writes it again. The client's run in mode `prod` removed what its mode `dev` put into `dist/client`. The server's result puts no file into that folder and tells nothing about it, so a hit of the server leaves `dist/client` as it is.
+`bundle` removes `dist/<TARGET>` and writes it again. The server's first run met no file of the client, so its result tells nothing about `dist/client`. The result puts no file into that folder, and the cache still can't tell what the server's build does there: next to the client's file the server builds once more. The run leaves the file, and from then on a hit does too.
 """
 steps = [
   { argv = [
@@ -922,7 +1198,35 @@ steps = [
       "MODE",
       "prod",
     ],
-  ], comment = "a hit of the server's result" },
+  ], comment = "the server's first result tells nothing about `dist/client/prod.txt`: the task runs, and leaves the file" },
+  { argv = [
+    "vt",
+    "run",
+    "bundle",
+  ], envs = [
+    [
+      "TARGET",
+      "client",
+    ],
+    [
+      "MODE",
+      "prod",
+    ],
+  ], comment = "a hit of the client's result" },
+  { argv = [
+    "vt",
+    "run",
+    "bundle",
+  ], envs = [
+    [
+      "TARGET",
+      "server",
+    ],
+    [
+      "MODE",
+      "prod",
+    ],
+  ], comment = "a hit of the server's last result" },
   { argv = [
     "vtt",
     "list-dir",
@@ -1101,5 +1405,477 @@ steps = [
     "vtt",
     "print-file",
     "web/index.txt",
+  ],
+]
+
+[[e2e]]
+name = "hit_keeps_the_folder_that_another_state_of_the_inputs_wrote"
+comment = """
+The file `target.txt` picks the folder that `pick` writes, and it is an input: both targets are states of one configuration. Each result tells what its run did to the other target's file. The server's first run met no file of the client, so the server builds once more next to `picked/client`. From then on a hit of either keeps the other's folder.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/server",
+  ], comment = "the input names the server" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "writes `picked/server/out.txt`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/client",
+  ], comment = "the input names the client" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "writes `picked/client/out.txt` and leaves `picked/server`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/server",
+  ], comment = "the input names the server" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "the server's first result tells nothing about `picked/client/out.txt`: the task runs, and leaves the file" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/client",
+  ], comment = "the input names the client" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "a hit of the client's result" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/server",
+  ], comment = "the input names the server" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "a hit of the server's last result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "picked",
+    "--recursive",
+  ], comment = "both targets are there" },
+]
+
+[[e2e]]
+name = "hit_leaves_a_newer_file_of_another_state_of_the_inputs"
+comment = """
+A result holds the files its run wrote and, of the files the task wrote earlier, those its run read. The client's run neither wrote nor read `picked/server/out.txt`, so the client's result doesn't hold it: a hit of the client leaves the file as the server's latest build made it.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/server",
+  ], comment = "the input names the server" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "writes `picked/server/out.txt`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/client",
+  ], comment = "the input names the client" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "writes `picked/client/out.txt`" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "picks/server/out.txt",
+    "v1",
+    "v2",
+  ], comment = "the server's source changes" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/server",
+  ], comment = "the input names the server" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "the server builds again and writes `v2`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/client",
+  ], comment = "the input names the client" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "a hit of the client's result" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "picked/server/out.txt",
+  ], comment = "still the server's latest build" },
+  [
+    "vtt",
+    "print-file",
+    "picked/client/out.txt",
+  ],
+]
+
+[[e2e]]
+name = "hit_does_not_bring_back_a_removed_file_of_another_state_of_the_inputs"
+comment = """
+As `hit_leaves_a_newer_file_of_another_state_of_the_inputs`, after something else removed the server's folder: a hit of the client restores the client's file alone.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/server",
+  ], comment = "the input names the server" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "writes `picked/server/out.txt`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "target.txt",
+    "picks/client",
+  ], comment = "the input names the client" },
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "writes `picked/client/out.txt`" },
+  [
+    "vtt",
+    "rm",
+    "-rf",
+    "picked/server",
+  ],
+  [
+    "vtt",
+    "rm",
+    "picked/client/out.txt",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "pick",
+  ], comment = "a hit of the client's result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "picked",
+    "--recursive",
+  ], comment = "the client's file alone" },
+]
+
+[[e2e]]
+name = "state_without_outputs_runs_next_to_the_output_of_another_state"
+comment = """
+`optional` removes `maps`, then copies there what `emit.txt` lists. The task names its inputs and outputs, so it runs without file tracking. The first run with an empty list met no output, so its result tells nothing about `maps/debug.map` and holds no file. Next to that file the task runs, and the result of that run tells that the build removed `maps`: from then on a hit removes the file.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "optional",
+  ], comment = "`emit.txt` is empty: the build writes nothing" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "emit.txt",
+    "sources/debug.map",
+  ], comment = "the config asks for the source map" },
+  { argv = [
+    "vt",
+    "run",
+    "optional",
+  ], comment = "writes `maps/debug.map`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "emit.txt",
+    "",
+  ], comment = "the config asks for no source map" },
+  { argv = [
+    "vt",
+    "run",
+    "optional",
+  ], comment = "the first result tells nothing about `maps/debug.map`: the task runs, and removes `maps`" },
+  [
+    "vtt",
+    "stat-file",
+    "maps/debug.map",
+  ],
+  { argv = [
+    "vtt",
+    "write-file",
+    "emit.txt",
+    "sources/debug.map",
+  ], comment = "the config asks for the source map" },
+  { argv = [
+    "vt",
+    "run",
+    "optional",
+  ], comment = "a hit restores `maps/debug.map`" },
+  [
+    "vtt",
+    "stat-file",
+    "maps/debug.map",
+  ],
+  { argv = [
+    "vtt",
+    "write-file",
+    "emit.txt",
+    "",
+  ], comment = "the config asks for no source map" },
+  { argv = [
+    "vt",
+    "run",
+    "optional",
+  ], comment = "a hit of the last result removes `maps/debug.map`, as its run did" },
+  [
+    "vtt",
+    "stat-file",
+    "maps/debug.map",
+  ],
+]
+
+[[e2e]]
+name = "dry_run_counts_a_hit_that_removes_outputs_as_a_write"
+comment = """
+`after-optional` reads `maps/**`, which `optional` writes or removes. A hit of the result of `optional` without the source map restores no file and removes `maps/debug.map`. In the JSON of a dry run, the step that waits on such a hit is `unknown`, as after a hit that restores a file.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "after-optional",
+  ], comment = "`emit.txt` is empty: `optional` writes nothing" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "emit.txt",
+    "sources/debug.map",
+  ], comment = "the config asks for the source map" },
+  { argv = [
+    "vt",
+    "run",
+    "after-optional",
+  ], comment = "`optional` writes `maps/debug.map`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "emit.txt",
+    "",
+  ], comment = "the config asks for no source map" },
+  { argv = [
+    "vtt",
+    "pipe-stdout",
+    "--",
+    "vt",
+    "run",
+    "--dry-run",
+    "--json",
+    "after-optional",
+  ], comment = "the first result of `optional` tells nothing about `maps/debug.map`, so `optional` would run, and the step after it is unknown", redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"', '"durationMs":\d+' = '"durationMs":<ms>' } },
+  { argv = [
+    "vt",
+    "run",
+    "after-optional",
+  ], comment = "`optional` runs and removes `maps`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "emit.txt",
+    "sources/debug.map",
+  ], comment = "the config asks for the source map" },
+  { argv = [
+    "vt",
+    "run",
+    "after-optional",
+  ], comment = "a hit restores `maps/debug.map`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "emit.txt",
+    "",
+  ], comment = "the config asks for no source map" },
+  { argv = [
+    "vtt",
+    "pipe-stdout",
+    "--",
+    "vt",
+    "run",
+    "--dry-run",
+    "--json",
+    "after-optional",
+  ], comment = "`optional` is a hit that removes `maps/debug.map`, so the step after it is unknown", redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"', '"durationMs":\d+' = '"durationMs":<ms>' } },
+  { argv = [
+    "vt",
+    "run",
+    "after-optional",
+  ], comment = "the hit removes the file, and `after-optional` hits its result without the file" },
+  { argv = [
+    "vtt",
+    "stat-file",
+    "maps/debug.map",
+  ] },
+]
+
+# The backend needs Node.js, and isn't built for musl.
+[[e2e]]
+name = "dry_run_of_a_remote_result_next_to_other_outputs_is_unknown"
+cfg = 'not(target_env = "musl")'
+ignore = true
+comment = """
+Mode A's result is in the remote cache alone, and `out` holds mode B's outputs. Whether a hit of mode A's result may remove them depends on the files of its archive, which a dry run doesn't download. Its JSON shows the step as `unknown` and names the folder. The real run downloads the archive, finds that the result tells nothing about mode B's files, and runs the task.
+"""
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "mode",
+  ], envs = [
+    [
+      "MODE",
+      "a",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "mode A is built in an empty tree, and stored" },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "an empty local store" },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "out",
+  ], comment = "no outputs" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "mode",
+  ], envs = [
+    [
+      "MODE",
+      "b",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "mode B is built" },
+  { argv = [
+    "vtt",
+    "pipe-stdout",
+    "--",
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "--dry-run",
+    "--json",
+    "mode",
+  ], envs = [
+    [
+      "MODE",
+      "a",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "mode A's result is in the remote cache: a hit, unless its archive lacks the files that are in `out`", redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"', '"durationMs":\d+' = '"durationMs":<ms>' } },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "mode",
+  ], envs = [
+    [
+      "MODE",
+      "a",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_MISS_REASON",
+      "1",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "with the archive here, the result tells nothing about mode B's files: the task runs" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "out",
+  ] },
+  [
+    "remote-cache-server",
+    "stop",
   ],
 ]

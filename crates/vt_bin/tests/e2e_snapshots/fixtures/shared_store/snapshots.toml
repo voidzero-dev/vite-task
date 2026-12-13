@@ -301,7 +301,7 @@ steps = [
 [[e2e]]
 name = "worktree_keeps_the_outputs_that_were_there_before_its_first_hit"
 comment = """
-`emit` copies `pending` into `dist`, like an incremental tool that writes only the outputs whose sources changed. The worktree gets its `dist` as a copy, so the store knows none of the files there. A hit takes them into the worktree's record: the result of the next run holds the output that the run left, and a hit of it brings both back.
+`emit` copies `pending` into `dist`, like an incremental tool that writes only the outputs whose sources changed. The worktree gets its `dist` as a copy, so the store knows none of the files there. A hit takes them into the worktree's record and leaves them as they are, and so does the next run. That run neither writes nor reads `dist/a.txt`, so its result holds `dist/b.txt` alone.
 """
 steps = [
   { argv = [
@@ -348,6 +348,11 @@ steps = [
   ], comment = "writes `dist/b.txt` and leaves `dist/a.txt`" },
   { argv = [
     "vtt",
+    "list-dir",
+    "dist",
+  ], cwd = "linked", comment = "the worktree still has both" },
+  { argv = [
+    "vtt",
     "rm",
     "dist/a.txt",
   ], cwd = "linked" },
@@ -370,7 +375,7 @@ steps = [
     "vtt",
     "list-dir",
     "dist",
-  ], cwd = "linked", comment = "both files are back" },
+  ], cwd = "linked", comment = "the file that the run wrote is back, alone" },
 ]
 
 [[e2e]]

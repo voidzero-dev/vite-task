@@ -361,7 +361,7 @@ impl SavedBoundTo {
     /// to, why, and how the next result gets out of it.
     fn format_detail(&self) -> Str {
         const LABEL: &str = "⚠ Cached for this worktree only:";
-        const WAY_OUT: &str = "or list the task's outputs in `output`.";
+        const WAY_OUT: &str = "or list the task's outputs in `output` without `auto`.";
         let mut names = self.files.iter().map(|file| vt_str::format!("'{file}'"));
         let Some(first) = names.next() else {
             return vt_str::format!("{LABEL} the cache couldn't record the files this run left.");
@@ -1732,13 +1732,13 @@ mod tests {
             detail(&["tsconfig.tsbuildinfo"], 0).as_str(),
             "      ⚠ Cached for this worktree only: 'tsconfig.tsbuildinfo' was there before the run, and \
              the cache has no full record of the outputs that go with it. Delete it once if the task \
-             can rebuild it, or list the task's outputs in `output`."
+             can rebuild it, or list the task's outputs in `output` without `auto`."
         );
         assert_eq!(
             detail(&[".eslintcache", "tsconfig.tsbuildinfo"], 0).as_str(),
             "      ⚠ Cached for this worktree only: '.eslintcache', 'tsconfig.tsbuildinfo' were there \
              before the run, and the cache has no full record of the outputs that go with them. Delete \
-             them once if the task can rebuild them, or list the task's outputs in `output`."
+             them once if the task can rebuild them, or list the task's outputs in `output` without `auto`."
         );
         assert!(
             detail(&["a", "b", "c"], 1)

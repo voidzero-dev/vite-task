@@ -123,9 +123,9 @@ struct CacheState<'a> {
     /// started, to tell what the run does to them (see
     /// [`ExecutionCache::intact_outputs`]).
     intact_outputs: IntactOutputs,
-    /// For a task with inferred outputs: a time before the task started, to
-    /// tell the files it makes from those that were there. `None` if the
-    /// file system gave none.
+    /// A time before the task started, to tell the files and folders it
+    /// makes from those that were there. `None` if the file system gave
+    /// none.
     reference: Option<Reference>,
 }
 
@@ -525,7 +525,8 @@ async fn run(
             let mut stdio_config = reporter.start(&CacheStatus::Hit {
                 replayed_duration: hit.value.duration,
                 source: hit.source,
-                restores_outputs: hit.value.output_archive.is_some(),
+                restores_outputs: hit.value.output_archive.is_some() || hit.removes_outputs,
+                unchecked: hit.unchecked.clone(),
                 baseline: hit.baseline.clone(),
             });
             if run_kind == RunKind::Dry {
@@ -569,12 +570,14 @@ async fn run(
         outcome: SpawnLeafOutcome::SpawnError(err),
     };
 
-    // A task whose outputs are inferred may carry state from run to run in
-    // a file it reads and writes. Whether a run made such a file goes by the
-    // file's creation time, against a time taken before the task starts.
+    // Whether a run made a file or a folder goes by its creation time,
+    // against a time taken before the task starts. A task whose outputs are
+    // inferred may carry state from run to run in a file it reads and
+    // writes, and a tool that empties its output folder may make the folder
+    // anew.
     let reference = match cache_metadata {
-        Some(metadata) if metadata.output_config.includes_auto => Reference::take(cache_dir).await,
-        _ => None,
+        Some(_) => Reference::take(cache_dir).await,
+        None => None,
     };
 
     // 4. Fold the cache/fspy/stdio decisions into the typed mode.

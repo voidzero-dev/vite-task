@@ -112,7 +112,8 @@ pub struct CommandStep {
     /// Whether the cache would be used. Absent for a built-in such as `echo`.
     ///
     /// The check looks at the files as they are now. `unknown` marks a step whose files an
-    /// earlier step may change before it starts.
+    /// earlier step may change before it starts, and a step whose check needs files that a
+    /// dry run doesn't download.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, schemars(with = "Cache"))]
     pub cache: Option<Cache>,
@@ -129,8 +130,16 @@ pub enum Cache {
     /// Differs from `baseline`, so it would run. `changes` lists the differences.
     Changed(Changed),
 
-    /// Can't be predicted yet: a step that runs before it would write files first, by running
-    /// or by restoring a hit's outputs. `changes` shows the check of the files as they are now.
+    /// Can't be predicted yet, for one of two reasons.
+    ///
+    /// A step that runs before it would write files first: by running, or as a hit that
+    /// restores outputs or removes files. `changes` shows the check of the files as they are
+    /// now.
+    ///
+    /// Or the step matches a cached run in the remote cache, and whether a real run takes it
+    /// depends on the files of its archive, which a dry run doesn't download. `changes` names
+    /// the folder or the state file in question. A real run downloads the archive, then
+    /// replays the cached run or runs the step.
     Unknown(Changed),
 
     /// Would run: there is no cached run to compare with, as on a first run or after
@@ -157,10 +166,12 @@ pub struct Hit {
     /// The cached run the step matches.
     pub baseline: Baseline,
 
-    /// The cached run has output files, which a real run restores. Not printed: it only
-    /// decides which later steps are `unknown`. It comes from the cache entry, not from a list
-    /// of the files: a remote hit's archive isn't downloaded, so its files can't be listed, and
-    /// listing a local one decompresses the whole archive.
+    /// The cached run has output files, which a real run restores, or its hit removes files:
+    /// the cached run removed outputs of an earlier run, and so does a hit of it. Not printed:
+    /// it only decides which later steps are `unknown`. Whether there are output files comes
+    /// from the cache entry, not from a list of the files: a remote hit's archive isn't
+    /// downloaded, so its files can't be listed, and listing a local one decompresses the
+    /// whole archive.
     #[serde(skip)]
     pub restores_outputs: bool,
 }
@@ -178,7 +189,9 @@ pub struct Changed {
 
     /// What differs from the cached run, sorted by kind in the order listed here, then by name
     /// or path. Undoing all of them would make the step a hit, unless `changesPartial` is set.
-    /// Present for `changed`, and for `unknown` when today's check found differences.
+    /// Present for `changed`, and for `unknown` when today's check found differences or needs
+    /// the files of an archive in the remote cache: then it names the folder or the state file
+    /// that the check is about.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Change>,
 
@@ -322,14 +335,17 @@ pub enum Change {
 
     /// A folder that the cached run's outputs go into holds an output of another run of the
     /// task, such as a build in another mode, and the cached run doesn't tell whether a run
-    /// removes that file: it met none there. The task runs, and its result tells. `folder` is
-    /// relative to the workspace root, `"."` for the root itself.
+    /// removes that file: it met none there. The task runs, and its result tells. In an
+    /// `unknown` step the file may be in the cached run's archive, which a dry run doesn't
+    /// download: a hit then overwrites it, and the task doesn't run. `folder` is relative to
+    /// the workspace root, `"."` for the root itself.
     OutputFolder { folder: Str },
 
     /// A file in the workspace holds state that a tool of the task keeps from run to run,
     /// such as a compiler's build info, and the cached run knows nothing about the file, so
-    /// its outputs may not go with it. The task runs. `path` is relative to the workspace
-    /// root.
+    /// its outputs may not go with it. The task runs. In an `unknown` step the file may be in
+    /// the cached run's archive, which a dry run doesn't download: the cached run then knows
+    /// the file. `path` is relative to the workspace root.
     UncoveredState { path: Str },
 }
 

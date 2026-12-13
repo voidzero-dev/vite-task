@@ -37,6 +37,10 @@ const USAGE: &str = "Usage: vtt fs <op> <arg>... [<op> <arg>...]...";
 /// - `copy <from> <to>`: copy the file, or the folder and everything in it,
 ///   like `cp -r`, creating the folder `<to>` if it's missing. Files already
 ///   in `<to>` stay, like a tool that writes its outputs without cleaning.
+/// - `copy-listed <file> <dir>`: copy each path that a line of the file names
+///   into the folder `<dir>` under its own name, as `copy` does, like a tool
+///   whose config says what it emits. An empty file copies nothing and
+///   creates no folder.
 ///
 /// `{NAME}` in an argument stands for the value of the env `NAME`, like a
 /// tool whose output folder follows an env. An env that isn't set is an
@@ -66,6 +70,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ["mkdir", dir, rest @ ..] => (fs::create_dir_all(dir), rest),
             ["rename", from, to, rest @ ..] => (fs::rename(from, to), rest),
             ["copy", from, to, rest @ ..] => (copy(Path::new(from), Path::new(to)), rest),
+            ["copy-listed", file, dir, rest @ ..] => (copy_listed(file, Path::new(dir)), rest),
             _ => return Err(format!("{USAGE}\nunexpected arguments: {}", ops.join(" ")).into()),
         };
         let op = &ops[..ops.len() - rest.len()];
@@ -145,6 +150,17 @@ fn remove_listed(file: &str) -> io::Result<()> {
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .try_for_each(|path| allow_missing(remove(path)))
+}
+
+fn copy_listed(file: &str, dir: &Path) -> io::Result<()> {
+    fs::read_to_string(file)?.lines().map(str::trim).filter(|path| !path.is_empty()).try_for_each(
+        |path| {
+            let from = Path::new(path);
+            let name = from.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            fs::create_dir_all(dir)?;
+            copy(from, &dir.join(name))
+        },
+    )
 }
 
 fn allow_missing<T>(result: io::Result<T>) -> io::Result<()> {

@@ -52,7 +52,7 @@ Task Details:
 ────────────────────────────────────────────────
   [1] incremental-outputs-fixture#build-explicit: $ tsc --incremental ✓
       → Cache miss: no previous cache entry found
-      ⚠ Cached for this worktree only: 'tsconfig.tsbuildinfo' was there before the run, and the cache has no full record of the outputs that go with it. Delete it once if the task can rebuild it, or list the task's outputs in `output`.
+      ⚠ Cached for this worktree only: 'tsconfig.tsbuildinfo' was there before the run, and the cache has no full record of the outputs that go with it. Delete it once if the task can rebuild it, or list the task's outputs in `output` without `auto`.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 

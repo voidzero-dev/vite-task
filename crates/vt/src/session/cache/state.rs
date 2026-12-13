@@ -65,10 +65,6 @@
 //! run's outputs go with (see [`classify`]):
 //!
 //! - The run has no state file.
-//! - The task's `output` config has a positive glob, and its positive globs
-//!   match every file the run wrote that its archive takes, and every file
-//!   its configuration owned before the run, state files aside. The archive
-//!   holds every file the globs match, which covers what the tool skipped.
 //! - Each state file has an owner: a configuration of the task whose record
 //!   held the file as recorded before the run, was whole, and had every
 //!   owned file as recorded before the run. The tool then started from the
@@ -78,7 +74,9 @@
 //!   each of them again or removed it.
 //!
 //! Any other result is bound to the tree of its run. Its archive may lack
-//! files that the tool skipped.
+//! files that the tool skipped. Output globs next to the inferred outputs
+//! change none of this: they match the files that are in the tree, which
+//! doesn't tell that the tool's state describes those files alone.
 //!
 //! A result names its state files, each with the hash of its content after
 //! the run and whether the archive holds it, and whether it is bound.
@@ -94,12 +92,14 @@
 //!   state file with other content that the restore wouldn't replace would
 //!   describe other outputs than the restored ones (see [`state_changes`]).
 //! - Either is refused next to state it doesn't cover: a file that the
-//!   record of its configuration lists as carried state, and that is none
-//!   of its state files, of the files its archive holds, of its inputs, and
-//!   of the files its run left in place (see [`uncovered`]). A result
-//!   stored before the cache saw the task keep state, like a build that
-//!   wrote nothing right after the store was cleaned, would otherwise be
-//!   unpacked next to build info it knows nothing about.
+//!   record of its configuration lists as state of its last run, carried
+//!   into the run or made by it, and that is none of its state files, of
+//!   the files its archive holds, of its inputs, and of the files its run
+//!   left in place (see [`uncovered`]). A result stored before the cache
+//!   saw the task keep state, like a build that wrote nothing right after
+//!   the store was cleaned, would otherwise be unpacked next to build info
+//!   it knows nothing about. So would the result of a build that found
+//!   nothing to do, next to the build info that a later build made.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -108,7 +108,6 @@ use std::{
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use vt_glob::path::PathGlobSet;
 use vt_path::{RelativePath, RelativePathBuf};
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -127,8 +126,6 @@ pub struct Tracked<'a> {
     pub read_written: &'a FxHashSet<RelativePathBuf>,
     /// Whether the run read a path without writing it.
     pub read_only: &'a dyn Fn(&RelativePathBuf) -> bool,
-    /// The files the run wrote that its archive takes.
-    pub outputs: &'a FxHashSet<RelativePathBuf>,
     /// The paths the run renamed a file or a folder to.
     pub rename_targets: &'a FxHashSet<RelativePathBuf>,
     /// The reference time taken before the task started, if the file system
@@ -140,7 +137,6 @@ impl fmt::Debug for Tracked<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tracked")
             .field("read_written", self.read_written)
-            .field("outputs", self.outputs)
             .field("rename_targets", self.rename_targets)
             .field("reference", &self.reference)
             .finish_non_exhaustive()
@@ -249,21 +245,19 @@ impl Candidate {
 
 /// A finished run's candidates, and the known state it read without
 /// writing, as the tree shows them once the run is done.
-#[derive(Debug, Clone)]
-pub struct Run<'a> {
+#[derive(Debug, Clone, Default)]
+pub struct Run {
     /// The files that are there, and that the run both read and wrote.
     pub candidates: BTreeMap<RelativePathBuf, Candidate>,
     /// The paths that a record of the task lists as a state entry, that the
     /// run read without writing, and that are there.
     pub read_only: BTreeSet<RelativePathBuf>,
-    /// The files the run wrote that its archive takes.
-    pub outputs: &'a FxHashSet<RelativePathBuf>,
 }
 
-impl<'a> Run<'a> {
+impl Run {
     /// Look at what the run that tracking recorded as `tracked` left in the
     /// tree of `now`, next to the records of `owners`.
-    pub fn look(tracked: &Tracked<'a>, owners: &[Owner<'_>], now: &mut Now<'_>) -> Self {
+    pub fn look(tracked: &Tracked<'_>, owners: &[Owner<'_>], now: &mut Now<'_>) -> Self {
         let renamed: FxHashSet<&str> =
             tracked.rename_targets.iter().map(|path| path.as_str()).collect();
         // Whether each folder was created after the reference time.
@@ -297,7 +291,7 @@ impl<'a> Run<'a> {
             .filter(|path| (tracked.read_only)(path) && now.stamp(path).is_some())
             .cloned()
             .collect();
-        Self { candidates, read_only, outputs: tracked.outputs }
+        Self { candidates, read_only }
     }
 }
 
@@ -319,7 +313,7 @@ pub struct Classified {
     /// whole result takes these files too.
     pub read_only: BTreeSet<RelativePathBuf>,
     /// The state files that no owner vouches for. A result with one is
-    /// bound, unless the task's `output` globs cover the run's outputs.
+    /// bound.
     pub unvouched: BTreeSet<RelativePathBuf>,
     /// Whether the result is whole. Otherwise it is bound to its tree.
     pub whole: bool,
@@ -327,14 +321,9 @@ pub struct Classified {
 
 /// Classify `run` next to the records of `owners`, the configurations of
 /// its task: which candidates the run made, which files carried state into
-/// it, and whether its result is whole (see the module docs). `declared`
-/// are the positive globs of the task's `output` config, if it has any.
+/// it, and whether its result is whole (see the module docs).
 #[must_use]
-pub fn classify(
-    run: &Run<'_>,
-    owners: &[Owner<'_>],
-    declared: Option<&PathGlobSet<'_>>,
-) -> Classified {
+pub fn classify(run: &Run, owners: &[Owner<'_>]) -> Classified {
     let mut made = BTreeSet::new();
     let mut state = run.read_only.clone();
     for (path, candidate) in &run.candidates {
@@ -344,19 +333,12 @@ pub fn classify(
             state.insert(path.clone());
         }
     }
-    let covers_outputs = declared.is_some_and(|globs| {
-        let covered =
-            |path: &RelativePathBuf| state.contains(path) || globs.is_match(path.as_str());
-        let own = owners.iter().find(|owner| owner.own);
-        run.outputs.iter().all(covered)
-            && own.is_none_or(|own| own.before.files.keys().all(covered))
-    });
     let unvouched: BTreeSet<RelativePathBuf> = state
         .iter()
         .filter(|path| !owners.iter().any(|owner| owner.vouches_for(path)))
         .cloned()
         .collect();
-    let whole = covers_outputs || unvouched.is_empty();
+    let whole = unvouched.is_empty();
     Classified { made, state, read_only: run.read_only.clone(), unvouched, whole }
 }
 
@@ -413,17 +395,18 @@ pub fn state_changes(
 }
 
 /// The first file that keeps a lookup from taking a result because it holds
-/// state the result doesn't cover. `carried` are the paths that the record
-/// of the result's configuration lists as carried state, in order. `exists`
-/// tells whether a file is at a path now, and `covers` whether the result
-/// accounts for a path: as one of its state files, a file of its archive,
-/// one of its inputs, or a file its run left in place.
+/// state the result doesn't cover. `state` are the paths that the record of
+/// the result's configuration lists as state of its last run, carried into
+/// the run or made by it, in order. `exists` tells whether a file is at a
+/// path now, and `covers` whether the result accounts for a path: as one of
+/// its state files, a file of its archive, one of its inputs, or a file its
+/// run left in place.
 pub fn uncovered<'a>(
-    carried: impl IntoIterator<Item = &'a RelativePathBuf>,
+    state: impl IntoIterator<Item = &'a RelativePathBuf>,
     mut exists: impl FnMut(&RelativePathBuf) -> bool,
     covers: impl Fn(&RelativePathBuf) -> bool,
 ) -> Option<&'a RelativePathBuf> {
-    carried.into_iter().find(|path| exists(path) && !covers(path))
+    state.into_iter().find(|path| exists(path) && !covers(path))
 }
 
 #[cfg(test)]
@@ -432,10 +415,6 @@ mod tests {
 
     fn rel(path: &str) -> RelativePathBuf {
         RelativePathBuf::new(path).unwrap()
-    }
-
-    fn set(paths: &[&str]) -> FxHashSet<RelativePathBuf> {
-        paths.iter().copied().map(rel).collect()
     }
 
     fn sorted(paths: &BTreeSet<RelativePathBuf>) -> Vec<&str> {
@@ -470,16 +449,12 @@ mod tests {
         Owner { own: false, before, left_intact }
     }
 
-    /// A run with the candidates `candidates`, that wrote `outputs` and
-    /// read no known state without writing it.
-    fn run<'a>(
-        candidates: &[(&str, Candidate)],
-        outputs: &'a FxHashSet<RelativePathBuf>,
-    ) -> Run<'a> {
+    /// A run with the candidates `candidates`, that read no known state
+    /// without writing it.
+    fn run(candidates: &[(&str, Candidate)]) -> Run {
         Run {
             candidates: candidates.iter().map(|(path, facts)| (rel(path), *facts)).collect(),
             read_only: BTreeSet::new(),
-            outputs,
         }
     }
 
@@ -493,12 +468,10 @@ mod tests {
     /// be a temporary one that replaced what was there.
     #[test]
     fn a_file_created_during_the_run_is_made_by_it() {
-        let outputs = set(&[]);
         let renamed = Candidate { renamed: true, ..CREATED };
-        let run =
-            run(&[("made.json", CREATED), ("old.json", OLD), ("moved.json", renamed)], &outputs);
+        let run = run(&[("made.json", CREATED), ("old.json", OLD), ("moved.json", renamed)]);
 
-        let classified = classify(&run, &[], None);
+        let classified = classify(&run, &[]);
         assert_eq!(sorted(&classified.made), ["made.json"]);
         assert_eq!(sorted(&classified.state), ["moved.json", "old.json"]);
         assert!(!classified.whole);
@@ -510,7 +483,6 @@ mod tests {
     /// recorded when the run started.
     #[test]
     fn a_file_with_another_id_than_recorded_is_made_by_the_run() {
-        let outputs = set(&[]);
         let replaced = Candidate { id: id(2), ..OLD };
         let candidates = [
             ("owned.js", replaced),
@@ -522,7 +494,7 @@ mod tests {
             ("unreadable.js", OLD),
             ("moved.js", Candidate { renamed: true, ..replaced }),
         ];
-        let run = run(&candidates, &outputs);
+        let run = run(&candidates);
         let as_recorded = held(Was::AsRecorded, id(1));
         let before = record(
             &[("owned.js", as_recorded), ("moved.js", as_recorded)],
@@ -537,7 +509,7 @@ mod tests {
 
         // A sibling's record tells as much as the configuration's own.
         for owner in [own(&before), sibling(&before, false)] {
-            let classified = classify(&run, &[owner], None);
+            let classified = classify(&run, &[owner]);
             assert_eq!(sorted(&classified.made), ["owned.js", "state.js"]);
             assert_eq!(
                 sorted(&classified.state),
@@ -550,13 +522,12 @@ mod tests {
     /// started carried nothing into the run, renamed into place or not.
     #[test]
     fn a_file_at_a_path_that_was_empty_before_the_run_is_made_by_it() {
-        let outputs = set(&[]);
         let moved = Candidate { renamed: true, ..OLD };
-        let run = run(&[("gone.js", OLD), ("moved.js", moved), ("there.js", OLD)], &outputs);
+        let run = run(&[("gone.js", OLD), ("moved.js", moved), ("there.js", OLD)]);
         let gone = held(Was::Gone, None);
         let before = record(&[("gone.js", gone)], &[("moved.js", gone)]);
 
-        let classified = classify(&run, &[sibling(&before, false)], None);
+        let classified = classify(&run, &[sibling(&before, false)]);
         assert_eq!(sorted(&classified.made), ["gone.js", "moved.js"]);
         assert_eq!(sorted(&classified.state), ["there.js"]);
     }
@@ -565,12 +536,11 @@ mod tests {
     /// above it is new: nothing was at the path before.
     #[test]
     fn a_renamed_file_in_a_new_folder_is_made_by_the_run() {
-        let outputs = set(&[]);
         let in_new = Candidate { renamed: true, in_new_folder: true, ..OLD };
         let in_old = Candidate { renamed: true, in_new_folder: false, ..CREATED };
-        let run = run(&[("deps/new/meta.json", in_new), ("deps/meta.json", in_old)], &outputs);
+        let run = run(&[("deps/new/meta.json", in_new), ("deps/meta.json", in_old)]);
 
-        let classified = classify(&run, &[], None);
+        let classified = classify(&run, &[]);
         assert_eq!(sorted(&classified.made), ["deps/new/meta.json"]);
         assert_eq!(sorted(&classified.state), ["deps/meta.json"]);
     }
@@ -578,22 +548,20 @@ mod tests {
     /// A run without state files has a whole result.
     #[test]
     fn a_run_without_state_is_whole() {
-        let outputs = set(&["dist/a.js"]);
-        let classified = classify(&run(&[("tsconfig.tsbuildinfo", CREATED)], &outputs), &[], None);
+        let classified = classify(&run(&[("tsconfig.tsbuildinfo", CREATED)]), &[]);
         assert!(classified.whole);
         assert!(classified.state.is_empty());
-        assert!(classify(&run(&[], &outputs), &[], None).whole);
+        assert!(classify(&run(&[]), &[]).whole);
     }
 
     /// Known state that the run read without writing it is a state file
     /// though it is no candidate.
     #[test]
     fn known_state_read_without_a_write_is_a_state_file() {
-        let outputs = set(&[]);
-        let mut run = run(&[], &outputs);
+        let mut run = run(&[]);
         run.read_only.insert(rel("tsconfig.tsbuildinfo"));
 
-        let classified = classify(&run, &[], None);
+        let classified = classify(&run, &[]);
         assert_eq!(sorted(&classified.state), ["tsconfig.tsbuildinfo"]);
         assert_eq!(sorted(&classified.read_only), ["tsconfig.tsbuildinfo"]);
         assert_eq!(sorted(&classified.unvouched), ["tsconfig.tsbuildinfo"]);
@@ -601,7 +569,7 @@ mod tests {
 
         // The record that lists it vouches for it.
         let before = record(&[], &[("tsconfig.tsbuildinfo", held(Was::AsRecorded, None))]);
-        assert!(classify(&run, &[own(&before)], None).whole);
+        assert!(classify(&run, &[own(&before)]).whole);
     }
 
     /// The run's own configuration owns a state file when its record held
@@ -609,32 +577,31 @@ mod tests {
     /// before the run.
     #[test]
     fn the_chain_holds_through_the_configurations_own_record() {
-        let outputs = set(&["dist/b.js", "tsconfig.tsbuildinfo"]);
-        let run = run(&[("tsconfig.tsbuildinfo", OLD)], &outputs);
+        let run = run(&[("tsconfig.tsbuildinfo", OLD)]);
         let intact = held(Was::AsRecorded, None);
         let info = ("tsconfig.tsbuildinfo", intact);
         let files = [("dist/a.js", intact), ("dist/b.js", intact)];
 
         let before = record(&files, &[info]);
-        assert!(classify(&run, &[own(&before)], None).whole);
+        assert!(classify(&run, &[own(&before)]).whole);
         // The record may own the file in place of listing it as state, as
         // after a hit that restored it.
         let before = record(&[files[0], files[1], info], &[]);
-        assert!(classify(&run, &[own(&before)], None).whole);
+        assert!(classify(&run, &[own(&before)]).whole);
 
         // The record wasn't whole.
         let before = Before { whole: false, ..record(&files, &[info]) };
-        assert!(!classify(&run, &[own(&before)], None).whole);
+        assert!(!classify(&run, &[own(&before)]).whole);
         // An owned file changed before the run: the tool may have skipped
         // it, and the archive doesn't take it.
         let before = record(&[files[0], ("dist/b.js", held(Was::Changed, None))], &[info]);
-        assert!(!classify(&run, &[own(&before)], None).whole);
+        assert!(!classify(&run, &[own(&before)]).whole);
         // The state file itself changed before the run.
         let changed = ("tsconfig.tsbuildinfo", held(Was::Changed, None));
-        assert!(!classify(&run, &[own(&before_with(&files, changed))], None).whole);
+        assert!(!classify(&run, &[own(&before_with(&files, changed))]).whole);
         // No record lists the file.
-        assert!(!classify(&run, &[own(&record(&files, &[]))], None).whole);
-        assert!(!classify(&run, &[], None).whole);
+        assert!(!classify(&run, &[own(&record(&files, &[]))]).whole);
+        assert!(!classify(&run, &[]).whole);
     }
 
     fn before_with(files: &[(&str, Held)], state: (&str, Held)) -> Before {
@@ -646,48 +613,21 @@ mod tests {
     /// a sibling.
     #[test]
     fn the_chain_holds_through_a_sibling_whose_files_the_run_replaced() {
-        let outputs = set(&["dist/a.js", "tsconfig.tsbuildinfo"]);
-        let run = run(&[("tsconfig.tsbuildinfo", OLD)], &outputs);
+        let run = run(&[("tsconfig.tsbuildinfo", OLD)]);
         let intact = held(Was::AsRecorded, None);
         let before = record(&[("dist/a.js", intact)], &[("tsconfig.tsbuildinfo", intact)]);
 
-        assert!(classify(&run, &[sibling(&before, false)], None).whole);
-        assert!(!classify(&run, &[sibling(&before, true)], None).whole);
+        assert!(classify(&run, &[sibling(&before, false)]).whole);
+        assert!(!classify(&run, &[sibling(&before, true)]).whole);
         // One owner is enough.
         let stale = record(&[], &[("tsconfig.tsbuildinfo", held(Was::Changed, None))]);
-        assert!(classify(&run, &[own(&stale), sibling(&before, false)], None).whole);
+        assert!(classify(&run, &[own(&stale), sibling(&before, false)]).whole);
         // Each state file needs one, and the result names those without.
-        let mut two = run.clone();
+        let mut two = run;
         two.candidates.insert(rel(".eslintcache"), OLD);
-        let classified = classify(&two, &[sibling(&before, false)], None);
+        let classified = classify(&two, &[sibling(&before, false)]);
         assert!(!classified.whole);
         assert_eq!(sorted(&classified.unvouched), [".eslintcache"]);
-    }
-
-    /// Positive output globs that match every output the run wrote and every
-    /// file its configuration owned make the result whole: the archive
-    /// holds every file they match.
-    #[test]
-    fn declared_outputs_make_a_result_whole() {
-        let globs = [vt_str::Str::from("dist/**")];
-        let globs = PathGlobSet::new(&globs).unwrap();
-        let candidates = [("tsconfig.tsbuildinfo", OLD)];
-        let outputs = set(&["dist/b.js", "tsconfig.tsbuildinfo"]);
-        let run = run(&candidates, &outputs);
-
-        assert!(classify(&run, &[], Some(&globs)).whole);
-        assert!(!classify(&run, &[], None).whole);
-        // The state file is still one.
-        assert_eq!(sorted(&classify(&run, &[], Some(&globs)).state), ["tsconfig.tsbuildinfo"]);
-
-        // The run wrote an output that no glob matches.
-        let outside = set(&["dist/b.js", "types/b.d.ts", "tsconfig.tsbuildinfo"]);
-        assert!(!classify(&self::run(&candidates, &outside), &[], Some(&globs)).whole);
-        // The configuration owned one before the run.
-        let owned = record(&[("types/a.d.ts", held(Was::Changed, None))], &[]);
-        assert!(!classify(&run, &[own(&owned)], Some(&globs)).whole);
-        // A sibling's files are its own business.
-        assert!(classify(&run, &[sibling(&owned, true)], Some(&globs)).whole);
     }
 
     fn state(files: &[(&str, Option<u64>, bool)]) -> BTreeMap<RelativePathBuf, StateFile> {
@@ -785,16 +725,16 @@ mod tests {
         );
     }
 
-    /// A result is refused next to a file that the record lists as carried
-    /// state, that is there, and that the result doesn't account for.
+    /// A result is refused next to a file that the record lists as state,
+    /// that is there, and that the result doesn't account for.
     #[test]
-    fn a_result_must_cover_the_carried_state_that_is_in_the_tree() {
-        let carried = [rel("a.info"), rel("b.info"), rel("c.info")];
+    fn a_result_must_cover_the_state_that_is_in_the_tree() {
+        let state = [rel("a.info"), rel("b.info"), rel("c.info")];
         let exists = |path: &RelativePathBuf| path.as_str() != "a.info";
         let covers = |path: &RelativePathBuf| path.as_str() == "b.info";
-        assert_eq!(uncovered(&carried, exists, covers), Some(&rel("c.info")));
-        assert_eq!(uncovered(&carried, exists, |_| true), None);
-        assert_eq!(uncovered(&carried, |_| false, |_| false), None);
+        assert_eq!(uncovered(&state, exists, covers), Some(&rel("c.info")));
+        assert_eq!(uncovered(&state, exists, |_| true), None);
+        assert_eq!(uncovered(&state, |_| false, |_| false), None);
         assert_eq!(uncovered(&[], |_| true, |_| false), None);
     }
 }

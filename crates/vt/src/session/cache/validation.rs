@@ -319,7 +319,7 @@ mod tests {
 
     use vt_str::Str;
 
-    use super::*;
+    use super::{super::owned::Told, *};
     use crate::session::{
         cache::{model::Origin, state::StateFile},
         execute::fingerprint::PostRunFingerprint,
@@ -354,7 +354,7 @@ mod tests {
             globbed_inputs: BTreeMap::from([(path.clone(), 1)]),
             output_archive: None,
             left_in_place: BTreeMap::new(),
-            folders: BTreeMap::new(),
+            told: Told::default(),
             state: BTreeMap::new(),
             bound: false,
             origin: Origin::unknown(),
@@ -402,7 +402,7 @@ mod tests {
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
             left_in_place: BTreeMap::new(),
-            folders: BTreeMap::new(),
+            told: Told::default(),
             state: BTreeMap::new(),
             bound: false,
             origin: Origin::unknown(),
@@ -456,7 +456,7 @@ mod tests {
             globbed_inputs: BTreeMap::from([(RelativePathBuf::new("a.txt").unwrap(), 1)]),
             output_archive: None,
             left_in_place: BTreeMap::new(),
-            folders: BTreeMap::new(),
+            told: Told::default(),
             state: BTreeMap::new(),
             bound: false,
             origin: Origin::unknown(),
@@ -527,7 +527,7 @@ mod tests {
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
             left_in_place: BTreeMap::new(),
-            folders: BTreeMap::new(),
+            told: Told::default(),
             state: BTreeMap::new(),
             bound: false,
             origin: Origin::unknown(),
@@ -585,7 +585,7 @@ mod tests {
                 (rel("dist/a.js"), hash("dist/a.js")),
                 (rel("dist/b.js"), hash("dist/b.js")),
             ]),
-            folders: BTreeMap::new(),
+            told: Told::default(),
             state: BTreeMap::new(),
             bound: false,
             origin: Origin::unknown(),
@@ -670,7 +670,7 @@ mod tests {
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
             left_in_place: BTreeMap::new(),
-            folders: BTreeMap::new(),
+            told: Told::default(),
             state: BTreeMap::from([
                 (rel("kept.info"), StateFile { hash: hash("kept.info"), archived: false }),
                 (rel("tool.info"), StateFile { hash: hash("tool.info"), archived }),
@@ -748,7 +748,7 @@ mod tests {
             globbed_inputs: BTreeMap::from([(rel("a.txt"), 1), (rel("b.txt"), 1)]),
             output_archive: None,
             left_in_place: BTreeMap::new(),
-            folders: BTreeMap::new(),
+            told: Told::default(),
             state: BTreeMap::new(),
             bound: false,
             origin: Origin::unknown(),
@@ -819,7 +819,7 @@ mod tests {
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
             left_in_place: BTreeMap::new(),
-            folders: BTreeMap::new(),
+            told: Told::default(),
             state: BTreeMap::new(),
             bound: false,
             origin: Origin::unknown(),

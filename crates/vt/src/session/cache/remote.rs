@@ -49,7 +49,7 @@ use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableE
 use super::{
     CacheEntryValue, CacheMiss, TaskCacheConfig, archive, deserialize_cache,
     model::{Digest, Origin},
-    owned::Seen,
+    owned::Told,
     serialize_cache,
     state::StateFile,
 };
@@ -715,10 +715,10 @@ pub(super) struct RemoteValue {
     /// As [`CacheEntryValue::left_in_place`]: a reader takes the result only
     /// where each of these files is there with this content.
     pub left_in_place: BTreeMap<RelativePathBuf, u64>,
-    /// As [`CacheEntryValue::folders`]: what the result's run did to the
-    /// outputs of the task's other configurations in the tree it ran in. A
+    /// As [`CacheEntryValue::told`]: what the result's run did to the
+    /// outputs that the task's configurations had in the tree it ran in. A
     /// reader's hit does the same to the ones in its own tree.
-    pub folders: BTreeMap<RelativePathBuf, Seen>,
+    pub told: Told,
     /// As [`CacheEntryValue::state`]: a reader takes the result only where
     /// each state file that its archive lacks is as the run left it, or
     /// missing.
@@ -742,7 +742,7 @@ impl RemoteValue {
             duration,
             output_archive,
             left_in_place,
-            folders,
+            told,
             state,
             bound,
             origin,
@@ -754,7 +754,7 @@ impl RemoteValue {
             globbed_inputs,
             output_archive,
             left_in_place,
-            folders,
+            told,
             state,
             bound,
             origin,
@@ -772,7 +772,7 @@ pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadErro
         globbed_inputs: _,
         output_archive,
         left_in_place,
-        folders,
+        told,
         state,
         bound,
         origin,
@@ -783,7 +783,7 @@ pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadErro
         duration,
         output_archive,
         left_in_place,
-        folders,
+        told,
         state,
         bound,
         origin,
@@ -851,7 +851,7 @@ mod tests {
     use vt_plan::remote_cache::{GithubOidcAuth, RemoteCacheAccess, Secret};
     use vt_str::Str;
 
-    use super::{retry::RetryPolicy, *};
+    use super::{super::owned::Fate, retry::RetryPolicy, *};
     use crate::session::execute::selector::Selector;
 
     /// Zero-delay retry config with production attempt counts so tests
@@ -891,8 +891,8 @@ mod tests {
     /// A result in the remote cache goes without the files that matched its
     /// input globs, and the reader fills them in from its workspace. It
     /// keeps the files its run left in place and its state files, which the
-    /// reader checks, and what its run did to the outputs of the task's
-    /// other configurations, which the reader's hit does too.
+    /// reader checks, and what its run did to the outputs that the task's
+    /// configurations had in its tree, which the reader's hit does too.
     #[test]
     fn a_remote_result_leaves_out_the_matched_files() {
         let files = |count: u64| -> BTreeMap<RelativePathBuf, u64> {
@@ -903,9 +903,13 @@ mod tests {
                 })
                 .collect()
         };
-        let folders = || -> BTreeMap<RelativePathBuf, Seen> {
-            let folder = |path| RelativePathBuf::new(path).unwrap();
-            [(folder("dist"), Seen::Cleans), (folder("dist/assets"), Seen::Spares)].into()
+        let told = || -> Told {
+            let path = |path| RelativePathBuf::new(path).unwrap();
+            Told {
+                emptied: [path("dist"), path("dist/assets")].into(),
+                files: [(path("site/a.txt"), Fate::Removed), (path("site/b.txt"), Fate::Left)]
+                    .into(),
+            }
         };
         let state = || -> BTreeMap<RelativePathBuf, StateFile> {
             let file = |path| RelativePathBuf::new(path).unwrap();
@@ -922,7 +926,7 @@ mod tests {
             globbed_inputs,
             output_archive: Some(Str::from("archives/ab/result.tar.zst")),
             left_in_place: files(3),
-            folders: folders(),
+            told: told(),
             state: state(),
             bound: true,
             origin: Origin::unknown(),
@@ -933,7 +937,7 @@ mod tests {
         let decoded = decode_value(&encoded).unwrap().into_value(files(2));
         assert_eq!(decoded.globbed_inputs, files(2));
         assert_eq!(decoded.left_in_place, files(3));
-        assert_eq!(decoded.folders, folders());
+        assert_eq!(decoded.told, told());
         assert_eq!(decoded.state, state());
         assert!(decoded.bound);
         assert_eq!(decoded.duration, Duration::from_millis(7));

@@ -32,7 +32,52 @@ back to the first state
 
 ## `vt run build-globs`
 
-the hit restores `dist/a.txt` and removes `dist/b.txt`
+the first result tells nothing about `dist/b.txt`: the task runs, and removes the file
+
+```
+$ vtt fs rm dist copy src dist ○ cache miss: 'dist' holds another run's outputs, executing
+```
+
+## `vtt list-dir dist`
+
+```
+a.txt
+```
+
+## `vtt fs rename src/a.txt src/b.txt`
+
+the second state again
+
+```
+```
+
+## `vt run build-globs`
+
+the hit restores `dist/b.txt` and removes `dist/a.txt`, as its run did
+
+```
+$ vtt fs rm dist copy src dist ◉ cache hit, replaying
+
+---
+vt run: cache hit.
+```
+
+## `vtt list-dir dist`
+
+```
+b.txt
+```
+
+## `vtt fs rename src/b.txt src/a.txt`
+
+back to the first state
+
+```
+```
+
+## `vt run build-globs`
+
+the hit restores `dist/a.txt` and removes `dist/b.txt`, as its run did
 
 ```
 $ vtt fs rm dist copy src dist ◉ cache hit, replaying

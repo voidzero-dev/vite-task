@@ -46,6 +46,34 @@
         "input": ["src/**", "tsconfig.json"],
         "output": [{ "auto": true }, "dist/**"]
       }
+    },
+    "build-mixed": {
+      "command": "tsc --incremental",
+      "cache": {
+        "input": ["src/**", "tsconfig.json"],
+        "output": [{ "auto": true }, "dist/b.js"]
+      }
+    },
+    "check-mixed": {
+      "command": "tsc --incremental --pretty false",
+      "cache": {
+        "input": ["src/**", "tsconfig.json"],
+        "output": [{ "auto": true }, "dist/b.js"]
+      }
+    },
+    "build-full": {
+      "command": "tsc --incremental",
+      "cache": {
+        "input": ["src/**", "tsconfig.json"],
+        "output": [{ "auto": true }, "dist/**", "tsconfig.tsbuildinfo"]
+      }
+    },
+    "check-full": {
+      "command": "tsc --incremental --pretty false",
+      "cache": {
+        "input": ["src/**", "tsconfig.json"],
+        "output": [{ "auto": true }, "dist/**", "tsconfig.tsbuildinfo"]
+      }
     }
   }
 }

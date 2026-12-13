@@ -100,7 +100,7 @@
           "type": "string"
         },
         "cache": {
-          "description": "Whether the cache would be used. Absent for a built-in such as `echo`.\n\nThe check looks at the files as they are now. `unknown` marks a step whose files an earlier step may change before it starts.",
+          "description": "Whether the cache would be used. Absent for a built-in such as `echo`.\n\nThe check looks at the files as they are now. `unknown` marks a step whose files an earlier step may change before it starts, and a step whose check needs files that a dry run doesn't download.",
           "allOf": [
             {
               "$ref": "#/definitions/Cache"
@@ -152,7 +152,7 @@
           ]
         },
         {
-          "description": "Can't be predicted yet: a step that runs before it would write files first, by running or by restoring a hit's outputs. `changes` shows the check of the files as they are now.",
+          "description": "Can't be predicted yet, for one of two reasons.\n\nA step that runs before it would write files first: by running, or as a hit that restores outputs or removes files. `changes` shows the check of the files as they are now.\n\nOr the step matches a cached run in the remote cache, and whether a real run takes it depends on the files of its archive, which a dry run doesn't download. `changes` names the folder or the state file in question. A real run downloads the archive, then replays the cached run or runs the step.",
           "type": "object",
           "properties": {
             "status": {
@@ -524,7 +524,7 @@
           ]
         },
         {
-          "description": "A folder that the cached run's outputs go into holds an output of another run of the task, such as a build in another mode, and the cached run doesn't tell whether a run removes that file: it met none there. The task runs, and its result tells. `folder` is relative to the workspace root, `\".\"` for the root itself.",
+          "description": "A folder that the cached run's outputs go into holds an output of another run of the task, such as a build in another mode, and the cached run doesn't tell whether a run removes that file: it met none there. The task runs, and its result tells. In an `unknown` step the file may be in the cached run's archive, which a dry run doesn't download: a hit then overwrites it, and the task doesn't run. `folder` is relative to the workspace root, `\".\"` for the root itself.",
           "type": "object",
           "properties": {
             "kind": {
@@ -541,7 +541,7 @@
           ]
         },
         {
-          "description": "A file in the workspace holds state that a tool of the task keeps from run to run, such as a compiler's build info, and the cached run knows nothing about the file, so its outputs may not go with it. The task runs. `path` is relative to the workspace root.",
+          "description": "A file in the workspace holds state that a tool of the task keeps from run to run, such as a compiler's build info, and the cached run knows nothing about the file, so its outputs may not go with it. The task runs. In an `unknown` step the file may be in the cached run's archive, which a dry run doesn't download: the cached run then knows the file. `path` is relative to the workspace root.",
           "type": "object",
           "properties": {
             "kind": {
@@ -590,7 +590,7 @@
           ]
         },
         "changes": {
-          "description": "What differs from the cached run, sorted by kind in the order listed here, then by name or path. Undoing all of them would make the step a hit, unless `changesPartial` is set. Present for `changed`, and for `unknown` when today's check found differences.",
+          "description": "What differs from the cached run, sorted by kind in the order listed here, then by name or path. Undoing all of them would make the step a hit, unless `changesPartial` is set. Present for `changed`, and for `unknown` when today's check found differences or needs the files of an archive in the remote cache: then it names the folder or the state file that the check is about.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/Change"

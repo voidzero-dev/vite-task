@@ -724,7 +724,9 @@ impl ExecutionCache {
     /// probes.
     ///
     /// A result that matches is a hit once its output archive is downloaded
-    /// into the local store, or right away in a dry run. A failed read, or a
+    /// into the local store and it is checked against the workspace. A dry
+    /// run checks it without the archive (see
+    /// [`Self::hit_without_download`]). A failed read, or a
     /// result that can't be checked, is a miss, so the remote cache never
     /// fails the task. When nothing matches and this worktree has no run of
     /// its own to compare with (`explain`), the miss's reason comes from the
@@ -823,24 +825,70 @@ impl ExecutionCache {
             });
         };
         let located = Located { used, pre_run: lookup.pre_run, selector, view };
-        // A result has an archive exactly when it has a blob to download, so
-        // the hit a dry run shows says whether it restores outputs. Without
-        // the archive, nothing tells which files the result holds and which
-        // folders it writes to, so a dry run checks them neither against the
-        // state that the task's tools keep in the workspace nor against the
-        // outputs of the task's other configurations: a real run may refuse
-        // the hit it shows.
+        // A dry run downloads no archive. A result has an archive exactly
+        // when it has a blob to download, so the dry run knows whether the
+        // result has files to restore, and checks it against the workspace
+        // without the names of those files.
         if lookup.run_kind == RunKind::Dry {
-            return Ok(CacheHit {
-                value,
-                source: CacheHitSource::Remote,
-                baseline,
-                located,
-                archive_files: None,
-            });
+            return self.hit_without_download(lookup, value, baseline, located, cancel_token).await;
         }
 
         self.hit_in_tree(&endpoint, lookup, value, blob_id, baseline, located, cancel_token).await
+    }
+
+    /// The hit of a dry run on the remote result `value`, whose archive
+    /// stays in the remote cache: check the result against the workspace as
+    /// a real run does once the archive is here (see
+    /// [`Lookup::refused_in_tree`]), with the files that the dry run knows
+    /// the archive to hold. A result without an archive holds none. The
+    /// files of any other archive are unknown, and a check that asks for
+    /// them gets none.
+    ///
+    /// The files of an archive only settle more of what the checks look at.
+    /// So a result that passes without them is a hit in a real run too, and
+    /// a result that is refused though no check asked for them, or that has
+    /// no archive, misses there as it does here. A result that is refused
+    /// by a check that asked for them is a hit that carries the refusal
+    /// (see [`CacheHit::unchecked`]): the real run takes the result or runs
+    /// the task, by the files of the archive.
+    async fn hit_without_download(
+        &self,
+        lookup: &Arc<Lookup>,
+        value: CacheEntryValue,
+        baseline: Option<Arc<BaselineDetails>>,
+        located: Located,
+        cancel_token: &CancellationToken,
+    ) -> Result<CacheHit, Missed> {
+        let (store, worktree, shared) =
+            (Arc::clone(&self.store), self.worktree.clone(), Arc::clone(lookup));
+        let envs = located.used.envs;
+        let work = move || {
+            let archive = ArchiveFiles::not_downloaded(&value);
+            let refused = shared.refused_in_tree(&store, &worktree, &envs, &value, &archive);
+            let removes_outputs = refused.is_none()
+                && shared.removes_outputs(&store, &worktree, &envs, &value, &archive);
+            (refused, archive.asked_without_archive(), removes_outputs, value)
+        };
+        let (refused, needs_archive, removes_outputs, value) = self
+            .run_off_thread(cancel_token, work)
+            .await
+            .ok_or_else(|| ReadError::Cancelled.into_miss())?;
+        let unchecked = match refused {
+            Some(refused) if needs_archive => Some(refused.with_baseline(baseline.clone())),
+            Some(refused) => {
+                return Err(CacheMiss::Changed(refused.with_baseline(baseline)).into());
+            }
+            None => None,
+        };
+        Ok(CacheHit {
+            value,
+            source: CacheHitSource::Remote,
+            baseline,
+            located,
+            archive_files: None,
+            removes_outputs,
+            unchecked,
+        })
     }
 
     /// The hit of a real run on the remote result `value`, which has outputs
@@ -893,7 +941,15 @@ impl ExecutionCache {
             baseline =
                 Some(Arc::new(BaselineDetails { outputs, ..BaselineDetails::clone(&details) }));
         }
-        Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located, archive_files })
+        Ok(CacheHit {
+            value,
+            source: CacheHitSource::Remote,
+            baseline,
+            located,
+            archive_files,
+            removes_outputs: false,
+            unchecked: None,
+        })
     }
 
     /// [`Lookup::refused_in_tree`] for `value`, a result of the

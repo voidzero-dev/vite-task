@@ -32,7 +32,7 @@ use crate::{
         cache::{
             CacheEntryValue, ExecutionCache, RecordedRun, archive,
             model::{self, Origin},
-            owned::{self, Accesses, FinishedRun, OutputFilter, OwnedOutputs, Stamps},
+            owned::{self, Accesses, FinishedRun, OutputFilter, OwnedOutputs, Stamps, Told},
             state::{Classified, StateFile, Tracked},
         },
         event::{
@@ -116,9 +116,9 @@ pub(super) struct Observed {
     /// names the run's configuration, and of its result's fingerprint.
     tracked_reports: anyhow::Result<(TrackedEnvValues, TrackedEnvQueryValues)>,
     /// The files the run's configuration owns now that the run is done,
-    /// which the archive of the run's result takes, and what the run did to
-    /// the files of its siblings, which the result keeps. `None` if they
-    /// couldn't be recorded.
+    /// which the archive of the run's result takes from, and what the run
+    /// did to the files that the task's configurations had in the tree,
+    /// which the result keeps. `None` if they couldn't be recorded.
     recorded: Option<RecordedRun>,
 }
 
@@ -208,11 +208,15 @@ pub(super) fn observe(
         Some(outcome) => Accesses::Recorded(Tracked {
             read_written: &outcome.read_written,
             read_only: &read_only,
-            outputs: &outcome.path_writes,
             rename_targets: &outcome.rename_targets,
             reference: state.reference,
         }),
     };
+    // A tool that empties a folder lists it first, or removes it whole.
+    let listed: Option<FxHashSet<RelativePathBuf>> = fspy_outcome.as_ref().map(|outcome| {
+        let listed = outcome.reads.iter().filter(|(_, read)| read.read_dir_entries);
+        listed.map(|(path, _)| path.clone()).collect()
+    });
     let recorded = envs.and_then(|envs| {
         cache.record_owned_outputs(
             metadata,
@@ -225,6 +229,8 @@ pub(super) fn observe(
                 ignored_outputs: Some(&ignored_output_rels),
                 failed,
                 accesses,
+                listed: listed.as_ref(),
+                reference: state.reference,
             },
             &state.intact_outputs,
             workspace_root,
@@ -325,11 +331,12 @@ pub(super) async fn update_cache(
         tracked_reports,
         recorded,
     } = observed;
-    // Without a record, the result tells nothing about the files of the
-    // run's siblings, and a lookup refuses it next to one.
-    let (owned_outputs, folders, classified) = match recorded {
-        Some(RecordedRun { owned, folders, classified }) => (Some(owned), folders, classified),
-        None => (None, BTreeMap::new(), None),
+    // Without a record, the result tells nothing about the files that the
+    // task's configurations had in the tree, and a lookup refuses it next
+    // to one its archive lacks.
+    let (owned_outputs, told, classified) = match recorded {
+        Some(RecordedRun { owned, told, classified }) => (Some(owned), told, classified),
+        None => (None, Told::default(), None),
     };
     // Whether the result is bound to this tree, and to which files (see
     // `crate::session::cache::state`). Without a classification, nothing
@@ -378,7 +385,7 @@ pub(super) async fn update_cache(
         Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
     };
 
-    let ArchivedOutputs { archive: output_archive, left_in_place, state } =
+    let ArchivedOutputs { archive: output_archive, left_in_place, state, files } =
         match collect_and_archive_outputs(
             &metadata.output_config,
             fspy_outcome.as_ref(),
@@ -404,7 +411,7 @@ pub(super) async fn update_cache(
         globbed_inputs,
         output_archive,
         left_in_place,
-        folders,
+        told: told.without_archived(|path| files.binary_search(path).is_ok()),
         state,
         bound: bound_to.is_some(),
         // Set when the result is recorded.
@@ -660,6 +667,8 @@ struct ArchivedOutputs {
     /// The files that carried state into the run (see
     /// [`CacheEntryValue::state`]).
     state: BTreeMap<RelativePathBuf, StateFile>,
+    /// The files that the archive holds, sorted.
+    files: Vec<RelativePathBuf>,
 }
 
 /// Collect output files and create a tar.zst archive in the cache directory.
@@ -672,7 +681,11 @@ struct ArchivedOutputs {
 ///   is done (see [`owned`]): next to the files this run wrote, the outputs
 ///   of an earlier run or hit of the same configuration that it left as they
 ///   were. An incremental tool leaves the outputs whose sources didn't
-///   change, and a hit of this result needs them too. The configuration
+///   change, and a hit of this result needs them too. For a run that
+///   `classified` describes, the archive takes the ones that the run used
+///   (see [`OwnedOutputs::carried`]): a file that the run neither wrote nor
+///   read may belong to another state of the task, such as the output
+///   folder that another value of an input file picks. The configuration
 ///   doesn't own a file that is gone, that changed since it wrote the file,
 ///   that the `output` config doesn't take, or that a tool reported as an
 ///   ignored output. Nor does it own the files of the task's other
@@ -729,7 +742,8 @@ fn collect_and_archive_outputs(
 
     let mut left_in_place = BTreeMap::new();
     if let Some(owned_outputs) = owned_outputs {
-        output_files.extend(owned_outputs.archived().cloned());
+        let read = |path: &RelativePathBuf| tracking.is_some_and(|t| t.reads.contains_key(path));
+        output_files.extend(owned_outputs.carried(classified, read).cloned());
         for path in owned_outputs.left_in_place().filter(|path| !output_files.contains(*path)) {
             match glob::hash_file_content(&workspace_root.join(path.as_str())) {
                 Ok(hash) => {
@@ -756,7 +770,7 @@ fn collect_and_archive_outputs(
     }
 
     if output_files.is_empty() && output_folders.is_empty() {
-        return Ok(ArchivedOutputs { archive: None, left_in_place, state });
+        return Ok(ArchivedOutputs { archive: None, left_in_place, state, files: Vec::new() });
     }
 
     let mut sorted_files: Vec<RelativePathBuf> = output_files.into_iter().collect();
@@ -782,7 +796,7 @@ fn collect_and_archive_outputs(
         "archived the outputs"
     );
 
-    Ok(ArchivedOutputs { archive: Some(archive_name), left_in_place, state })
+    Ok(ArchivedOutputs { archive: Some(archive_name), left_in_place, state, files: sorted_files })
 }
 
 #[cfg(test)]
@@ -796,9 +810,9 @@ mod tests {
     use vt_str::Str;
 
     use super::{
-        ArchivedOutputs, BTreeMap, Classified, FinishedRun, HashMap, OwnedOutputs, Rebuildable,
-        TrackingOutcome, archive, collect_and_archive_outputs, glob::hash_file_content,
-        normalize_ignored_paths,
+        ArchivedOutputs, BTreeMap, Classified, FinishedRun, HashMap, OwnedOutputs, PathRead,
+        Rebuildable, TrackingOutcome, archive, collect_and_archive_outputs,
+        glob::hash_file_content, normalize_ignored_paths,
     };
     use crate::session::cache::owned::OutputFilter;
 
@@ -847,33 +861,58 @@ mod tests {
         owned.after_run(&OutputFilter::new(config).unwrap(), &run, root)
     }
 
-    /// What [`super::update_cache`] archives of a successful run of a task
-    /// with inferred outputs that wrote `written`, given the files its
-    /// configuration owns after it, if they could be recorded: the files the
-    /// archive holds, and the ones the result names as left in place.
+    /// [`archived_reading`], for a run that looked at every file its
+    /// configuration owns, as an incremental tool does that compares each
+    /// output with its source.
     fn archived(
         root: &AbsolutePath,
         config: &ResolvedGlobConfig,
         written: &[&str],
         owned: Option<&OwnedOutputs>,
     ) -> (Vec<Str>, BTreeMap<RelativePathBuf, u64>) {
+        let read: Vec<&str> =
+            owned.iter().flat_map(|owned| owned.paths()).map(|path| path.as_str()).collect();
+        archived_reading(root, config, written, &read, owned)
+    }
+
+    /// What [`super::update_cache`] archives of a successful run of a task
+    /// with inferred outputs that wrote `written`, read `reads`, and carried
+    /// no state in, given the files its configuration owns after it, if
+    /// they could be recorded: the files the archive holds, and the ones
+    /// the result names as left in place.
+    fn archived_reading(
+        root: &AbsolutePath,
+        config: &ResolvedGlobConfig,
+        written: &[&str],
+        reads: &[&str],
+        owned: Option<&OwnedOutputs>,
+    ) -> (Vec<Str>, BTreeMap<RelativePathBuf, u64>) {
+        let read = PathRead { read_dir_entries: false };
         let tracking = TrackingOutcome {
             path_reads: HashMap::default(),
             path_writes: paths(written),
             empty_folders: FxHashSet::default(),
             read_writes: FxHashSet::default(),
-            reads: HashMap::default(),
+            reads: paths(reads).into_iter().map(|path| (path, read)).collect(),
             read_written: FxHashSet::default(),
             rename_targets: FxHashSet::default(),
             rebuildable: Rebuildable::default(),
         };
+        // Tracking describes the run only where its files were recorded.
+        let classified = owned.map(|_| Classified {
+            made: BTreeSet::new(),
+            state: BTreeSet::new(),
+            read_only: BTreeSet::new(),
+            unvouched: BTreeSet::new(),
+            whole: true,
+        });
         let (_cache, cache_dir) = workspace();
-        let ArchivedOutputs { archive, left_in_place, state: _ } = collect_and_archive_outputs(
+        let ArchivedOutputs { archive, left_in_place, .. } = collect_and_archive_outputs(
             config,
             Some(&tracking),
             None,
             owned,
-            None,
+            classified.as_ref(),
             root,
             &cache_dir,
         )
@@ -885,10 +924,10 @@ mod tests {
     }
 
     /// A successful run of a task with inferred outputs that wrote
-    /// `written`, as [`super::observe`] and [`super::update_cache`] handle
-    /// it. Returns what its configuration owns after it, and the files its
-    /// archive holds: with the owned files, and as when they couldn't be
-    /// recorded.
+    /// `written` and looked at every file it left, as [`super::observe`]
+    /// and [`super::update_cache`] handle it. Returns what its
+    /// configuration owns after it, and the files its archive holds: with
+    /// the owned files, and as when they couldn't be recorded.
     fn tracked_run(
         root: &AbsolutePath,
         owned: &OwnedOutputs,
@@ -901,8 +940,9 @@ mod tests {
         (owned, with_owned, without_owned)
     }
 
-    /// An incremental tool rewrites only the outputs whose sources changed.
-    /// The result of such a run depends on the outputs it left too.
+    /// An incremental tool rewrites only the outputs whose sources changed,
+    /// and looks at the others to tell. The result of such a run depends on
+    /// the outputs it left too.
     #[test]
     fn a_run_archives_the_owned_files_it_left_unchanged() {
         let (_tmp, root) = workspace();
@@ -951,6 +991,34 @@ mod tests {
         assert_eq!(archived, ["dist/client/index.js"]);
         let (_, archived, _) = tracked_run(&root, &server, &config, &[]);
         assert_eq!(archived, ["dist/server/index.js"]);
+    }
+
+    /// An input file picks the folder that a build writes into, so one
+    /// configuration owns the outputs of both folders. A run that builds
+    /// into one folder never looks at the other. Its archive leaves that
+    /// folder's files out: a hit of its result must not put them back. It
+    /// holds a file that the run read, such as one it compared with what it
+    /// would write.
+    #[test]
+    fn a_run_archives_no_owned_file_that_it_neither_wrote_nor_read() {
+        let (_tmp, root) = workspace();
+        let config = output_config(true, &[]);
+        write(&root, "server/index.js", "server");
+        write(&root, "client/compared.js", "compared");
+        let first = ["server/index.js", "client/compared.js"];
+        let owned = owned_after(&root, &OwnedOutputs::default(), &config, &first, false);
+
+        write(&root, "client/index.js", "client");
+        let written = ["client/index.js"];
+        let owned = owned_after(&root, &owned, &config, &written, false);
+        let all = ["client/compared.js", "client/index.js", "server/index.js"];
+        assert_eq!(owned.paths().map(|path| path.as_str()).collect::<Vec<_>>(), all);
+
+        let read = ["client/compared.js"];
+        let (files, _) = archived_reading(&root, &config, &written, &read, Some(&owned));
+        assert_eq!(files, ["client/compared.js", "client/index.js"]);
+        let (files, _) = archived_reading(&root, &config, &written, &[], Some(&owned));
+        assert_eq!(files, written);
     }
 
     /// What [`super::update_cache`] archives of a run that wrote `written`
@@ -1129,7 +1197,7 @@ mod tests {
         };
         let (_cache, cache_dir) = workspace();
         let globbed = Some(Ok(vec![RelativePathBuf::new("dist/matched.js").unwrap()]));
-        let ArchivedOutputs { archive, left_in_place, state: _ } = collect_and_archive_outputs(
+        let ArchivedOutputs { archive, left_in_place, .. } = collect_and_archive_outputs(
             &config,
             Some(&tracking),
             globbed,
