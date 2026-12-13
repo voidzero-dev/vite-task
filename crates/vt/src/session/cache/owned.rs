@@ -191,6 +191,21 @@
 //! file instead, and its result, stored under the same key, tells what the
 //! run did to it. A result that is bound to its tree removes nothing, so no
 //! file keeps a lookup from taking it.
+//!
+//! # Where the records are kept
+//!
+//! The records have a database of their own, `worktrees.db`, in the folder
+//! `worktrees/v<M>` of the task cache, where `M` is
+//! [`WORKTREE_RECORDS_VERSION`]. The results are in another folder there,
+//! which the cache version names. A record describes a tree and names no
+//! result, and each use checks each file against its stamp, so the records
+//! outlive the results: `vp cache clean` leaves them, and a `vp` with
+//! another cache version reads them. Without its record, an output in a tree
+//! is a file that no run or hit is known to have made, and the next result of
+//! an incremental task there is bound to the tree (see [`super::state`]).
+//!
+//! The records of a worktree go when no run used the worktree for the idle
+//! limit, when its folder is gone, and with `vp cache clean --all`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -212,6 +227,25 @@ use super::{
     serialize_cache,
     state::{Before, Classified, Held, StateFile, Tracked, Was},
 };
+
+/// The version of the worktree records: of the database that holds them, and
+/// of what they say.
+///
+/// Bump this whenever one of these changes in an incompatible way: the
+/// layout of the records database, the encoding of [`OwnedOutputs`], what an
+/// entry means or which rule writes it, or what names a configuration or a
+/// task in the database.
+///
+/// The version names the folder of the records (`worktrees/v1`) and is
+/// hashed into the name of every configuration (see
+/// `super::model::configuration`). The cache version, which names the
+/// folder of the results, is in neither, so a new one keeps the records.
+///
+/// A new encoding of `CacheEntryKey` or of the tracked envs needs no bump. It
+/// gives every configuration a new name, and a record under an old name
+/// reads as another configuration of its task: its files are a sibling's,
+/// which a run and a hit treat as the files of another mode.
+pub const WORKTREE_RECORDS_VERSION: u32 = 1;
 
 /// A file's size and modification time, read without following a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]

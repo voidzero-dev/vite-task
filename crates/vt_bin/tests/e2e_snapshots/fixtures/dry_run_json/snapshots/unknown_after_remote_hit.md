@@ -70,7 +70,9 @@ checked
 vt run: 2/2 cache hit (100%), 2/2 successful. (Run `vt run --last-details` for full details)
 ```
 
-## `vt cache clean`
+## `vt cache clean --all`
+
+as on another machine: no results, and no record of the files in the worktree
 
 ```
 ```

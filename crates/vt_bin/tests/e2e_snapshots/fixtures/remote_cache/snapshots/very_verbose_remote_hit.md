@@ -30,7 +30,9 @@ checked
 [remote-cache] POST /store 200
 ```
 
-## `vt cache clean`
+## `vt cache clean --all`
+
+as on another machine: no results, and no record of the files in the worktree
 
 ```
 ```

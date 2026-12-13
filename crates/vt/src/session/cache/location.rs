@@ -7,15 +7,24 @@
 //! <cache>/projects/<name>-<id>/
 //! ├── CACHEDIR.TAG
 //! ├── project.json
-//! └── task-cache/v<N>/
+//! └── task-cache/
+//!     ├── v<N>/               results: cache.db, archives/
+//!     └── worktrees/v<M>/     worktree records: worktrees.db
 //! ```
 //!
 //! Without one, the store stays in the workspace's
 //! `node_modules/.vite/task-cache`. `VITE_CACHE_PATH` names the folder either
 //! way.
+//!
+//! `N` is the cache version and `M` the version of the worktree records (see
+//! `super::owned`). `vp cache clean` removes every `v<N>` and keeps
+//! `worktrees`: the records say which files in a tree the task runner put
+//! there, which stays true without the results. `vp cache clean --all`
+//! removes both.
 
 use std::{
     ffi::OsStr,
+    io,
     time::{Duration, SystemTime},
 };
 
@@ -31,6 +40,10 @@ const PROJECTS_DIR: &str = "projects";
 /// The folder of a project's directory that holds the task cache.
 const TASK_CACHE_DIR: &str = "task-cache";
 
+/// The folder of the task cache that holds the worktree records, one folder
+/// per version of them.
+pub const WORKTREE_RECORDS_DIR: &str = "worktrees";
+
 /// The file of a project's directory that names its repository. Its
 /// modification time is when a run last used the project.
 const PROJECT_FILE: &str = "project.json";
@@ -45,8 +58,10 @@ const MAX_PROJECT_NAME_LEN: usize = 48;
 /// Where the store of one workspace is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreLocation {
-    /// The folder that holds one store per cache version. `vp cache clean`
-    /// removes it, and `vp cache dir` prints it.
+    /// The folder of the task cache, which `vp cache dir` prints. It holds
+    /// the results, one folder per cache version, and the worktree records
+    /// (see [`Self::records_dir`]). `vp cache clean` empties it but for the
+    /// records, and `vp cache clean --all` removes it.
     pub root: AbsolutePathBuf,
     /// The project's directory, when the store is in a cache directory.
     pub project: Option<Project>,
@@ -107,10 +122,61 @@ impl StoreLocation {
         }
     }
 
-    /// The store's folder for the cache version `version_dir`, such as `v30`.
+    /// The folder of the results for the cache version `version_dir`, such
+    /// as `v30`.
     #[must_use]
     pub fn store_dir(&self, version_dir: &str) -> AbsolutePathBuf {
         self.root.join(version_dir)
+    }
+
+    /// The folder of the worktree records for the records version
+    /// `version_dir`, such as `v1`.
+    #[must_use]
+    pub fn records_dir(&self, version_dir: &str) -> AbsolutePathBuf {
+        self.root.join(WORKTREE_RECORDS_DIR).join(version_dir)
+    }
+
+    /// Remove the task cache, as `vp cache clean` does: every entry of
+    /// [`Self::root`] except the worktree records, and the folder that
+    /// earlier versions kept in the workspace. With `all`, the records go
+    /// too, and the folder with them.
+    ///
+    /// A folder that a running task runner holds open can't be removed on
+    /// Windows, so each entry is tried.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure, once every entry was tried.
+    pub fn clean(&self, all: bool) -> io::Result<()> {
+        let remove_whole = |folder: &AbsolutePath| {
+            if folder.as_path().exists() {
+                std::fs::remove_dir_all(folder.as_path())
+            } else {
+                Ok(())
+            }
+        };
+        let mut removed = Vec::new();
+        // A root that can't be listed holds no records to keep.
+        match std::fs::read_dir(self.root.as_path()) {
+            Ok(entries) if !all => {
+                for entry in entries.flatten() {
+                    if entry.file_name() == WORKTREE_RECORDS_DIR {
+                        continue;
+                    }
+                    let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                    removed.push(if is_dir {
+                        std::fs::remove_dir_all(entry.path())
+                    } else {
+                        std::fs::remove_file(entry.path())
+                    });
+                }
+            }
+            _ => removed.push(remove_whole(&self.root)),
+        }
+        if let Some(legacy) = &self.legacy {
+            removed.push(remove_whole(legacy));
+        }
+        removed.into_iter().collect()
     }
 }
 
@@ -288,6 +354,55 @@ mod tests {
         assert_eq!(location.project, None);
         assert_eq!(location.legacy, None);
         assert_eq!(location.store_dir("v1"), root.join("node_modules/.vite/task-cache/v1"));
+        assert_eq!(
+            location.records_dir("v2"),
+            root.join("node_modules/.vite/task-cache/worktrees/v2")
+        );
+    }
+
+    /// `vp cache clean` removes the results of every cache version and the
+    /// folder that earlier versions kept in the workspace, and keeps the
+    /// worktree records. With `--all` the whole folder goes.
+    #[test]
+    fn clean_keeps_the_worktree_records_unless_told_to_remove_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = temp_root(&dir);
+        let named = root.join("elsewhere");
+        let location = StoreLocation::resolve(&root, None, Some(&named), None);
+        let legacy = location.legacy.clone().unwrap();
+        let fill = || {
+            for folder in [
+                location.store_dir("v1").join("archives/ab"),
+                location.store_dir("v2"),
+                location.records_dir("v1"),
+                legacy.join("worktrees/v1"),
+            ] {
+                std::fs::create_dir_all(folder.as_path()).unwrap();
+                std::fs::write(folder.join("file").as_path(), b"content").unwrap();
+            }
+            std::fs::write(named.join("stray").as_path(), b"content").unwrap();
+        };
+        let entries = |folder: &AbsolutePath| -> Vec<std::ffi::OsString> {
+            let entries = std::fs::read_dir(folder.as_path()).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+
+        fill();
+        location.clean(false).unwrap();
+        assert_eq!(entries(&named), ["worktrees"]);
+        assert!(location.records_dir("v1").join("file").as_path().exists());
+        assert!(!legacy.as_path().exists());
+        // Nothing but the records is left, and a second clean finds as much.
+        location.clean(false).unwrap();
+        assert_eq!(entries(&named), ["worktrees"]);
+
+        fill();
+        location.clean(true).unwrap();
+        assert!(!named.as_path().exists());
+        assert!(!legacy.as_path().exists());
+        // A folder that isn't there is clean.
+        location.clean(false).unwrap();
+        location.clean(true).unwrap();
     }
 
     #[test]

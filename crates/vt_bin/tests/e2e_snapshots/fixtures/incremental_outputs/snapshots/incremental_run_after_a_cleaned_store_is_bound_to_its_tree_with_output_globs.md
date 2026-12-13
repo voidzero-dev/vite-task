@@ -10,9 +10,9 @@ the first build writes `dist/a.js` and `dist/b.js`
 $ tsc --incremental
 ```
 
-## `vt cache clean`
+## `vt cache clean --all`
 
-the store is emptied, and the compiler's files stay
+the store is emptied with the record of the worktree's files, and the compiler's files stay
 
 ```
 ```

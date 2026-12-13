@@ -1,6 +1,6 @@
 # result_bound_to_its_tree_stays_out_of_the_remote_cache
 
-After `vt cache clean` the result of an incremental run holds only what that run wrote, and goes with the build info of this worktree alone. Another machine has neither the build info nor the outputs the run skipped, so the result isn't uploaded.
+After `vt cache clean --all` the result of an incremental run holds only what that run wrote, and goes with the build info of this worktree alone. Another machine has neither the build info nor the outputs the run skipped, so the result isn't uploaded.
 
 ## `remote-cache-server start`
 
@@ -21,9 +21,9 @@ $ tsc --incremental
 [remote-cache] POST /store 200
 ```
 
-## `vt cache clean`
+## `vt cache clean --all`
 
-the local store is emptied, and the compiler's files stay
+the local store is emptied with the record of the worktree's files, and the compiler's files stay
 
 ```
 ```

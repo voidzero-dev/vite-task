@@ -355,3 +355,115 @@ steps = [
     "tmp",
   ],
 ]
+
+[[e2e]]
+name = "hit_after_cache_clean_removes_the_outputs_of_another_state"
+comment = """
+`vt cache clean` removes the results and keeps the record of the files each task put into the worktree. A hit after it, here from the remote cache, still removes the file of the other state, as the run of its result did. Without the record, `dist/a.txt` would be a file that no run is known to have made, and the hit would leave it.
+"""
+cfg = 'not(target_env = "musl")'
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build-globs",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the task writes `dist/a.txt`, and its result is uploaded" },
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/a.txt",
+    "src/b.txt",
+  ], comment = "the inputs change: `src/a.txt` becomes `src/b.txt`" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build-globs",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the task removes `dist` and writes `dist/b.txt`: its result tells that the run emptied `dist`" },
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/b.txt",
+    "src/a.txt",
+  ], comment = "back to the first state" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build-globs",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the first result tells nothing about `dist/b.txt`, so the task runs: it removes `dist` and writes `dist/a.txt`" },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "the results go, the record of the worktree's files stays" },
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/a.txt",
+    "src/b.txt",
+  ], comment = "the second state again" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build-globs",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+  ], comment = "a remote hit of the second state's result, which removes `dist/a.txt`" },
+  [
+    "vtt",
+    "list-dir",
+    "dist",
+  ],
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]

@@ -1,6 +1,6 @@
 # summary_names_the_file_a_result_is_bound_to
 
-After `vt cache clean` the cache no longer knows which outputs go with the compiler's build info, so the result of an incremental run is cached for this worktree only. The run's summary says so, and the details name the build info and the ways out. Once the build info is deleted, the compiler builds everything, the result is whole again, and the summary has nothing to say.
+After `vt cache clean --all` the cache no longer knows which outputs go with the compiler's build info, so the result of an incremental run is cached for this worktree only. The run's summary says so, and the details name the build info and the ways out. Once the build info is deleted, the compiler builds everything, the result is whole again, and the summary has nothing to say.
 
 ## `vt run build-explicit`
 
@@ -10,9 +10,9 @@ the first build writes `dist/a.js` and `dist/b.js`
 $ tsc --incremental
 ```
 
-## `vt cache clean`
+## `vt cache clean --all`
 
-the store is emptied, and the compiler's files stay
+the store is emptied with the record of the worktree's files, and the compiler's files stay
 
 ```
 ```
