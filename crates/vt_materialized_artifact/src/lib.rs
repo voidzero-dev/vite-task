@@ -137,6 +137,10 @@ impl Materialize<'_> {
     /// Mark the materialized file as executable (`0o755` on Unix; no-op on
     /// Windows where the filesystem has no executable bit). Other files get
     /// the default mode for new temp files, `0o600`.
+    ///
+    /// On Linux, a forked child writes an executable, so that processes that
+    /// other threads fork meanwhile can't hold it open for writing and fail
+    /// its exec with `ETXTBSY`.
     #[cfg_attr(not(unix), expect(unused_mut, reason = "executable is Unix-only"))]
     pub const fn executable(mut self) -> Self {
         #[cfg(unix)]
@@ -211,24 +215,69 @@ impl Materialize<'_> {
             // no window where the temp exists without the executable bit.
             builder.permissions(fs::Permissions::from_mode(0o755));
         }
+
+        // Linux refuses to exec a file that any process holds open for
+        // writing (`ETXTBSY`). A process that another thread forks while this
+        // one holds the temp file open inherits the writable descriptor until
+        // it execs or exits, so a child writes executables instead: no
+        // writable descriptor to the file ever exists in this process.
+        #[cfg(target_os = "linux")]
+        if self.executable {
+            let content = self.artifact.content;
+            let tmp = builder.make_in(dir, |tmp_path| {
+                linux::write_in_child(tmp_path, content, run_while_writing)
+            })?;
+            persist(tmp, &path)?;
+            return Ok(path);
+        }
+
         let mut tmp = builder.tempfile_in(dir)?;
         tmp.as_file_mut().write_all(self.artifact.content)?;
-
-        // `persist_noclobber` (link+unlink on Unix, MoveFileExW without
-        // REPLACE_EXISTING on Windows) fails atomically if the destination
-        // already exists — so two racing processes can't clobber each other
-        // mid-write, and the loser sees the error below.
-        if let Err(err) = tmp.persist_noclobber(&path) {
-            // If another process won the race and the destination now exists,
-            // treat that as success; `err.file` drops here, cleaning up our
-            // temp. Otherwise propagate the original error.
-            if !fs::exists(&path)? {
-                return Err(err.error);
-            }
-        }
+        run_while_writing();
+        persist(tmp, &path)?;
         Ok(path)
     }
 }
+
+/// Moves the temp file to `path`, unless another process already put the
+/// file there.
+fn persist<F>(tmp: tempfile::NamedTempFile<F>, path: &Path) -> io::Result<()> {
+    // `persist_noclobber` (link+unlink on Unix, MoveFileExW without
+    // REPLACE_EXISTING on Windows) fails atomically if the destination
+    // already exists — so two racing processes can't clobber each other
+    // mid-write, and the loser sees the error below.
+    if let Err(err) = tmp.persist_noclobber(path) {
+        // If another process won the race and the destination now exists,
+        // treat that as success; `err.file` drops here, cleaning up our
+        // temp. Otherwise propagate the original error.
+        if !fs::exists(path)? {
+            return Err(err.error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// What a test runs in the materializing thread while the artifact's
+    /// content is being written, before the file is in place.
+    static WHILE_WRITING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Runs the test hook set in [`WHILE_WRITING`], if any.
+#[cfg(test)]
+fn run_while_writing() {
+    if let Some(hook) = WHILE_WRITING.with_borrow_mut(Option::take) {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+const fn run_while_writing() {}
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[cfg(test)]
 mod tests {
@@ -270,5 +319,55 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
         let err = user_dir_in(temp.path(), "artifacts").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// A process forked while an executable is written, such as by another
+    /// thread spawning a command, mustn't keep it from running: Linux fails
+    /// the exec with `ETXTBSY` while any process holds the file open for
+    /// writing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_runs_while_a_process_forked_during_the_write_lives() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = Artifact::__new("script", b"#!/bin/sh\n", "0");
+
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for both ends of the pipe.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let [read_end, write_end] = fds;
+        let forked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let forked_in_hook = std::rc::Rc::clone(&forked);
+        WHILE_WRITING.set(Some(Box::new(move || {
+            // SAFETY: the child only makes async-signal-safe calls, then
+            // exits.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                // SAFETY: both ends are open and `byte` has room for the
+                // read. The child holds every descriptor this process has
+                // open now until the pipe's last write end closes.
+                unsafe {
+                    libc::close(write_end);
+                    let mut byte = 0_u8;
+                    while libc::read(read_end, (&raw mut byte).cast(), 1) < 0
+                        && *libc::__errno_location() == libc::EINTR
+                    {}
+                    libc::_exit(0);
+                }
+            }
+            assert!(pid > 0);
+            forked_in_hook.set(pid);
+        })));
+
+        let path = script.materialize().executable().at(temp.path()).unwrap();
+        let status = std::process::Command::new(&path).status();
+        assert_ne!(forked.get(), 0, "the hook didn't run");
+
+        // SAFETY: the pipe's ends are open, and the child is this process's.
+        unsafe {
+            libc::close(write_end);
+            libc::close(read_end);
+            libc::waitpid(forked.get(), std::ptr::null_mut(), 0);
+        }
+        assert!(status.unwrap().success());
     }
 }
