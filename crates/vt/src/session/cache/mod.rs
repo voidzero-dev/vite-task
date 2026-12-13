@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod display;
+pub mod fs_facts;
 pub mod git;
 pub mod location;
 pub mod model;
@@ -9,10 +10,12 @@ pub mod owned;
 pub mod remote;
 mod remote_lookup;
 pub mod scope;
+pub mod state;
 mod store;
 mod validation;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt::Display,
@@ -53,10 +56,13 @@ use self::{
     git::GitRepository,
     location::Project,
     model::{Digest, Origin},
-    owned::{FinishedRun, OutputFilter, OwnedOutputs, RestoredResult, Restoring, Seen},
+    owned::{
+        Accesses, FinishedRun, Now, OutputFilter, OwnedOutputs, RestoredResult, Restoring, Seen,
+    },
     remote::{ManifestTask, ReadError, RemoteClients, RemoteUploads, UploadError},
     remote_lookup::{LateReasons, RemoteView, RunManifests},
     scope::{RunScope, Stores},
+    state::{Before, Classified, Owner, Run, StateFile},
     store::{Candidate, LastRun, Limits, LocalStore, OutputsRecord, Record, StoredResult, Used},
 };
 use super::{
@@ -166,6 +172,15 @@ pub struct CacheEntryValue {
     /// such a file in a folder that isn't listed (see
     /// [`owned::unknown_folder`]).
     pub folders: BTreeMap<RelativePathBuf, Seen>,
+    /// The files that carried state into the run (see [`state`]): each with
+    /// the hash of its content after the run, and whether the archive holds
+    /// it. Empty for a task whose outputs aren't inferred.
+    pub state: BTreeMap<RelativePathBuf, StateFile>,
+    /// Whether the result is bound to the tree of its run: its archive may
+    /// lack outputs that the run's tool skipped. A lookup takes such a
+    /// result only where each state file is as the run left it, a hit of it
+    /// removes nothing, and no remote cache gets it.
+    pub bound: bool,
     /// Who produced the result.
     pub origin: Origin,
 }
@@ -177,7 +192,13 @@ impl CacheEntryValue {
         &'a self,
         is_input: &'a dyn Fn(&RelativePathBuf) -> bool,
     ) -> RestoredResult<'a> {
-        RestoredResult { is_input, left_in_place: &self.left_in_place, folders: &self.folders }
+        RestoredResult {
+            is_input,
+            left_in_place: &self.left_in_place,
+            folders: &self.folders,
+            state: &self.state,
+            bound: self.bound,
+        }
     }
 
     /// Whether the result names `path` as an input.
@@ -242,6 +263,9 @@ pub struct CacheHit {
     pub baseline: Option<Arc<BaselineDetails>>,
     /// The records the hit used.
     pub(crate) located: Located,
+    /// The files of the result's archive, if the lookup listed them: the
+    /// restore then doesn't read the archive for them again.
+    pub(crate) archive_files: Option<Vec<RelativePathBuf>>,
 }
 
 /// The cache a hit came from.
@@ -409,6 +433,11 @@ pub enum Change {
     /// its result tells. `folder` is relative to the workspace root, and
     /// empty for the root itself.
     OutputFolder { folder: RelativePathBuf },
+    /// A file in the workspace holds state that a tool of the task keeps
+    /// from run to run, such as a compiler's build info, and the cached run
+    /// knows nothing about the file: its outputs may not go with it. `path`
+    /// is relative to the workspace root.
+    UncoveredState { path: RelativePathBuf },
 }
 
 impl Change {
@@ -444,6 +473,7 @@ impl Change {
                 (8, exact(path.as_str()), how)
             }
             Self::OutputFolder { folder } => (9, exact(folder.as_str()), 0),
+            Self::UncoveredState { path } => (10, exact(path.as_str()), 0),
         }
     }
 }
@@ -869,20 +899,66 @@ impl Lookup {
         self.records.get_or_init(|| task_outputs(store, worktree, &self.task))
     }
 
-    /// The files of [`Self::records`] that are as recorded. They are looked
-    /// at once for the lookup.
+    /// What a scan of [`Self::records`] finds: the files that are as
+    /// recorded, each looked at once for the lookup. A real run's scan drops
+    /// the entries of the other files from the store (see [`scan`]).
     fn intact_outputs(&self, store: &LocalStore, worktree: &str) -> &IntactOutputs {
         self.intact.get_or_init(|| {
-            IntactOutputs::of(self.records(store, worktree), &self.validation.workspace_root)
+            let records = self.records(store, worktree);
+            let prune = (self.run_kind == RunKind::Real).then_some(&self.task[..]);
+            scan(store, worktree, records, &self.validation.workspace_root, prune)
         })
     }
 
+    /// The record that the configuration `config` has in `worktree`, if it
+    /// has one: among [`Self::records`], or read from the store for a
+    /// configuration that ran under another task alone.
+    fn record_of(
+        &self,
+        store: &LocalStore,
+        worktree: &str,
+        config: &Digest,
+    ) -> Option<Cow<'_, OwnedOutputs>> {
+        let linked = self.records(store, worktree).iter().find(|(owner, _)| owner == config);
+        if let Some((_, record)) = linked {
+            return Some(Cow::Borrowed(record));
+        }
+        let stored = store.config_outputs(worktree, config);
+        stored
+            .and_then(|files| files.as_deref().map(OwnedOutputs::decode).transpose())
+            .inspect_err(|err| tracing::debug!(?err, "failed to read a configuration's record"))
+            .ok()
+            .flatten()
+            .map(Cow::Owned)
+    }
+
+    /// The file that keeps the lookup from taking `value`, if one does (see
+    /// [`state::uncovered`]): it is in the workspace, the record of the
+    /// result's configuration lists it as state that a tool of the task
+    /// carries from run to run, and the result accounts for it neither as a
+    /// state file, nor as an input, nor as a file its run left in place, nor
+    /// as a file of its archive, `archive`. `envs` is the digest of the envs
+    /// that the tools of the result's run asked for, which names the
+    /// result's configuration.
+    fn uncovered_state(
+        &self,
+        store: &LocalStore,
+        worktree: &str,
+        envs: &Digest,
+        value: &CacheEntryValue,
+        archive: &ArchiveFiles,
+    ) -> Option<RelativePathBuf> {
+        let config = model::configuration(&self.weak, envs);
+        let record = self.record_of(store, worktree, &config)?;
+        uncovered_state(&record, value, &self.validation.workspace_root, archive)
+    }
+
     /// The folder that keeps the lookup from taking `value`, if one does
-    /// (see [`owned::unknown_folder`]): the result's archive, in the folder
-    /// of `store`, puts a file there next to an output of another
-    /// configuration of the task, and the result's run tells nothing about
-    /// that output. `envs` is the digest of the envs that the tools of the
-    /// result's run asked for, which names the result's configuration.
+    /// (see [`owned::unknown_folder`]): the result's archive, `archive`,
+    /// puts a file there next to an output of another configuration of the
+    /// task, and the result's run tells nothing about that output. `envs`
+    /// is the digest of the envs that the tools of the result's run asked
+    /// for, which names the result's configuration.
     ///
     /// The archive is read only when another configuration has a file in
     /// the worktree that the result doesn't settle.
@@ -892,9 +968,10 @@ impl Lookup {
         worktree: &str,
         envs: &Digest,
         value: &CacheEntryValue,
+        archive: &ArchiveFiles,
     ) -> Option<RelativePathBuf> {
         // A result without an archive puts no file anywhere.
-        let archive = value.output_archive.as_ref()?;
+        value.output_archive.as_ref()?;
         let config = model::configuration(&self.weak, envs);
         // Most tasks have one configuration, and no file is looked at for
         // them.
@@ -908,18 +985,8 @@ impl Lookup {
         let filter = OutputFilter::new(&self.key.output_config)
             .inspect_err(|err| tracing::debug!(?err, "failed to compile the output globs"))
             .ok()?;
-        let archive_files = || {
-            // An archive that can't be listed fails the restore, which
-            // reports it.
-            archive::list_output_files(&store.dir().join(archive.as_str()))
-                .inspect_err(|err| tracing::debug!(?err, "failed to list the outputs"))
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|path| RelativePathBuf::new(path.as_str()).ok())
-                .collect()
-        };
         let is_input = |path: &RelativePathBuf| value.names_input(path);
-        owned::unknown_folder(&siblings, &filter, value.restored(&is_input), archive_files)
+        owned::unknown_folder(&siblings, &filter, value.restored(&is_input), || archive.get())
     }
 
     /// The miss of a lookup that refused `value` over `folder` (see
@@ -928,9 +995,35 @@ impl Lookup {
         Comparison::new(vec![Change::OutputFolder { folder }], Some(value.duration), false)
     }
 
+    /// What keeps the lookup from taking `value` once its checks passed, if
+    /// anything does: state in the workspace that the result doesn't cover
+    /// (see [`Self::uncovered_state`]), or a folder (see
+    /// [`Self::unknown_folder`]). `archive` is the result's archive. A hit
+    /// of a result that is bound to its tree removes nothing, so no folder
+    /// keeps the lookup from taking one.
+    fn refused_in_tree(
+        &self,
+        store: &LocalStore,
+        worktree: &str,
+        envs: &Digest,
+        value: &CacheEntryValue,
+        archive: &ArchiveFiles,
+    ) -> Option<Comparison> {
+        if let Some(path) = self.uncovered_state(store, worktree, envs, value, archive) {
+            let changes = vec![Change::UncoveredState { path }];
+            return Some(Comparison::new(changes, Some(value.duration), false));
+        }
+        if value.bound {
+            return None;
+        }
+        let folder = self.unknown_folder(store, worktree, envs, value, archive)?;
+        Some(Self::refused(value, folder))
+    }
+
     /// What keeps the lookup from taking `value`, a result in `store` whose
     /// checks gave `checked`, if anything does: a change that the checks
-    /// found, or a folder (see [`Self::unknown_folder`]).
+    /// found, or what [`Self::refused_in_tree`] finds. `archive` is the
+    /// result's archive.
     fn refusal(
         &self,
         store: &LocalStore,
@@ -938,12 +1031,12 @@ impl Lookup {
         envs: &Digest,
         value: &CacheEntryValue,
         checked: Checked,
+        archive: &ArchiveFiles,
     ) -> Option<Comparison> {
         if !checked.changes.is_empty() {
             return Some(Comparison::of_value(value, checked));
         }
-        let folder = self.unknown_folder(store, worktree, envs, value)?;
-        Some(Self::refused(value, folder))
+        self.refused_in_tree(store, worktree, envs, value, archive)
     }
 
     /// The strong fingerprint that the selector `digest` gives in the current
@@ -995,30 +1088,175 @@ pub struct Located {
     view: Option<Arc<RemoteView>>,
 }
 
-/// The files that the configurations of a task own in a worktree and that
-/// are as recorded, at one time: by configuration, for those with such a
-/// file. A run takes them right before it starts (see
-/// [`ExecutionCache::intact_outputs`]), and a lookup when a result passes
-/// its checks.
-#[derive(Debug, Default)]
-pub struct IntactOutputs(Vec<(Digest, OwnedOutputs)>);
+/// The files that the archive at `path` holds, each relative to the
+/// workspace root.
+fn files_of_archive(path: &AbsolutePath) -> anyhow::Result<Vec<RelativePathBuf>> {
+    let listed = archive::list_output_files(path)?;
+    Ok(listed.iter().filter_map(|path| RelativePathBuf::new(path.as_str()).ok()).collect())
+}
 
-impl IntactOutputs {
-    /// The files of `records`, the files that each configuration of a task
-    /// owns, that are as recorded under `workspace_root`.
-    fn of(records: &[(Digest, OwnedOutputs)], workspace_root: &AbsolutePath) -> Self {
-        let intact = records
-            .iter()
-            .map(|(config, outputs)| (*config, outputs.intact(workspace_root)))
-            .filter(|(_, intact)| !intact.is_empty())
-            .collect();
-        Self(intact)
+/// The files of a result's archive, listed when a lookup first asks for
+/// them and at most once: the checks of one result share the list, and so
+/// does the restore of a hit.
+struct ArchiveFiles {
+    /// `None` for a result without an archive.
+    path: Option<AbsolutePathBuf>,
+    /// `None` if the archive can't be listed.
+    listed: OnceLock<Option<Vec<RelativePathBuf>>>,
+}
+
+impl ArchiveFiles {
+    /// The archive of `value`, a result in the store in the folder `dir`.
+    fn of(dir: &AbsolutePath, value: &CacheEntryValue) -> Self {
+        let path = value.output_archive.as_ref().map(|archive| dir.join(archive.as_str()));
+        Self { path, listed: OnceLock::new() }
     }
 
-    /// The files of the siblings of `config`: the task's other
-    /// configurations.
+    fn listed(&self) -> Option<&Vec<RelativePathBuf>> {
+        let list = || {
+            let Some(path) = &self.path else { return Some(Vec::new()) };
+            // An archive that can't be listed fails the restore, which
+            // reports it.
+            files_of_archive(path)
+                .inspect_err(|err| tracing::debug!(?err, "failed to list the outputs"))
+                .ok()
+        };
+        self.listed.get_or_init(list).as_ref()
+    }
+
+    /// The files of the archive: none if it can't be listed.
+    fn get(&self) -> &[RelativePathBuf] {
+        self.listed().map_or(&[], Vec::as_slice)
+    }
+
+    /// The list, if a check asked for it and the archive could be listed.
+    fn into_listed(self) -> Option<Vec<RelativePathBuf>> {
+        self.listed.into_inner().flatten()
+    }
+}
+
+/// The first file under `workspace_root` that `record`, the record of the
+/// configuration of the result `value`, lists as carried state and that the
+/// result doesn't account for (see [`state::uncovered`]). `archive` is the
+/// result's archive, which is read only for a file that nothing else in the
+/// result names.
+fn uncovered_state(
+    record: &OwnedOutputs,
+    value: &CacheEntryValue,
+    workspace_root: &AbsolutePath,
+    archive: &ArchiveFiles,
+) -> Option<RelativePathBuf> {
+    let exists =
+        |path: &RelativePathBuf| owned::Stamp::of(&workspace_root.join(path.as_str())).is_some();
+    let covers = |path: &RelativePathBuf| {
+        value.state.contains_key(path)
+            || value.left_in_place.contains_key(path)
+            || value.names_input(path)
+            || archive.get().contains(path)
+    };
+    state::uncovered(record.carried_state(), exists, covers).cloned()
+}
+
+/// What a scan found of the records that the configurations of a task have
+/// in a worktree, at one time. A run takes it right before it starts (see
+/// [`ExecutionCache::intact_outputs`]), and a lookup when a result passes
+/// its checks next to another configuration's files.
+#[derive(Debug, Default)]
+pub struct IntactOutputs(Vec<Scanned>);
+
+/// A configuration's record, as a scan found it.
+#[derive(Debug)]
+struct Scanned {
+    config: Digest,
+    /// Whether the scan's task ran or hit under the configuration. The scan
+    /// before a run also looks at the record of the configuration that the
+    /// run is likely to have, which another task may have left.
+    linked: bool,
+    /// Every entry of the record, with what was at its path.
+    before: Before,
+    /// The record as the scan left it: the owned files that were as
+    /// recorded, and the state entries whose files were there.
+    intact: OwnedOutputs,
+}
+
+impl IntactOutputs {
+    /// The files of the siblings of `config` that were as recorded: of the
+    /// task's other configurations that had any.
     fn siblings_of(&self, config: &Digest) -> Vec<&OwnedOutputs> {
-        self.0.iter().filter(|(sibling, _)| sibling != config).map(|(_, intact)| intact).collect()
+        let siblings = self.0.iter().filter(|scanned| scanned.linked && scanned.config != *config);
+        siblings.map(|scanned| &scanned.intact).filter(|intact| !intact.owns_nothing()).collect()
+    }
+
+    /// The record of `config` as the scan left it, if the scan saw it.
+    fn record_of(&self, config: &Digest) -> Option<&OwnedOutputs> {
+        self.0.iter().find(|scanned| scanned.config == *config).map(|scanned| &scanned.intact)
+    }
+
+    /// The configurations of the task next to a run of `config` that is
+    /// done: `config` itself and its siblings, each with its record before
+    /// the run, and with whether `now` still finds one of its files as
+    /// recorded (see [`state::classify`]).
+    fn owners(&self, config: &Digest, now: &mut Now<'_>) -> Vec<Owner<'_>> {
+        let relevant = self.0.iter().filter(|scanned| scanned.linked || scanned.config == *config);
+        relevant
+            .map(|scanned| Owner {
+                own: scanned.config == *config,
+                before: &scanned.before,
+                left_intact: scanned.intact.has_intact_file(now),
+            })
+            .collect()
+    }
+}
+
+/// Scan `records`, the records that the configurations of a task have in
+/// `worktree`, against the files under `workspace_root`. Each path is looked
+/// at once, however many records name it.
+///
+/// With `prune`, the encoded identity of the task, the scan is a real run's:
+/// it writes each record back without the owned files that are no longer as
+/// recorded and without the state entries whose files are gone, and deletes
+/// a record that this leaves empty (see [`owned`]). So the next scan looks
+/// at the files that are in the tree, whatever the number of configurations
+/// that ran there.
+fn scan(
+    store: &LocalStore,
+    worktree: &str,
+    records: &[(Digest, OwnedOutputs)],
+    workspace_root: &AbsolutePath,
+    prune: Option<&[u8]>,
+) -> IntactOutputs {
+    let mut now = Now::new(workspace_root);
+    let scanned = records.iter().map(|(config, record)| {
+        let before = record.before(&mut now);
+        let intact = record.scanned(&mut now);
+        if let Some(task) = prune
+            && intact != *record
+        {
+            save_outputs(store, worktree, task, config, &intact);
+        }
+        Scanned { config: *config, linked: true, before, intact }
+    });
+    IntactOutputs(scanned.collect())
+}
+
+/// Keep `next` as the record that `config` has in `worktree`, with the task
+/// named by `task` as one that ran or hit under it. A record that holds
+/// nothing is deleted.
+fn save_outputs(
+    store: &LocalStore,
+    worktree: &str,
+    task: &[u8],
+    config: &Digest,
+    next: &OwnedOutputs,
+) {
+    let files = if next.is_empty() { Ok(None) } else { next.encode().map(Some) };
+    let saved = files.and_then(|files| {
+        let record = OutputsRecord { worktree, task, config, files: files.as_deref() };
+        store.record_outputs(&record, store::now())
+    });
+    if let Err(err) = saved {
+        // A file that isn't recorded stays where it is.
+        tracing::warn!(?err, "failed to record the files a task put into the worktree");
     }
 }
 
@@ -1033,6 +1271,10 @@ pub struct RecordedRun {
     /// started, by folder, for the run's result (see
     /// [`CacheEntryValue::folders`]).
     pub folders: BTreeMap<RelativePathBuf, Seen>,
+    /// For a task with inferred outputs whose run tracking recorded in
+    /// full: the files that carried state into the run, and whether its
+    /// result is whole (see [`state`]).
+    pub classified: Option<Classified>,
 }
 
 /// The files that each configuration of the task named by `task` owns in
@@ -1462,6 +1704,11 @@ impl ExecutionCache {
 
         let view = self.views.lock().unwrap_or_else(PoisonError::into_inner).remove(&weak);
         let upload_error = Arc::new(OnceLock::new());
+        // A result that is bound to the tree of its run is of use next to
+        // that tree's state files alone, and stays in the local store.
+        if cache_value.bound {
+            return Ok(upload_error);
+        }
         let Some(remote_config) = self.written_remote(cache_metadata, &scope) else {
             return Ok(upload_error);
         };
@@ -1562,60 +1809,56 @@ impl ExecutionCache {
         }
     }
 
-    /// The files that the siblings of `config` under the task named by
-    /// `task` own in this worktree: the task's other configurations that
-    /// own any.
-    fn siblings(&self, task: &[u8], config: &Digest) -> Vec<OwnedOutputs> {
-        task_outputs(&self.store, self.worktree.as_str(), task)
-            .into_iter()
-            .filter(|(sibling, _)| sibling != config)
-            .map(|(_, outputs)| outputs)
-            .collect()
-    }
-
     /// Keep `next` as the files that `config` owns in this worktree, with
     /// the task named by `task` as one that ran or hit under it.
     fn save_owned_outputs(&self, task: &[u8], config: &Digest, next: &OwnedOutputs) {
-        let files = if next.is_empty() { Ok(None) } else { next.encode().map(Some) };
-        let saved = files.and_then(|files| {
-            self.store.record_outputs(
-                &OutputsRecord {
-                    worktree: self.worktree.as_str(),
-                    task,
-                    config,
-                    files: files.as_deref(),
-                },
-                store::now(),
-            )
-        });
-        if let Err(err) = saved {
-            // A file that isn't recorded stays where it is.
-            tracing::warn!(?err, "failed to record the files a task put into the worktree");
-        }
+        save_outputs(&self.store, self.worktree.as_str(), task, config, next);
     }
 
-    /// The files that the configurations of `cache_metadata`'s task own in
-    /// `workspace_root` and that are as recorded, taken right before a run
-    /// of the task starts. [`Self::record_owned_outputs`] tells from them
-    /// what the run did to the files of its siblings.
+    /// What a scan finds of the records that the configurations of
+    /// `cache_metadata`'s task have in `workspace_root`, taken right before
+    /// a run of the task starts. The scan drops the entries whose files are
+    /// no longer as recorded from the store (see [`scan`]).
+    /// [`Self::record_owned_outputs`] tells from it what the run did to the
+    /// files of its siblings, and which files carried state into the run.
     pub fn intact_outputs(
         &self,
         cache_metadata: &CacheMetadata,
         workspace_root: &AbsolutePath,
     ) -> IntactOutputs {
-        match serialize_cache(&cache_metadata.execution_cache_key) {
-            Ok(task) => self.intact_outputs_of(&task, workspace_root),
-            Err(err) => {
-                tracing::warn!(?err, "failed to read the files a task put into the worktree");
-                IntactOutputs::default()
+        let scanned = (|| {
+            let task = serialize_cache(&cache_metadata.execution_cache_key)?;
+            let mut scanned = self.intact_outputs_of(&task, workspace_root);
+            // The run's configuration is known once its tools told which
+            // envs they asked for. Most ask for none, which names this one.
+            // Another task with the same command may have left its record.
+            let key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
+            let no_envs = model::tracked_envs_digest(&BTreeMap::new(), &BTreeMap::new())?;
+            let likely = model::configuration(&model::weak_fingerprint(&key), &no_envs);
+            if scanned.record_of(&likely).is_none() {
+                let record = self.owned_outputs(&likely);
+                let mut now = Now::new(workspace_root);
+                scanned.0.push(Scanned {
+                    config: likely,
+                    linked: false,
+                    before: record.before(&mut now),
+                    intact: record.scanned(&mut now),
+                });
             }
-        }
+            anyhow::Ok(scanned)
+        })();
+        scanned.unwrap_or_else(|err| {
+            tracing::warn!(?err, "failed to read the files a task put into the worktree");
+            IntactOutputs::default()
+        })
     }
 
-    /// [`Self::intact_outputs`], for the task named by `task`.
+    /// The scan of [`Self::intact_outputs`], of the records of the task
+    /// named by `task`.
     fn intact_outputs_of(&self, task: &[u8], workspace_root: &AbsolutePath) -> IntactOutputs {
-        let records = task_outputs(&self.store, self.worktree.as_str(), task);
-        IntactOutputs::of(&records, workspace_root)
+        let worktree = self.worktree.as_str();
+        let records = task_outputs(&self.store, worktree, task);
+        scan(&self.store, worktree, &records, workspace_root, Some(task))
     }
 
     /// Record the files that a finished run put into `workspace_root` (see
@@ -1657,7 +1900,9 @@ impl ExecutionCache {
     /// the run did in the folders that held them: clean a folder of its
     /// siblings' files, or spare them (see [`owned::seen_in_folders`]). The
     /// result of the run keeps that, so only a run that succeeds has a use
-    /// for it.
+    /// for it. The records of `before` also tell which of the files that the
+    /// run read and wrote carried state into it (see [`state`]). The files
+    /// are looked at once for all of it.
     fn record_run(
         &self,
         task: &[u8],
@@ -1667,17 +1912,34 @@ impl ExecutionCache {
         before: &IntactOutputs,
         workspace_root: &AbsolutePath,
     ) -> RecordedRun {
-        let owned = self.owned_outputs(config).after_run(filter, run, workspace_root);
-        let folders = owned::seen_in_folders(workspace_root, before.siblings_of(config));
+        let mut now = Now::new(workspace_root);
+        // The scan before the run left the record without the files that
+        // had changed by then: the run started without them.
+        let previous =
+            before.record_of(config).cloned().unwrap_or_else(|| self.owned_outputs(config));
+        let classified = match run.accesses {
+            Accesses::Recorded(tracked) => {
+                let owners = before.owners(config, &mut now);
+                let facts = Run::look(&tracked, &owners, &mut now);
+                Some(state::classify(&facts, &owners, filter.declared()))
+            }
+            Accesses::NotInferred | Accesses::Unrecorded => None,
+        };
+        let owned = previous.after_run_at(filter, run, classified.as_ref(), &mut now);
+        let folders = owned::seen_in_folders(&mut now, before.siblings_of(config));
         self.save_owned_outputs(task, config, &owned);
-        RecordedRun { owned, folders }
+        RecordedRun { owned, folders, classified }
     }
 
     /// Start a restore of `result`, a result of `config` whose archive
     /// holds `archive_files`, under the task named by `task`: remove the
     /// files that the result's run wouldn't leave next to the result's (see
-    /// [`OwnedOutputs::begin_restore`]). [`Self::finish_restore`] records
+    /// [`OwnedOutputs::begin_restore_at`]). [`Self::finish_restore`] records
     /// what the restore left.
+    ///
+    /// The restore scans the records of the task's other configurations
+    /// too: it drops the entries whose files are no longer as recorded, and
+    /// those of the files it removes. Each path is looked at once.
     fn begin_restore(
         &self,
         task: &[u8],
@@ -1687,15 +1949,21 @@ impl ExecutionCache {
         result: RestoredResult<'_>,
         workspace_root: &AbsolutePath,
     ) -> anyhow::Result<Restoring> {
-        let siblings = self.siblings(task, config);
-        let siblings: Vec<&OwnedOutputs> = siblings.iter().collect();
-        self.owned_outputs(config).begin_restore(
-            &siblings,
-            filter,
-            archive_files,
-            result,
-            workspace_root,
-        )
+        let mut records = task_outputs(&self.store, self.worktree.as_str(), task);
+        let own = records.iter().position(|(owner, _)| owner == config);
+        let own = own.map_or_else(|| self.owned_outputs(config), |own| records.swap_remove(own).1);
+        let mut now = Now::new(workspace_root);
+        // Whether a file that is in the way is the cache's goes by every
+        // entry, changed since or not.
+        let siblings: Vec<&OwnedOutputs> = records.iter().map(|(_, outputs)| outputs).collect();
+        let restoring = own.begin_restore_at(&siblings, filter, archive_files, result, &mut now)?;
+        for (sibling, record) in &records {
+            let left = record.scanned(&mut now).without(restoring.removed());
+            if left != *record {
+                self.save_owned_outputs(task, sibling, &left);
+            }
+        }
+        Ok(restoring)
     }
 
     /// Record what the restore `restoring` of a result of `config` left in
@@ -1717,7 +1985,8 @@ impl ExecutionCache {
     /// configuration put there earlier, and among those a sibling put
     /// directly into a folder that the result's run cleaned (see [`owned`]).
     /// The files that `hit` names as left in place stay as they are: the
-    /// lookup found each with the content the result's run left.
+    /// lookup found each with the content the result's run left. A result
+    /// that is bound to the tree of its run removes nothing (see [`state`]).
     ///
     /// A remote hit is recorded locally once its outputs are restored. If
     /// they can't be, its downloaded archive is removed instead, so the next
@@ -1754,13 +2023,17 @@ impl ExecutionCache {
             err.context("failed to extract the output archive")
         };
 
-        let archive_files = match &archive_path {
-            Some(archive_path) => archive::list_output_files(archive_path)
-                .map_err(|err| unpack_failed(archive_path, err.into()))?
-                .iter()
-                .filter_map(|path| RelativePathBuf::new(path.as_str()).ok())
-                .collect(),
-            None => Vec::<RelativePathBuf>::new(),
+        // The lookup listed the archive if one of its checks needed the
+        // files.
+        let listed;
+        let archive_files = match (&hit.archive_files, &archive_path) {
+            (Some(archive_files), _) => &archive_files[..],
+            (None, Some(archive_path)) => {
+                listed = files_of_archive(archive_path)
+                    .map_err(|err| unpack_failed(archive_path, err))?;
+                &listed[..]
+            }
+            (None, None) => &[],
         };
         // The run that stored the result recorded its files under the same
         // weak fingerprint and envs' digest.
@@ -1771,7 +2044,7 @@ impl ExecutionCache {
             &task,
             &config,
             &OutputFilter::new(&cache_metadata.output_config)?,
-            &archive_files,
+            archive_files,
             value.restored(&is_input),
             workspace_root,
         )?;
@@ -1817,7 +2090,11 @@ impl ExecutionCache {
             }
         }
         let scope = self.scope();
-        if let Some(remote_config) = self.written_remote(cache_metadata, &scope) {
+        // A result that is bound to its tree stays in the local store, so
+        // the run's manifest doesn't list it.
+        if !hit.value.bound
+            && let Some(remote_config) = self.written_remote(cache_metadata, &scope)
+        {
             self.after_hit(
                 remote_config,
                 &scope,
@@ -1921,9 +2198,11 @@ fn writes_remote(
 /// tools asked for. The first that the run accepts, with its archive in
 /// place and its checks passing, is a hit: its tools got the envs the
 /// execution has now, and the paths it wrote and then read are unchanged.
-/// One more thing can refuse it: its archive would put a file next to an
-/// output of another configuration of the task that its run tells nothing
-/// about (see [`Lookup::unknown_folder`]).
+/// Two more things can refuse it: the workspace holds state of a tool that
+/// the result doesn't cover (see [`Lookup::uncovered_state`]), or its
+/// archive would put a file next to an output of another configuration of
+/// the task that its run tells nothing about (see
+/// [`Lookup::unknown_folder`]).
 ///
 /// A miss is explained against this worktree's last run of the task, so the
 /// reason names what changed in this checkout. A worktree without one has
@@ -1988,9 +2267,11 @@ fn lookup_local(
                     CacheHitSource::Local,
                     store.dir(),
                 );
+                let archive = ArchiveFiles::of(store.dir(), &value);
                 // After a refusal the task runs, and its result takes this
                 // one's place.
-                if let Some(refusal) = lookup.refusal(store, worktree, &envs, &value, checked) {
+                let refusal = lookup.refusal(store, worktree, &envs, &value, checked, &archive);
+                if let Some(refusal) = refusal {
                     stale.get_or_insert(CacheMiss::Changed(refusal.with_baseline(baseline)));
                     continue;
                 }
@@ -2022,6 +2303,7 @@ fn lookup_local(
                             selector: selector_bytes,
                             view: None,
                         },
+                        archive_files: archive.into_listed(),
                     }),
                     computed,
                 });
@@ -2083,7 +2365,7 @@ mod tests {
         time::UNIX_EPOCH,
     };
 
-    use super::*;
+    use super::{state::Tracked, *};
 
     /// Results of off-thread work are taken in the order the work finished,
     /// even when the scheduler polls the later task first, as it does when
@@ -2233,6 +2515,76 @@ mod tests {
             self.cache.record_run(task, config, &filter, &run, &before, &self.root)
         }
 
+        /// A successful run of `config` under `task` that tracking recorded
+        /// in full, as of a task with inferred outputs: `tool` writes the
+        /// files `written`, of which it also read `read_written`, and
+        /// reads the files `read` without writing them. The file system
+        /// gives no creation time. Returns the run's result.
+        fn tracked_run(
+            &self,
+            task: &[u8],
+            config: &Digest,
+            tool: impl FnOnce(),
+            written: &[&str],
+            read_written: &[&str],
+            read: &[&str],
+        ) -> Stored {
+            let set = |paths: &[&str]| -> rustc_hash::FxHashSet<RelativePathBuf> {
+                paths.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect()
+            };
+            let before = self.cache.intact_outputs_of(task, &self.root);
+            tool();
+            let (written, read_written, read) = (set(written), set(read_written), set(read));
+            let read_only = |path: &RelativePathBuf| read.contains(path);
+            let tracked = Tracked {
+                read_written: &read_written,
+                read_only: &read_only,
+                outputs: &written,
+                rename_targets: &rustc_hash::FxHashSet::default(),
+                reference: None,
+            };
+            let run = FinishedRun {
+                tracked: Some((&written, &read_written)),
+                accesses: Accesses::Recorded(tracked),
+                ..FinishedRun::default()
+            };
+            let filter = OutputFilter::new(&self.output_config).unwrap();
+            let recorded = self.cache.record_run(task, config, &filter, &run, &before, &self.root);
+            // The archive takes the files the run wrote, the files its
+            // configuration owns, and for a whole result the state that the
+            // run only read.
+            let mut stored = Stored::of(&recorded);
+            let classified = recorded.classified.unwrap();
+            let read_only = classified.read_only.iter().filter(|_| classified.whole);
+            let mut archived: BTreeSet<RelativePathBuf> =
+                stored.archived.into_iter().chain(written).chain(read_only.cloned()).collect();
+            archived.retain(|path| self.root.join(path.as_str()).as_path().exists());
+            stored.state = classified
+                .state
+                .iter()
+                .map(|path| {
+                    let file = StateFile { hash: Some(0), archived: archived.contains(path) };
+                    (path.clone(), file)
+                })
+                .collect();
+            stored.archived = archived.into_iter().collect();
+            stored.bound = !classified.whole;
+            stored
+        }
+
+        /// The record of `config`, as the store has it.
+        fn record(&self, config: &Digest) -> OwnedOutputs {
+            self.cache.owned_outputs(config)
+        }
+
+        /// Forget every record of the worktree's configurations, as
+        /// cleaning the cache does.
+        fn forget(&self, task: &[u8], configs: &[Digest]) {
+            for config in configs {
+                self.cache.save_owned_outputs(task, config, &OwnedOutputs::default());
+            }
+        }
+
         /// A successful run, as [`Self::finish_run`]. Returns its result.
         fn run(
             &self,
@@ -2251,7 +2603,7 @@ mod tests {
             let filter = OutputFilter::new(&self.output_config).unwrap();
             let folder =
                 owned::unknown_folder(&intact.siblings_of(config), &filter, result.says(), || {
-                    result.archived.clone()
+                    &result.archived
                 });
             folder.map(|folder| Str::from(folder.as_str()))
         }
@@ -2260,7 +2612,9 @@ mod tests {
         /// it, and the restore writes each file of its archive with the
         /// file's path as its content.
         fn hit(&self, task: &[u8], config: &Digest, result: &Stored) {
-            assert_eq!(self.refused(task, config, result), None);
+            if !result.bound {
+                assert_eq!(self.refused(task, config, result), None);
+            }
             let filter = OutputFilter::new(&self.output_config).unwrap();
             let restoring = self
                 .cache
@@ -2274,12 +2628,15 @@ mod tests {
     }
 
     /// The result of a run, as far as its outputs go: the files its archive
-    /// holds, the files its run left in place, and what its run did to the
-    /// files of its siblings.
+    /// holds, the files its run left in place, what its run did to the
+    /// files of its siblings, the files that carried state into its run,
+    /// and whether it is bound to its tree.
     struct Stored {
         archived: Vec<RelativePathBuf>,
         left_in_place: BTreeMap<RelativePathBuf, u64>,
         folders: BTreeMap<RelativePathBuf, Seen>,
+        state: BTreeMap<RelativePathBuf, StateFile>,
+        bound: bool,
     }
 
     impl Stored {
@@ -2289,6 +2646,8 @@ mod tests {
                 archived: run.owned.archived().cloned().collect(),
                 left_in_place: run.owned.left_in_place().map(|path| (path.clone(), 0)).collect(),
                 folders: run.folders.clone(),
+                state: BTreeMap::new(),
+                bound: false,
             }
         }
 
@@ -2302,7 +2661,18 @@ mod tests {
                     .collect(),
                 left_in_place: BTreeMap::new(),
                 folders: BTreeMap::new(),
+                state: BTreeMap::new(),
+                bound: false,
             }
+        }
+
+        /// The result, naming `state` as the state files that its archive
+        /// holds.
+        fn with_state(self, state: &[&str]) -> Self {
+            let file = StateFile { hash: Some(0), archived: true };
+            let state =
+                state.iter().map(|path| (RelativePathBuf::new(*path).unwrap(), file)).collect();
+            Self { state, ..self }
         }
 
         /// The result, naming `left_in_place` as the files its run left in
@@ -2320,6 +2690,8 @@ mod tests {
                 is_input: &|_| false,
                 left_in_place: &self.left_in_place,
                 folders: &self.folders,
+                state: &self.state,
+                bound: self.bound,
             }
         }
 
@@ -2679,6 +3051,347 @@ mod tests {
         };
         copy.hit(b"build", &MODE_B, &cleaning);
         assert_eq!(copy.files("dist"), ["a.js", "c.js"]);
+    }
+
+    /// The file an incremental compiler keeps its state in.
+    const INFO: &str = "tsconfig.tsbuildinfo";
+
+    /// The outputs of a full build by the compiler of [`compile`].
+    const COMPILED: [&str; 3] = ["dist/a.js", "dist/b.js", INFO];
+
+    /// A run of an incremental compiler as `config` under the task
+    /// `b"build"`: it reads its build info, then writes the outputs
+    /// `rewritten` and the build info in place.
+    fn compile(tree: &Worktree, config: &Digest, rewritten: &[&str]) -> Stored {
+        let written: Vec<&str> = rewritten.iter().copied().chain([INFO]).collect();
+        let tool = || {
+            for path in &written {
+                tree.write(path, "compiled");
+            }
+        };
+        tree.tracked_run(b"build", config, tool, &written, &[INFO], &[])
+    }
+
+    /// A hit of the result of a full build: it leaves the outputs with the
+    /// build info they go with.
+    fn restore_full_build(tree: &Worktree, config: &Digest) {
+        tree.hit(b"build", config, &Stored::holding(&COMPILED).with_state(&[INFO]));
+    }
+
+    fn paths(record: &OwnedOutputs) -> Vec<&str> {
+        record.paths().map(|path| path.as_str()).collect()
+    }
+
+    /// The state files of `result`, each with whether its archive holds it.
+    fn state_files(result: &Stored) -> Vec<(&str, bool)> {
+        result.state.iter().map(|(path, file)| (path.as_str(), file.archived)).collect()
+    }
+
+    /// An incremental run that starts from the complete outputs of its
+    /// configuration, with the build info as the cache left it, has a whole
+    /// result: the archive holds the outputs the run skipped. So has the
+    /// next one.
+    #[test]
+    fn an_incremental_run_from_a_whole_record_has_a_whole_result() {
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        assert!(tree.record(&MODE_A).is_whole());
+
+        let result = compile(&tree, &MODE_A, &["dist/b.js"]);
+        assert!(!result.bound);
+        assert_eq!(result.files(), COMPILED);
+        assert_eq!(state_files(&result), [(INFO, true)]);
+        let record = tree.record(&MODE_A);
+        assert!(record.is_whole());
+        assert_eq!(paths(&record), COMPILED);
+        assert_eq!(record.carried_state().map(|path| path.as_str()).collect::<Vec<_>>(), [INFO]);
+
+        let next = compile(&tree, &MODE_A, &["dist/a.js"]);
+        assert!(!next.bound);
+        assert_eq!(next.files(), COMPILED);
+    }
+
+    /// Once the store is cleaned, no record tells which outputs the build
+    /// info goes with. The result of the next incremental run is bound to
+    /// its tree, and its archive holds what the run wrote alone. The record
+    /// it leaves isn't whole, so the result after it is bound too.
+    #[test]
+    fn an_incremental_run_that_no_record_vouches_for_is_bound() {
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        tree.forget(b"build", &[MODE_A]);
+
+        let result = compile(&tree, &MODE_A, &["dist/b.js"]);
+        assert!(result.bound);
+        assert_eq!(result.files(), ["dist/b.js", INFO]);
+        assert_eq!(state_files(&result), [(INFO, true)]);
+        let record = tree.record(&MODE_A);
+        assert!(!record.is_whole());
+        // The run read and wrote the build info, which no record held: it
+        // is listed as state, and isn't owned.
+        assert_eq!(paths(&record), ["dist/b.js"]);
+        assert_eq!(record.carried_state().map(|path| path.as_str()).collect::<Vec<_>>(), [INFO]);
+
+        let next = compile(&tree, &MODE_A, &["dist/a.js"]);
+        assert!(next.bound);
+        assert_eq!(next.files(), ["dist/a.js", "dist/b.js", INFO]);
+    }
+
+    /// Another command rewrites the build info between two runs. The record
+    /// no longer tells what the compiler starts from, so the result is
+    /// bound.
+    #[test]
+    fn a_state_file_that_changed_between_runs_binds_the_next_result() {
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        tree.write(INFO, "another command's");
+
+        let result = compile(&tree, &MODE_A, &["dist/b.js"]);
+        assert!(result.bound);
+        assert!(!tree.record(&MODE_A).is_whole());
+
+        // An output that changed does the same: the compiler may skip it,
+        // and the archive doesn't take a file that isn't as recorded.
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        tree.write("dist/a.js", "by hand");
+        let result = compile(&tree, &MODE_A, &["dist/b.js"]);
+        assert!(result.bound);
+        assert_eq!(result.files(), ["dist/b.js", INFO]);
+    }
+
+    /// A sibling's record vouches for the build info too, if the run wrote
+    /// every output of the sibling again: the archive takes no file of
+    /// another configuration.
+    #[test]
+    fn a_siblings_whole_record_vouches_for_a_state_file() {
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        let result = compile(&tree, &MODE_B, &["dist/a.js", "dist/b.js"]);
+        assert!(!result.bound);
+        assert_eq!(result.files(), COMPILED);
+
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        let result = compile(&tree, &MODE_B, &["dist/b.js"]);
+        assert!(result.bound);
+        assert_eq!(result.files(), ["dist/b.js", INFO]);
+    }
+
+    /// A hit of a result that is bound to its tree leaves the outputs its
+    /// archive lacks, and the record isn't whole after it.
+    #[test]
+    fn a_hit_of_a_bound_result_leaves_the_outputs_its_archive_lacks() {
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        tree.forget(b"build", &[MODE_A]);
+        compile(&tree, &MODE_A, &["dist/a.js"]);
+        let bound = compile(&tree, &MODE_A, &["dist/b.js"]);
+        assert!(bound.bound);
+        assert_eq!(paths(&tree.record(&MODE_A)), ["dist/a.js", "dist/b.js"]);
+
+        // A result whose archive holds `b.js` and the build info alone.
+        let partial = Stored { archived: bound.archived[1..].to_vec(), ..bound };
+        tree.hit(b"build", &MODE_A, &partial);
+        assert_eq!(tree.files("dist"), ["a.js", "b.js"]);
+        let record = tree.record(&MODE_A);
+        assert_eq!(paths(&record), COMPILED);
+        assert!(!record.is_whole());
+        assert!(compile(&tree, &MODE_A, &["dist/b.js"]).bound);
+
+        // A hit of a whole result makes the record whole again, and the
+        // next incremental result with it.
+        restore_full_build(&tree, &MODE_A);
+        assert!(tree.record(&MODE_A).is_whole());
+        assert!(!compile(&tree, &MODE_A, &["dist/b.js"]).bound);
+    }
+
+    /// A build info that wasn't there when the run started carried nothing
+    /// into it: the run made it, and its result has no state file. A later
+    /// build that finds nothing to do reads the build info without writing
+    /// it. The file is known state by then, so the result names it, and its
+    /// archive takes it though the configuration doesn't own it.
+    #[test]
+    fn a_run_that_only_reads_known_state_archives_it() {
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        std::fs::remove_file(tree.root.join(INFO)).unwrap();
+        let full = compile(&tree, &MODE_A, &["dist/a.js", "dist/b.js"]);
+        assert!(!full.bound);
+        assert!(full.state.is_empty());
+        let record = tree.record(&MODE_A);
+        assert!(record.is_whole());
+        assert_eq!(paths(&record), ["dist/a.js", "dist/b.js"]);
+        assert_eq!(record.carried_state().count(), 0);
+
+        let idle = tree.tracked_run(b"build", &MODE_A, || {}, &[], &[], &[INFO]);
+        assert!(!idle.bound);
+        assert_eq!(idle.files(), COMPILED);
+        assert_eq!(state_files(&idle), [(INFO, true)]);
+        assert_eq!(tree.record(&MODE_A).carried_state().count(), 1);
+
+        // Without a record that lists the build info, a build that only
+        // reads it tells nothing about state.
+        tree.forget(b"build", &[MODE_A]);
+        let unaware = tree.tracked_run(b"build", &MODE_A, || {}, &[], &[], &[INFO]);
+        assert!(!unaware.bound);
+        assert!(unaware.state.is_empty());
+        assert!(unaware.files().is_empty());
+    }
+
+    /// The result of a run, as far as a lookup's state rule goes.
+    fn result_naming(
+        state: &[&str],
+        inputs: &[&str],
+        left_in_place: &[&str],
+        bound: bool,
+    ) -> CacheEntryValue {
+        let rel = |path: &&str| RelativePathBuf::new(*path).unwrap();
+        let file = StateFile { hash: Some(0), archived: false };
+        CacheEntryValue {
+            post_run_fingerprint: PostRunFingerprint::default(),
+            std_outputs: Arc::new([]),
+            duration: Duration::ZERO,
+            globbed_inputs: inputs.iter().map(|path| (rel(path), 0)).collect(),
+            output_archive: None,
+            left_in_place: left_in_place.iter().map(|path| (rel(path), 0)).collect(),
+            folders: BTreeMap::new(),
+            state: state.iter().map(|path| (rel(path), file)).collect(),
+            bound,
+            origin: Origin::unknown(),
+        }
+    }
+
+    /// A stored result keeps its state files, and whether it is bound to the
+    /// tree of its run.
+    #[test]
+    fn a_stored_result_keeps_its_state_files() {
+        let mut value = result_naming(&[INFO, "other.info"], &[], &[], true);
+        let other = RelativePathBuf::new("other.info").unwrap();
+        value.state.insert(other, StateFile { hash: None, archived: true });
+        let read: CacheEntryValue = deserialize_cache(&serialize_cache(&value).unwrap()).unwrap();
+        assert_eq!(read.state, value.state);
+        assert!(read.bound);
+
+        let whole = result_naming(&[], &[], &[], false);
+        let read: CacheEntryValue = deserialize_cache(&serialize_cache(&whole).unwrap()).unwrap();
+        assert!(read.state.is_empty());
+        assert!(!read.bound);
+    }
+
+    /// The archive of a result, with its files listed already.
+    fn archive_of(files: &[&str]) -> ArchiveFiles {
+        let files = files.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect();
+        ArchiveFiles { path: None, listed: OnceLock::from(Some(files)) }
+    }
+
+    /// A result stored before the cache saw the task keep state, like that
+    /// of a build that found nothing to do right after the store was
+    /// cleaned, knows nothing about the build info. A lookup refuses it
+    /// next to a build info that a later run recorded as carried state.
+    #[test]
+    fn a_lookup_refuses_a_result_that_does_not_cover_the_state_in_the_tree() {
+        let tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        let record = tree.record(&MODE_A);
+        let info = Some(RelativePathBuf::new(INFO).unwrap());
+        let uncovered = |value: &CacheEntryValue, archive: &ArchiveFiles| {
+            uncovered_state(&record, value, &tree.root, archive)
+        };
+
+        let unaware = result_naming(&[], &[], &[], false);
+        assert_eq!(uncovered(&unaware, &archive_of(&[])), info);
+        assert_eq!(uncovered(&unaware, &archive_of(&["dist/a.js"])), info);
+        // A bound result is held to the same.
+        assert_eq!(uncovered(&result_naming(&[], &[], &[], true), &archive_of(&[])), info);
+
+        // The result accounts for the file as a state file, as an input, as
+        // a file its run left in place, or as a file of its archive.
+        assert_eq!(uncovered(&result_naming(&[INFO], &[], &[], false), &archive_of(&[])), None);
+        assert_eq!(uncovered(&result_naming(&[], &[INFO], &[], false), &archive_of(&[])), None);
+        assert_eq!(uncovered(&result_naming(&[], &[], &[INFO], false), &archive_of(&[])), None);
+        assert_eq!(uncovered(&unaware, &archive_of(&[INFO])), None);
+
+        // The archive is read only for a file that nothing else names.
+        let unread =
+            ArchiveFiles { path: Some(tree.root.join("missing")), listed: OnceLock::new() };
+        assert_eq!(uncovered(&result_naming(&[INFO], &[], &[], false), &unread), None);
+        assert_eq!(unread.into_listed(), None);
+
+        // A state file that is gone needs no cover, and neither does a file
+        // that a run of the configuration made.
+        std::fs::remove_file(tree.root.join(INFO)).unwrap();
+        assert_eq!(uncovered(&unaware, &archive_of(&[])), None);
+        let full = compile(&tree, &MODE_A, &["dist/a.js", "dist/b.js"]);
+        assert!(full.state.is_empty());
+        assert_eq!(
+            uncovered_state(&tree.record(&MODE_A), &unaware, &tree.root, &archive_of(&[])),
+            None
+        );
+    }
+
+    /// Each mode of a tool writes one common file. Its entry stays in the
+    /// record of the mode that wrote it last: the scan before a run drops
+    /// it from the others, whose records are then no longer whole, and
+    /// deletes a record that holds nothing. So a scan looks at a file once,
+    /// however many modes wrote it.
+    #[test]
+    fn a_scan_drops_the_entries_of_files_that_are_no_longer_as_recorded() {
+        let tree = Worktree::new();
+        run_mode_beside(&tree, &MODE_A, "a");
+        run_mode_beside(&tree, &MODE_B, "b");
+        // Nothing scanned the records since mode b wrote the common file.
+        assert_eq!(paths(&tree.record(&MODE_A)), ["out/a.txt", "out/index.txt"]);
+        assert!(tree.record(&MODE_A).is_whole());
+
+        run_mode_beside(&tree, &MODE_C, "c");
+        assert_eq!(paths(&tree.record(&MODE_A)), ["out/a.txt"]);
+        assert!(!tree.record(&MODE_A).is_whole());
+        // Mode b's entry was as recorded when the run of mode c started.
+        assert_eq!(paths(&tree.record(&MODE_B)), ["out/b.txt", "out/index.txt"]);
+        assert_eq!(paths(&tree.record(&MODE_C)), ["out/c.txt", "out/index.txt"]);
+
+        let index = tree.root.join("out/index.txt");
+        let looked = owned::looks::at(&index);
+        let scanned = tree.cache.intact_outputs_of(b"build", &tree.root);
+        assert_eq!(owned::looks::at(&index) - looked, 1);
+        assert_eq!(paths(&tree.record(&MODE_B)), ["out/b.txt"]);
+        assert_eq!(scanned.siblings_of(&MODE_C).len(), 2);
+
+        // A mode whose files are all gone keeps no record.
+        std::fs::remove_file(tree.root.join("out/a.txt")).unwrap();
+        tree.cache.intact_outputs_of(b"build", &tree.root);
+        assert!(tree.record(&MODE_A).is_empty());
+        let recorded = task_outputs(&tree.cache.store, tree.cache.worktree.as_str(), b"build");
+        let configs: Vec<Digest> = recorded.iter().map(|(config, _)| *config).collect();
+        assert_eq!(configs, [MODE_B, MODE_C]);
+    }
+
+    /// A restore scans the records of the task's other configurations: it
+    /// drops the entries of the files it removes, and of the files that
+    /// changed.
+    #[test]
+    fn a_restore_drops_the_entries_of_the_files_it_removes() {
+        let tree = Worktree::new();
+        run_mode_beside(&tree, &MODE_B, "b");
+        // Mode a empties the folder, so its result tells a hit to remove
+        // the files of the other modes.
+        let cleaning = run_mode(&tree, &MODE_A, "a");
+        assert_eq!(cleaning.seen("out"), Some(Seen::Cleans));
+        run_mode_beside(&tree, &MODE_B, "b");
+        run_mode_beside(&tree, &MODE_C, "c");
+        assert_eq!(paths(&tree.record(&MODE_B)), ["out/b.txt", "out/index.txt"]);
+
+        tree.hit(b"build", &MODE_A, &cleaning);
+        assert_eq!(tree.files("out"), ["a.txt", "index.txt"]);
+        // Mode b's common file had changed, and the hit removed its other
+        // file. Mode c keeps the entry of the common file until the next
+        // scan finds that the hit wrote it.
+        assert!(tree.record(&MODE_B).is_empty());
+        assert_eq!(paths(&tree.record(&MODE_C)), ["out/index.txt"]);
+        assert!(!tree.record(&MODE_C).is_whole());
+        tree.cache.intact_outputs_of(b"build", &tree.root);
+        assert!(tree.record(&MODE_C).is_empty());
     }
 
     fn tracked_env_changed(name: &str) -> Change {

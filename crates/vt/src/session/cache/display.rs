@@ -28,6 +28,9 @@ pub fn format_change(change: &Change) -> Str {
         Change::OutputFolder { folder } => {
             vt_str::format!("'{folder}' holds another run's outputs")
         }
+        Change::UncoveredState { path } => {
+            vt_str::format!("'{path}' holds state the cached result doesn't cover")
+        }
     }
 }
 
@@ -209,6 +212,21 @@ mod tests {
             format_cache_status_inline(&miss(vec![folder("dist/client")]), RunKind::Real)
                 .as_deref(),
             Some("○ cache miss: 'dist/client' holds another run's outputs, executing")
+        );
+    }
+
+    /// A tool's state file is in the tree, and the cached run knows nothing
+    /// about it.
+    #[test]
+    fn uncovered_state_change_names_the_file() {
+        let path = vt_path::RelativePathBuf::new("tsconfig.tsbuildinfo").unwrap();
+        assert_eq!(
+            format_cache_status_inline(&miss(vec![Change::UncoveredState { path }]), RunKind::Real)
+                .as_deref(),
+            Some(
+                "○ cache miss: 'tsconfig.tsbuildinfo' holds state the cached result doesn't \
+                 cover, executing"
+            )
         );
     }
 

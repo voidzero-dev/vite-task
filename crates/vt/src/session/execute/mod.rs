@@ -39,7 +39,7 @@ use self::{
 use super::{
     cache::{
         BaselineDetails, CacheHit, CacheHitSource, ExecutionCache, FileCheck, IntactOutputs,
-        Missed, owned::Stamps,
+        Missed, fs_facts::Reference, owned::Stamps,
     },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
@@ -123,6 +123,10 @@ struct CacheState<'a> {
     /// started, to tell what the run does to them (see
     /// [`ExecutionCache::intact_outputs`]).
     intact_outputs: IntactOutputs,
+    /// For a task with inferred outputs: a time before the task started, to
+    /// tell the files it makes from those that were there. `None` if the
+    /// file system gave none.
+    reference: Option<Reference>,
 }
 
 /// The IPC server's driver future: resolves with the recorded reports after
@@ -181,6 +185,7 @@ impl<'a> ExecutionMode<'a> {
         globbed_inputs: BTreeMap<RelativePathBuf, u64>,
         cache: &ExecutionCache,
         workspace_root: &AbsolutePath,
+        reference: Option<Reference>,
     ) -> Result<Self, ExecutionError> {
         let Some(metadata) = cache_metadata else {
             return Ok(Self::Uncached {
@@ -223,6 +228,7 @@ impl<'a> ExecutionMode<'a> {
                 tracking,
                 outputs_before,
                 intact_outputs,
+                reference,
             }),
         })
     }
@@ -563,6 +569,14 @@ async fn run(
         outcome: SpawnLeafOutcome::SpawnError(err),
     };
 
+    // A task whose outputs are inferred may carry state from run to run in
+    // a file it reads and writes. Whether a run made such a file goes by the
+    // file's creation time, against a time taken before the task starts.
+    let reference = match cache_metadata {
+        Some(metadata) if metadata.output_config.includes_auto => Reference::take(cache_dir).await,
+        _ => None,
+    };
+
     // 4. Fold the cache/fspy/stdio decisions into the typed mode.
     let mode = match ExecutionMode::build(
         cache_metadata,
@@ -570,6 +584,7 @@ async fn run(
         globbed_inputs,
         cache,
         workspace_root,
+        reference,
     ) {
         Ok(mode) => mode,
         Err(err) => return Err(spawn_err(spawn_cache_status, err)),

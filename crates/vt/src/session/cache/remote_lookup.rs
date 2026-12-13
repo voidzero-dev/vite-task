@@ -53,8 +53,8 @@ use vt_remote_cache::{Class, Entry};
 use vt_str::Str;
 
 use super::{
-    BaselineDetails, CacheEntryKey, CacheEntryValue, CacheHit, CacheHitSource, CacheMiss,
-    Comparison, Computed, ExecutionCache, FinishOrder, LateMissReason, Located, Lookup,
+    ArchiveFiles, BaselineDetails, CacheEntryKey, CacheEntryValue, CacheHit, CacheHitSource,
+    CacheMiss, Comparison, Computed, ExecutionCache, FinishOrder, LateMissReason, Located, Lookup,
     MAX_CANDIDATES, Missed, deserialize_cache, list_outputs,
     model::{self, Digest, TrustClass},
     remote::{
@@ -813,7 +813,7 @@ impl ExecutionCache {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(lookup.weak, Arc::clone(view));
         }
-        let Some(Found { mut value, blob_id, mut baseline, used, selector }) = found else {
+        let Some(Found { value, blob_id, baseline, used, selector }) = found else {
             return Err(match miss {
                 Some(miss) => miss.into(),
                 None if explain => {
@@ -825,58 +825,95 @@ impl ExecutionCache {
         let located = Located { used, pre_run: lookup.pre_run, selector, view };
         // A result has an archive exactly when it has a blob to download, so
         // the hit a dry run shows says whether it restores outputs. Without
-        // the archive, nothing tells which folders the result writes to, so
-        // a dry run doesn't check them against the outputs of the task's
-        // other configurations: a real run may refuse the hit it shows.
+        // the archive, nothing tells which files the result holds and which
+        // folders it writes to, so a dry run checks them neither against the
+        // state that the task's tools keep in the workspace nor against the
+        // outputs of the task's other configurations: a real run may refuse
+        // the hit it shows.
         if lookup.run_kind == RunKind::Dry {
-            return Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located });
+            return Ok(CacheHit {
+                value,
+                source: CacheHitSource::Remote,
+                baseline,
+                located,
+                archive_files: None,
+            });
         }
 
-        if let Some(blob_id) = blob_id {
+        self.hit_in_tree(&endpoint, lookup, value, blob_id, baseline, located, cancel_token).await
+    }
+
+    /// The hit of a real run on the remote result `value`, which has outputs
+    /// if it has the blob `blob_id`: download the archive, then check the
+    /// result against the workspace as a local lookup does.
+    #[expect(clippy::too_many_arguments, reason = "what one remote hit is made of")]
+    async fn hit_in_tree(
+        &self,
+        endpoint: &Arc<RemoteEndpoint>,
+        lookup: &Arc<Lookup>,
+        mut value: CacheEntryValue,
+        blob_id: Option<Str>,
+        mut baseline: Option<Arc<BaselineDetails>>,
+        located: Located,
+        cancel_token: &CancellationToken,
+    ) -> Result<CacheHit, Missed> {
+        let used = &located.used;
+        let archive_path = if let Some(blob_id) = blob_id {
             let name = model::archive_name(used.trust, &used.strong, &used.envs);
-            let archive_path = self.store.dir().join(name.as_str());
+            let path = self.store.dir().join(name.as_str());
             endpoint
-                .download_archive(&blob_id, &archive_path, cancel_token)
+                .download_archive(&blob_id, &path, cancel_token)
                 .await
                 .map_err(ReadError::into_miss)?;
             value.output_archive = Some(name);
-            // With the archive here, the lookup can tell whether the result
-            // writes next to an output of another configuration that its
-            // run tells nothing about. If so the task runs, and its result
-            // takes the archive's place in the local store.
-            let refused;
-            (refused, value) = self.unknown_folder(lookup, used.envs, value, cancel_token).await?;
-            if let Some(folder) = refused {
-                let comparison = Lookup::refused(&value, folder).with_baseline(baseline);
-                return Err(CacheMiss::Changed(comparison).into());
-            }
-            // Now that the archive is here, `-vv` lists its files, as for a
-            // local hit. If the run is cancelled meanwhile, it isn't reported.
-            if let Some(details) = baseline {
-                let outputs = self
-                    .run_off_thread(cancel_token, move || list_outputs(&archive_path))
-                    .await
-                    .flatten();
-                baseline =
-                    Some(Arc::new(BaselineDetails { outputs, ..BaselineDetails::clone(&details) }));
-            }
+            Some(path)
+        } else {
+            None
+        };
+        // With the archive here, the lookup can tell whether the result
+        // covers the state that the task's tools keep in the workspace, and
+        // whether it writes next to an output of another configuration that
+        // its run tells nothing about. If not the task runs, and its result
+        // takes the archive's place in the local store.
+        let (refused, archive_files);
+        (refused, value, archive_files) =
+            self.refused_in_tree(lookup, used.envs, value, cancel_token).await?;
+        if let Some(refused) = refused {
+            return Err(CacheMiss::Changed(refused.with_baseline(baseline)).into());
         }
-        Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located })
+        // Now that the archive is here, `-vv` lists its files, as for a
+        // local hit. If the run is cancelled meanwhile, it isn't reported.
+        if let Some(archive_path) = archive_path
+            && let Some(details) = baseline.take()
+        {
+            let outputs = self
+                .run_off_thread(cancel_token, move || list_outputs(&archive_path))
+                .await
+                .flatten();
+            baseline =
+                Some(Arc::new(BaselineDetails { outputs, ..BaselineDetails::clone(&details) }));
+        }
+        Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located, archive_files })
     }
 
-    /// [`Lookup::unknown_folder`] for `value`, a result of the configuration
-    /// that `envs` names whose archive is in the store, off the scheduler's
-    /// thread. Returns `value` with the answer.
-    async fn unknown_folder(
+    /// [`Lookup::refused_in_tree`] for `value`, a result of the
+    /// configuration that `envs` names whose archive is in the store, off
+    /// the scheduler's thread. Returns `value` with the answer, and with
+    /// the files of its archive if the check listed them.
+    async fn refused_in_tree(
         &self,
         lookup: &Arc<Lookup>,
         envs: Digest,
         value: CacheEntryValue,
         cancel_token: &CancellationToken,
-    ) -> Result<(Option<RelativePathBuf>, CacheEntryValue), Missed> {
+    ) -> Result<(Option<Comparison>, CacheEntryValue, Option<Vec<RelativePathBuf>>), Missed> {
         let (store, worktree, shared) =
             (Arc::clone(&self.store), self.worktree.clone(), Arc::clone(lookup));
-        let work = move || (shared.unknown_folder(&store, &worktree, &envs, &value), value);
+        let work = move || {
+            let archive = ArchiveFiles::of(store.dir(), &value);
+            let refused = shared.refused_in_tree(&store, &worktree, &envs, &value, &archive);
+            (refused, value, archive.into_listed())
+        };
         self.run_off_thread(cancel_token, work)
             .await
             .ok_or_else(|| ReadError::Cancelled.into_miss().into())

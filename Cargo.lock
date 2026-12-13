@@ -5293,6 +5293,7 @@ dependencies = [
  "rayon",
  "rusqlite",
  "rustc-hash",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

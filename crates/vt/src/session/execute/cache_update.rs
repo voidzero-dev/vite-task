@@ -32,7 +32,8 @@ use crate::{
         cache::{
             CacheEntryValue, ExecutionCache, RecordedRun, archive,
             model::{self, Origin},
-            owned::{self, FinishedRun, OwnedOutputs, Stamps},
+            owned::{self, Accesses, FinishedRun, OutputFilter, OwnedOutputs, Stamps},
+            state::{Classified, StateFile, Tracked},
         },
         event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
     },
@@ -54,6 +55,17 @@ struct TrackingOutcome {
     /// The `path_writes` that the task also read, listed or looked at,
     /// whatever its input config leaves out.
     read_writes: FxHashSet<RelativePathBuf>,
+    /// Every path the task read, listed or looked at, whatever its input
+    /// config leaves out.
+    reads: HashMap<RelativePathBuf, PathRead>,
+    /// `rebuildable`'s written files that the task also read, whatever its
+    /// input and output config leave out, without the paths its tools
+    /// reported as ignored outputs: the files that may carry state from run
+    /// to run (see [`crate::session::cache::state`]). Empty when
+    /// `output_config.includes_auto` is false.
+    read_written: FxHashSet<RelativePathBuf>,
+    /// The paths the task renamed a file or a folder to.
+    rename_targets: FxHashSet<RelativePathBuf>,
     /// What the task can rebuild, from every write, rename target and mkdir
     /// fspy recorded before output exclusions and `ignoreOutput` paths are
     /// applied, with the files under a renamed folder in place of the folder.
@@ -181,6 +193,24 @@ pub(super) fn observe(
         .outputs_before
         .as_ref()
         .zip(globbed_outputs.as_ref().and_then(|outputs| outputs.as_ref().ok()));
+    // A path that the task read and didn't write may be state that an
+    // earlier run recorded, which the task then read without changing it.
+    let read_only = |path: &RelativePathBuf| {
+        fspy_outcome.as_ref().is_some_and(|outcome| {
+            outcome.reads.contains_key(path) && !outcome.rebuildable.written().contains(path)
+        }) && !is_ignored(path, &ignored_output_rels)
+    };
+    let accesses = match &fspy_outcome {
+        _ if !output_config.includes_auto => Accesses::NotInferred,
+        None => Accesses::Unrecorded,
+        Some(outcome) => Accesses::Recorded(Tracked {
+            read_written: &outcome.read_written,
+            read_only: &read_only,
+            outputs: &outcome.path_writes,
+            rename_targets: &outcome.rename_targets,
+            reference: state.reference,
+        }),
+    };
     let recorded = envs.and_then(|envs| {
         cache.record_owned_outputs(
             metadata,
@@ -192,6 +222,7 @@ pub(super) fn observe(
                     .map(|outcome| (&outcome.path_writes, &outcome.read_writes)),
                 ignored_outputs: Some(&ignored_output_rels),
                 failed,
+                accesses,
             },
             &state.intact_outputs,
             workspace_root,
@@ -271,6 +302,7 @@ pub(super) async fn update_cache(
         tracking,
         outputs_before: _,
         intact_outputs: _,
+        reference: _,
     } = state;
     let fspy = tracking.fspy.as_ref();
 
@@ -293,10 +325,17 @@ pub(super) async fn update_cache(
     } = observed;
     // Without a record, the result tells nothing about the files of the
     // run's siblings, and a lookup refuses it next to one.
-    let (owned_outputs, folders) = match recorded {
-        Some(RecordedRun { owned, folders }) => (Some(owned), folders),
-        None => (None, BTreeMap::new()),
+    let (owned_outputs, folders, classified) = match recorded {
+        Some(RecordedRun { owned, folders, classified }) => (Some(owned), folders, classified),
+        None => (None, BTreeMap::new(), None),
     };
+    // Whether the result is bound to this tree (see
+    // `crate::session::cache::state`). Without a classification, nothing
+    // tells whether the archive of a task with inferred outputs holds every
+    // file its outputs go with.
+    let bound = classified
+        .as_ref()
+        .map_or(metadata.output_config.includes_auto, |classified| !classified.whole);
 
     if fspy_outcome.is_none() && fspy.is_some() {
         // Task requested fspy auto-inference but this binary was built without
@@ -335,12 +374,13 @@ pub(super) async fn update_cache(
         Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
     };
 
-    let ArchivedOutputs { archive: output_archive, left_in_place } =
+    let ArchivedOutputs { archive: output_archive, left_in_place, state } =
         match collect_and_archive_outputs(
             &metadata.output_config,
             fspy_outcome.as_ref(),
             globbed_outputs,
             owned_outputs.as_ref(),
+            classified.as_ref(),
             workspace_root,
             cache_dir,
         ) {
@@ -361,6 +401,8 @@ pub(super) async fn update_cache(
         output_archive,
         left_in_place,
         folders,
+        state,
+        bound,
         // Set when the result is recorded.
         origin: Origin::unknown(),
     };
@@ -378,7 +420,9 @@ pub(super) async fn update_cache(
 /// `cfg(not(fspy))` build this is always `None`, and [`update_cache`]
 /// short-circuits to `FspyUnsupported` when tracking was needed.
 ///
-/// `read_writes` is taken from every read, before the input filters below.
+/// `read_writes`, `reads` and `read_written` are taken from every read,
+/// before the input filters below, and `read_written` from every written
+/// file too, before the output filters.
 ///
 /// `path_reads` is gated on `input_config.includes_auto`, filtered by
 /// user-configured input negatives, and by tool-reported `ignoreInput` paths.
@@ -409,6 +453,7 @@ fn observe_fspy(
 
         path_accesses.map(|raw| {
             let tracked = TrackedPathAccesses::from_raw(raw, workspace_root, cache_root);
+            let rename_targets = tracked.rename_targets.clone();
             let mut rebuildable = Rebuildable::new(
                 tracked.path_writes,
                 tracked.rename_targets,
@@ -467,11 +512,26 @@ fn observe_fspy(
                 .filter(|path| tracked.path_reads.contains_key(*path))
                 .cloned()
                 .collect();
+            let read_written = if metadata.output_config.includes_auto {
+                let written = rebuildable.written().iter();
+                written
+                    .filter(|path| {
+                        tracked.path_reads.contains_key(*path)
+                            && !is_ignored(path, ignored_output_rels)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                FxHashSet::default()
+            };
             TrackingOutcome {
                 path_reads: filtered_path_reads,
                 path_writes,
                 empty_folders: filter_outputs(rebuildable.empty_folders()),
                 read_writes,
+                reads: tracked.path_reads,
+                read_written,
+                rename_targets,
                 rebuildable,
             }
         })
@@ -594,6 +654,9 @@ struct ArchivedOutputs {
     /// The files the run left in place, each with its content hash (see
     /// [`CacheEntryValue::left_in_place`]).
     left_in_place: BTreeMap<RelativePathBuf, u64>,
+    /// The files that carried state into the run (see
+    /// [`CacheEntryValue::state`]).
+    state: BTreeMap<RelativePathBuf, StateFile>,
 }
 
 /// Collect output files and create a tar.zst archive in the cache directory.
@@ -626,11 +689,19 @@ struct ArchivedOutputs {
 /// The empty folders the task made are archived as folders, filtered the
 /// same way: all of them when `output_config.includes_auto`, otherwise those
 /// a positive output glob matches, since the glob walk yields files only.
+///
+/// `classified` tells which files carried state into the run, for a task
+/// with inferred outputs (see [`crate::session::cache::state`]). The result
+/// names each with its content hash and whether the archive holds it. The
+/// archive of a whole result also takes the state that the run read without
+/// writing it, where the `output` config takes the file: a hit in another
+/// tree needs the state that the outputs go with.
 fn collect_and_archive_outputs(
     output_config: &ResolvedGlobConfig,
     tracking: Option<&TrackingOutcome>,
     globbed_outputs: Option<anyhow::Result<Vec<RelativePathBuf>>>,
     owned_outputs: Option<&OwnedOutputs>,
+    classified: Option<&Classified>,
     workspace_root: &AbsolutePath,
     cache_dir: &AbsolutePath,
 ) -> anyhow::Result<ArchivedOutputs> {
@@ -666,8 +737,23 @@ fn collect_and_archive_outputs(
         }
     }
 
+    let mut state = BTreeMap::new();
+    if let Some(classified) = classified {
+        if classified.whole && !classified.read_only.is_empty() {
+            let filter = OutputFilter::new(output_config)?;
+            let taken = classified.read_only.iter().filter(|path| filter.takes(path));
+            output_files.extend(taken.cloned());
+        }
+        for path in &classified.state {
+            let hash = glob::hash_file_content(&workspace_root.join(path.as_str()))
+                .inspect_err(|err| tracing::debug!(?err, %path, "failed to hash a state file"))
+                .ok();
+            state.insert(path.clone(), StateFile { hash, archived: output_files.contains(path) });
+        }
+    }
+
     if output_files.is_empty() && output_folders.is_empty() {
-        return Ok(ArchivedOutputs { archive: None, left_in_place });
+        return Ok(ArchivedOutputs { archive: None, left_in_place, state });
     }
 
     let mut sorted_files: Vec<RelativePathBuf> = output_files.into_iter().collect();
@@ -693,12 +779,12 @@ fn collect_and_archive_outputs(
         "archived the outputs"
     );
 
-    Ok(ArchivedOutputs { archive: Some(archive_name), left_in_place })
+    Ok(ArchivedOutputs { archive: Some(archive_name), left_in_place, state })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, sync::Arc};
+    use std::{collections::BTreeSet, fs, sync::Arc};
 
     use rustc_hash::FxHashSet;
     use tempfile::TempDir;
@@ -707,7 +793,7 @@ mod tests {
     use vt_str::Str;
 
     use super::{
-        ArchivedOutputs, BTreeMap, FinishedRun, HashMap, OwnedOutputs, Rebuildable,
+        ArchivedOutputs, BTreeMap, Classified, FinishedRun, HashMap, OwnedOutputs, Rebuildable,
         TrackingOutcome, archive, collect_and_archive_outputs, glob::hash_file_content,
         normalize_ignored_paths,
     };
@@ -773,12 +859,22 @@ mod tests {
             path_writes: paths(written),
             empty_folders: FxHashSet::default(),
             read_writes: FxHashSet::default(),
+            reads: HashMap::default(),
+            read_written: FxHashSet::default(),
+            rename_targets: FxHashSet::default(),
             rebuildable: Rebuildable::default(),
         };
         let (_cache, cache_dir) = workspace();
-        let ArchivedOutputs { archive, left_in_place } =
-            collect_and_archive_outputs(config, Some(&tracking), None, owned, root, &cache_dir)
-                .unwrap();
+        let ArchivedOutputs { archive, left_in_place, state: _ } = collect_and_archive_outputs(
+            config,
+            Some(&tracking),
+            None,
+            owned,
+            None,
+            root,
+            &cache_dir,
+        )
+        .unwrap();
         let files = archive
             .map(|name| archive::list_output_files(&cache_dir.join(name.as_str())).unwrap())
             .unwrap_or_default();
@@ -854,6 +950,107 @@ mod tests {
         assert_eq!(archived, ["dist/server/index.js"]);
     }
 
+    /// What [`super::update_cache`] archives of a run that wrote `written`
+    /// and that `classified` describes: the files the archive holds, and the
+    /// state files the result names, each with whether the archive holds it.
+    fn archived_state(
+        root: &AbsolutePath,
+        config: &ResolvedGlobConfig,
+        written: &[&str],
+        classified: &Classified,
+    ) -> (Vec<Str>, Vec<(Str, bool)>) {
+        let tracking = TrackingOutcome {
+            path_reads: HashMap::default(),
+            path_writes: paths(written),
+            empty_folders: FxHashSet::default(),
+            read_writes: FxHashSet::default(),
+            reads: HashMap::default(),
+            read_written: FxHashSet::default(),
+            rename_targets: FxHashSet::default(),
+            rebuildable: Rebuildable::default(),
+        };
+        let (_cache, cache_dir) = workspace();
+        let ArchivedOutputs { archive, state, .. } = collect_and_archive_outputs(
+            config,
+            Some(&tracking),
+            None,
+            None,
+            Some(classified),
+            root,
+            &cache_dir,
+        )
+        .unwrap();
+        let files = archive
+            .map(|name| archive::list_output_files(&cache_dir.join(name.as_str())).unwrap())
+            .unwrap_or_default();
+        let state = state
+            .into_iter()
+            .map(|(path, file)| {
+                let hash = hash_file_content(&root.join(path.as_str())).ok();
+                assert_eq!(file.hash, hash, "{path}");
+                (Str::from(path.as_str()), file.archived)
+            })
+            .collect();
+        (files, state)
+    }
+
+    /// A result names the files that carried state into its run, each with
+    /// the hash of its content. The archive holds the ones the run wrote. It
+    /// also takes the ones the run only read, if the result is whole and the
+    /// `output` config takes the file: a hit in another tree needs the state
+    /// its outputs go with.
+    #[test]
+    fn a_result_names_the_state_files_of_its_run() {
+        let (_tmp, root) = workspace();
+        write(&root, "dist/b.js", "b");
+        write(&root, "tool.info", "info");
+        write(&root, "other.info", "other");
+        let rel = |path: &&str| RelativePathBuf::new(*path).unwrap();
+        let classified = |state: &[&str], read_only: &[&str], whole| Classified {
+            made: BTreeSet::new(),
+            state: state.iter().map(rel).collect(),
+            read_only: read_only.iter().map(rel).collect(),
+            whole,
+        };
+        let config = output_config(true, &[]);
+        let info = |archived| (Str::from("tool.info"), archived);
+
+        // The run wrote the state file: the archive holds it either way.
+        let written = ["dist/b.js", "tool.info"];
+        for whole in [true, false] {
+            let (files, state) =
+                archived_state(&root, &config, &written, &classified(&["tool.info"], &[], whole));
+            assert_eq!(files, written);
+            assert_eq!(state, [info(true)]);
+        }
+
+        // The run only read it: the archive of a whole result takes it, and
+        // a result that is bound to its tree leaves it there.
+        let read = classified(&["tool.info"], &["tool.info"], true);
+        let (files, state) = archived_state(&root, &config, &["dist/b.js"], &read);
+        assert_eq!(files, written);
+        assert_eq!(state, [info(true)]);
+        let bound = Classified { whole: false, ..read.clone() };
+        let (files, state) = archived_state(&root, &config, &["dist/b.js"], &bound);
+        assert_eq!(files, ["dist/b.js"]);
+        assert_eq!(state, [info(false)]);
+
+        // An output glob that leaves the file out keeps it out of the
+        // archive, and the result still names it.
+        let config = output_config(true, &["*.info"]);
+        let (files, state) = archived_state(&root, &config, &["dist/b.js"], &read);
+        assert_eq!(files, ["dist/b.js"]);
+        assert_eq!(state, [info(false)]);
+
+        // A state file that is gone by now has no hash, so nothing matches
+        // it.
+        let config = output_config(true, &[]);
+        let gone = classified(&["gone.info", "other.info"], &[], false);
+        let (files, state) = archived_state(&root, &config, &["dist/b.js"], &gone);
+        assert_eq!(files, ["dist/b.js"]);
+        assert_eq!(state, [(Str::from("gone.info"), false), (Str::from("other.info"), false)]);
+    }
+
     /// A failed run stores no result. The successful run after it leaves a
     /// file the failed run wrote: its archive doesn't hold that file, and
     /// its result names the file with the hash of its content. So does the
@@ -921,15 +1118,19 @@ mod tests {
             path_writes: FxHashSet::default(),
             empty_folders: FxHashSet::default(),
             read_writes: FxHashSet::default(),
+            reads: HashMap::default(),
+            read_written: FxHashSet::default(),
+            rename_targets: FxHashSet::default(),
             rebuildable: Rebuildable::default(),
         };
         let (_cache, cache_dir) = workspace();
         let globbed = Some(Ok(vec![RelativePathBuf::new("dist/matched.js").unwrap()]));
-        let ArchivedOutputs { archive, left_in_place } = collect_and_archive_outputs(
+        let ArchivedOutputs { archive, left_in_place, state: _ } = collect_and_archive_outputs(
             &config,
             Some(&tracking),
             globbed,
             Some(&failed),
+            None,
             &root,
             &cache_dir,
         )

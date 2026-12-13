@@ -27,6 +27,25 @@
       "cache": {
         "input": [{ "auto": true }, "!dist", "!dist/**", "!tsconfig.tsbuildinfo"]
       }
+    },
+    "build-explicit": {
+      "command": "tsc --incremental",
+      "cache": {
+        "input": ["src/**", "tsconfig.json"]
+      }
+    },
+    "check-explicit": {
+      "command": "tsc --incremental --pretty false",
+      "cache": {
+        "input": ["src/**", "tsconfig.json"]
+      }
+    },
+    "build-explicit-globs": {
+      "command": "tsc --incremental",
+      "cache": {
+        "input": ["src/**", "tsconfig.json"],
+        "output": [{ "auto": true }, "dist/**"]
+      }
     }
   }
 }

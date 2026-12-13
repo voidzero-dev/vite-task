@@ -24,6 +24,9 @@ const USAGE: &str = "Usage: vtt fs <op> <arg>... [<op> <arg>...]...";
 /// - `rm <path>`: remove the file, or the folder and everything in it, like
 ///   `rm -r`. A missing path isn't an error, like a tool cleaning its output
 ///   folder.
+/// - `clean <dir>`: look at each entry of the folder, then remove it, and
+///   keep the folder, like a bundler that empties its output folder before
+///   it writes. A missing folder isn't an error.
 /// - `rm-listed <file>`: remove each path that a line of the file names, as
 ///   `rm` does, like a tool whose config says which folders it empties
 ///   before it writes. An empty file removes nothing.
@@ -58,6 +61,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ["list", dir, rest @ ..] => (allow_missing(list(dir)), rest),
             ["walk", dir, rest @ ..] => (allow_missing(walk(Path::new(dir))), rest),
             ["rm", path, rest @ ..] => (allow_missing(remove(path)), rest),
+            ["clean", dir, rest @ ..] => (allow_missing(clean(Path::new(dir))), rest),
             ["rm-listed", file, rest @ ..] => (remove_listed(file), rest),
             ["mkdir", dir, rest @ ..] => (fs::create_dir_all(dir), rest),
             ["rename", from, to, rest @ ..] => (fs::rename(from, to), rest),
@@ -121,6 +125,18 @@ fn remove(path: &str) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+fn clean(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if fs::symlink_metadata(&path)?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_listed(file: &str) -> io::Result<()> {

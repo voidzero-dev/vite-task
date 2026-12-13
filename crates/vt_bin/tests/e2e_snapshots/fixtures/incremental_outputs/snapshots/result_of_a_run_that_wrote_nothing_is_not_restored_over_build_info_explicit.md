@@ -1,0 +1,77 @@
+# result_of_a_run_that_wrote_nothing_is_not_restored_over_build_info_explicit
+
+The task names its inputs, so the compiler's build info isn't one of them. After `vt cache clean` a build finds everything up to date and writes nothing, so its result holds no file and doesn't name the build info. Once a later build shows that the task keeps build info, that result is no longer used next to it: the task runs.
+
+## `vt run build-explicit`
+
+the first build writes `dist/a.js` and `dist/b.js`
+
+```
+$ tsc --incremental
+```
+
+## `vt cache clean`
+
+the store is emptied, and the compiler's files stay
+
+```
+```
+
+## `vt run build-explicit`
+
+nothing changed: the compiler writes nothing
+
+```
+$ tsc --incremental
+```
+
+## `vtt replace-file-content src/a.ts 10 20`
+
+only `src/a.ts` changes
+
+```
+```
+
+## `vt run build-explicit`
+
+the build writes `dist/a.js`
+
+```
+$ tsc --incremental ○ cache miss: 'src/a.ts' modified, executing
+```
+
+## `node dist/b.js`
+
+```
+21
+```
+
+## `vtt replace-file-content src/a.ts 20 10`
+
+back to the first sources
+
+```
+```
+
+## `vt run build-explicit`
+
+the result of the build that wrote nothing isn't used: the task runs
+
+```
+$ tsc --incremental ○ cache miss: 'tsconfig.tsbuildinfo' holds state the cached result doesn't cover, executing
+```
+
+## `vtt list-dir dist`
+
+both outputs are there
+
+```
+a.js
+b.js
+```
+
+## `node dist/b.js`
+
+```
+11
+```

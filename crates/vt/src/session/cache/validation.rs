@@ -11,13 +11,17 @@ use vt_plan::cache_metadata::SpawnFingerprint;
 use super::{
     CacheEntryKey, CacheEntryValue, Change, Checked, EnvMismatch, EnvSource, FileCheck,
     InputChangeKind,
+    state::{InTree, state_changes},
 };
-use crate::session::execute::{fingerprint::SeenPaths, glob::hash_file_content};
+use crate::session::execute::{
+    fingerprint::{PathFingerprint, PathRead, SeenPaths},
+    glob::hash_file_content,
+};
 
 impl CacheEntryValue {
     /// Compare the entry with the current execution: explicit inputs, then
-    /// inferred inputs, then the files its run left in place, and tracked
-    /// environment values against
+    /// inferred inputs, then the files its run left in place and its state
+    /// files, and tracked environment values against
     /// `unfiltered_envs`, the execution's `CacheMetadata::unfiltered_envs`.
     /// `input_negative_globs`, compiled from the entry key's input config,
     /// leave entries out of listings. Returns every env change and, with
@@ -60,6 +64,9 @@ impl CacheEntryValue {
         if changes.is_empty() || file_check != FileCheck::First {
             changes.extend(left_in_place_changes(&self.left_in_place, workspace_root, limit));
         }
+        if changes.is_empty() || file_check != FileCheck::First {
+            changes.extend(self.state_file_changes(workspace_root, limit, seen));
+        }
         let env_changes = self.post_run_fingerprint.env_changes(unfiltered_envs);
         partial |= add_checked(&mut changes, env_changes, "tracked envs")?;
         // Without `-v`, the file check stops at the first changed file.
@@ -77,6 +84,9 @@ impl CacheEntryValue {
     ///   each must be there with the content it had. The result's archive
     ///   doesn't hold them, and the result may be incomplete without them
     ///   (see [`CacheEntryValue::left_in_place`]).
+    /// - The files that carried state into the result's run, against the
+    ///   workspace (see [`CacheEntryValue::state`]): the outputs that a hit
+    ///   leaves must go with the state that is there after it.
     /// - The envs the task's tools asked for, against `unfiltered_envs`, the
     ///   execution's `CacheMetadata::unfiltered_envs`. No key covers them:
     ///   their names are known after the run, and a selector that listed
@@ -108,15 +118,43 @@ impl CacheEntryValue {
             seen,
         );
         let mut partial = add_checked(&mut changes, input_changes, "self-written inputs")?;
+        let limit = if file_check == FileCheck::First { 1 } else { usize::MAX };
         if changes.is_empty() || file_check != FileCheck::First {
-            let limit = if file_check == FileCheck::First { 1 } else { usize::MAX };
             changes.extend(left_in_place_changes(&self.left_in_place, workspace_root, limit));
+        }
+        if changes.is_empty() || file_check != FileCheck::First {
+            changes.extend(self.state_file_changes(workspace_root, limit, seen));
         }
         let env_changes = self.post_run_fingerprint.env_changes(unfiltered_envs);
         partial |= add_checked(&mut changes, env_changes, "tracked envs")?;
         partial |= file_check == FileCheck::First
             && changes.iter().any(|change| matches!(change, Change::File { .. }));
         Ok(Checked { changes, partial })
+    }
+
+    /// The first `limit` of the result's state files that keep a lookup
+    /// from taking it, in path order (see [`state_changes`]): a result that
+    /// is bound to the tree of its run needs each of them under
+    /// `workspace_root` with the content its run left, and any other result
+    /// needs each one that its archive lacks either so or missing. `seen`
+    /// holds the paths the lookup read already.
+    fn state_file_changes(
+        &self,
+        workspace_root: &AbsolutePath,
+        limit: usize,
+        seen: &SeenPaths,
+    ) -> Vec<Change> {
+        let in_tree = |path: &RelativePathBuf| {
+            let read = PathRead { read_dir_entries: false };
+            match seen.fingerprint(workspace_root, path, read) {
+                Ok(PathFingerprint::NotFound) => InTree::Missing,
+                Ok(PathFingerprint::FileContentHash(hash)) => InTree::File(hash),
+                // A file that can't be read isn't known to be the one the
+                // result's run left.
+                Ok(PathFingerprint::Folder(_)) | Err(_) => InTree::Other,
+            }
+        };
+        state_changes(&self.state, self.bound, in_tree, limit)
     }
 }
 
@@ -282,7 +320,10 @@ mod tests {
     use vt_str::Str;
 
     use super::*;
-    use crate::session::{cache::model::Origin, execute::fingerprint::PostRunFingerprint};
+    use crate::session::{
+        cache::{model::Origin, state::StateFile},
+        execute::fingerprint::PostRunFingerprint,
+    };
 
     #[cfg(unix)]
     fn non_utf8_os_string() -> OsString {
@@ -314,6 +355,8 @@ mod tests {
             output_archive: None,
             left_in_place: BTreeMap::new(),
             folders: BTreeMap::new(),
+            state: BTreeMap::new(),
+            bound: false,
             origin: Origin::unknown(),
         };
         let unfiltered_envs = FxHashMap::from_iter([(
@@ -360,6 +403,8 @@ mod tests {
             output_archive: None,
             left_in_place: BTreeMap::new(),
             folders: BTreeMap::new(),
+            state: BTreeMap::new(),
+            bound: false,
             origin: Origin::unknown(),
         };
         let env = |name: &str, value: OsString| {
@@ -412,6 +457,8 @@ mod tests {
             output_archive: None,
             left_in_place: BTreeMap::new(),
             folders: BTreeMap::new(),
+            state: BTreeMap::new(),
+            bound: false,
             origin: Origin::unknown(),
         };
         let workspace_root = vt_path::current_dir().unwrap();
@@ -481,6 +528,8 @@ mod tests {
             output_archive: None,
             left_in_place: BTreeMap::new(),
             folders: BTreeMap::new(),
+            state: BTreeMap::new(),
+            bound: false,
             origin: Origin::unknown(),
         };
         let results = ["a", "b", "c", "d"].map(result);
@@ -537,6 +586,8 @@ mod tests {
                 (rel("dist/b.js"), hash("dist/b.js")),
             ]),
             folders: BTreeMap::new(),
+            state: BTreeMap::new(),
+            bound: false,
             origin: Origin::unknown(),
         };
         let envs = FxHashMap::default();
@@ -595,6 +646,96 @@ mod tests {
         );
     }
 
+    /// A result names the files that carried state into its run. The checks
+    /// of a result that is bound to the tree of its run pass only where each
+    /// is there with the content the run left. Any other result needs that
+    /// of the ones its archive lacks alone, and takes a missing one too: a
+    /// hit of it puts the archived ones in place.
+    #[test]
+    fn checks_compare_the_state_files_of_the_run() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_root = vt_path::AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let rel = |path| RelativePathBuf::new(path).unwrap();
+        let write =
+            |path: &str, content: &str| std::fs::write(workspace_root.join(path), content).unwrap();
+        write("kept.info", "kept");
+        write("tool.info", "info");
+        let hash = |path: &str| Some(hash_file_content(&workspace_root.join(path)).unwrap());
+        // `kept.info` stays out of the archive, and `tool.info` is in it
+        // when `archived`.
+        let result = |bound, archived| CacheEntryValue {
+            post_run_fingerprint: PostRunFingerprint::default(),
+            std_outputs: Arc::new([]),
+            duration: Duration::ZERO,
+            globbed_inputs: BTreeMap::new(),
+            output_archive: None,
+            left_in_place: BTreeMap::new(),
+            folders: BTreeMap::new(),
+            state: BTreeMap::from([
+                (rel("kept.info"), StateFile { hash: hash("kept.info"), archived: false }),
+                (rel("tool.info"), StateFile { hash: hash("tool.info"), archived }),
+            ]),
+            bound,
+            origin: Origin::unknown(),
+        };
+        let results = [result(true, true), result(true, false), result(false, true)];
+        let [bound, bound_unarchived, whole] = &results;
+        let whole_unarchived = result(false, false);
+        let envs = FxHashMap::default();
+        let globs = PathGlobSet::default();
+        let check = |value: &CacheEntryValue, file_check| {
+            let seen = SeenPaths::default();
+            let checked =
+                value.check(&envs, &globs, &workspace_root, None, file_check, &seen).unwrap();
+            let validated = value
+                .validate(&envs, &BTreeMap::new(), &globs, &workspace_root, None, file_check, &seen)
+                .unwrap();
+            assert_eq!(checked.changes, validated.changes);
+            checked.changes
+        };
+        let file = |kind, path| Change::File { kind, path: rel(path) };
+        let modified = |path| file(InputChangeKind::ContentModified, path);
+
+        for value in [bound, bound_unarchived, whole, &whole_unarchived] {
+            assert!(check(value, FileCheck::All).is_empty());
+        }
+
+        // Another build left its state in `tool.info`.
+        write("tool.info", "INFO");
+        assert_eq!(check(bound, FileCheck::All), [modified("tool.info")]);
+        assert_eq!(check(bound_unarchived, FileCheck::All), [modified("tool.info")]);
+        assert_eq!(check(&whole_unarchived, FileCheck::All), [modified("tool.info")]);
+        // A hit of the whole result puts its own `tool.info` in place.
+        assert!(check(whole, FileCheck::All).is_empty());
+
+        // Both changed: the first one without `-v`, every one with it.
+        write("kept.info", "KEPT");
+        let both = [modified("kept.info"), modified("tool.info")];
+        assert_eq!(check(bound, FileCheck::First), both[..1]);
+        assert_eq!(check(bound, FileCheck::All), both);
+        assert_eq!(check(whole, FileCheck::All), both[..1]);
+
+        // A state file that is gone carries nothing into the outputs a hit
+        // of a whole result leaves. A bound result has only some of the
+        // outputs, so it needs the file.
+        std::fs::remove_file(workspace_root.join("kept.info")).unwrap();
+        std::fs::remove_file(workspace_root.join("tool.info")).unwrap();
+        assert!(check(whole, FileCheck::All).is_empty());
+        assert!(check(&whole_unarchived, FileCheck::All).is_empty());
+        let removed = |path| file(InputChangeKind::Removed, path);
+        assert_eq!(check(bound, FileCheck::All), [removed("kept.info"), removed("tool.info")]);
+
+        // A folder at the path isn't the file, and neither is a file whose
+        // content the run couldn't hash.
+        std::fs::create_dir(workspace_root.join("kept.info")).unwrap();
+        assert_eq!(check(whole, FileCheck::All), both[..1]);
+        std::fs::remove_dir(workspace_root.join("kept.info")).unwrap();
+        write("kept.info", "kept");
+        let mut unhashed = whole_unarchived;
+        unhashed.state.insert(rel("kept.info"), StateFile { hash: None, archived: false });
+        assert_eq!(check(&unhashed, FileCheck::All), both[..1]);
+    }
+
     /// Without `-v`, the file check stops at the first changed explicit
     /// input; with it, every one is listed in path order.
     #[test]
@@ -608,6 +749,8 @@ mod tests {
             output_archive: None,
             left_in_place: BTreeMap::new(),
             folders: BTreeMap::new(),
+            state: BTreeMap::new(),
+            bound: false,
             origin: Origin::unknown(),
         };
         let current = BTreeMap::from([(rel("a.txt"), 2), (rel("c.txt"), 1)]);
@@ -677,6 +820,8 @@ mod tests {
             output_archive: None,
             left_in_place: BTreeMap::new(),
             folders: BTreeMap::new(),
+            state: BTreeMap::new(),
+            bound: false,
             origin: Origin::unknown(),
         };
         let validate = |file_check| {

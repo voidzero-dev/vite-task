@@ -462,6 +462,25 @@ type RunPlan = {
                         /** `added` also covers a new file in a directory the task listed. */
                         change: 'added' | 'removed' | 'changed';
                       }
+                    | {
+                        /**
+                         * A folder that the cached run's outputs go into holds an output of
+                         * another run of the task, such as a build in another mode, and the
+                         * cached run doesn't tell whether a run removes that file: it met none
+                         * there. `folder` is relative to the workspace root, `.` for the root.
+                         */
+                        kind: 'outputFolder';
+                        folder: string;
+                      }
+                    | {
+                        /**
+                         * The file holds state that a tool of the task keeps from run to run,
+                         * such as a compiler's build info, and the cached run knows nothing
+                         * about it, so its outputs may not go with the file.
+                         */
+                        kind: 'uncoveredState';
+                        path: string;
+                      }
                   )[];
 
                   /**

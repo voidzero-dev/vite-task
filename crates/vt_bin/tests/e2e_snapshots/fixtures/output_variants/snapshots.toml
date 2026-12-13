@@ -9,9 +9,11 @@
 # `dist/<TARGET>` and copies `bundles/<TARGET>-<MODE>` into it, like a build
 # tool whose targets each build in several modes. `page` removes the paths
 # that `clean.txt` lists and copies `modes/<MODE>` into `pages`, like a build
-# tool whose config file says whether a build empties the output folder. The
-# env is part of each task's configuration, so each value has results of its
-# own.
+# tool whose config file says whether a build empties the output folder.
+# `empty` looks at each entry of `web`, removes it, and writes
+# `web/index.txt` and `web/<MODE>.txt`, like a bundler that empties its
+# output folder before it writes. The env is part of each task's
+# configuration, so each value has results of its own.
 #
 # A result tells what its run did to the outputs of the task's other
 # configurations: removed them from a folder, or left them there. A hit does
@@ -1021,5 +1023,83 @@ steps = [
     "vtt",
     "print-file",
     "pages/index.txt",
+  ],
+]
+
+[[e2e]]
+name = "hit_of_a_tool_that_empties_its_folder_file_by_file_removes_the_other_modes_files"
+comment = """
+`empty` looks at each file in `web` before it removes it, then writes `web/index.txt` again. It reads and writes that file in one run, as a tool does with a file it keeps state in. The run made the file anew, so the file carried nothing into it: the result holds every output of its run, and a hit of it removes the other mode's files as the run did.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "empty",
+  ], envs = [
+    [
+      "MODE",
+      "dev",
+    ],
+  ], comment = "writes `web/index.txt` and `web/dev.txt`" },
+  { argv = [
+    "vt",
+    "run",
+    "empty",
+  ], envs = [
+    [
+      "MODE",
+      "production",
+    ],
+  ], comment = "looks at the files of `dev`, removes them, then writes `web/index.txt` and `web/production.txt`" },
+  { argv = [
+    "vt",
+    "run",
+    "empty",
+  ], envs = [
+    [
+      "MODE",
+      "dev",
+    ],
+  ], comment = "the first result of `dev` came from an empty folder, so nothing shows what its run does next to the files of `production`: the task runs" },
+  { argv = [
+    "vt",
+    "run",
+    "empty",
+  ], envs = [
+    [
+      "MODE",
+      "production",
+    ],
+  ], comment = "a hit, which removes `web/dev.txt` as the run of its result did" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "web",
+  ], comment = "the files of `production` alone" },
+  [
+    "vtt",
+    "print-file",
+    "web/index.txt",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "empty",
+  ], envs = [
+    [
+      "MODE",
+      "dev",
+    ],
+  ], comment = "a hit, which removes `web/production.txt`" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "web",
+  ], comment = "the files of `dev` alone" },
+  [
+    "vtt",
+    "print-file",
+    "web/index.txt",
   ],
 ]

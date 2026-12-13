@@ -539,6 +539,23 @@
             "kind",
             "folder"
           ]
+        },
+        {
+          "description": "A file in the workspace holds state that a tool of the task keeps from run to run, such as a compiler's build info, and the cached run knows nothing about the file, so its outputs may not go with it. The task runs. `path` is relative to the workspace root.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "uncoveredState"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
         }
       ]
     },

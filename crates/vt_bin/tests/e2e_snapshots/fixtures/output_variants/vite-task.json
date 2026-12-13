@@ -31,6 +31,10 @@
     "page": {
       "command": "vtt fs rm-listed clean.txt copy modes/{MODE} pages",
       "cache": { "env": ["MODE"] }
+    },
+    "empty": {
+      "command": "vtt fs mkdir web clean web write web/index.txt {MODE} write web/{MODE}.txt {MODE}",
+      "cache": { "env": ["MODE"], "input": [{ "auto": true }, "!web", "!web/**"] }
     }
   }
 }

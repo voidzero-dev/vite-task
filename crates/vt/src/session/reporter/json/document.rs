@@ -325,6 +325,12 @@ pub enum Change {
     /// removes that file: it met none there. The task runs, and its result tells. `folder` is
     /// relative to the workspace root, `"."` for the root itself.
     OutputFolder { folder: Str },
+
+    /// A file in the workspace holds state that a tool of the task keeps from run to run,
+    /// such as a compiler's build info, and the cached run knows nothing about the file, so
+    /// its outputs may not go with it. The task runs. `path` is relative to the workspace
+    /// root.
+    UncoveredState { path: Str },
 }
 
 /// A task setting that affects caching.
