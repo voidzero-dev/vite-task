@@ -129,8 +129,8 @@ importers:
         specifier: 'catalog:'
         version: 5.0.3(playwright@1.63.0)(vite@8.3.2(@types/node@25.0.3)(esbuild@0.28.1)(yaml@2.9.1))(vitest@5.0.3)
       '@voidzero-dev/vite-plus-remote-cache-cloudflare':
-        specifier: github:voidzero-dev/vite-plus-remote-cache-cloudflare#61b0feeb3727a15b4aae7eacc81a7c0844ccbe52
-        version: https://codeload.github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tar.gz/61b0feeb3727a15b4aae7eacc81a7c0844ccbe52
+        specifier: github:voidzero-dev/vite-plus-remote-cache-cloudflare#c0f7aae8c1817bf4e83ef0b8057694ca30c63a48
+        version: https://codeload.github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tar.gz/c0f7aae8c1817bf4e83ef0b8057694ca30c63a48
       '@voidzero-dev/vite-task-client':
         specifier: workspace:*
         version: link:../vite-task-client
@@ -2127,8 +2127,8 @@ packages:
     os: [linux]
     libc: [musl]
 
-  '@voidzero-dev/vite-plus-remote-cache-cloudflare@https://codeload.github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tar.gz/61b0feeb3727a15b4aae7eacc81a7c0844ccbe52':
-    resolution: {gitHosted: true, integrity: sha512-WjMjzuu538PBUtO+R17i+2mHDIZfD7HzjlJfbM1aIshYvNasi8PDeV+JsUMxEHnyLDNnMXlsRHzDjuAOrdLIcw==, tarball: https://codeload.github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tar.gz/61b0feeb3727a15b4aae7eacc81a7c0844ccbe52}
+  '@voidzero-dev/vite-plus-remote-cache-cloudflare@https://codeload.github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tar.gz/c0f7aae8c1817bf4e83ef0b8057694ca30c63a48':
+    resolution: {gitHosted: true, integrity: sha512-0V73JspmwYxKTpWeTwNEvH0o+3hodOuUTJLSK/V4CjBKgYepWD623No6tldiuV8SLRn7vfyveR2MK0ctVC/Edg==, tarball: https://codeload.github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tar.gz/c0f7aae8c1817bf4e83ef0b8057694ca30c63a48}
     version: 0.0.0
     engines: {node: ^22.18.0 || ^24.11.0 || >=26.0.0}
 
@@ -2597,6 +2597,7 @@ packages:
   dts-resolver@3.0.0:
     resolution: {integrity: sha512-1T1f+z+4tl9XD+m+0HBgWoL/nm0bOIffyWaUuUSBlFg/86IWvfx+wjNaO/ybU0AJzG9/Mi5hBUgGV6zCmWEN7Q==}
     engines: {node: ^22.18.0 || >=24.0.0}
+    deprecated: 'Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration'
     peerDependencies:
       oxc-resolver: '>=11.0.0'
     peerDependenciesMeta:
@@ -2752,8 +2753,8 @@ packages:
   isexe@2.0.0:
     resolution: {integrity: sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw==}
 
-  jose@6.2.19:
-    resolution: {integrity: sha512-NnThKzdK4dJTUQOBoMB0bF3Xmw4EtbFTo4xzeLaoBwcuOdBVDQcKB3/86DUTWjVMXkZOdaqZVo2OU6DllhS+9Q==}
+  jose@6.3.1:
+    resolution: {integrity: sha512-mk93iX+xGxYGLrE4ClUZQ7ejfBIr6BO8ZZJ0/sFHlMAA1lJJRkVTN1eOOf+OWHvX6d0yEAixxyPOE7P6oZhOEg==}
 
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
@@ -5074,9 +5075,9 @@ snapshots:
   '@voidzero-dev/vite-plus-linux-x64-musl@1.1.0':
     optional: true
 
-  '@voidzero-dev/vite-plus-remote-cache-cloudflare@https://codeload.github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tar.gz/61b0feeb3727a15b4aae7eacc81a7c0844ccbe52':
+  '@voidzero-dev/vite-plus-remote-cache-cloudflare@https://codeload.github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tar.gz/c0f7aae8c1817bf4e83ef0b8057694ca30c63a48':
     dependencies:
-      jose: 6.2.19
+      jose: 6.3.1
 
   '@voidzero-dev/vite-plus-win32-arm64-msvc@1.1.0':
     optional: true
@@ -5622,7 +5623,7 @@ snapshots:
 
   isexe@2.0.0: {}
 
-  jose@6.2.19: {}
+  jose@6.3.1: {}
 
   js-tokens@4.0.0: {}
 
