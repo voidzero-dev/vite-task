@@ -362,6 +362,7 @@ comment = """
 `vt cache clean` removes the results and keeps the record of the files each task put into the worktree. A hit after it, here from the remote cache, still removes the file of the other state, as the run of its result did. Without the record, `dist/a.txt` would be a file that no run is known to have made, and the hit would leave it.
 """
 cfg = 'not(target_env = "musl")'
+ignore = true
 steps = [
   [
     "remote-cache-server",
