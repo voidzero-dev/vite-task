@@ -18,7 +18,7 @@
 //! - The alternate signal stack, where the kernel writes each `SIGSYS`
 //!   frame. The kernel gets a stack of the runtime's own, since the target
 //!   may unmap its own while it is still registered, and a thread without
-//!   one gets one (see `altstack`).
+//!   one gets one while it blocks every signal (see `altstack`).
 //! - This process's `exe` link, such as `/proc/self/exe`, which names the
 //!   launcher. `readlink` returns the target's path, and trapped syscalls
 //!   that follow the link get the target's path instead. Another tracked
@@ -355,18 +355,12 @@ extern "C" fn dispatch(
     }
     // SAFETY: a `SYS_SECCOMP` signal carries `_sigsys`.
     let sigsys = unsafe { info._sifields._sigsys };
-    // The handler's own syscalls trap only under the target's filter, inside
-    // a handler, which already has room for the frames of nested traps.
-    let handler_trap = is_launcher_code(sigsys._call_addr.expose_provenance());
-    if !handler_trap {
-        altstack::ensure(context);
-    }
     let nr = sigsys._syscall.cast_unsigned() as usize;
     // The filter traps only native syscalls with numbers.
     let sysno = Sysno::new(nr).filter(|_| sigsys._arch == AUDIT_ARCH);
     let args = context.args();
     if info.si_errno.cast_unsigned() != TRAP_DATA {
-        if handler_trap {
+        if is_launcher_code(sigsys._call_addr.expose_provenance()) {
             return forward(context, Origin::HandlerTrap);
         }
         if let Some(sysno) = sysno {
@@ -699,6 +693,11 @@ unsafe fn sigprocmask(context: &mut Ucontext, args: [usize; 6]) -> isize {
         unsafe {
             core::ptr::with_exposed_provenance_mut::<kernel_sigset_t>(args[2]).write_unaligned(old);
         }
+    }
+    if new | UNBLOCKABLE == u64::MAX {
+        altstack::lend(context);
+    } else {
+        altstack::end_loan(context);
     }
     context.uc_sigmask.sig = [new & !UNBLOCKABLE];
     0

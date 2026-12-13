@@ -90,8 +90,9 @@ working under the target:
 - `sigaltstack` reads and writes a virtual alternate stack. The kernel, which
   writes each `SIGSYS` frame there, gets a stack of the runtime's own, since
   the target may unmap its own while it is still registered. A thread without
-  one gets one at its first trap, which the target sees as disabled, since
-  some code that traps runs on less stack than a frame takes.
+  one gets one while it blocks every signal, as `posix_spawn` does around its
+  clone, which the target sees as disabled, since some code that traps runs
+  on less stack than a frame takes.
 - A `SIGSYS` the runtime didn't raise, from the target's own seccomp filter or
   from `kill`, goes to the virtual disposition: the target's handler runs, or
   an unhandled trap kills the process. A syscall both filters trap reaches the

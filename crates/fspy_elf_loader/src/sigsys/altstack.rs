@@ -17,13 +17,15 @@
 //! The runtime never unmaps these stacks. A thread keeps its stack after
 //! disabling it, and another thread takes it over once its owner has exited.
 //!
-//! A thread without a stack gets one at its first trapped syscall, which the
-//! target sees as disabled: the kernel writes each frame before the handler
-//! switches stacks, and some code that traps runs on less stack than a
-//! frame takes. musl's `posix_spawn` child runs on a few KiB, less than an
-//! `AArch64` frame, and shares its parent's alternate stack. The parent
-//! blocks signals with a trapped syscall before the clone, so the child
-//! inherits a stack whichever thread spawns it.
+//! A thread without a stack gets one while the target blocks every signal,
+//! which the target sees as disabled: the kernel writes each frame before
+//! the handler switches stacks, and some code that traps runs on less stack
+//! than a frame takes. musl's `posix_spawn` child runs on a few KiB, less
+//! than an `AArch64` frame, and shares its parent's alternate stack. Each
+//! `posix_spawn` blocks every signal around the clone, so that no handler
+//! runs on the child's stack, and the parent restores its mask only after
+//! the child has exec'd. While every signal is blocked, none of the
+//! target's handlers runs on the runtime's stack either.
 
 use core::{
     ptr,
@@ -105,15 +107,15 @@ const fn contains(bottom: usize, size: usize, sp: usize) -> bool {
     sp > bottom && sp - bottom <= size
 }
 
-/// Gives the trapping thread a stack if it has none, which the target sees
-/// as disabled. The kernel registers it when the handler returns, as it
-/// registers the interrupted context's stack again.
+/// Gives the thread a stack if it has none, while the target blocks every
+/// signal. The target sees it as disabled. The kernel registers it when the
+/// handler returns, as it registers the interrupted context's stack again.
 ///
 /// A handler on one of the runtime's stacks, which `SS_AUTODISARM` disabled,
 /// keeps it without one: nested frames have room below its own, as
 /// untracked. Another of the thread's stacks may hold the frame of an outer
 /// such handler, which a claim can't tell from a free stack.
-pub fn ensure(context: &mut Ucontext) {
+pub fn lend(context: &mut Ucontext) {
     let sp = context.sp();
     if is_enabled(&context.uc_stack)
         || stacks().any(|altstack| contains(altstack.bottom, altstack.size, sp))
@@ -125,6 +127,22 @@ pub fn ensure(context: &mut Ucontext) {
         // stack it set before.
         altstack.set_target(&DISABLED);
         context.uc_stack = altstack.stack(0);
+    }
+}
+
+/// Takes back the stack that [`lend`] gave the thread, once the target
+/// unblocks a signal. A `vfork` child, which restores its mask before it
+/// execs, keeps its parent's stack: its frames would otherwise land on the
+/// few KiB it runs on.
+pub fn end_loan(context: &mut Ucontext) {
+    let Some(altstack) = find(context.uc_stack.ss_sp.expose_provenance()) else {
+        return;
+    };
+    // A stack the target set records it, and a lent one a disabled stack.
+    if altstack.target().ss_size == 0
+        && current_thread() == Some(altstack.owner.load(Ordering::Relaxed))
+    {
+        context.uc_stack = DISABLED;
     }
 }
 
@@ -246,12 +264,7 @@ fn stacks() -> impl Iterator<Item = &'static Altstack> {
 /// was disabled. Returns `None` if none can be mapped or the thread can't be
 /// identified.
 fn claim(registered: usize, size: usize, sp: usize) -> Option<&'static Altstack> {
-    // The target's filter may fail either, which would give every thread
-    // the same owner.
-    // SAFETY: neither takes arguments.
-    let pid = unsafe { syscalls::syscall0(Sysno::getpid) }.ok()?;
-    // SAFETY: as above.
-    let me = thread_id(pid, unsafe { syscalls::syscall0(Sysno::gettid) }.ok()?);
+    let me = current_thread()?;
     let fits = |altstack: &&Altstack| {
         altstack.size >= size
             && !contains(altstack.bottom, altstack.size, sp)
@@ -259,7 +272,7 @@ fn claim(registered: usize, size: usize, sp: usize) -> Option<&'static Altstack>
     };
     for altstack in stacks().filter(fits) {
         let owner = altstack.owner.load(Ordering::Relaxed);
-        let free = altstack.bottom == registered || owner == me || has_exited(owner, pid);
+        let free = altstack.bottom == registered || owner == me || has_exited(owner, me);
         if free
             && altstack
                 .owner
@@ -300,18 +313,25 @@ fn claim(registered: usize, size: usize, sp: usize) -> Option<&'static Altstack>
     }
 }
 
-/// `pid << 32 | tid`, which identifies a thread across processes.
-const fn thread_id(pid: usize, tid: usize) -> u64 {
-    (pid as u64) << 32 | tid as u64
+/// `pid << 32 | tid` of the calling thread, which identifies it across
+/// processes. `None` if the target's filter fails either call, which would
+/// give every thread the same one.
+fn current_thread() -> Option<u64> {
+    // SAFETY: neither takes arguments.
+    let pid = unsafe { syscalls::syscall0(Sysno::getpid) }.ok()?;
+    // SAFETY: as above.
+    let tid = unsafe { syscalls::syscall0(Sysno::gettid) }.ok()?;
+    Some((pid as u64) << 32 | tid as u64)
 }
 
-/// Whether `owner` was a thread of process `pid` that has exited. A thread
-/// of a process forked from this one may still use the stack it inherited.
-fn has_exited(owner: u64, pid: usize) -> bool {
-    #[expect(clippy::cast_possible_truncation, reason = "takes the tid in the low word")]
-    let tid = owner as u32 as usize;
-    owner >> 32 == pid as u64
+/// Whether `owner` was a thread of the same process as thread `me` that has
+/// exited. A thread of a process forked from this one may still use the
+/// stack it inherited.
+#[expect(clippy::cast_possible_truncation, reason = "takes the pid and tid out of their words")]
+fn has_exited(owner: u64, me: u64) -> bool {
+    owner >> 32 == me >> 32
         // SAFETY: signal 0 only checks that the thread exists.
-        && unsafe { syscalls::syscall3(Sysno::tgkill, pid, tid, 0) }
-            == Err(syscalls::Errno::new(ESRCH.cast_signed()))
+        && unsafe {
+            syscalls::syscall3(Sysno::tgkill, (owner >> 32) as u32 as usize, owner as u32 as usize, 0)
+        } == Err(syscalls::Errno::new(ESRCH.cast_signed()))
 }

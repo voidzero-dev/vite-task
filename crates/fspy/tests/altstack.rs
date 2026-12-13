@@ -12,7 +12,7 @@ use std::{
     fs::File,
     mem::MaybeUninit,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering},
 };
 
 use fspy::PathAccess;
@@ -208,6 +208,50 @@ async fn query_without_alternate_stack() -> anyhow::Result<()> {
             old.assume_init()
         };
         assert_ne!(old.ss_flags & libc::SS_DISABLE, 0, "flags {:#x}", old.ss_flags);
+    })
+    .await?;
+    Ok(())
+}
+
+static HANDLER_STACK_FLAGS: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn query_stack(_: libc::c_int) {
+    let mut old = MaybeUninit::<libc::stack_t>::uninit();
+    // SAFETY: `old` is writable for a `stack_t`, which the call writes.
+    let old = unsafe {
+        assert_eq!(libc::sigaltstack(null(), old.as_mut_ptr()), 0);
+        old.assume_init()
+    };
+    HANDLER_STACK_FLAGS.store(old.ss_flags, Ordering::Relaxed);
+}
+
+/// An `SA_ONSTACK` handler in a thread without an alternate stack runs off
+/// one, as untracked, after the thread has blocked every signal and
+/// unblocked them again.
+#[test(tokio::test)]
+async fn onstack_handler_without_alternate_stack() -> anyhow::Result<()> {
+    track_fn!((), |(): ()| {
+        let mut all = MaybeUninit::<libc::sigset_t>::uninit();
+        let mut old = MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `all` is filled and `old` written before either is read,
+        // an all-zero `sigaction` is valid, and the handler has the
+        // signature `sa_handler` needs.
+        unsafe {
+            assert_eq!(libc::sigfillset(all.as_mut_ptr()), 0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, all.as_ptr(), old.as_mut_ptr()), 0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), null_mut()), 0);
+            let mut action: libc::sigaction = core::mem::zeroed();
+            action.sa_sigaction = query_stack as *const () as usize;
+            action.sa_flags = libc::SA_ONSTACK;
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &raw const action, null_mut()), 0);
+            assert_eq!(libc::raise(libc::SIGUSR1), 0);
+        }
+        let flags = HANDLER_STACK_FLAGS.load(Ordering::Relaxed);
+        assert_eq!(
+            flags & (libc::SS_DISABLE | libc::SS_ONSTACK),
+            libc::SS_DISABLE,
+            "flags {flags:#x}"
+        );
     })
     .await?;
     Ok(())
