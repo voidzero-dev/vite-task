@@ -23,10 +23,12 @@ pub fn write_in_child(path: &Path, content: &[u8], while_writing: fn()) -> io::R
 
     // The child reports its result through a pipe rather than its exit
     // status, which holds only 8 bits and is lost when something else reaps
-    // the child, such as `SIGCHLD` set to `SIG_IGN`.
+    // the child, such as `SIGCHLD` set to `SIG_IGN`. It's read without
+    // blocking once the child has exited: a process that another thread forks
+    // before this one closes the write end can hold it open indefinitely.
     let mut fds = [0; 2];
     // SAFETY: `fds` has room for both ends of the pipe.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `pipe2` opened both descriptors, which nothing else owns.
@@ -72,15 +74,21 @@ pub fn write_in_child(path: &Path, content: &[u8], while_writing: fn()) -> io::R
 
     while_writing();
 
-    // The child writes its result after it closed the file. A read that ends
-    // early means the child died before reporting.
+    // Wait for the child to exit. `ECHILD` means something else reaped it,
+    // which also happens only once it exited.
+    // SAFETY: `waitpid` accepts a null status pointer.
+    while unsafe { libc::waitpid(pid, ptr::null_mut(), 0) } < 0 {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::ECHILD) => break,
+            _ => return Err(err),
+        }
+    }
+    // The child wrote its result, which fits in the pipe in one write, after
+    // it closed the file. Nothing to read means it died before reporting.
     let mut bytes = [0; size_of::<libc::c_int>()];
     let reported = File::from(status_read).read_exact(&mut bytes);
-    // Reap the child. `ECHILD` means something else did.
-    // SAFETY: `waitpid` accepts a null status pointer.
-    while unsafe { libc::waitpid(pid, ptr::null_mut(), 0) } < 0
-        && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-    {}
     match reported.map(|()| libc::c_int::from_ne_bytes(bytes)) {
         Ok(0) => Ok(()),
         Ok(errno) => Err(io::Error::from_raw_os_error(errno)),
