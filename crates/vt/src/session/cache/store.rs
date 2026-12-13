@@ -7,11 +7,21 @@
 //! | `selectors`      | Selector digest                               | The compressed selector                 |
 //! | `results`        | Trust class, strong fingerprint, envs' digest | The result, created and last-used times |
 //! | `last_runs`      | Worktree, task identity                       | The run's key, selector and result      |
-//! | `owned_outputs`  | Worktree, task identity                       | The files the task put there            |
+//! | `config_outputs` | Worktree, configuration                       | The files its runs and hits put there   |
+//! | `task_configs`   | Worktree, task identity, configuration        | When the task first ran or hit under it |
+//! | `folder_cleaning`| Task identity, folder, configuration          | What its last run did there, and when   |
 //! | `last_summaries` | Worktree                                      | The last run's summary                  |
 //!
 //! Records hold paths relative to the workspace root, so one worktree's
 //! records fit another's. A worktree is named by its workspace root's path.
+//!
+//! `config_outputs`, `task_configs` and `folder_cleaning` hold what
+//! `super::owned` describes. A configuration is a weak fingerprint with an
+//! envs' digest (see `super::model::configuration`). A row of
+//! `folder_cleaning` says what a run of a configuration was last seen to do
+//! to the files its siblings own directly in a folder: clean the folder of
+//! them, or spare them. The rows name no worktree: what the runs of one
+//! worktree showed holds for the hits of every other.
 //!
 //! A strong fingerprint holds one result for each state of the envs the
 //! task's tools asked for: those envs are in no fingerprint, and a lookup
@@ -52,7 +62,8 @@ pub struct Limits {
     /// last use, unless a worktree's last run names them.
     pub record_age: Duration,
     /// A worktree's last runs, owned outputs and summary go this long after
-    /// its last run.
+    /// its last run, and what a configuration does in a folder this long
+    /// after a run last showed it.
     pub idle_worktree: Duration,
     /// A project's whole directory goes this long after its last run.
     pub idle_project: Duration,
@@ -125,6 +136,24 @@ pub struct Record<'a> {
     pub archive: Option<&'a str>,
 }
 
+/// What a run or a hit of a configuration left in a worktree (see
+/// `super::owned`).
+#[derive(Debug, Clone, Copy)]
+pub struct OutputsRecord<'a> {
+    pub worktree: &'a str,
+    /// The encoded task identity.
+    pub task: &'a [u8],
+    /// The configuration that ran or hit.
+    pub config: &'a Digest,
+    /// The encoded files the configuration owns now. `None` when it owns
+    /// none.
+    pub files: Option<&'a [u8]>,
+    /// What the run was seen to do to the files that the siblings of
+    /// `config` under `task` own directly in a folder: each folder, with
+    /// whether the run cleans it of them or spares them.
+    pub seen: &'a [(&'a str, bool)],
+}
+
 /// A record a hit used.
 #[derive(Debug, Clone, Copy)]
 pub struct Used {
@@ -174,12 +203,27 @@ const SCHEMA: &str = "
         updated INTEGER NOT NULL,
         PRIMARY KEY (worktree, task)
     );
-    CREATE TABLE IF NOT EXISTS owned_outputs (
+    CREATE TABLE IF NOT EXISTS config_outputs (
         worktree TEXT NOT NULL,
-        task BLOB NOT NULL,
+        config BLOB NOT NULL,
         files BLOB NOT NULL,
         updated INTEGER NOT NULL,
-        PRIMARY KEY (worktree, task)
+        PRIMARY KEY (worktree, config)
+    );
+    CREATE TABLE IF NOT EXISTS task_configs (
+        worktree TEXT NOT NULL,
+        task BLOB NOT NULL,
+        config BLOB NOT NULL,
+        updated INTEGER NOT NULL,
+        PRIMARY KEY (worktree, task, config)
+    );
+    CREATE TABLE IF NOT EXISTS folder_cleaning (
+        task BLOB NOT NULL,
+        folder TEXT NOT NULL,
+        config BLOB NOT NULL,
+        cleans INTEGER NOT NULL,
+        updated INTEGER NOT NULL,
+        PRIMARY KEY (task, folder, config)
     );
     CREATE TABLE IF NOT EXISTS last_summaries (
         worktree TEXT PRIMARY KEY,
@@ -586,42 +630,145 @@ impl LocalStore {
         self.write(|tx| Self::upsert_last_run(tx, worktree, task, key, used, now))
     }
 
-    /// The encoded files that `task` put into `worktree` (see
-    /// `super::owned`), if it owns any.
-    pub fn owned_outputs(&self, worktree: &str, task: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+    /// The encoded files that the configuration `config` owns in `worktree`
+    /// (see `super::owned`), if it owns any.
+    pub fn config_outputs(
+        &self,
+        worktree: &str,
+        config: &Digest,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         self.read(|conn| {
             conn.prepare_cached(
-                "SELECT files FROM owned_outputs WHERE worktree = ?1 AND task = ?2",
+                "SELECT files FROM config_outputs WHERE worktree = ?1 AND config = ?2",
             )?
-            .query_row(params![worktree, task], |row| row.get(0))
+            .query_row(params![worktree, config.as_bytes()], |row| row.get(0))
             .optional()
         })
     }
 
-    /// Keep `files` as the encoded files that `task` put into `worktree`, or
-    /// forget them when it owns none. Returns whether that changed what the
-    /// store holds: files that are already there aren't written again.
-    pub fn set_owned_outputs(
+    /// The encoded files of each configuration that `task` ran or hit under
+    /// in `worktree`, and that owns any there, in the order of the
+    /// configurations' digests.
+    pub fn task_outputs(
         &self,
         worktree: &str,
         task: &[u8],
-        files: Option<&[u8]>,
-        now: i64,
-    ) -> anyhow::Result<bool> {
-        if self.owned_outputs(worktree, task)?.as_deref() == files {
+    ) -> anyhow::Result<Vec<(Digest, Vec<u8>)>> {
+        self.read(|conn| {
+            conn.prepare_cached(
+                "SELECT c.config, o.files
+                 FROM task_configs c
+                 JOIN config_outputs o ON o.worktree = c.worktree AND o.config = c.config
+                 WHERE c.worktree = ?1 AND c.task = ?2
+                 ORDER BY c.config",
+            )?
+            .query_map(params![worktree, task], |row| Ok((digest_column(row, 0)?, row.get(1)?)))?
+            .collect()
+        })
+    }
+
+    /// The folders that a hit of `config` under `task` cleans of its
+    /// siblings' files, sorted: those a run of `config` was last seen to
+    /// clean, and those where no run showed what `config` does and a run of
+    /// another configuration of the task cleans. A folder that a run of
+    /// `config` was last seen to spare is never among them.
+    pub fn cleaned_folders(&self, task: &[u8], config: &Digest) -> anyhow::Result<Vec<Str>> {
+        self.read(|conn| {
+            conn.prepare_cached(
+                "SELECT DISTINCT seen.folder
+                 FROM folder_cleaning seen
+                 WHERE seen.task = ?1 AND seen.cleans AND (
+                    seen.config = ?2 OR NOT EXISTS (
+                        SELECT 1 FROM folder_cleaning own
+                        WHERE own.task = seen.task AND own.folder = seen.folder
+                          AND own.config = ?2))
+                 ORDER BY seen.folder",
+            )?
+            .query_map(params![task, config.as_bytes()], |row| {
+                Ok(Str::from(&*row.get::<_, Box<str>>(0)?))
+            })?
+            .collect()
+        })
+    }
+
+    /// Record what a run or a hit of a configuration left in a worktree:
+    /// that the task ran or hit under the configuration, the files the
+    /// configuration owns now, and what the run was seen to do in the
+    /// folders of its siblings' files, which replaces what an earlier run
+    /// showed. One transaction holds them all. Returns whether that changed
+    /// what the store holds: what is already there isn't written again, and
+    /// a folder where a run did the same within the last hour keeps its
+    /// time.
+    pub fn record_outputs(&self, outputs: &OutputsRecord<'_>, now: i64) -> anyhow::Result<bool> {
+        let OutputsRecord { worktree, task, config, files, seen } = *outputs;
+        let config = config.as_bytes();
+        let fresh_since = now - seconds(LAST_USE_GRANULARITY);
+        // What the store already holds: the files, the task's link to the
+        // configuration, and what the run did in each folder, by its place
+        // in `seen`. A read that finds a damaged database holds none of
+        // them.
+        let (same_files, linked, known): (bool, bool, Vec<usize>) = self.read(|conn| {
+            let stored: Option<Vec<u8>> = conn
+                .prepare_cached(
+                    "SELECT files FROM config_outputs WHERE worktree = ?1 AND config = ?2",
+                )?
+                .query_row(params![worktree, config], |row| row.get(0))
+                .optional()?;
+            let linked = conn
+                .prepare_cached(
+                    "SELECT 1 FROM task_configs WHERE worktree = ?1 AND task = ?2 AND config = ?3",
+                )?
+                .exists(params![worktree, task, config])?;
+            let mut shown = conn.prepare_cached(
+                "SELECT 1 FROM folder_cleaning
+                 WHERE task = ?1 AND folder = ?2 AND config = ?3 AND cleans = ?4
+                   AND updated >= ?5",
+            )?;
+            let mut known = Vec::new();
+            for (index, (folder, cleans)) in seen.iter().enumerate() {
+                if shown.exists(params![task, folder, config, cleans, fresh_since])? {
+                    known.push(index);
+                }
+            }
+            Ok((stored.as_deref() == files, linked, known))
+        })?;
+        if same_files && linked && known.len() == seen.len() {
             return Ok(false);
         }
         self.write(|tx| {
-            if let Some(files) = files {
+            if !linked {
                 tx.prepare_cached(
-                    "INSERT INTO owned_outputs (worktree, task, files, updated)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (worktree, task) DO UPDATE SET files = ?3, updated = ?4",
+                    "INSERT OR IGNORE INTO task_configs (worktree, task, config, updated)
+                     VALUES (?1, ?2, ?3, ?4)",
                 )?
-                .execute(params![worktree, task, files, now])?;
-            } else {
-                tx.prepare_cached("DELETE FROM owned_outputs WHERE worktree = ?1 AND task = ?2")?
-                    .execute(params![worktree, task])?;
+                .execute(params![worktree, task, config, now])?;
+            }
+            match files {
+                _ if same_files => {}
+                Some(files) => {
+                    tx.prepare_cached(
+                        "INSERT INTO config_outputs (worktree, config, files, updated)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (worktree, config) DO UPDATE SET files = ?3, updated = ?4",
+                    )?
+                    .execute(params![worktree, config, files, now])?;
+                }
+                None => {
+                    tx.prepare_cached(
+                        "DELETE FROM config_outputs WHERE worktree = ?1 AND config = ?2",
+                    )?
+                    .execute(params![worktree, config])?;
+                }
+            }
+            let mut show = tx.prepare_cached(
+                "INSERT INTO folder_cleaning (task, folder, config, cleans, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (task, folder, config) DO UPDATE SET cleans = ?4, updated = ?5",
+            )?;
+            for (index, (folder, cleans)) in seen.iter().enumerate() {
+                if !known.contains(&index) {
+                    show.execute(params![task, folder, config, cleans, now])?;
+                }
             }
             Ok(())
         })?;
@@ -721,7 +868,8 @@ impl LocalStore {
             conn.prepare(
                 "SELECT worktree, MAX(updated) FROM (
                     SELECT worktree, updated FROM last_runs
-                    UNION ALL SELECT worktree, updated FROM owned_outputs
+                    UNION ALL SELECT worktree, updated FROM config_outputs
+                    UNION ALL SELECT worktree, updated FROM task_configs
                     UNION ALL SELECT worktree, updated FROM last_summaries
                  ) GROUP BY worktree",
             )?
@@ -740,9 +888,14 @@ impl LocalStore {
         self.write(|tx| {
             for worktree in &gone {
                 tx.execute("DELETE FROM last_runs WHERE worktree = ?1", [worktree.as_str()])?;
-                tx.execute("DELETE FROM owned_outputs WHERE worktree = ?1", [worktree.as_str()])?;
+                tx.execute("DELETE FROM config_outputs WHERE worktree = ?1", [worktree.as_str()])?;
+                tx.execute("DELETE FROM task_configs WHERE worktree = ?1", [worktree.as_str()])?;
                 tx.execute("DELETE FROM last_summaries WHERE worktree = ?1", [worktree.as_str()])?;
             }
+            // What a configuration does in a folder belongs to no
+            // worktree. Its next run next to a sibling's file there shows
+            // it again.
+            tx.execute("DELETE FROM folder_cleaning WHERE updated < ?1", [idle_before])?;
             archives = tx
                 .prepare(
                     "DELETE FROM results
@@ -1097,48 +1250,215 @@ mod tests {
         assert!(result(&store, TrustClass::Shared, &digest(9)).is_some());
     }
 
-    /// A task's owned outputs are kept for its worktree, and written only
-    /// when they change.
-    #[test]
-    fn owned_outputs_round_trip() {
-        let (_tmp, store) = temp_store();
-        let updated = |store: &LocalStore| -> i64 {
-            store
-                .conn()
-                .query_one("SELECT updated FROM owned_outputs", (), |row| row.get(0))
-                .unwrap()
-        };
-        assert_eq!(store.owned_outputs("/w", b"task").unwrap(), None);
-        assert!(store.set_owned_outputs("/w", b"task", Some(b"files"), 10).unwrap());
-        assert_eq!(store.owned_outputs("/w", b"task").unwrap().as_deref(), Some(&b"files"[..]));
-        assert_eq!(store.owned_outputs("/other", b"task").unwrap(), None);
-        assert_eq!(store.owned_outputs("/w", b"other").unwrap(), None);
-
-        assert!(!store.set_owned_outputs("/w", b"task", Some(b"files"), 20).unwrap());
-        assert_eq!(updated(&store), 10);
-        assert!(store.set_owned_outputs("/w", b"task", Some(b"more"), 30).unwrap());
-        assert_eq!(store.owned_outputs("/w", b"task").unwrap().as_deref(), Some(&b"more"[..]));
-        assert_eq!(updated(&store), 30);
-
-        assert!(store.set_owned_outputs("/w", b"task", None, 40).unwrap());
-        assert_eq!(store.owned_outputs("/w", b"task").unwrap(), None);
-        assert!(!store.set_owned_outputs("/w", b"task", None, 50).unwrap());
+    /// What a run or a hit of the configuration `config` under `b"task"`
+    /// left in `worktree`.
+    fn outputs<'a>(
+        worktree: &'a str,
+        config: &'a Digest,
+        files: Option<&'a [u8]>,
+        seen: &'a [(&'a str, bool)],
+    ) -> OutputsRecord<'a> {
+        OutputsRecord { worktree, task: b"task", config, files, seen }
     }
 
-    /// A worktree's owned outputs go with its last runs. They keep a worktree
-    /// from being idle by themselves, as when every run of its tasks failed.
+    /// When the store wrote the one row that `table` holds for `config`.
+    fn updated(store: &LocalStore, table: &str, config: &Digest) -> i64 {
+        let query = vt_str::format!("SELECT updated FROM {table} WHERE config = ?1");
+        store.conn().query_one(&query, [config.as_bytes()], |row| row.get(0)).unwrap()
+    }
+
+    /// A configuration's files are kept for its worktree, and written only
+    /// when they change.
     #[test]
-    fn trim_forgets_the_owned_outputs_of_gone_and_idle_worktrees() {
+    fn config_outputs_round_trip() {
         let (_tmp, store) = temp_store();
-        store.set_owned_outputs("/gone", b"task", Some(b"files"), 31 * DAY).unwrap();
-        store.set_owned_outputs("/idle", b"task", Some(b"files"), 0).unwrap();
-        store.set_owned_outputs("/live", b"task", Some(b"files"), 31 * DAY).unwrap();
+        let (client, server) = (digest(1), digest(2));
+        assert_eq!(store.config_outputs("/w", &client).unwrap(), None);
+        assert!(store.record_outputs(&outputs("/w", &client, Some(b"files"), &[]), 10).unwrap());
+        assert_eq!(store.config_outputs("/w", &client).unwrap().as_deref(), Some(&b"files"[..]));
+        assert_eq!(store.config_outputs("/other", &client).unwrap(), None);
+        assert_eq!(store.config_outputs("/w", &server).unwrap(), None);
+
+        assert!(!store.record_outputs(&outputs("/w", &client, Some(b"files"), &[]), 20).unwrap());
+        assert_eq!(updated(&store, "config_outputs", &client), 10);
+        assert!(store.record_outputs(&outputs("/w", &client, Some(b"more"), &[]), 30).unwrap());
+        assert_eq!(store.config_outputs("/w", &client).unwrap().as_deref(), Some(&b"more"[..]));
+        assert_eq!(updated(&store, "config_outputs", &client), 30);
+        // The task's link to the configuration stays as first written.
+        assert_eq!(updated(&store, "task_configs", &client), 10);
+
+        assert!(store.record_outputs(&outputs("/w", &client, None, &[]), 40).unwrap());
+        assert_eq!(store.config_outputs("/w", &client).unwrap(), None);
+        assert!(!store.record_outputs(&outputs("/w", &client, None, &[]), 50).unwrap());
+    }
+
+    /// A task lists the configurations it ran or hit under that own files.
+    /// Two tasks with one configuration share its files.
+    #[test]
+    fn a_task_lists_the_outputs_of_its_configurations() {
+        let (_tmp, store) = temp_store();
+        let (client, server, noop) = (digest(1), digest(2), digest(3));
+        store.record_outputs(&outputs("/w", &server, Some(b"server"), &[]), 10).unwrap();
+        store.record_outputs(&outputs("/w", &client, Some(b"client"), &[]), 10).unwrap();
+        // A configuration that owns nothing is linked, and not listed.
+        assert!(store.record_outputs(&outputs("/w", &noop, None, &[]), 10).unwrap());
+        assert!(!store.record_outputs(&outputs("/w", &noop, None, &[]), 20).unwrap());
+        assert_eq!(
+            store.task_outputs("/w", b"task").unwrap(),
+            [(client, b"client".to_vec()), (server, b"server".to_vec())]
+        );
+        assert!(store.task_outputs("/other", b"task").unwrap().is_empty());
+        assert!(store.task_outputs("/w", b"rebuild").unwrap().is_empty());
+
+        // Another task runs under `client` and leaves its files as they are:
+        // the store links it, and both tasks read the same files.
+        let rebuild =
+            OutputsRecord { task: b"rebuild", ..outputs("/w", &client, Some(b"client"), &[]) };
+        assert!(store.record_outputs(&rebuild, 30).unwrap());
+        assert_eq!(updated(&store, "config_outputs", &client), 10);
+        assert_eq!(store.task_outputs("/w", b"rebuild").unwrap(), [(client, b"client".to_vec())]);
+        let changed = OutputsRecord { files: Some(b"changed"), ..rebuild };
+        assert!(store.record_outputs(&changed, 40).unwrap());
+        assert_eq!(store.task_outputs("/w", b"task").unwrap()[0], (client, b"changed".to_vec()));
+    }
+
+    const CLEANS: bool = true;
+    const SPARES: bool = false;
+
+    /// A hit of a configuration cleans the folders that its last run next
+    /// to a sibling's files cleaned. Where no run showed what it does, it
+    /// cleans the folders that a run of another configuration cleans. It
+    /// never cleans a folder that its last run spared.
+    #[test]
+    fn a_hit_cleans_what_its_run_or_a_siblings_run_cleaned() {
+        let (_tmp, store) = temp_store();
+        let (a, b, c, d) = (digest(1), digest(2), digest(3), digest(4));
+        let cleaned = |config| store.cleaned_folders(b"task", config).unwrap();
+        // The run of `b` emptied `out`, and left a file in `flat`.
+        let seen = [("out", CLEANS), ("flat", SPARES)];
+        assert!(store.record_outputs(&outputs("/w", &b, Some(b"b"), &seen), 10).unwrap());
+        assert_eq!(cleaned(&b), ["out"]);
+        // No run showed what `a` and `c` do: each is taken to do in `out`
+        // what `b` does. Nobody cleans `flat`.
+        assert_eq!(cleaned(&a), ["out"]);
+        assert_eq!(cleaned(&c), ["out"]);
+
+        // The run of `c` left a file in `out`, and emptied `out/assets`.
+        let seen = [("out", SPARES), ("out/assets", CLEANS)];
+        assert!(store.record_outputs(&outputs("/w", &c, Some(b"c"), &seen), 20).unwrap());
+        assert_eq!(cleaned(&c), ["out/assets"]);
+        assert_eq!(cleaned(&a), ["out", "out/assets"]);
+        assert_eq!(cleaned(&b), ["out", "out/assets"]);
+        // The run of `d` left a file in each: `d` cleans neither.
+        let seen = [("out", SPARES), ("out/assets", SPARES)];
+        assert!(store.record_outputs(&outputs("/w", &d, None, &seen), 20).unwrap());
+        assert!(cleaned(&d).is_empty());
+
+        // Another task with the same configurations has nothing to go by.
+        assert!(store.cleaned_folders(b"other", &a).unwrap().is_empty());
+    }
+
+    /// What the last run did in a folder replaces what an earlier one did.
+    /// A run that tells nothing about a folder leaves what is stored.
+    #[test]
+    fn the_latest_run_replaces_what_an_earlier_one_showed() {
+        let (_tmp, store) = temp_store();
+        let (a, b) = (digest(1), digest(2));
+        let cleaned = |config| store.cleaned_folders(b"task", config).unwrap();
+        store.record_outputs(&outputs("/w", &b, None, &[("out", CLEANS)]), 10).unwrap();
+        assert_eq!((cleaned(&a), cleaned(&b)), (vec![Str::from("out")], vec![Str::from("out")]));
+        // A run of `b` that wrote every file there again tells nothing.
+        assert!(!store.record_outputs(&outputs("/w", &b, None, &[]), 20).unwrap());
+        assert_eq!(cleaned(&b), ["out"]);
+
+        assert!(store.record_outputs(&outputs("/w", &b, None, &[("out", SPARES)]), 30).unwrap());
+        assert!(cleaned(&a).is_empty());
+        assert!(cleaned(&b).is_empty());
+        assert!(store.record_outputs(&outputs("/w", &b, None, &[("out", CLEANS)]), 40).unwrap());
+        assert_eq!(cleaned(&b), ["out"]);
+        let rows: i64 = store
+            .conn()
+            .query_one("SELECT COUNT(*) FROM folder_cleaning", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    /// What the runs of one worktree showed holds for every worktree of the
+    /// store, while the files and the task's configurations stay those of
+    /// each worktree.
+    #[test]
+    fn what_a_run_showed_holds_for_every_worktree() {
+        let (_tmp, store) = temp_store();
+        let (a, b) = (digest(1), digest(2));
+        store.record_outputs(&outputs("/first", &a, Some(b"a"), &[]), 10).unwrap();
+        let seen = [("out", CLEANS)];
+        store.record_outputs(&outputs("/first", &b, Some(b"b"), &seen), 10).unwrap();
+        // A hit of `a` in a second worktree.
+        store.record_outputs(&outputs("/second", &a, Some(b"a"), &[]), 20).unwrap();
+        assert_eq!(store.task_outputs("/second", b"task").unwrap(), [(a, b"a".to_vec())]);
+        assert_eq!(store.cleaned_folders(b"task", &b).unwrap(), ["out"]);
+    }
+
+    /// What a run showed again within the hour keeps its time, and so
+    /// writes nothing. A later run refreshes it.
+    #[test]
+    fn a_run_refreshes_what_it_shows_again() {
+        let (_tmp, store) = temp_store();
+        let (a, b) = (digest(1), digest(2));
+        let hour = seconds(LAST_USE_GRANULARITY);
+        let seen = [("out", CLEANS)];
+        assert!(store.record_outputs(&outputs("/w", &b, Some(b"b"), &seen), 10).unwrap());
+        assert!(!store.record_outputs(&outputs("/w", &b, Some(b"b"), &seen), 20).unwrap());
+        assert!(!store.record_outputs(&outputs("/w", &b, Some(b"b"), &[]), 20).unwrap());
+        assert_eq!(updated(&store, "folder_cleaning", &b), 10);
+        // The same over an hour later, and a first run of `a`.
+        let later = 10 + hour + 1;
+        assert!(store.record_outputs(&outputs("/w", &b, Some(b"b"), &seen), later).unwrap());
+        assert!(store.record_outputs(&outputs("/w", &a, None, &seen), later + 5).unwrap());
+        assert_eq!(updated(&store, "folder_cleaning", &b), later);
+        assert_eq!(updated(&store, "folder_cleaning", &a), later + 5);
+    }
+
+    /// What a worktree's configurations own goes with its last runs, and so
+    /// do its tasks' links to them. Each keeps a worktree from being idle by
+    /// itself, as when every run of its tasks failed. What a configuration
+    /// does in a folder belongs to no worktree: it goes once no run showed
+    /// it for as long as a worktree may be idle.
+    #[test]
+    fn trim_forgets_the_outputs_of_gone_and_idle_worktrees() {
+        let (_tmp, store) = temp_store();
+        let (a, b, c) = (digest(1), digest(2), digest(3));
+        let run = |worktree, now| {
+            store.record_outputs(&outputs(worktree, &a, Some(b"a"), &[]), now).unwrap();
+            store.record_outputs(&outputs(worktree, &b, Some(b"b"), &[]), now).unwrap();
+        };
+        run("/gone", 31 * DAY);
+        run("/idle", 0);
+        run("/live", 31 * DAY);
+        // A worktree whose runs left no files: only the link is recent.
+        store.record_outputs(&outputs("/linked", &a, None, &[]), 31 * DAY).unwrap();
+        // The run of `b` cleaned `out` long ago, and the run of `c` cleaned
+        // `out/assets` lately, both in the worktree that is gone.
+        let seen = [("out", CLEANS)];
+        store.record_outputs(&outputs("/gone", &b, Some(b"b"), &seen), 0).unwrap();
+        let seen = [("out/assets", CLEANS)];
+        store.record_outputs(&outputs("/gone", &c, None, &seen), 31 * DAY).unwrap();
 
         assert!(store.trim(31 * DAY, &Limits::DEFAULT, |worktree| worktree != "/gone").unwrap());
 
-        assert_eq!(store.owned_outputs("/gone", b"task").unwrap(), None);
-        assert_eq!(store.owned_outputs("/idle", b"task").unwrap(), None);
-        assert!(store.owned_outputs("/live", b"task").unwrap().is_some());
+        for worktree in ["/gone", "/idle"] {
+            assert_eq!(store.config_outputs(worktree, &a).unwrap(), None);
+            assert!(store.task_outputs(worktree, b"task").unwrap().is_empty());
+        }
+        assert_eq!(store.task_outputs("/live", b"task").unwrap().len(), 2);
+        assert_eq!(store.cleaned_folders(b"task", &a).unwrap(), ["out/assets"]);
+        let rows = |table: &str| -> i64 {
+            let query = vt_str::format!("SELECT COUNT(*) FROM {table}");
+            store.conn().query_one(&query, (), |row| row.get(0)).unwrap()
+        };
+        assert_eq!(rows("config_outputs"), 2);
+        assert_eq!(rows("task_configs"), 3);
+        assert_eq!(rows("folder_cleaning"), 1);
     }
 
     /// An archive no result names goes once it's old enough, and a fresh one

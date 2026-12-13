@@ -233,3 +233,135 @@ steps = [
     ],
   ], comment = "cache miss: the declared APP_LABEL changed" },
 ]
+
+[[e2e]]
+name = "vite_build_of_one_target_leaves_the_other"
+comment = """
+One task builds `dist/client` or `dist/server`, by the env `TARGET`. Each target's result holds that target alone: a hit of the server's result leaves the client as its last build made it.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build-target",
+  ], envs = [
+    [
+      "TARGET",
+      "client",
+    ],
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "build-target",
+  ], envs = [
+    [
+      "TARGET",
+      "server",
+    ],
+  ], comment = "built next to client v1" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/client.js",
+    "client v1",
+    "client v2",
+  ], comment = "only the client changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build-target",
+  ], envs = [
+    [
+      "TARGET",
+      "client",
+    ],
+  ], comment = "builds client v2" },
+  { argv = [
+    "vt",
+    "run",
+    "build-target",
+  ], envs = [
+    [
+      "TARGET",
+      "server",
+    ],
+  ], comment = "a hit of the server's result" },
+  { argv = [
+    "node",
+    "dist/client/index.js",
+  ], comment = "the client is still v2" },
+  [
+    "node",
+    "dist/server/index.js",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "build-target",
+  ], envs = [
+    [
+      "TARGET",
+      "client",
+    ],
+  ], comment = "a hit of the client's result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "which keeps the server" },
+]
+
+[[e2e]]
+name = "vite_build_of_one_mode_replaces_the_other"
+comment = """
+Two modes build into one folder, which Vite empties, under file names that differ. The build of mode `b` removed what mode `a` put there, so a hit of `a` removes what `b` left.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build-mode",
+  ], envs = [
+    [
+      "APP_MODE",
+      "a",
+    ],
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "build-mode",
+  ], envs = [
+    [
+      "APP_MODE",
+      "b",
+    ],
+  ], comment = "empties `dist-mode` and writes `assets/main-b.js`" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist-mode/assets",
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "build-mode",
+  ], envs = [
+    [
+      "APP_MODE",
+      "a",
+    ],
+  ], comment = "a hit of the result of `a`" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist-mode/assets",
+  ], comment = "without `main-b.js`" },
+  [
+    "node",
+    "dist-mode/assets/main-a.js",
+  ],
+]

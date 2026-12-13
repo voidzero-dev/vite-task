@@ -53,11 +53,11 @@ use self::{
     git::GitRepository,
     location::Project,
     model::{Digest, Origin},
-    owned::{OutputFilter, OwnedOutputs, RunWrites},
+    owned::{FinishedRun, OutputFilter, OwnedOutputs, RestoredResult, Restoring, Seen, Siblings},
     remote::{ManifestTask, ReadError, RemoteClients, RemoteUploads, UploadError},
     remote_lookup::{LateReasons, RemoteView, RunManifests},
     scope::{RunScope, Stores},
-    store::{Candidate, LastRun, Limits, LocalStore, Record, StoredResult, Used},
+    store::{Candidate, LastRun, Limits, LocalStore, OutputsRecord, Record, StoredResult, Used},
 };
 use super::{
     event::RunKind,
@@ -124,8 +124,8 @@ impl CacheEntryKey {
 /// execution duration, and explicit input file hashes. The fingerprint holds
 /// what the run observed, so a miss can name the file that changed, and the
 /// result's checks, which a lookup runs once it has the result (see
-/// [`Self::check`]): the envs the task's tools asked for, and the paths the
-/// task wrote and then read.
+/// [`Self::check`]): the envs the task's tools asked for, the paths the task
+/// wrote and then read, and the files its run left in place.
 #[derive(Debug, SchemaWrite, SchemaRead, Serialize)]
 pub struct CacheEntryValue {
     pub post_run_fingerprint: PostRunFingerprint,
@@ -146,6 +146,15 @@ pub struct CacheEntryValue {
     /// result's key gives it (see [`model::archive_name`]). `None` if no
     /// output files were produced.
     pub output_archive: Option<Str>,
+    /// The files that the run left in place, each with the hash of its
+    /// content, computed as an input file's is: a failed run of the same
+    /// configuration wrote them, this run left them as they were, and the
+    /// archive doesn't hold them (see [`owned`]). Such a file may be an
+    /// output that an incremental compiler skips once it has written it, so
+    /// the result is complete only next to it: a lookup takes the result
+    /// where each of the files is there with this content, and a hit leaves
+    /// them alone.
+    pub left_in_place: BTreeMap<RelativePathBuf, u64>,
     /// Who produced the result.
     pub origin: Origin,
 }
@@ -535,15 +544,15 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
 /// Bump this whenever any of them changes in an incompatible way.
 ///
 /// The version names the local store's folder (see
-/// [`cache_schema_dir_name`], e.g. `v26`) and is hashed into every record's
+/// [`cache_schema_dir_name`], e.g. `v27`) and is hashed into every record's
 /// key (see [`model`]). Vite+ builds that pin different versions never open
 /// each other's database and share no remote entries: each keeps its own
 /// cache warm across branch switches, and a cache from a different version is
 /// ignored rather than aborting the run. Bumping the version starts a fresh
 /// cache.
-const CACHE_SCHEMA_VERSION: u32 = 26;
+const CACHE_SCHEMA_VERSION: u32 = 27;
 
-/// Name of the per-version subdirectory (e.g. `v26`) under the task-cache
+/// Name of the per-version subdirectory (e.g. `v27`) under the task-cache
 /// directory that holds the database and output archives for the current
 /// [`CACHE_SCHEMA_VERSION`].
 pub fn cache_schema_dir_name() -> Str {
@@ -844,6 +853,12 @@ pub struct Located {
     /// What the lookup read of the remote index, for a remote hit.
     view: Option<Arc<RemoteView>>,
 }
+
+/// The files that the configurations of a task owned in a worktree, as
+/// recorded, when a run of the task started: by configuration, for those with
+/// such a file (see [`ExecutionCache::intact_outputs`]).
+#[derive(Debug, Default)]
+pub struct IntactOutputs(Vec<(Digest, OwnedOutputs)>);
 
 /// Where a store keeps its records, and whose they are.
 pub struct CacheOptions {
@@ -1336,67 +1351,218 @@ impl ExecutionCache {
         self.store_manifests(interrupt_token).await;
     }
 
-    /// The files that the task named by `task` put into this worktree (see
+    /// The files that the configuration `config` owns in this worktree (see
     /// [`owned`]): none if they can't be read.
-    fn owned_outputs(&self, task: &[u8]) -> OwnedOutputs {
-        let stored = self.store.owned_outputs(self.worktree.as_str(), task);
+    fn owned_outputs(&self, config: &Digest) -> OwnedOutputs {
+        let stored = self.store.config_outputs(self.worktree.as_str(), config);
         match stored.and_then(|files| files.as_deref().map(OwnedOutputs::decode).transpose()) {
             Ok(owned) => owned.unwrap_or_default(),
             Err(err) => {
-                tracing::warn!(?err, "failed to read the files the task put into the worktree");
+                tracing::warn!(?err, "failed to read the files a task put into the worktree");
                 OwnedOutputs::default()
             }
         }
     }
 
-    /// Keep `next` as the files that the task named by `task` put into this
-    /// worktree, unless they are `previous`, which the store already holds.
-    fn save_owned_outputs(&self, task: &[u8], previous: &OwnedOutputs, next: &OwnedOutputs) {
-        if next == previous {
-            return;
-        }
-        let files = if next.is_empty() { Ok(None) } else { next.encode().map(Some) };
-        let saved = files.and_then(|files| {
-            let worktree = self.worktree.as_str();
-            self.store.set_owned_outputs(worktree, task, files.as_deref(), store::now())
+    /// The files that each configuration of the task named by `task` owns in
+    /// this worktree, for those that own any: none if they can't be read.
+    fn task_outputs(&self, task: &[u8]) -> Vec<(Digest, OwnedOutputs)> {
+        let read = || -> anyhow::Result<Vec<(Digest, OwnedOutputs)>> {
+            let stored = self.store.task_outputs(self.worktree.as_str(), task)?;
+            stored
+                .into_iter()
+                .map(|(config, files)| Ok((config, OwnedOutputs::decode(&files)?)))
+                .collect()
+        };
+        read().unwrap_or_else(|err| {
+            tracing::warn!(?err, "failed to read the files a task put into the worktree");
+            Vec::new()
+        })
+    }
+
+    /// The siblings of `config` under the task named by `task`: the task's
+    /// other configurations that own files in this worktree, with the
+    /// folders that a hit of `config` cleans of their files, as the runs of
+    /// any worktree of the store showed. If those folders can't be read, the
+    /// hit cleans none.
+    fn siblings(&self, task: &[u8], config: &Digest) -> Siblings {
+        let cleaned = self.store.cleaned_folders(task, config).unwrap_or_else(|err| {
+            tracing::warn!(?err, "failed to read what a task's runs do in a folder");
+            Vec::new()
         });
-        if let Err(err) = saved {
-            // A file that isn't recorded stays where it is.
-            tracing::warn!(?err, "failed to record the files the task put into the worktree");
+        Siblings {
+            outputs: self
+                .task_outputs(task)
+                .into_iter()
+                .filter(|(sibling, _)| sibling != config)
+                .map(|(_, outputs)| outputs)
+                .collect(),
+            cleaned: cleaned
+                .iter()
+                .filter_map(|folder| RelativePathBuf::new(folder.as_str()).ok())
+                .collect(),
         }
     }
 
-    /// Record the files that a finished run of the task put into
-    /// `workspace_root` (see [`owned`]), whatever its exit status, so that a
-    /// later hit can remove the ones its result doesn't have.
+    /// Keep `next` as the files that `config` owns in this worktree, with
+    /// the task named by `task` as one that ran or hit under it, and `seen`
+    /// as what its run did in the folders of its siblings' files.
+    fn save_owned_outputs(
+        &self,
+        task: &[u8],
+        config: &Digest,
+        next: &OwnedOutputs,
+        seen: &BTreeMap<RelativePathBuf, Seen>,
+    ) {
+        let files = if next.is_empty() { Ok(None) } else { next.encode().map(Some) };
+        let saved = files.and_then(|files| {
+            let seen: Vec<(&str, bool)> = seen
+                .iter()
+                .map(|(folder, seen)| (folder.as_str(), *seen == Seen::Cleans))
+                .collect();
+            self.store.record_outputs(
+                &OutputsRecord {
+                    worktree: self.worktree.as_str(),
+                    task,
+                    config,
+                    files: files.as_deref(),
+                    seen: &seen,
+                },
+                store::now(),
+            )
+        });
+        if let Err(err) = saved {
+            // A file that isn't recorded stays where it is.
+            tracing::warn!(?err, "failed to record the files a task put into the worktree");
+        }
+    }
+
+    /// The files that the configurations of `cache_metadata`'s task own in
+    /// `workspace_root` and that are as recorded, taken right before a run
+    /// of the task starts. [`Self::record_owned_outputs`] tells from them
+    /// what the run did to the files of its siblings.
+    pub fn intact_outputs(
+        &self,
+        cache_metadata: &CacheMetadata,
+        workspace_root: &AbsolutePath,
+    ) -> IntactOutputs {
+        match serialize_cache(&cache_metadata.execution_cache_key) {
+            Ok(task) => self.intact_outputs_of(&task, workspace_root),
+            Err(err) => {
+                tracing::warn!(?err, "failed to read the files a task put into the worktree");
+                IntactOutputs::default()
+            }
+        }
+    }
+
+    /// [`Self::intact_outputs`], for the task named by `task`.
+    fn intact_outputs_of(&self, task: &[u8], workspace_root: &AbsolutePath) -> IntactOutputs {
+        let intact = self
+            .task_outputs(task)
+            .into_iter()
+            .map(|(config, outputs)| (config, outputs.intact(workspace_root)))
+            .filter(|(_, intact)| !intact.is_empty())
+            .collect();
+        IntactOutputs(intact)
+    }
+
+    /// Record the files that a finished run put into `workspace_root` (see
+    /// [`owned`]), whatever its exit status, under the run's configuration:
+    /// the weak fingerprint of `cache_metadata` with `envs`, the digest of
+    /// the envs the run's tools asked for (see
+    /// [`model::tracked_envs_digest`]). A hit of the run's result names the
+    /// same configuration. `before` is what [`Self::intact_outputs`]
+    /// returned before the run started.
     ///
-    /// Returns the files the task owns there now, which the archive of the
-    /// run's result takes: `None` if they can't be told.
+    /// Returns the files the configuration owns there now, which the archive
+    /// of a successful run's result takes: `None` if they can't be told.
     pub fn record_owned_outputs(
         &self,
         cache_metadata: &CacheMetadata,
-        writes: &RunWrites<'_>,
+        envs: &Digest,
+        run: &FinishedRun<'_>,
+        before: &IntactOutputs,
         workspace_root: &AbsolutePath,
     ) -> Option<OwnedOutputs> {
         let recorded = (|| {
             let task = serialize_cache(&cache_metadata.execution_cache_key)?;
+            let key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
+            let config = model::configuration(&model::weak_fingerprint(&key), envs);
             let filter = OutputFilter::new(&cache_metadata.output_config)?;
-            let previous = self.owned_outputs(&task);
-            let next = previous.after_run(&filter, writes, workspace_root);
-            self.save_owned_outputs(&task, &previous, &next);
-            anyhow::Ok(next)
+            anyhow::Ok(self.record_run(&task, &config, &filter, run, before, workspace_root))
         })();
         recorded
             .inspect_err(|err| {
-                tracing::warn!(?err, "failed to record the files the task put into the worktree");
+                tracing::warn!(?err, "failed to record the files a task put into the worktree");
             })
             .ok()
     }
 
+    /// [`Self::record_owned_outputs`], for a run of `config` under the task
+    /// named by `task`, whose `output` config is `filter`.
+    ///
+    /// The files of `before` that the siblings of `config` owned tell what
+    /// the run does in the folders that held them: clean a folder of its
+    /// siblings' files, or spare them (see [`owned::seen_in_folders`]). The
+    /// store keeps that for the hits of `config`. A failed run may have
+    /// stopped before it cleaned a folder, so the files it left show
+    /// nothing, and it only ever tells that it cleans one.
+    fn record_run(
+        &self,
+        task: &[u8],
+        config: &Digest,
+        filter: &OutputFilter<'_>,
+        run: &FinishedRun<'_>,
+        before: &IntactOutputs,
+        workspace_root: &AbsolutePath,
+    ) -> OwnedOutputs {
+        let next = self.owned_outputs(config).after_run(filter, run, workspace_root);
+        let siblings =
+            before.0.iter().filter(|(sibling, _)| sibling != config).map(|(_, intact)| intact);
+        let mut seen = owned::seen_in_folders(workspace_root, siblings);
+        if run.failed {
+            seen.retain(|_, seen| *seen == Seen::Cleans);
+        }
+        self.save_owned_outputs(task, config, &next, &seen);
+        next
+    }
+
+    /// Start a restore of `result`, a result of `config`, under the task
+    /// named by `task`: remove the files that a run of `config` wouldn't
+    /// leave next to the result's (see [`OwnedOutputs::begin_restore`]).
+    /// [`Self::finish_restore`] records what the restore left.
+    fn begin_restore(
+        &self,
+        task: &[u8],
+        config: &Digest,
+        filter: &OutputFilter<'_>,
+        result: RestoredResult<'_>,
+        workspace_root: &AbsolutePath,
+    ) -> anyhow::Result<Restoring> {
+        let siblings = self.siblings(task, config);
+        self.owned_outputs(config).begin_restore(&siblings, filter, result, workspace_root)
+    }
+
+    /// Record what the restore `restoring` of a result of `config` left in
+    /// `workspace_root`, once its archive is unpacked.
+    fn finish_restore(
+        &self,
+        task: &[u8],
+        config: &Digest,
+        restoring: Restoring,
+        workspace_root: &AbsolutePath,
+    ) {
+        let restored = restoring.finish(workspace_root);
+        self.save_owned_outputs(task, config, &restored, &BTreeMap::new());
+    }
+
     /// Restore the output files of `hit` into `workspace_root`, which leaves
-    /// the task's outputs there as the cached run left them: the files that
-    /// the task put there earlier and that `hit` doesn't have are removed
-    /// first (see [`owned`]).
+    /// the outputs there as a run of the hit's configuration would. First it
+    /// removes the files that `hit` doesn't have among those its
+    /// configuration put there earlier, and among those a sibling put
+    /// directly into a folder that a run of the configuration cleans (see
+    /// [`owned`]). The files that `hit` names as left in place stay as they
+    /// are: the lookup found each with the content the result's run left.
     ///
     /// A remote hit is recorded locally once its outputs are restored. If
     /// they can't be, its downloaded archive is removed instead, so the next
@@ -1439,16 +1605,23 @@ impl ExecutionCache {
                 .iter()
                 .filter_map(|path| RelativePathBuf::new(path.as_str()).ok())
                 .collect(),
-            None => Vec::new(),
+            None => Vec::<RelativePathBuf>::new(),
         };
-        let owned = self.owned_outputs(&task);
+        // The run that stored the result recorded its files under the same
+        // weak fingerprint and envs' digest.
+        let config = model::configuration(&hit.located.used.weak, &hit.located.used.envs);
         let value = &hit.value;
-        let restoring = owned.begin_restore(
+        let restoring = self.begin_restore(
+            &task,
+            &config,
             &OutputFilter::new(&cache_metadata.output_config)?,
-            archive_files,
-            |path| {
-                value.globbed_inputs.contains_key(path)
-                    || value.post_run_fingerprint.inferred_inputs.contains_key(path)
+            RestoredResult {
+                archive_files: &archive_files,
+                is_input: &|path| {
+                    value.globbed_inputs.contains_key(path)
+                        || value.post_run_fingerprint.inferred_inputs.contains_key(path)
+                },
+                left_in_place: &value.left_in_place,
             },
             workspace_root,
         )?;
@@ -1461,7 +1634,7 @@ impl ExecutionCache {
                 "extracted the output archive"
             );
         }
-        self.save_owned_outputs(&task, &owned, &restoring.finish(workspace_root));
+        self.finish_restore(&task, &config, restoring, workspace_root);
 
         let Located { used, pre_run, selector, view } = &hit.located;
         self.used.lock().unwrap_or_else(PoisonError::into_inner).push(*used);
@@ -1816,6 +1989,436 @@ mod tests {
         drop(cache);
         let cache = ExecutionCache::load_from_path(&spelled).unwrap();
         assert_eq!(cache.summary().unwrap().as_deref(), Some(b"summary".as_slice()));
+    }
+
+    /// A workspace in a temporary folder with its cache, as the modes of one
+    /// build tool use it.
+    struct Worktree {
+        _folder: tempfile::TempDir,
+        root: AbsolutePathBuf,
+        /// The store's folder, kept until the last worktree that uses it
+        /// goes.
+        store: Arc<tempfile::TempDir>,
+        cache: ExecutionCache,
+        output_config: ResolvedGlobConfig,
+    }
+
+    impl Worktree {
+        /// A worktree with a store of its own.
+        fn new() -> Self {
+            Self::on(Arc::new(tempfile::tempdir().unwrap()))
+        }
+
+        /// Another worktree that uses the store of this one.
+        fn second(&self) -> Self {
+            Self::on(Arc::clone(&self.store))
+        }
+
+        fn on(store: Arc<tempfile::TempDir>) -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            let root = AbsolutePathBuf::new(folder.path().into()).unwrap();
+            let options = CacheOptions {
+                dir: AbsolutePathBuf::new(store.path().into()).unwrap(),
+                workspace_root: Arc::from(&*root),
+                envs: Arc::default(),
+                repository: None,
+                project: None,
+                no_backoff: false,
+            };
+            let cache = ExecutionCache::open(options, TlsConfig::default).unwrap();
+            let output_config = ResolvedGlobConfig {
+                includes_auto: true,
+                positive_globs: [].into(),
+                negative_globs: [].into(),
+            };
+            Self { _folder: folder, root, store, cache, output_config }
+        }
+
+        fn write(&self, path: &str, content: &str) {
+            let path = self.root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+        }
+
+        /// The names of the files and folders in `dir`, sorted.
+        fn files(&self, dir: &str) -> Vec<Str> {
+            let mut files: Vec<Str> = std::fs::read_dir(self.root.join(dir))
+                .unwrap()
+                .map(|entry| Str::from(entry.unwrap().file_name().to_str().unwrap()))
+                .collect();
+            files.sort_unstable();
+            files
+        }
+
+        /// A run of `config` under `task`: `tool` stands for the task's
+        /// process, which writes the files `written`. Returns what `config`
+        /// owns then.
+        fn finish_run(
+            &self,
+            task: &[u8],
+            config: &Digest,
+            tool: impl FnOnce(),
+            written: &[&str],
+            failed: bool,
+        ) -> OwnedOutputs {
+            let before = self.cache.intact_outputs_of(task, &self.root);
+            tool();
+            let written = written.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect();
+            let read = rustc_hash::FxHashSet::default();
+            let run =
+                FinishedRun { tracked: Some((&written, &read)), failed, ..FinishedRun::default() };
+            let filter = OutputFilter::new(&self.output_config).unwrap();
+            self.cache.record_run(task, config, &filter, &run, &before, &self.root)
+        }
+
+        /// A successful run, as [`Self::finish_run`]. Returns the paths that
+        /// `config` owns then.
+        fn run(
+            &self,
+            task: &[u8],
+            config: &Digest,
+            tool: impl FnOnce(),
+            written: &[&str],
+        ) -> Vec<Str> {
+            let owned = self.finish_run(task, config, tool, written, false);
+            owned.paths().map(|path| Str::from(path.as_str())).collect()
+        }
+
+        /// A hit of a result of `config` under `task` whose archive holds
+        /// `archived`, each written with its path as its content, and that
+        /// names `left_in_place` as the files its run left in place.
+        fn hit_leaving(
+            &self,
+            task: &[u8],
+            config: &Digest,
+            archived: &[&str],
+            left_in_place: &[&str],
+        ) {
+            let rel = |path: &&str| RelativePathBuf::new(*path).unwrap();
+            let files: Vec<RelativePathBuf> = archived.iter().map(rel).collect();
+            let left_in_place = left_in_place.iter().map(|path| (rel(path), 0)).collect();
+            let filter = OutputFilter::new(&self.output_config).unwrap();
+            let result = RestoredResult {
+                archive_files: &files,
+                is_input: &|_| false,
+                left_in_place: &left_in_place,
+            };
+            let restoring =
+                self.cache.begin_restore(task, config, &filter, result, &self.root).unwrap();
+            for path in archived {
+                self.write(path, path);
+            }
+            self.cache.finish_restore(task, config, restoring, &self.root);
+        }
+
+        /// A hit of a result whose run left nothing in place, as
+        /// [`Self::hit_leaving`].
+        fn hit(&self, task: &[u8], config: &Digest, archived: &[&str]) {
+            self.hit_leaving(task, config, archived, &[]);
+        }
+    }
+
+    const MODE_A: Digest = Digest::from_array([0xa0; Digest::LEN]);
+    const MODE_B: Digest = Digest::from_array([0xb0; Digest::LEN]);
+    const MODE_C: Digest = Digest::from_array([0xc0; Digest::LEN]);
+
+    /// A build of `mode` that empties `out` first, as a tool does whose
+    /// modes share one output folder, with the files it writes.
+    fn build_mode<'a>(tree: &'a Worktree, mode: &'a str) -> (impl FnOnce() + 'a, [Str; 2]) {
+        let tool = move || {
+            let _ = std::fs::remove_dir_all(tree.root.join("out"));
+            tree.write(&vt_str::format!("out/{mode}.txt"), mode);
+            tree.write("out/index.txt", &vt_str::format!("index of {mode}"));
+        };
+        (tool, [vt_str::format!("out/{mode}.txt"), Str::from("out/index.txt")])
+    }
+
+    /// Run [`build_mode`] as `config` under the task `b"build"`.
+    fn run_mode(tree: &Worktree, config: &Digest, mode: &str) {
+        let (tool, written) = build_mode(tree, mode);
+        tree.run(b"build", config, tool, &written.each_ref().map(Str::as_str));
+    }
+
+    /// Hit a result of [`build_mode`] as `config` under the task `b"build"`.
+    fn hit_mode(tree: &Worktree, config: &Digest, mode: &str) {
+        let name = vt_str::format!("out/{mode}.txt");
+        tree.hit(b"build", config, &[name.as_str(), "out/index.txt"]);
+    }
+
+    /// Two tasks with one command are one configuration: a run of one
+    /// carries the output that a run of the other wrote. Another
+    /// configuration of the task carries none of them.
+    #[test]
+    fn a_run_carries_the_files_of_its_configuration_under_any_task() {
+        let tree = Worktree::new();
+        let build = || {
+            tree.write("dist/a.js", "a");
+            tree.write("dist/b.js", "b");
+        };
+        let owned = tree.run(b"build", &MODE_A, build, &["dist/a.js", "dist/b.js"]);
+        assert_eq!(owned, ["dist/a.js", "dist/b.js"]);
+
+        // The other task's run rewrites `b.js` alone.
+        let rebuild = || tree.write("dist/b.js", "b, again");
+        let owned = tree.run(b"rebuild", &MODE_A, rebuild, &["dist/b.js"]);
+        assert_eq!(owned, ["dist/a.js", "dist/b.js"]);
+
+        // The task's command changes to one that writes nothing.
+        let owned = tree.run(b"build", &MODE_B, || {}, &[]);
+        assert!(owned.is_empty());
+        // The old command's files are still its configuration's.
+        let owned = tree.run(b"build", &MODE_A, || {}, &[]);
+        assert_eq!(owned, ["dist/a.js", "dist/b.js"]);
+    }
+
+    /// Two modes build into one folder, which each run empties. The run of
+    /// mode B removed the files of mode A, so it cleans the folder, and mode
+    /// A, which no run showed next to a sibling's file, is taken to do the
+    /// same: a hit of either removes what the other left directly there.
+    #[test]
+    fn a_hit_removes_a_siblings_files_from_a_folder_a_run_cleaned() {
+        let tree = Worktree::new();
+        run_mode(&tree, &MODE_A, "a");
+        // Mode B's first run is under another task with the same command: it
+        // is no sibling of mode A there, so nothing shows what either does.
+        tree.write("out/other.txt", "other");
+        tree.run(b"other", &MODE_B, || {}, &["out/other.txt"]);
+        hit_mode(&tree, &MODE_A, "a");
+        assert_eq!(tree.files("out"), ["a.txt", "index.txt", "other.txt"]);
+
+        run_mode(&tree, &MODE_A, "a");
+        run_mode(&tree, &MODE_B, "b");
+        assert_eq!(tree.files("out"), ["b.txt", "index.txt"]);
+        // Mode B also writes below `out`, where no run removed a file.
+        tree.write("out/below/b.txt", "b");
+        tree.run(b"build", &MODE_B, || {}, &["out/below/b.txt"]);
+
+        hit_mode(&tree, &MODE_A, "a");
+        assert_eq!(tree.files("out"), ["a.txt", "below", "index.txt"]);
+        tree.hit(b"build", &MODE_B, &["out/b.txt", "out/index.txt", "out/below/b.txt"]);
+        assert_eq!(tree.files("out"), ["b.txt", "below", "index.txt"]);
+    }
+
+    /// Three modes empty one folder. The runs of the second and the third
+    /// clean it, and no run showed what the first does: a hit of any of
+    /// them removes what another left.
+    #[test]
+    fn a_hit_of_any_mode_that_empties_a_folder_removes_the_others_files() {
+        let tree = Worktree::new();
+        run_mode(&tree, &MODE_A, "a");
+        run_mode(&tree, &MODE_B, "b");
+        run_mode(&tree, &MODE_C, "c");
+        assert_eq!(tree.files("out"), ["c.txt", "index.txt"]);
+
+        hit_mode(&tree, &MODE_A, "a");
+        assert_eq!(tree.files("out"), ["a.txt", "index.txt"]);
+        hit_mode(&tree, &MODE_C, "c");
+        assert_eq!(tree.files("out"), ["c.txt", "index.txt"]);
+        hit_mode(&tree, &MODE_B, "b");
+        assert_eq!(tree.files("out"), ["b.txt", "index.txt"]);
+    }
+
+    /// The server's build writes two files into `site`. The client's build
+    /// removes one of them by name and leaves the other, so it spares the
+    /// folder: a hit of the client keeps the server's file. No run showed
+    /// what the server does next to the client's file, and the client
+    /// doesn't clean the folder, so a hit of the server keeps the client's.
+    #[test]
+    fn a_hit_spares_a_folder_where_its_run_left_a_siblings_file() {
+        let tree = Worktree::new();
+        let (server, client) = (&MODE_A, &MODE_B);
+        let build_server = || {
+            tree.write("site/stats.txt", "stats");
+            tree.write("site/robots.txt", "robots");
+        };
+        tree.run(b"build", server, build_server, &["site/stats.txt", "site/robots.txt"]);
+        let build_client = || {
+            std::fs::remove_file(tree.root.join("site/stats.txt")).unwrap();
+            tree.write("site/client.txt", "client");
+        };
+        tree.run(b"build", client, build_client, &["site/client.txt"]);
+
+        tree.hit(b"build", client, &["site/client.txt"]);
+        assert_eq!(tree.files("site"), ["client.txt", "robots.txt"]);
+        tree.hit(b"build", server, &["site/stats.txt", "site/robots.txt"]);
+        assert_eq!(tree.files("site"), ["client.txt", "robots.txt", "stats.txt"]);
+    }
+
+    /// What the latest run of a configuration did in a folder counts. Mode
+    /// B empties `out`, then its tool changes and writes next to the files
+    /// of mode A, then it empties `out` again.
+    #[test]
+    fn a_hit_goes_by_what_the_latest_run_did_in_a_folder() {
+        let tree = Worktree::new();
+        let both = ["a.txt", "b.txt", "index.txt"];
+        run_mode(&tree, &MODE_A, "a");
+        run_mode(&tree, &MODE_B, "b");
+        hit_mode(&tree, &MODE_A, "a");
+        hit_mode(&tree, &MODE_B, "b");
+        assert_eq!(tree.files("out"), ["b.txt", "index.txt"]);
+
+        // A run of mode B that leaves `out/a.txt` spares the folder. Mode A
+        // is still unknown there, and no sibling cleans the folder any more.
+        hit_mode(&tree, &MODE_A, "a");
+        let beside = || tree.write("out/b.txt", "b");
+        tree.run(b"build", &MODE_B, beside, &["out/b.txt"]);
+        assert_eq!(tree.files("out"), both);
+        tree.hit(b"build", &MODE_B, &["out/b.txt"]);
+        assert_eq!(tree.files("out"), both);
+        hit_mode(&tree, &MODE_A, "a");
+        assert_eq!(tree.files("out"), both);
+
+        // A run of mode B that writes every file of mode A again tells
+        // nothing, so mode B still spares the folder.
+        let over = || {
+            tree.write("out/a.txt", "over");
+            tree.write("out/index.txt", "over");
+        };
+        tree.run(b"build", &MODE_B, over, &["out/a.txt", "out/index.txt"]);
+        hit_mode(&tree, &MODE_A, "a");
+        tree.hit(b"build", &MODE_B, &["out/b.txt"]);
+        assert_eq!(tree.files("out"), both);
+
+        // Mode B empties the folder again.
+        run_mode(&tree, &MODE_B, "b");
+        hit_mode(&tree, &MODE_A, "a");
+        assert_eq!(tree.files("out"), ["a.txt", "index.txt"]);
+        hit_mode(&tree, &MODE_B, "b");
+        assert_eq!(tree.files("out"), ["b.txt", "index.txt"]);
+    }
+
+    /// A failed run may stop before it empties the folder, so a sibling's
+    /// file that it left tells nothing about what a run of its
+    /// configuration does there. One that did empty the folder tells as
+    /// much as a successful run.
+    #[test]
+    fn a_failed_run_shows_that_it_cleans_a_folder_and_never_that_it_spares_one() {
+        let tree = Worktree::new();
+        run_mode(&tree, &MODE_A, "a");
+        run_mode(&tree, &MODE_B, "b");
+        // Mode A fails before it touches `out`.
+        tree.finish_run(b"build", &MODE_A, || {}, &[], true);
+        hit_mode(&tree, &MODE_A, "a");
+        assert_eq!(tree.files("out"), ["a.txt", "index.txt"]);
+
+        // Mode C fails once it has emptied `out` and written its files.
+        let (tool, written) = build_mode(&tree, "c");
+        tree.finish_run(b"build", &MODE_C, tool, &written.each_ref().map(Str::as_str), true);
+        // Mode B then writes next to the files of mode C, so it spares the
+        // folder, and mode C is the one configuration that cleans it.
+        let beside = || tree.write("out/b.txt", "b");
+        tree.run(b"build", &MODE_B, beside, &["out/b.txt"]);
+        hit_mode(&tree, &MODE_C, "c");
+        assert_eq!(tree.files("out"), ["c.txt", "index.txt"]);
+    }
+
+    /// The runs of one worktree showed that mode B cleans a folder. The
+    /// hits of a second worktree on the same store go by that, though the
+    /// second worktree never ran either mode.
+    #[test]
+    fn a_second_worktree_goes_by_what_the_runs_of_the_first_showed() {
+        let first = Worktree::new();
+        run_mode(&first, &MODE_A, "a");
+        run_mode(&first, &MODE_B, "b");
+
+        let second = first.second();
+        hit_mode(&second, &MODE_A, "a");
+        hit_mode(&second, &MODE_B, "b");
+        assert_eq!(second.files("out"), ["b.txt", "index.txt"]);
+        // The first worktree keeps its own files.
+        assert_eq!(first.files("out"), ["b.txt", "index.txt"]);
+
+        // A worktree on another store has nothing to go by.
+        let elsewhere = Worktree::new();
+        hit_mode(&elsewhere, &MODE_A, "a");
+        hit_mode(&elsewhere, &MODE_B, "b");
+        assert_eq!(elsewhere.files("out"), ["a.txt", "b.txt", "index.txt"]);
+    }
+
+    /// A tree is copied with its outputs, so the store knows none of them.
+    /// A hit there takes them into the record: the archive of the next
+    /// incremental run holds the output the run skipped, and no hit removes
+    /// a file that was there before.
+    #[test]
+    fn a_hit_adopts_the_outputs_that_were_there() {
+        let tree = Worktree::new();
+        tree.write("dist/a.js", "copied");
+        tree.write("dist/b.js", "copied");
+        tree.write("dist/notes.txt", "by hand");
+        tree.hit(b"build", &MODE_A, &["dist/a.js", "dist/b.js"]);
+
+        let rebuild = || tree.write("dist/b.js", "built");
+        let owned = tree.finish_run(b"build", &MODE_A, rebuild, &["dist/b.js"], false);
+        let archived: Vec<&str> = owned.archived().map(|path| path.as_str()).collect();
+        assert_eq!(archived, ["dist/a.js", "dist/b.js"]);
+
+        // A hit of a result without them removes `b.js`, which the run
+        // made, and keeps `a.js`, which was there.
+        tree.hit(b"build", &MODE_A, &[]);
+        assert_eq!(tree.files("dist"), ["a.js", "notes.txt"]);
+    }
+
+    /// Two targets write into one folder, and both write one common file.
+    /// Neither run removes a file, so they share no folder: a hit of one
+    /// keeps the other's file.
+    #[test]
+    fn a_hit_keeps_a_siblings_files_where_no_run_removed_one() {
+        let tree = Worktree::new();
+        let build = |target: &'static str| {
+            let tree = &tree;
+            move || {
+                tree.write(&vt_str::format!("flat/{target}.txt"), target);
+                tree.write("flat/common.txt", &vt_str::format!("common of {target}"));
+            }
+        };
+        tree.run(b"build", &MODE_A, build("a"), &["flat/a.txt", "flat/common.txt"]);
+        tree.run(b"build", &MODE_B, build("b"), &["flat/b.txt", "flat/common.txt"]);
+
+        tree.hit(b"build", &MODE_A, &["flat/a.txt", "flat/common.txt"]);
+        assert_eq!(tree.files("flat"), ["a.txt", "b.txt", "common.txt"]);
+        // The hit overwrote the common file, which mode B owned: mode A owns
+        // it now, and a hit of a result without it removes it.
+        tree.hit(b"build", &MODE_A, &["flat/a.txt"]);
+        assert_eq!(tree.files("flat"), ["a.txt", "b.txt"]);
+    }
+
+    /// A compiler writes `a.js` and `b.js`, then fails. Its next run writes
+    /// `b.js` alone. The result of that run names `a.js` as left in place,
+    /// and so does the result of each successful run after a hit of it: the
+    /// hit leaves the file and takes it into the record.
+    #[test]
+    fn a_hit_keeps_what_its_result_left_in_place_for_the_next_result() {
+        const BOTH: [&str; 2] = ["dist/a.js", "dist/b.js"];
+        let tree = Worktree::new();
+        let left_in_place = |owned: &OwnedOutputs| -> Vec<Str> {
+            owned.left_in_place().map(|path| Str::from(path.as_str())).collect()
+        };
+        let emit = |files: &'static [&'static str]| {
+            let tree = &tree;
+            move || files.iter().for_each(|path| tree.write(path, "emitted"))
+        };
+        tree.finish_run(b"build", &MODE_A, emit(&BOTH), &BOTH, true);
+        let owned = tree.finish_run(b"build", &MODE_A, emit(&["dist/b.js"]), &["dist/b.js"], false);
+        assert_eq!(left_in_place(&owned), ["dist/a.js"]);
+
+        tree.hit_leaving(b"build", &MODE_A, &["dist/b.js"], &["dist/a.js"]);
+        assert_eq!(tree.files("dist"), ["a.js", "b.js"]);
+        let owned = tree.finish_run(b"build", &MODE_A, || {}, &[], false);
+        assert_eq!(left_in_place(&owned), ["dist/a.js"]);
+
+        // A hit of a result that doesn't name the file removes it, as it
+        // removes any file of a failed run.
+        tree.hit(b"build", &MODE_A, &["dist/b.js"]);
+        assert_eq!(tree.files("dist"), ["b.js"]);
+
+        // A tree whose record never held the file, as a copy of the first:
+        // the hit takes it into the record, so the next result names it.
+        let copy = Worktree::new();
+        copy.write("dist/a.js", "emitted");
+        copy.write("dist/b.js", "emitted");
+        copy.hit_leaving(b"build", &MODE_A, &["dist/b.js"], &["dist/a.js"]);
+        let owned = copy.finish_run(b"build", &MODE_A, || {}, &[], false);
+        assert_eq!(left_in_place(&owned), ["dist/a.js"]);
     }
 
     fn tracked_env_changed(name: &str) -> Change {

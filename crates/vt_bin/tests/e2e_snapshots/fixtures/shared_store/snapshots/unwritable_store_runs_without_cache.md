@@ -14,7 +14,7 @@ A file where the store goes makes the store unusable.
 The run says once that it keeps no local cache, and the task runs.
 
 ```
-vt: can't use the task cache at <workspace>/main/blocked/v26: <os error>. This run keeps no local cache.
+vt: can't use the task cache at <workspace>/main/blocked/v27: <os error>. This run keeps no local cache.
 $ vtt print-file src/a.txt
 1
 ```
@@ -24,7 +24,7 @@ $ vtt print-file src/a.txt
 Nothing was kept, so the task runs again.
 
 ```
-vt: can't use the task cache at <workspace>/main/blocked/v26: <os error>. This run keeps no local cache.
+vt: can't use the task cache at <workspace>/main/blocked/v27: <os error>. This run keeps no local cache.
 $ vtt print-file src/a.txt
 1
 ```
@@ -36,6 +36,6 @@ No summary was saved either.
 **Exit code:** 1
 
 ```
-vt: can't use the task cache at <workspace>/main/blocked/v26: <os error>. This run keeps no local cache.
+vt: can't use the task cache at <workspace>/main/blocked/v27: <os error>. This run keeps no local cache.
 No previous run summary found. Run a task first to generate a summary.
 ```

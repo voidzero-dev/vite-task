@@ -1,6 +1,6 @@
 //! Cache entry validation and fallback diagnostics, independent of storage.
 
-use std::{collections::BTreeMap, ffi::OsStr, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsStr, io, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use vt_casefold::EnvName;
@@ -12,10 +12,12 @@ use super::{
     CacheEntryKey, CacheEntryValue, Change, Checked, EnvMismatch, EnvSource, FileCheck,
     InputChangeKind,
 };
+use crate::session::execute::glob::hash_file_content;
 
 impl CacheEntryValue {
     /// Compare the entry with the current execution: explicit inputs, then
-    /// inferred inputs, and tracked environment values against
+    /// inferred inputs, then the files its run left in place, and tracked
+    /// environment values against
     /// `unfiltered_envs`, the execution's `CacheMetadata::unfiltered_envs`.
     /// `input_negative_globs`, compiled from the entry key's input config,
     /// leave entries out of listings. Returns every env change and, with
@@ -51,6 +53,9 @@ impl CacheEntryValue {
             );
             partial |= add_checked(&mut changes, input_changes, "inferred inputs")?;
         }
+        if changes.is_empty() || file_check != FileCheck::First {
+            changes.extend(left_in_place_changes(&self.left_in_place, workspace_root, limit));
+        }
         let env_changes = self.post_run_fingerprint.env_changes(unfiltered_envs);
         partial |= add_checked(&mut changes, env_changes, "tracked envs")?;
         // Without `-v`, the file check stops at the first changed file.
@@ -64,6 +69,10 @@ impl CacheEntryValue {
     ///
     /// - The paths the task wrote and then read, against the workspace. A
     ///   selector leaves them out, because a later run may find them missing.
+    /// - The files the result's run left in place, against the workspace:
+    ///   each must be there with the content it had. The result's archive
+    ///   doesn't hold them, and the result may be incomplete without them
+    ///   (see [`CacheEntryValue::left_in_place`]).
     /// - The envs the task's tools asked for, against `unfiltered_envs`, the
     ///   execution's `CacheMetadata::unfiltered_envs`. No key covers them:
     ///   their names are known after the run, and a selector that listed
@@ -91,12 +100,46 @@ impl CacheEntryValue {
             file_check,
         );
         let mut partial = add_checked(&mut changes, input_changes, "self-written inputs")?;
+        if changes.is_empty() || file_check != FileCheck::First {
+            let limit = if file_check == FileCheck::First { 1 } else { usize::MAX };
+            changes.extend(left_in_place_changes(&self.left_in_place, workspace_root, limit));
+        }
         let env_changes = self.post_run_fingerprint.env_changes(unfiltered_envs);
         partial |= add_checked(&mut changes, env_changes, "tracked envs")?;
         partial |= file_check == FileCheck::First
             && changes.iter().any(|change| matches!(change, Change::File { .. }));
         Ok(Checked { changes, partial })
     }
+}
+
+/// The first `limit` of the files `left_in_place` that aren't under
+/// `workspace_root` with the content hash recorded for them, in path order:
+/// removed, or modified. A file that can't be read counts as modified, since
+/// nothing shows it is the file the result was stored next to.
+fn left_in_place_changes(
+    left_in_place: &BTreeMap<RelativePathBuf, u64>,
+    workspace_root: &AbsolutePath,
+    limit: usize,
+) -> Vec<Change> {
+    left_in_place
+        .iter()
+        .filter_map(|(path, recorded)| {
+            let kind = match hash_file_content(&workspace_root.join(path.as_str())) {
+                Ok(hash) if hash == *recorded => return None,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    InputChangeKind::Removed
+                }
+                Ok(_) | Err(_) => InputChangeKind::ContentModified,
+            };
+            Some(Change::File { kind, path: path.clone() })
+        })
+        .take(limit)
+        .collect()
 }
 
 /// Add to `changes` what a later check of `what` found, one result per change
@@ -261,6 +304,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::from([(path.clone(), 1)]),
             output_archive: None,
+            left_in_place: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let unfiltered_envs = FxHashMap::from_iter([(
@@ -304,6 +348,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
+            left_in_place: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let env = |name: &str, value: OsString| {
@@ -353,6 +398,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::from([(RelativePathBuf::new("a.txt").unwrap(), 1)]),
             output_archive: None,
+            left_in_place: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let workspace_root = vt_path::current_dir().unwrap();
@@ -386,6 +432,80 @@ mod tests {
         assert_eq!(check(None).changes, [tracked(EnvMismatch::Removed { name: name() })]);
     }
 
+    /// A result names the files its run left in place. Its checks pass only
+    /// where each is there with the content it had, and a miss names the one
+    /// that is gone or changed: the first one without `-v`, every one with
+    /// it.
+    #[test]
+    fn checks_compare_the_files_the_run_left_in_place() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_root = vt_path::AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let rel = |path| RelativePathBuf::new(path).unwrap();
+        let write = |path: &str, content: &str| {
+            let path = workspace_root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+        };
+        write("dist/a.js", "a");
+        write("dist/b.js", "b");
+        let hash = |path: &str| hash_file_content(&workspace_root.join(path)).unwrap();
+        let value = CacheEntryValue {
+            post_run_fingerprint: PostRunFingerprint::default(),
+            std_outputs: Arc::new([]),
+            duration: Duration::ZERO,
+            globbed_inputs: BTreeMap::new(),
+            output_archive: None,
+            left_in_place: BTreeMap::from([
+                (rel("dist/a.js"), hash("dist/a.js")),
+                (rel("dist/b.js"), hash("dist/b.js")),
+            ]),
+            origin: Origin::unknown(),
+        };
+        let envs = FxHashMap::default();
+        let globs = PathGlobSet::default();
+        let check =
+            |file_check| value.check(&envs, &globs, &workspace_root, None, file_check).unwrap();
+        let validate = |file_check| {
+            value
+                .validate(&envs, &BTreeMap::new(), &globs, &workspace_root, None, file_check)
+                .unwrap()
+        };
+        let file = |kind, path| Change::File { kind, path: rel(path) };
+
+        for file_check in [FileCheck::First, FileCheck::All] {
+            assert!(check(file_check).changes.is_empty());
+            assert!(validate(file_check).changes.is_empty());
+        }
+
+        // Another content of the same length, and a file that is gone.
+        write("dist/a.js", "A");
+        std::fs::remove_file(workspace_root.join("dist/b.js")).unwrap();
+        let both = [
+            file(InputChangeKind::ContentModified, "dist/a.js"),
+            file(InputChangeKind::Removed, "dist/b.js"),
+        ];
+        let first = check(FileCheck::First);
+        assert_eq!(first.changes, both[..1]);
+        assert!(first.partial);
+        let all = check(FileCheck::All);
+        assert_eq!(all.changes, both);
+        assert!(!all.partial);
+        assert_eq!(validate(FileCheck::First).changes, both[..1]);
+        assert_eq!(validate(FileCheck::All).changes, both);
+
+        // A folder at the file's path isn't the file either.
+        std::fs::remove_file(workspace_root.join("dist/a.js")).unwrap();
+        std::fs::create_dir(workspace_root.join("dist/a.js")).unwrap();
+        assert_eq!(check(FileCheck::First).changes, both[..1]);
+        // Without its folder, the file is gone.
+        std::fs::remove_dir_all(workspace_root.join("dist")).unwrap();
+        write("dist", "a file where the folder was");
+        assert_eq!(
+            check(FileCheck::All).changes,
+            [file(InputChangeKind::Removed, "dist/a.js"), both[1].clone()]
+        );
+    }
+
     /// Without `-v`, the file check stops at the first changed explicit
     /// input; with it, every one is listed in path order.
     #[test]
@@ -397,6 +517,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::from([(rel("a.txt"), 1), (rel("b.txt"), 1)]),
             output_archive: None,
+            left_in_place: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let current = BTreeMap::from([(rel("a.txt"), 2), (rel("c.txt"), 1)]);
@@ -463,6 +584,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
+            left_in_place: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let validate = |file_check| {

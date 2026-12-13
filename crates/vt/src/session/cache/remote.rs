@@ -710,6 +710,9 @@ pub(super) struct RemoteValue {
     /// stored the result. A reader only takes from it whether the result has
     /// an archive.
     pub output_archive: Option<Str>,
+    /// As [`CacheEntryValue::left_in_place`]: a reader takes the result only
+    /// where each of these files is there with this content.
+    pub left_in_place: BTreeMap<RelativePathBuf, u64>,
     pub origin: Origin,
 }
 
@@ -720,13 +723,21 @@ impl RemoteValue {
         self,
         globbed_inputs: BTreeMap<RelativePathBuf, u64>,
     ) -> CacheEntryValue {
-        let Self { post_run_fingerprint, std_outputs, duration, output_archive, origin } = self;
+        let Self {
+            post_run_fingerprint,
+            std_outputs,
+            duration,
+            output_archive,
+            left_in_place,
+            origin,
+        } = self;
         CacheEntryValue {
             post_run_fingerprint,
             std_outputs,
             duration,
             globbed_inputs,
             output_archive,
+            left_in_place,
             origin,
         }
     }
@@ -741,6 +752,7 @@ pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadErro
         duration,
         globbed_inputs: _,
         output_archive,
+        left_in_place,
         origin,
     } = value;
     compress_record(&RemoteValue {
@@ -748,6 +760,7 @@ pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadErro
         std_outputs,
         duration,
         output_archive,
+        left_in_place,
         origin,
     })
 }
@@ -851,7 +864,8 @@ mod tests {
     }
 
     /// A result in the remote cache goes without the files that matched its
-    /// input globs, and the reader fills them in from its workspace.
+    /// input globs, and the reader fills them in from its workspace. It
+    /// keeps the files its run left in place, which the reader checks.
     #[test]
     fn a_remote_result_leaves_out_the_matched_files() {
         let files = |count: u64| -> BTreeMap<RelativePathBuf, u64> {
@@ -868,6 +882,7 @@ mod tests {
             duration: Duration::from_millis(7),
             globbed_inputs,
             output_archive: Some(Str::from("archives/ab/result.tar.zst")),
+            left_in_place: files(3),
             origin: Origin::unknown(),
         };
         let encoded = encode_value(result(files(1000))).unwrap();
@@ -875,6 +890,7 @@ mod tests {
 
         let decoded = decode_value(&encoded).unwrap().into_value(files(2));
         assert_eq!(decoded.globbed_inputs, files(2));
+        assert_eq!(decoded.left_in_place, files(3));
         assert_eq!(decoded.duration, Duration::from_millis(7));
         assert_eq!(decoded.output_archive.as_deref(), Some("archives/ab/result.tar.zst"));
     }

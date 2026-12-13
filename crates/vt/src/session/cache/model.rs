@@ -29,13 +29,14 @@ use std::{collections::BTreeMap, fmt};
 use serde::{Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use vt_path::RelativePathBuf;
+use vt_plan::cache_metadata::EnvValueHash;
 use vt_remote_cache::Class;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite, error::WriteResult};
 
 use super::{CACHE_SCHEMA_VERSION, serialize_cache};
 use crate::session::execute::{
-    fingerprint::PostRunFingerprint,
+    fingerprint::{PostRunFingerprint, TrackedEnvQuery},
     selector::{Observations, Selector},
 };
 
@@ -175,10 +176,31 @@ pub fn recorded_strong_fingerprint(
 /// asked for, with the values they got. The local store tells the results of
 /// one strong fingerprint apart by it.
 pub fn envs_digest(fingerprint: &PostRunFingerprint) -> WriteResult<Digest> {
+    tracked_envs_digest(&fingerprint.tracked_envs, &fingerprint.tracked_env_queries)
+}
+
+/// [`envs_digest`], from what a run's tools asked for: the envs they read by
+/// name, and their queries, each with what it got. A run that failed stores
+/// no fingerprint, and names its configuration with this digest too.
+pub fn tracked_envs_digest(
+    tracked_envs: &BTreeMap<Str, Option<EnvValueHash>>,
+    tracked_env_queries: &BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>,
+) -> WriteResult<Digest> {
     Ok(KeyHasher::new("envs")
-        .field(&serialize_cache(&fingerprint.tracked_envs)?)
-        .field(&serialize_cache(&fingerprint.tracked_env_queries)?)
+        .field(&serialize_cache(tracked_envs)?)
+        .field(&serialize_cache(tracked_env_queries)?)
         .finish())
+}
+
+/// What names a configuration in the local store: the executions with the
+/// weak fingerprint `weak` whose tools got the envs that `envs` digests. The
+/// local store keeps a result for each of them under a strong fingerprint, so
+/// the run that stores a result and a hit of that result name the same
+/// configuration. The store keeps the files that a configuration's runs and
+/// hits put into a worktree under it (see `super::owned`).
+#[must_use]
+pub fn configuration(weak: &Digest, envs: &Digest) -> Digest {
+    KeyHasher::new("configuration").field(weak.as_bytes()).field(envs.as_bytes()).finish()
 }
 
 /// Whose results a run accepts, and what its own results count as in the
@@ -329,6 +351,8 @@ mod tests {
             archive_key(TrustClass::Shared, &digest, &envs),
             archive_key(TrustClass::Local, &digest, &envs),
             archive_key(TrustClass::Local, &digest, &digest),
+            configuration(&digest, &envs),
+            configuration(&envs, &digest),
             pre_run_fingerprint(&digest, &BTreeMap::new()).unwrap(),
             index_key("main", &digest),
             index_key("feat", &digest),
@@ -378,8 +402,6 @@ mod tests {
     /// digest tells their results apart.
     #[test]
     fn tool_asked_envs_stay_out_of_the_strong_fingerprint() {
-        use vt_plan::cache_metadata::EnvValueHash;
-
         let pre_run = pre_run_fingerprint(&weak_fingerprint(b"key"), &BTreeMap::new()).unwrap();
         let ran_with = |value| PostRunFingerprint {
             tracked_envs: BTreeMap::from([(Str::from("MODE"), Some(EnvValueHash::new(value)))]),
@@ -394,6 +416,11 @@ mod tests {
         );
         assert_ne!(envs_digest(&dev).unwrap(), envs_digest(&prod).unwrap());
         assert_eq!(envs_digest(&dev).unwrap(), envs_digest(&ran_with("dev")).unwrap());
+        // A run that stored no result names its envs the same way.
+        assert_eq!(
+            tracked_envs_digest(&dev.tracked_envs, &dev.tracked_env_queries).unwrap(),
+            envs_digest(&dev).unwrap()
+        );
     }
 
     #[test]

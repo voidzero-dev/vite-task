@@ -38,7 +38,8 @@ use self::{
 };
 use super::{
     cache::{
-        BaselineDetails, CacheHit, CacheHitSource, ExecutionCache, FileCheck, Missed, owned::Stamps,
+        BaselineDetails, CacheHit, CacheHitSource, ExecutionCache, FileCheck, IntactOutputs,
+        Missed, owned::Stamps,
     },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
@@ -89,7 +90,7 @@ enum ExecutionMode<'a> {
         pipe_writers: PipeWriters,
         /// Carried through drain into the cache-update phase. Drain writes
         /// into `state.std_outputs` in place via a borrow inside `PipeSinks`.
-        state: CacheState<'a>,
+        state: Box<CacheState<'a>>,
     },
     Uncached {
         /// `Some` iff the reporter suggested piped stdio. `None` means the
@@ -118,6 +119,10 @@ struct CacheState<'a> {
     /// the files it writes from those (see
     /// [`cache_update::stamp_globbed_outputs`]).
     outputs_before: Option<Stamps>,
+    /// The files the task's configurations owned, as recorded, before it
+    /// started, to tell what the run does to them (see
+    /// [`ExecutionCache::intact_outputs`]).
+    intact_outputs: IntactOutputs,
 }
 
 /// The IPC server's driver future: resolves with the recorded reports after
@@ -174,6 +179,7 @@ impl<'a> ExecutionMode<'a> {
         cache_metadata: Option<&'a CacheMetadata>,
         stdio_config: StdioConfig,
         globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+        cache: &ExecutionCache,
         workspace_root: &AbsolutePath,
     ) -> Result<Self, ExecutionError> {
         let Some(metadata) = cache_metadata else {
@@ -204,18 +210,20 @@ impl<'a> ExecutionMode<'a> {
         let tracking =
             Tracking { fspy, ipc_envs: ipc_envs.collect(), ipc_server_fut: driver, stop_accepting };
 
-        // Last, so nothing comes between this and the task's start.
+        // Last, so nothing comes between these and the task's start.
+        let intact_outputs = cache.intact_outputs(metadata, workspace_root);
         let outputs_before = cache_update::stamp_globbed_outputs(metadata, workspace_root);
 
         Ok(Self::Cached {
             pipe_writers: stdio_config.writers,
-            state: CacheState {
+            state: Box::new(CacheState {
                 metadata,
                 globbed_inputs,
                 std_outputs: Vec::new(),
                 tracking,
                 outputs_before,
-            },
+                intact_outputs,
+            }),
         })
     }
 
@@ -278,7 +286,7 @@ impl<'a> ExecutionMode<'a> {
                     tracing::warn!(?e, "IPC server failed; cache will not be updated");
                 }
                 Ok(RunOutcome::Cached {
-                    state: Box::new(state),
+                    state,
                     outcome: wait_result?,
                     ipc_result: join_result.map(Recorder::into_reports),
                 })
@@ -556,11 +564,16 @@ async fn run(
     };
 
     // 4. Fold the cache/fspy/stdio decisions into the typed mode.
-    let mode =
-        match ExecutionMode::build(cache_metadata, stdio_config, globbed_inputs, workspace_root) {
-            Ok(mode) => mode,
-            Err(err) => return Err(spawn_err(spawn_cache_status, err)),
-        };
+    let mode = match ExecutionMode::build(
+        cache_metadata,
+        stdio_config,
+        globbed_inputs,
+        cache,
+        workspace_root,
+    ) {
+        Ok(mode) => mode,
+        Err(err) => return Err(spawn_err(spawn_cache_status, err)),
+    };
 
     // Measure end-to-end duration here — spawn doesn't track time.
     let start = Instant::now();
@@ -589,8 +602,8 @@ async fn run(
         RunOutcome::Cached { state, outcome, ipc_result } => {
             #[cfg(not(fspy))]
             let _ = outcome;
-            // The files a failed run wrote are the task's too, so what the
-            // run left is read before its exit status is looked at.
+            // The files a failed run wrote are recorded too, as a failed
+            // run's, so what the run left is read whatever its exit status.
             let observed = cache_update::observe(
                 cache,
                 workspace_root,
@@ -599,6 +612,7 @@ async fn run(
                 #[cfg(fspy)]
                 outcome.path_accesses.as_ref(),
                 ipc_result.as_ref().ok(),
+                !exit_status.success(),
             );
             if !exit_status.success() {
                 return Ok(failed(spawn_cache_status));

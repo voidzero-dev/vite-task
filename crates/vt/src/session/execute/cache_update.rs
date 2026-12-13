@@ -1,6 +1,6 @@
 //! Post-run cache update: record the files a finished spawn put into the
-//! workspace, decide whether the spawn may be cached and, if so, store its
-//! fingerprint, captured output, and output archive.
+//! workspace under its configuration, decide whether the spawn may be cached
+//! and, if so, store its fingerprint, captured output, and output archive.
 
 use std::{
     collections::BTreeMap,
@@ -32,7 +32,7 @@ use crate::{
         cache::{
             CacheEntryValue, ExecutionCache, archive,
             model::{self, Origin},
-            owned::{self, OwnedOutputs, RunWrites, Stamps},
+            owned::{self, FinishedRun, OwnedOutputs, Stamps},
         },
         event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
     },
@@ -86,7 +86,8 @@ pub(super) fn stamp_globbed_outputs(
 }
 
 /// What a finished spawn left, read once: [`observe`] records the files the
-/// task owns from it, and [`update_cache`] stores the run's result from it.
+/// run's configuration owns from it, and [`update_cache`] stores the run's
+/// result from it.
 pub(super) struct Observed {
     /// Tool-reported paths to exclude from auto input tracking.
     ignored_input_rels: FxHashSet<RelativePathBuf>,
@@ -97,18 +98,23 @@ pub(super) struct Observed {
     fspy_outcome: Option<TrackingOutcome>,
     /// The files the task's output globs match, if it has output globs.
     globbed_outputs: Option<anyhow::Result<Vec<RelativePathBuf>>>,
-    /// The files the task owns now that the run is done, which the archive
-    /// of the run's result takes. `None` if they couldn't be recorded.
+    /// The envs the run's tools asked for, with what they got: part of what
+    /// names the run's configuration, and of its result's fingerprint.
+    tracked_reports: anyhow::Result<(TrackedEnvValues, TrackedEnvQueryValues)>,
+    /// The files the run's configuration owns now that the run is done,
+    /// which the archive of the run's result takes. `None` if they couldn't
+    /// be recorded.
     owned_outputs: Option<OwnedOutputs>,
 }
 
 /// Read what a finished spawn in cached mode left, and record the files it
-/// put into the workspace as the task's (see [`owned`]). This doesn't depend
-/// on the spawn's exit status or on whether its result is stored: the files a
-/// failed run wrote are the task's too.
+/// put into the workspace under the run's configuration (see [`owned`]).
+/// This doesn't depend on whether the run's result is stored: the files of a
+/// run that `failed` are recorded too, as a failed run's.
 ///
 /// `reports` is `None` when the tools' reports didn't arrive. The paths they
-/// asked to leave out are then unknown, so the tracked writes aren't used.
+/// asked to leave out are then unknown, so the tracked writes aren't used,
+/// and the run counts as one whose tools asked for no env.
 pub(super) fn observe(
     cache: &ExecutionCache,
     workspace_root: &AbsolutePath,
@@ -116,6 +122,7 @@ pub(super) fn observe(
     state: &CacheState<'_>,
     #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
     reports: Option<&Reports>,
+    failed: bool,
 ) -> Observed {
     let metadata = state.metadata;
     // Absolute paths are normalized to workspace-relative; anything outside
@@ -155,22 +162,49 @@ pub(super) fn observe(
         )
     });
 
+    // Tool-reported tracked envs. Env names that the user already declared
+    // are skipped because their values are already part of the spawn
+    // fingerprint. A result is stored under their digest, so the same digest
+    // names the configuration that this run's files are recorded under.
+    let tracked_reports = collect_tracked_reports(reports, metadata);
+    let envs = match &tracked_reports {
+        Ok((envs, queries)) => model::tracked_envs_digest(envs, queries)
+            .inspect_err(|err| tracing::warn!(?err, "failed to digest the tracked envs"))
+            .ok(),
+        // The run's configuration is unknown, so its files aren't recorded.
+        // `update_cache` reports the error if the run succeeded.
+        Err(_) => None,
+    };
+
     let globbed = state
         .outputs_before
         .as_ref()
         .zip(globbed_outputs.as_ref().and_then(|outputs| outputs.as_ref().ok()));
-    let owned_outputs = cache.record_owned_outputs(
-        metadata,
-        &RunWrites {
-            globbed: globbed.map(|(before, outputs)| (before, &outputs[..])),
-            tracked: fspy_outcome
-                .as_ref()
-                .map(|outcome| (&outcome.path_writes, &outcome.read_writes)),
-        },
-        workspace_root,
-    );
+    let owned_outputs = envs.and_then(|envs| {
+        cache.record_owned_outputs(
+            metadata,
+            &envs,
+            &FinishedRun {
+                globbed: globbed.map(|(before, outputs)| (before, &outputs[..])),
+                tracked: fspy_outcome
+                    .as_ref()
+                    .map(|outcome| (&outcome.path_writes, &outcome.read_writes)),
+                ignored_outputs: Some(&ignored_output_rels),
+                failed,
+            },
+            &state.intact_outputs,
+            workspace_root,
+        )
+    });
 
-    Observed { ignored_input_rels, cache_root, fspy_outcome, globbed_outputs, owned_outputs }
+    Observed {
+        ignored_input_rels,
+        cache_root,
+        fspy_outcome,
+        globbed_outputs,
+        tracked_reports,
+        owned_outputs,
+    }
 }
 
 /// Decide whether a finished, exit-0 spawn may be cached, and store it if so.
@@ -195,7 +229,14 @@ pub(super) async fn update_cache(
     duration: Duration,
     stop_token: &CancellationToken,
 ) -> CacheUpdateOutcome {
-    let CacheState { metadata, globbed_inputs, std_outputs, tracking, outputs_before: _ } = state;
+    let CacheState {
+        metadata,
+        globbed_inputs,
+        std_outputs,
+        tracking,
+        outputs_before: _,
+        intact_outputs: _,
+    } = state;
     let fspy = tracking.fspy.as_ref();
 
     if let Some(reports) = reports
@@ -227,8 +268,14 @@ pub(super) async fn update_cache(
         Some(TrackedAccesses::Recorded(_)) | None => {}
     }
 
-    let Observed { ignored_input_rels, cache_root, fspy_outcome, globbed_outputs, owned_outputs } =
-        observed;
+    let Observed {
+        ignored_input_rels,
+        cache_root,
+        fspy_outcome,
+        globbed_outputs,
+        tracked_reports,
+        owned_outputs,
+    } = observed;
 
     if fspy_outcome.is_none() && fspy.is_some() {
         // Task requested fspy auto-inference but this binary was built without
@@ -237,10 +284,8 @@ pub(super) async fn update_cache(
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::FspyUnsupported);
     }
 
-    // Collect tool-reported tracked envs for the post-run fingerprint. Env
-    // names that the user already declared are skipped because their values
-    // are already part of the spawn fingerprint.
-    let (tracked_envs, tracked_env_queries) = match collect_tracked_reports(reports, metadata) {
+    // The tool-reported tracked envs go into the post-run fingerprint.
+    let (tracked_envs, tracked_env_queries) = match tracked_reports {
         Ok(tracked_reports) => tracked_reports,
         Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
     };
@@ -269,22 +314,23 @@ pub(super) async fn update_cache(
         Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
     };
 
-    let output_archive = match collect_and_archive_outputs(
-        &metadata.output_config,
-        fspy_outcome.as_ref(),
-        globbed_outputs,
-        owned_outputs.as_ref(),
-        workspace_root,
-        cache_dir,
-    ) {
-        Ok(archive) => archive,
-        Err(err) => {
-            return CacheUpdateOutcome::Failed(ExecutionError::Cache {
-                kind: CacheErrorKind::Update,
-                source: err,
-            });
-        }
-    };
+    let ArchivedOutputs { archive: output_archive, left_in_place } =
+        match collect_and_archive_outputs(
+            &metadata.output_config,
+            fspy_outcome.as_ref(),
+            globbed_outputs,
+            owned_outputs.as_ref(),
+            workspace_root,
+            cache_dir,
+        ) {
+            Ok(archived) => archived,
+            Err(err) => {
+                return CacheUpdateOutcome::Failed(ExecutionError::Cache {
+                    kind: CacheErrorKind::Update,
+                    source: err,
+                });
+            }
+        };
 
     let new_cache_value = CacheEntryValue {
         post_run_fingerprint,
@@ -292,6 +338,7 @@ pub(super) async fn update_cache(
         duration,
         globbed_inputs,
         output_archive,
+        left_in_place,
         // Set when the result is recorded.
         origin: Origin::unknown(),
     };
@@ -516,29 +563,47 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
     Ok(tracked_env_queries)
 }
 
+/// What [`collect_and_archive_outputs`] made of a run's outputs.
+#[derive(Debug, Default)]
+struct ArchivedOutputs {
+    /// The archive's file name in the cache directory. `None` if the run has
+    /// no outputs to archive.
+    archive: Option<Str>,
+    /// The files the run left in place, each with its content hash (see
+    /// [`CacheEntryValue::left_in_place`]).
+    left_in_place: BTreeMap<RelativePathBuf, u64>,
+}
+
 /// Collect output files and create a tar.zst archive in the cache directory.
 ///
 /// Output files are determined by:
 /// - fspy-tracked writes (already empty when `output_config.includes_auto` is false)
 /// - Positive output globs (always, if configured): the files they match are
 ///   `globbed_outputs`, listed after the run
-/// - `owned_outputs`, the files the task owns once the run is done (see
-///   [`owned`]): next to the files this run wrote, the outputs of an earlier
-///   run or hit that it left as they were. An incremental tool leaves the
-///   outputs whose sources didn't change, and a hit of this result needs
-///   them too. A file that is gone, that changed since the task wrote it, or
-///   that the `output` config no longer takes is no longer owned, so it
-///   isn't added. `None` if the owned files couldn't be recorded: the
-///   archive then holds the files of the two lists above alone.
+/// - `owned_outputs`, the files the run's configuration owns once the run
+///   is done (see [`owned`]): next to the files this run wrote, the outputs
+///   of an earlier run or hit of the same configuration that it left as they
+///   were. An incremental tool leaves the outputs whose sources didn't
+///   change, and a hit of this result needs them too. The configuration
+///   doesn't own a file that is gone, that changed since it wrote the file,
+///   that the `output` config doesn't take, or that a tool reported as an
+///   ignored output. Nor does it own the files of the task's other
+///   configurations, such as another target's. `None` if the owned files
+///   couldn't be recorded: the archive then holds the files of the two lists
+///   above alone.
 /// - Negative output globs and tool-reported `ignoreOutput` paths filter
 ///   fspy-tracked writes before this function receives them
+///
+/// An owned file that a failed run wrote and this run left as it was stays
+/// out of the archive, unless one of the first two lists names it: it may be
+/// junk of the failed run. It may also be an output that an incremental
+/// compiler skips from then on, so the result names it with its content hash
+/// instead, and is used only where the file is there. A file that can't be
+/// hashed is left out.
 ///
 /// The empty folders the task made are archived as folders, filtered the
 /// same way: all of them when `output_config.includes_auto`, otherwise those
 /// a positive output glob matches, since the glob walk yields files only.
-///
-/// Returns `Some(archive_filename)` if files or folders were archived, `None`
-/// if there are no outputs.
 fn collect_and_archive_outputs(
     output_config: &ResolvedGlobConfig,
     tracking: Option<&TrackingOutcome>,
@@ -546,7 +611,7 @@ fn collect_and_archive_outputs(
     owned_outputs: Option<&OwnedOutputs>,
     workspace_root: &AbsolutePath,
     cache_dir: &AbsolutePath,
-) -> anyhow::Result<Option<Str>> {
+) -> anyhow::Result<ArchivedOutputs> {
     let mut output_files: FxHashSet<RelativePathBuf> = FxHashSet::default();
     let mut output_folders: Vec<RelativePathBuf> = Vec::new();
 
@@ -566,12 +631,21 @@ fn collect_and_archive_outputs(
         output_files.extend(glob_paths?);
     }
 
+    let mut left_in_place = BTreeMap::new();
     if let Some(owned_outputs) = owned_outputs {
-        output_files.extend(owned_outputs.paths().cloned());
+        output_files.extend(owned_outputs.archived().cloned());
+        for path in owned_outputs.left_in_place().filter(|path| !output_files.contains(*path)) {
+            match glob::hash_file_content(&workspace_root.join(path.as_str())) {
+                Ok(hash) => {
+                    left_in_place.insert(path.clone(), hash);
+                }
+                Err(err) => tracing::debug!(?err, %path, "failed to hash a file left in place"),
+            }
+        }
     }
 
     if output_files.is_empty() && output_folders.is_empty() {
-        return Ok(None);
+        return Ok(ArchivedOutputs { archive: None, left_in_place });
     }
 
     let mut sorted_files: Vec<RelativePathBuf> = output_files.into_iter().collect();
@@ -597,7 +671,7 @@ fn collect_and_archive_outputs(
         "archived the outputs"
     );
 
-    Ok(Some(archive_name))
+    Ok(ArchivedOutputs { archive: Some(archive_name), left_in_place })
 }
 
 #[cfg(test)]
@@ -611,8 +685,9 @@ mod tests {
     use vt_str::Str;
 
     use super::{
-        HashMap, OwnedOutputs, Rebuildable, RunWrites, TrackingOutcome, archive,
-        collect_and_archive_outputs, normalize_ignored_paths,
+        ArchivedOutputs, BTreeMap, FinishedRun, HashMap, OwnedOutputs, Rebuildable,
+        TrackingOutcome, archive, collect_and_archive_outputs, glob::hash_file_content,
+        normalize_ignored_paths,
     };
     use crate::session::cache::owned::OutputFilter;
 
@@ -638,36 +713,70 @@ mod tests {
         }
     }
 
-    /// A finished run of a task with inferred outputs that wrote `written`,
-    /// as [`super::observe`] and [`super::update_cache`] handle it. Returns
-    /// what the task owns after it, and the files its archive holds: with
-    /// the owned files, and as when they couldn't be recorded.
+    fn paths(paths: &[&str]) -> FxHashSet<RelativePathBuf> {
+        paths.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect()
+    }
+
+    /// What a configuration that owned `owned` owns after a run of a task
+    /// with inferred outputs that wrote `written`, as [`super::observe`]
+    /// records it.
+    fn owned_after(
+        root: &AbsolutePath,
+        owned: &OwnedOutputs,
+        config: &ResolvedGlobConfig,
+        written: &[&str],
+        failed: bool,
+    ) -> OwnedOutputs {
+        let (path_writes, read_writes) = (paths(written), FxHashSet::default());
+        let run = FinishedRun {
+            tracked: Some((&path_writes, &read_writes)),
+            failed,
+            ..FinishedRun::default()
+        };
+        owned.after_run(&OutputFilter::new(config).unwrap(), &run, root)
+    }
+
+    /// What [`super::update_cache`] archives of a successful run of a task
+    /// with inferred outputs that wrote `written`, given the files its
+    /// configuration owns after it, if they could be recorded: the files the
+    /// archive holds, and the ones the result names as left in place.
+    fn archived(
+        root: &AbsolutePath,
+        config: &ResolvedGlobConfig,
+        written: &[&str],
+        owned: Option<&OwnedOutputs>,
+    ) -> (Vec<Str>, BTreeMap<RelativePathBuf, u64>) {
+        let tracking = TrackingOutcome {
+            path_reads: HashMap::default(),
+            path_writes: paths(written),
+            empty_folders: FxHashSet::default(),
+            read_writes: FxHashSet::default(),
+            rebuildable: Rebuildable::default(),
+        };
+        let (_cache, cache_dir) = workspace();
+        let ArchivedOutputs { archive, left_in_place } =
+            collect_and_archive_outputs(config, Some(&tracking), None, owned, root, &cache_dir)
+                .unwrap();
+        let files = archive
+            .map(|name| archive::list_output_files(&cache_dir.join(name.as_str())).unwrap())
+            .unwrap_or_default();
+        (files, left_in_place)
+    }
+
+    /// A successful run of a task with inferred outputs that wrote
+    /// `written`, as [`super::observe`] and [`super::update_cache`] handle
+    /// it. Returns what its configuration owns after it, and the files its
+    /// archive holds: with the owned files, and as when they couldn't be
+    /// recorded.
     fn tracked_run(
         root: &AbsolutePath,
         owned: &OwnedOutputs,
         config: &ResolvedGlobConfig,
         written: &[&str],
     ) -> (OwnedOutputs, Vec<Str>, Vec<Str>) {
-        let path_writes: FxHashSet<RelativePathBuf> =
-            written.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect();
-        let read_writes = FxHashSet::default();
-        let writes = RunWrites { globbed: None, tracked: Some((&path_writes, &read_writes)) };
-        let owned = owned.after_run(&OutputFilter::new(config).unwrap(), &writes, root);
-        let tracking = TrackingOutcome {
-            path_reads: HashMap::default(),
-            path_writes,
-            empty_folders: FxHashSet::default(),
-            read_writes,
-            rebuildable: Rebuildable::default(),
-        };
-        let (_cache, cache_dir) = workspace();
-        let archived = |owned: Option<&OwnedOutputs>| {
-            collect_and_archive_outputs(config, Some(&tracking), None, owned, root, &cache_dir)
-                .unwrap()
-                .map(|name| archive::list_output_files(&cache_dir.join(name.as_str())).unwrap())
-                .unwrap_or_default()
-        };
-        let (with_owned, without_owned) = (archived(Some(&owned)), archived(None));
+        let owned = owned_after(root, owned, config, written, false);
+        let (with_owned, _) = archived(root, config, written, Some(&owned));
+        let (without_owned, _) = archived(root, config, written, None);
         (owned, with_owned, without_owned)
     }
 
@@ -697,9 +806,120 @@ mod tests {
         assert!(without_owned.is_empty());
     }
 
+    /// A result holds the outputs of its own configuration. The files that
+    /// another configuration of the task put next to them, such as another
+    /// target's, stay out of its archive, though the run left them as they
+    /// were.
+    #[test]
+    fn a_run_archives_the_files_of_its_own_configuration_alone() {
+        let (_tmp, root) = workspace();
+        let config = output_config(true, &[]);
+        write(&root, "dist/client/index.js", "client");
+        let (client, archived, _) =
+            tracked_run(&root, &OwnedOutputs::default(), &config, &["dist/client/index.js"]);
+        assert_eq!(archived, ["dist/client/index.js"]);
+
+        // The server's first run starts from what the server owns: nothing.
+        write(&root, "dist/server/index.js", "server");
+        let (server, archived, _) =
+            tracked_run(&root, &OwnedOutputs::default(), &config, &["dist/server/index.js"]);
+        assert_eq!(archived, ["dist/server/index.js"]);
+
+        // A run of each that writes nothing archives its own file.
+        let (_, archived, _) = tracked_run(&root, &client, &config, &[]);
+        assert_eq!(archived, ["dist/client/index.js"]);
+        let (_, archived, _) = tracked_run(&root, &server, &config, &[]);
+        assert_eq!(archived, ["dist/server/index.js"]);
+    }
+
+    /// A failed run stores no result. The successful run after it leaves a
+    /// file the failed run wrote: its archive doesn't hold that file, and
+    /// its result names the file with the hash of its content. So does the
+    /// result of every successful run that leaves the file.
+    #[test]
+    fn a_result_names_what_a_failed_run_wrote_and_its_run_left() {
+        let (_tmp, root) = workspace();
+        let config = output_config(true, &[]);
+        write(&root, "dist/a.js", "emitted");
+        write(&root, "dist/half.js", "half");
+        let failed = owned_after(
+            &root,
+            &OwnedOutputs::default(),
+            &config,
+            &["dist/a.js", "dist/half.js"],
+            true,
+        );
+        let a = RelativePathBuf::new("dist/a.js").unwrap();
+        let hash = hash_file_content(&root.join("dist/a.js")).unwrap();
+
+        // The successful run writes `half.js` again, and `app.js`.
+        write(&root, "dist/half.js", "whole");
+        write(&root, "dist/app.js", "ok");
+        let written = ["dist/app.js", "dist/half.js"];
+        let owned = owned_after(&root, &failed, &config, &written, false);
+        let (files, left_in_place) = archived(&root, &config, &written, Some(&owned));
+        assert_eq!(files, written);
+        assert_eq!(left_in_place, BTreeMap::from([(a.clone(), hash)]));
+
+        // The next run leaves every file: the same archive, the same file
+        // left in place.
+        let owned = owned_after(&root, &owned, &config, &[], false);
+        let (files, left_in_place) = archived(&root, &config, &[], Some(&owned));
+        assert_eq!(files, written);
+        assert_eq!(left_in_place, BTreeMap::from([(a, hash)]));
+
+        // A run that writes `a.js` again archives it, and names nothing.
+        write(&root, "dist/a.js", "emitted again");
+        let owned = owned_after(&root, &owned, &config, &["dist/a.js"], false);
+        let (files, left_in_place) = archived(&root, &config, &["dist/a.js"], Some(&owned));
+        assert_eq!(files, ["dist/a.js", "dist/app.js", "dist/half.js"]);
+        assert!(left_in_place.is_empty());
+    }
+
+    /// A file that a failed run wrote and that the output globs match is
+    /// archived as every match is, so the result doesn't name it. One that
+    /// can't be hashed is left out.
+    #[test]
+    fn a_result_names_no_file_its_archive_holds_or_that_cannot_be_hashed() {
+        let (_tmp, root) = workspace();
+        let config = output_config(true, &[]);
+        write(&root, "dist/matched.js", "matched");
+        write(&root, "dist/gone.js", "gone");
+        let failed = owned_after(
+            &root,
+            &OwnedOutputs::default(),
+            &config,
+            &["dist/matched.js", "dist/gone.js"],
+            true,
+        );
+        // The file goes after the record was made.
+        fs::remove_file(root.join("dist/gone.js")).unwrap();
+        let tracking = TrackingOutcome {
+            path_reads: HashMap::default(),
+            path_writes: FxHashSet::default(),
+            empty_folders: FxHashSet::default(),
+            read_writes: FxHashSet::default(),
+            rebuildable: Rebuildable::default(),
+        };
+        let (_cache, cache_dir) = workspace();
+        let globbed = Some(Ok(vec![RelativePathBuf::new("dist/matched.js").unwrap()]));
+        let ArchivedOutputs { archive, left_in_place } = collect_and_archive_outputs(
+            &config,
+            Some(&tracking),
+            globbed,
+            Some(&failed),
+            &root,
+            &cache_dir,
+        )
+        .unwrap();
+        let files = archive::list_output_files(&cache_dir.join(archive.unwrap().as_str())).unwrap();
+        assert_eq!(files, ["dist/matched.js"]);
+        assert!(left_in_place.is_empty());
+    }
+
     /// A tool that cleans its output folder removes the files of the state
     /// before, and a file that something else changed is no longer the
-    /// task's.
+    /// configuration's.
     #[test]
     fn a_run_does_not_archive_an_owned_file_that_is_gone_or_changed() {
         let (_tmp, root) = workspace();

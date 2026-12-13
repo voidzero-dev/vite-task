@@ -223,3 +223,152 @@ steps = [
     ],
   ], comment = "No summary was saved either." },
 ]
+
+[[e2e]]
+name = "worktree_removes_the_outputs_of_a_mode_another_worktree_ran"
+comment = """
+`mode` empties `out`, then writes `out/<MODE>.txt` and `out/index.txt`. The runs in the main checkout show that a run of mode `b` cleans `out`, and the store keeps that for every worktree: the worktree only ever hits, and its hit of `b` removes what its hit of `a` restored.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "mode",
+  ], cwd = "main", envs = [
+    [
+      "MODE",
+      "a",
+    ],
+    [
+      "VITE_CACHE_PATH",
+      "../store",
+    ],
+  ], comment = "writes `out/a.txt` and `out/index.txt`" },
+  { argv = [
+    "vt",
+    "run",
+    "mode",
+  ], cwd = "main", envs = [
+    [
+      "MODE",
+      "b",
+    ],
+    [
+      "VITE_CACHE_PATH",
+      "../store",
+    ],
+  ], comment = "removes the files of `a`" },
+  { argv = [
+    "vt",
+    "run",
+    "mode",
+  ], cwd = "linked", envs = [
+    [
+      "MODE",
+      "a",
+    ],
+    [
+      "VITE_CACHE_PATH",
+      "../store",
+    ],
+  ], comment = "the worktree hits the result of `a`" },
+  { argv = [
+    "vt",
+    "run",
+    "mode",
+  ], cwd = "linked", envs = [
+    [
+      "MODE",
+      "b",
+    ],
+    [
+      "VITE_CACHE_PATH",
+      "../store",
+    ],
+  ], comment = "and the result of `b`" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "out",
+  ], cwd = "linked", comment = "without `out/a.txt`" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "out/index.txt",
+  ], cwd = "linked" },
+]
+
+[[e2e]]
+name = "worktree_keeps_the_outputs_that_were_there_before_its_first_hit"
+comment = """
+`emit` copies `pending` into `dist`, like an incremental tool that writes only the outputs whose sources changed. The worktree gets its `dist` as a copy, so the store knows none of the files there. A hit takes them into the worktree's record: the result of the next run holds the output that the run left, and a hit of it brings both back.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "emit",
+  ], cwd = "main", envs = [
+    [
+      "VITE_CACHE_PATH",
+      "../store",
+    ],
+  ], comment = "writes `dist/a.txt` and `dist/b.txt`" },
+  { argv = [
+    "vtt",
+    "cp",
+    "-r",
+    "main/dist",
+    "linked/dist",
+  ], comment = "the worktree gets the outputs as a copy" },
+  { argv = [
+    "vt",
+    "run",
+    "emit",
+  ], cwd = "linked", envs = [
+    [
+      "VITE_CACHE_PATH",
+      "../store",
+    ],
+  ], comment = "a hit, over the files that were there" },
+  { argv = [
+    "vtt",
+    "rm",
+    "pending/a.txt",
+  ], cwd = "linked", comment = "only `b.txt` is left to write" },
+  { argv = [
+    "vt",
+    "run",
+    "emit",
+  ], cwd = "linked", envs = [
+    [
+      "VITE_CACHE_PATH",
+      "../store",
+    ],
+  ], comment = "writes `dist/b.txt` and leaves `dist/a.txt`" },
+  { argv = [
+    "vtt",
+    "rm",
+    "dist/a.txt",
+  ], cwd = "linked" },
+  { argv = [
+    "vtt",
+    "rm",
+    "dist/b.txt",
+  ], cwd = "linked" },
+  { argv = [
+    "vt",
+    "run",
+    "emit",
+  ], cwd = "linked", envs = [
+    [
+      "VITE_CACHE_PATH",
+      "../store",
+    ],
+  ], comment = "a hit of the last run's result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], cwd = "linked", comment = "both files are back" },
+]

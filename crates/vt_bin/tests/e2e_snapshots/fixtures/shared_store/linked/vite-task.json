@@ -3,6 +3,14 @@
     "build": {
       "command": "vtt print-file src/a.txt",
       "cache": true
+    },
+    "mode": {
+      "command": "vtt fs rm out mkdir out write out/{MODE}.txt {MODE} write out/index.txt {MODE}",
+      "cache": { "env": ["MODE"] }
+    },
+    "emit": {
+      "command": "vtt fs copy pending dist",
+      "cache": true
     }
   }
 }

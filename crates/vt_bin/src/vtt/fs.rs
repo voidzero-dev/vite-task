@@ -32,11 +32,16 @@ const USAGE: &str = "Usage: vtt fs <op> <arg>... [<op> <arg>...]...";
 ///   like `cp -r`, creating the folder `<to>` if it's missing. Files already
 ///   in `<to>` stay, like a tool that writes its outputs without cleaning.
 ///
+/// `{NAME}` in an argument stands for the value of the env `NAME`, like a
+/// tool whose output folder follows an env. An env that isn't set is an
+/// error.
+///
 /// Prints nothing. The first call that fails stops the sequence with an error
 /// naming the operation.
 ///
 /// Example: `vtt fs read state.txt write state.txt v1`
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = args.iter().map(|arg| expand_envs(arg)).collect::<Result<Vec<String>, _>>()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args.is_empty() {
         return Err(USAGE.into());
@@ -60,6 +65,22 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ops = rest;
     }
     Ok(())
+}
+
+/// Replace each `{NAME}` in `arg` with the value of the env `NAME`.
+fn expand_envs(arg: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut expanded = String::new();
+    let mut rest = arg;
+    while let Some((before, after)) = rest.split_once('{') {
+        let (name, after) =
+            after.split_once('}').ok_or_else(|| format!("vtt fs: unclosed `{{` in {arg}"))?;
+        let value = std::env::var(name).map_err(|_| format!("vtt fs: env {name} isn't set"))?;
+        expanded.push_str(before);
+        expanded.push_str(&value);
+        rest = after;
+    }
+    expanded.push_str(rest);
+    Ok(expanded)
 }
 
 fn list(dir: &str) -> io::Result<()> {

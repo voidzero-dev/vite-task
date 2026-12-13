@@ -133,7 +133,9 @@ fn strip_root(
     absolute.strip_prefix(root).map_err(|err| anyhow::anyhow!("{err}"))
 }
 
-fn hash_file_content(path: &AbsolutePath) -> io::Result<u64> {
+/// The hash of the content of the file at `path`, as an input file is
+/// hashed.
+pub fn hash_file_content(path: &AbsolutePath) -> io::Result<u64> {
     super::hash::hash_file_content(path, io::BufReader::new(File::open(path.as_path())?))
 }
 

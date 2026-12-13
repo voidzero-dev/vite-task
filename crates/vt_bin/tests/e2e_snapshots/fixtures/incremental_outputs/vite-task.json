@@ -4,6 +4,14 @@
       "command": "tsc --incremental",
       "cache": true
     },
+    "rebuild": {
+      "command": "tsc --incremental",
+      "cache": true
+    },
+    "switch": {
+      "command": "tsc --pretty false",
+      "cache": true
+    },
     "build-globs": {
       "command": "tsc --incremental",
       "cache": {
