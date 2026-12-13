@@ -16,10 +16,18 @@
 //!
 //! The runtime never unmaps these stacks. A thread keeps its stack after
 //! disabling it, and another thread takes it over once its owner has exited.
+//!
+//! A thread without a stack gets one at its first trapped syscall, which the
+//! target sees as disabled: the kernel writes each frame before the handler
+//! switches stacks, and some code that traps runs on less stack than a
+//! frame takes. musl's `posix_spawn` child runs on a few KiB, less than an
+//! `AArch64` frame, and shares its parent's alternate stack. The parent
+//! blocks signals with a trapped syscall before the clone, so the child
+//! inherits a stack whichever thread spawns it.
 
 use core::{
     ptr,
-    sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use linux_raw_sys::{
@@ -43,6 +51,9 @@ struct Altstack {
     target_sp: AtomicUsize,
     target_size: AtomicU64,
     target_flags: AtomicI32,
+    /// Whether a handler's frame lies on the stack while the runtime keeps
+    /// it disabled (see [`suspend`]).
+    suspended: AtomicBool,
 }
 
 /// The most recently mapped stack.
@@ -79,7 +90,7 @@ impl Altstack {
 /// Whether the kernel delivers signals to `stack`, a stack it saved. Like
 /// the kernel, this goes by the size: exec clears the stack but keeps its
 /// flags, so a thread that never set one may have no `SS_DISABLE` flag.
-const fn is_enabled(stack: &stack_t) -> bool {
+pub const fn is_enabled(stack: &stack_t) -> bool {
     stack.ss_size != 0
 }
 
@@ -92,6 +103,48 @@ const fn byte_size(stack: &stack_t) -> usize {
 /// decides it.
 const fn contains(bottom: usize, size: usize, sp: usize) -> bool {
     sp > bottom && sp - bottom <= size
+}
+
+/// Gives the trapping thread a stack if it has none, which the target sees
+/// as disabled. The kernel registers it when the handler returns, as it
+/// registers the interrupted context's stack again.
+///
+/// A handler on one of the runtime's stacks, which `SS_AUTODISARM` disabled,
+/// keeps it without one: nested frames have room below its own, as
+/// untracked. Another of the thread's stacks may hold the frame of an outer
+/// such handler, which a claim can't tell from a free stack.
+pub fn ensure(context: &mut Ucontext) {
+    let sp = context.sp();
+    if is_enabled(&context.uc_stack)
+        || stacks().any(|altstack| contains(altstack.bottom, altstack.size, sp))
+    {
+        return;
+    }
+    if let Some(altstack) = claim(0, stack::STACK_SIZE, sp) {
+        // The thread may have disabled this stack, which still records the
+        // stack it set before.
+        altstack.set_target(&DISABLED);
+        context.uc_stack = altstack.stack(0);
+    }
+}
+
+/// Marks the runtime's stack that `stack` describes, which the handler has
+/// disabled with its frame on it, until the returned guard is dropped. Until
+/// then no claim returns it: registering it again would put the frames of
+/// later traps over the handler's.
+pub fn suspend(stack: &stack_t) -> Option<Suspended> {
+    let altstack = find(stack.ss_sp.expose_provenance())?;
+    altstack.suspended.store(true, Ordering::Relaxed);
+    Some(Suspended(altstack))
+}
+
+/// A stack that [`suspend`] marked.
+pub struct Suspended(&'static Altstack);
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        self.0.suspended.store(false, Ordering::Relaxed);
+    }
 }
 
 /// `sigaltstack(ss, old_ss)` against the thread's virtual stack. A new
@@ -190,14 +243,19 @@ fn stacks() -> impl Iterator<Item = &'static Altstack> {
 /// at `registered`, which only this thread may use, or one that this thread
 /// or an exited thread of this process owns, or a new one. Skips the stack
 /// at `sp`, which a handler still runs on after its `SS_AUTODISARM` stack
-/// was disabled. Returns `None` if none can be mapped.
+/// was disabled. Returns `None` if none can be mapped or the thread can't be
+/// identified.
 fn claim(registered: usize, size: usize, sp: usize) -> Option<&'static Altstack> {
+    // The target's filter may fail either, which would give every thread
+    // the same owner.
     // SAFETY: neither takes arguments.
-    let pid = unsafe { syscalls::raw::syscall0(Sysno::getpid as usize) };
+    let pid = unsafe { syscalls::syscall0(Sysno::getpid) }.ok()?;
     // SAFETY: as above.
-    let me = thread_id(pid, unsafe { syscalls::raw::syscall0(Sysno::gettid as usize) });
+    let me = thread_id(pid, unsafe { syscalls::syscall0(Sysno::gettid) }.ok()?);
     let fits = |altstack: &&Altstack| {
-        altstack.size >= size && !contains(altstack.bottom, altstack.size, sp)
+        altstack.size >= size
+            && !contains(altstack.bottom, altstack.size, sp)
+            && !altstack.suspended.load(Ordering::Relaxed)
     };
     for altstack in stacks().filter(fits) {
         let owner = altstack.owner.load(Ordering::Relaxed);
@@ -226,6 +284,7 @@ fn claim(registered: usize, size: usize, sp: usize) -> Option<&'static Altstack>
             target_sp: AtomicUsize::new(0),
             target_size: AtomicU64::new(0),
             target_flags: AtomicI32::new(SS_DISABLE.cast_signed()),
+            suspended: AtomicBool::new(false),
         });
     }
     loop {

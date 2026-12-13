@@ -17,7 +17,8 @@
 //!   signal's handler blocks it.
 //! - The alternate signal stack, where the kernel writes each `SIGSYS`
 //!   frame. The kernel gets a stack of the runtime's own, since the target
-//!   may unmap its own while it is still registered (see `altstack`).
+//!   may unmap its own while it is still registered, and a thread without
+//!   one gets one (see `altstack`).
 //! - This process's `exe` link, such as `/proc/self/exe`, which names the
 //!   launcher. `readlink` returns the target's path, and trapped syscalls
 //!   that follow the link get the target's path instead. Another tracked
@@ -345,7 +346,7 @@ extern "C" fn dispatch(
     // SAFETY: the kernel passes a valid `ucontext_t`, which only this thread
     // accesses until the handler returns.
     let context = unsafe { &mut *context.cast::<Ucontext>() };
-    allow_nested_sigsys(context, private_stack != 0);
+    let _suspended = allow_nested_sigsys(context, private_stack != 0);
     reclaim::reclaim();
     // SAFETY: the kernel passes a valid `siginfo_t`.
     let info = unsafe { &(*info).__bindgen_anon_1.__bindgen_anon_1 };
@@ -354,12 +355,18 @@ extern "C" fn dispatch(
     }
     // SAFETY: a `SYS_SECCOMP` signal carries `_sigsys`.
     let sigsys = unsafe { info._sifields._sigsys };
+    // The handler's own syscalls trap only under the target's filter, inside
+    // a handler, which already has room for the frames of nested traps.
+    let handler_trap = is_launcher_code(sigsys._call_addr.expose_provenance());
+    if !handler_trap {
+        altstack::ensure(context);
+    }
     let nr = sigsys._syscall.cast_unsigned() as usize;
     // The filter traps only native syscalls with numbers.
     let sysno = Sysno::new(nr).filter(|_| sigsys._arch == AUDIT_ARCH);
     let args = context.args();
     if info.si_errno.cast_unsigned() != TRAP_DATA {
-        if is_launcher_code(sigsys._call_addr.expose_provenance()) {
+        if handler_trap {
             return forward(context, Origin::HandlerTrap);
         }
         if let Some(sysno) = sysno {
@@ -428,12 +435,13 @@ fn install_target_filter(nr: usize, args: [usize; 6]) -> isize {
 /// the alternate stack's top, where the kernel wrote this one: on the
 /// private stack, the alternate stack stays disabled until the kernel
 /// restores it on return, or the entry stub does before running a target
-/// handler.
-fn allow_nested_sigsys(context: &Ucontext, private_stack: bool) {
+/// handler. Returns the runtime's stack it disabled, which stays suspended
+/// until the guard is dropped.
+fn allow_nested_sigsys(context: &Ucontext, private_stack: bool) -> Option<altstack::Suspended> {
     if !TARGET_FILTER.load(Ordering::Relaxed) {
-        return;
+        return None;
     }
-    if private_stack && context.uc_stack.ss_flags.cast_unsigned() & SS_DISABLE == 0 {
+    let suspended = if private_stack && altstack::is_enabled(&context.uc_stack) {
         let disabled = stack_t {
             ss_sp: core::ptr::null_mut(),
             ss_flags: SS_DISABLE.cast_signed(),
@@ -444,7 +452,10 @@ fn allow_nested_sigsys(context: &Ucontext, private_stack: bool) {
         let _ = unsafe {
             syscalls::syscall2(Sysno::sigaltstack, (&raw const disabled).expose_provenance(), 0)
         };
-    }
+        altstack::suspend(&context.uc_stack)
+    } else {
+        None
+    };
     let sigsys = kernel_sigset_t { sig: [signal_bit(SIGSYS)] };
     // SAFETY: `sigsys` is a valid kernel `sigset_t`.
     let _ = unsafe {
@@ -456,6 +467,7 @@ fn allow_nested_sigsys(context: &Ucontext, private_stack: bool) {
             SIGSET_SIZE,
         )
     };
+    suspended
 }
 
 fn is_launcher_code(address: usize) -> bool {
