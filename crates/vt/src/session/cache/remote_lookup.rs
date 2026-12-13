@@ -694,7 +694,7 @@ impl Explanation {
                 // files this workspace holds under the input globs.
                 let globbed_inputs = BTreeMap::clone(&lookup.validation.globbed_inputs);
                 let value = value.into_value(globbed_inputs);
-                let checked = lookup.validation.validate(&value).ok()?;
+                let checked = lookup.validate(&value).ok()?;
                 if checked.changes.is_empty() {
                     return None;
                 }

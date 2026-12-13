@@ -62,7 +62,7 @@ use self::{
 use super::{
     event::RunKind,
     execute::{
-        fingerprint::{PathFingerprint, PostRunFingerprint},
+        fingerprint::{PathFingerprint, PostRunFingerprint, SeenPaths},
         ignored_paths::relative_cache_root,
         pipe::StdOutput,
         selector::{Observer, Selector},
@@ -759,8 +759,9 @@ struct Validation {
 }
 
 impl Validation {
-    /// Validate `cache_value` as [`CacheEntryValue::validate`] does.
-    fn validate(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
+    /// Validate `cache_value` as [`CacheEntryValue::validate`] does, with
+    /// `seen`, the paths the lookup read already.
+    fn validate(&self, cache_value: &CacheEntryValue, seen: &SeenPaths) -> anyhow::Result<Checked> {
         cache_value.validate(
             &self.unfiltered_envs,
             &self.globbed_inputs,
@@ -768,6 +769,7 @@ impl Validation {
             &self.workspace_root,
             self.cache_root.as_deref(),
             self.file_check,
+            seen,
         )
     }
 
@@ -805,6 +807,13 @@ struct Lookup {
 }
 
 impl Lookup {
+    /// Compare `cache_value` with the current execution, as
+    /// [`CacheEntryValue::validate`] does. The paths that the lookup's
+    /// selectors named are hashed already, and aren't hashed again.
+    fn validate(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
+        self.validation.validate(cache_value, self.observer.seen())
+    }
+
     /// The strong fingerprint that the selector `digest` gives in the current
     /// workspace.
     fn strong(&self, digest: &Digest, selector: &Selector) -> anyhow::Result<Digest> {
@@ -1905,7 +1914,7 @@ fn explain_local(
         return Ok(CacheMiss::NotFound);
     };
     let value: CacheEntryValue = deserialize_cache(&value_blob)?;
-    let checked = lookup.validation.validate(&value)?;
+    let checked = lookup.validate(&value)?;
     if checked.changes.is_empty() {
         // The last run's result still matches, and the run doesn't accept
         // it: its class isn't one this run reads, or its archive is gone.

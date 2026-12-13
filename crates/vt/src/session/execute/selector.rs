@@ -14,12 +14,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::Instant,
 };
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-use rustc_hash::FxHashMap;
 use serde::Serialize;
 use vt_glob::path::PathGlobSet;
 use vt_path::{AbsolutePath, RelativePathBuf};
@@ -27,7 +26,7 @@ use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite};
 
 use super::fingerprint::{
-    PathFingerprint, PathRead, PostRunFingerprint, fingerprint_path, leave_out_excluded_entries,
+    PathFingerprint, PathRead, PostRunFingerprint, SeenPaths, leave_out_excluded_entries,
 };
 
 /// The paths a task depends on, without what they hold: the same for every
@@ -107,16 +106,17 @@ impl Observations {
 }
 
 /// Observes selectors in the current workspace. One lookup's candidate
-/// selectors share most of their paths, so each path is fingerprinted once.
+/// selectors share most of their paths, so each path is fingerprinted once
+/// (see [`SeenPaths`]).
 pub struct Observer {
     /// The task's input negative globs, which leave entries out of listings.
     pub input_negative_globs: Arc<PathGlobSet<'static>>,
     pub workspace_root: Arc<AbsolutePath>,
     /// Workspace-relative task cache root, left out of listings.
     pub cache_root: Option<RelativePathBuf>,
-    /// Fingerprints by path and by whether a folder's entries are read,
-    /// before a selector's ignored entries are left out.
-    seen: Mutex<FxHashMap<(RelativePathBuf, bool), PathFingerprint>>,
+    /// The paths read so far, before a selector's ignored entries are left
+    /// out of a listing.
+    seen: SeenPaths,
 }
 
 impl Observer {
@@ -125,12 +125,13 @@ impl Observer {
         workspace_root: Arc<AbsolutePath>,
         cache_root: Option<RelativePathBuf>,
     ) -> Self {
-        Self {
-            input_negative_globs,
-            workspace_root,
-            cache_root,
-            seen: Mutex::new(FxHashMap::default()),
-        }
+        Self { input_negative_globs, workspace_root, cache_root, seen: SeenPaths::default() }
+    }
+
+    /// The paths this observer has read, for the checks of the same lookup
+    /// that read them again.
+    pub const fn seen(&self) -> &SeenPaths {
+        &self.seen
     }
 
     /// What `selector` holds now.
@@ -171,19 +172,11 @@ impl Observer {
         path_selector: &PathSelector,
     ) -> anyhow::Result<PathFingerprint> {
         let read_dir_entries = matches!(path_selector, PathSelector::List { .. });
-        let key = (relative_path.clone(), read_dir_entries);
-        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
-        let mut fingerprint = if let Some(seen) = seen {
-            seen
-        } else {
-            let full_path = Arc::<AbsolutePath>::from(self.workspace_root.join(relative_path));
-            let fingerprint = fingerprint_path(&full_path, PathRead { read_dir_entries })?;
-            self.seen
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(key, fingerprint.clone());
-            fingerprint
-        };
+        let mut fingerprint = self.seen.fingerprint(
+            &self.workspace_root,
+            relative_path,
+            PathRead { read_dir_entries },
+        )?;
         // The ignored entries may be missing or present, so the listing
         // records and leaves out the same names as the run that made the
         // selector did, along with built-in ignored paths and the entries the

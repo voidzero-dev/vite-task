@@ -12,7 +12,7 @@ use super::{
     CacheEntryKey, CacheEntryValue, Change, Checked, EnvMismatch, EnvSource, FileCheck,
     InputChangeKind,
 };
-use crate::session::execute::glob::hash_file_content;
+use crate::session::execute::{fingerprint::SeenPaths, glob::hash_file_content};
 
 impl CacheEntryValue {
     /// Compare the entry with the current execution: explicit inputs, then
@@ -22,7 +22,8 @@ impl CacheEntryValue {
     /// `input_negative_globs`, compiled from the entry key's input config,
     /// leave entries out of listings. Returns every env change and, with
     /// [`FileCheck::First`], the first changed file found, or otherwise every
-    /// changed file. Nothing when the entry is valid.
+    /// changed file. Nothing when the entry is valid. `seen` holds the paths
+    /// the lookup read already, so the check doesn't hash them again.
     /// The changes are partial when the file check stopped early or couldn't
     /// check some files.
     ///
@@ -31,6 +32,7 @@ impl CacheEntryValue {
     /// Propagates errors from post-run fingerprint validation. Once a file
     /// changed, the entry misses whatever else changed, so an error checking
     /// the other files or the envs only leaves their changes out.
+    #[expect(clippy::too_many_arguments, reason = "what one lookup compares a result with")]
     pub(crate) fn validate(
         &self,
         unfiltered_envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
@@ -39,6 +41,7 @@ impl CacheEntryValue {
         workspace_root: &AbsolutePath,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
+        seen: &SeenPaths,
     ) -> anyhow::Result<Checked> {
         // Without `-v`, the first changed file is enough to know it's a miss.
         let limit = if file_check == FileCheck::First { 1 } else { usize::MAX };
@@ -50,6 +53,7 @@ impl CacheEntryValue {
                 input_negative_globs,
                 cache_root,
                 file_check,
+                seen,
             );
             partial |= add_checked(&mut changes, input_changes, "inferred inputs")?;
         }
@@ -320,6 +324,7 @@ mod tests {
                 &workspace_root,
                 None,
                 FileCheck::First,
+                &SeenPaths::default(),
             )
         };
 
@@ -367,6 +372,7 @@ mod tests {
                 &workspace_root,
                 None,
                 FileCheck::First,
+                &SeenPaths::default(),
             )
             .unwrap();
         assert_eq!(
@@ -467,7 +473,15 @@ mod tests {
             |file_check| value.check(&envs, &globs, &workspace_root, None, file_check).unwrap();
         let validate = |file_check| {
             value
-                .validate(&envs, &BTreeMap::new(), &globs, &workspace_root, None, file_check)
+                .validate(
+                    &envs,
+                    &BTreeMap::new(),
+                    &globs,
+                    &workspace_root,
+                    None,
+                    file_check,
+                    &SeenPaths::default(),
+                )
                 .unwrap()
         };
         let file = |kind, path| Change::File { kind, path: rel(path) };
@@ -531,6 +545,7 @@ mod tests {
                     &workspace_root,
                     None,
                     file_check,
+                    &SeenPaths::default(),
                 )
                 .unwrap()
         };
@@ -595,6 +610,7 @@ mod tests {
                 &workspace_root,
                 None,
                 file_check,
+                &SeenPaths::default(),
             )
         };
 
