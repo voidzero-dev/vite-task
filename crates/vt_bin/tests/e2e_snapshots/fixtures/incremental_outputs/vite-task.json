@@ -12,6 +12,10 @@
       "command": "tsc --pretty false",
       "cache": true
     },
+    "build-plain": {
+      "command": "tsc --incremental --pretty false",
+      "cache": true
+    },
     "build-globs": {
       "command": "tsc --incremental",
       "cache": {

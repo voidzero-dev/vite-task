@@ -436,7 +436,7 @@ steps = [
   { argv = [
     "vt",
     "run",
-    "build",
+    "build-plain",
   ], comment = "the compiler writes `dist/a.js` and `dist/b.js`, then fails" },
   [
     "vtt",
@@ -453,12 +453,12 @@ steps = [
   { argv = [
     "vt",
     "run",
-    "build",
+    "build-plain",
   ], comment = "the build writes `dist/b.js` and leaves `dist/a.js`" },
   { argv = [
     "vt",
     "run",
-    "build",
+    "build-plain",
   ], comment = "nothing changed: a hit" },
   { argv = [
     "vtt",
@@ -488,7 +488,7 @@ steps = [
   { argv = [
     "vt",
     "run",
-    "build",
+    "build-plain",
   ], comment = "the compiler writes `dist/a.js` and `dist/b.js`, then fails" },
   { argv = [
     "vtt",
@@ -500,7 +500,7 @@ steps = [
   { argv = [
     "vt",
     "run",
-    "build",
+    "build-plain",
   ], comment = "the build writes `dist/b.js` and leaves `dist/a.js`" },
   [
     "vtt",
@@ -515,7 +515,7 @@ steps = [
   { argv = [
     "vt",
     "run",
-    "build",
+    "build-plain",
   ], comment = "a miss: `dist/a.js` is gone, so the compiler runs" },
   { argv = [
     "vtt",
@@ -525,7 +525,7 @@ steps = [
   { argv = [
     "vt",
     "run",
-    "build",
+    "build-plain",
   ], comment = "a hit of the result of that run, which holds no file" },
   { argv = [
     "vtt",

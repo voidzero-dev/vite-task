@@ -1935,7 +1935,8 @@ mod tests {
     use std::{
         cell::RefCell,
         pin::pin,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        time::UNIX_EPOCH,
     };
 
     use super::*;
@@ -2043,10 +2044,18 @@ mod tests {
             Self { _folder: folder, root, store, cache, output_config }
         }
 
+        /// Write `content` to `path`, making its folders. Each write gets
+        /// a modification time of its own, so a file that is written again
+        /// with content of the same length differs from what it was,
+        /// whatever the resolution of the file system's clock.
         fn write(&self, path: &str, content: &str) {
+            static WRITES: AtomicU64 = AtomicU64::new(0);
             let path = self.root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, content).unwrap();
+            let seconds = 1_000_000_000 + WRITES.fetch_add(1, Ordering::Relaxed);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
         }
 
         /// The names of the files and folders in `dir`, sorted.

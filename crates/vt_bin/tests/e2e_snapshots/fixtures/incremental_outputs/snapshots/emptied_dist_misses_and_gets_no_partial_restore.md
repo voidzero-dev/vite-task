@@ -9,14 +9,14 @@ a type error in `src/b.ts`
 ```
 ```
 
-## `vt run build`
+## `vt run build-plain`
 
 the compiler writes `dist/a.js` and `dist/b.js`, then fails
 
 **Exit code:** 2
 
 ```
-$ tsc --incremental
+$ tsc --incremental --pretty false
 src/b.ts(3,15): error TS2339: Property 'length' does not exist on type '10'.
 ```
 
@@ -27,12 +27,12 @@ the fix
 ```
 ```
 
-## `vt run build`
+## `vt run build-plain`
 
 the build writes `dist/b.js` and leaves `dist/a.js`
 
 ```
-$ tsc --incremental
+$ tsc --incremental --pretty false
 ```
 
 ## `vtt rm dist/a.js`
@@ -45,12 +45,12 @@ $ tsc --incremental
 ```
 ```
 
-## `vt run build`
+## `vt run build-plain`
 
 a miss: `dist/a.js` is gone, so the compiler runs
 
 ```
-$ tsc --incremental ○ cache miss: 'a.js' removed from 'dist', executing
+$ tsc --incremental --pretty false ○ cache miss: 'a.js' removed from 'dist', executing
 ```
 
 ## `vtt list-dir dist`
@@ -60,12 +60,12 @@ the compiler goes by its build info and writes nothing
 ```
 ```
 
-## `vt run build`
+## `vt run build-plain`
 
 a hit of the result of that run, which holds no file
 
 ```
-$ tsc --incremental ◉ cache hit, replaying
+$ tsc --incremental --pretty false ◉ cache hit, replaying
 
 ---
 vt run: cache hit.
