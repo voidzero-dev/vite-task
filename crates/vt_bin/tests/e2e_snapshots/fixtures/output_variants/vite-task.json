@@ -23,6 +23,14 @@
     "emit": {
       "command": "vtt fs copy targets/client emitted",
       "cache": true
+    },
+    "bundle": {
+      "command": "vtt fs rm dist/{TARGET} copy bundles/{TARGET}-{MODE} dist/{TARGET}",
+      "cache": { "env": ["TARGET", "MODE"] }
+    },
+    "page": {
+      "command": "vtt fs rm-listed clean.txt copy modes/{MODE} pages",
+      "cache": { "env": ["MODE"] }
     }
   }
 }

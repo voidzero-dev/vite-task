@@ -49,6 +49,7 @@ use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableE
 use super::{
     CacheEntryValue, CacheMiss, TaskCacheConfig, archive, deserialize_cache,
     model::{Digest, Origin},
+    owned::Seen,
     serialize_cache,
 };
 use crate::session::execute::{fingerprint::PostRunFingerprint, pipe::StdOutput};
@@ -713,6 +714,10 @@ pub(super) struct RemoteValue {
     /// As [`CacheEntryValue::left_in_place`]: a reader takes the result only
     /// where each of these files is there with this content.
     pub left_in_place: BTreeMap<RelativePathBuf, u64>,
+    /// As [`CacheEntryValue::folders`]: what the result's run did to the
+    /// outputs of the task's other configurations in the tree it ran in. A
+    /// reader's hit does the same to the ones in its own tree.
+    pub folders: BTreeMap<RelativePathBuf, Seen>,
     pub origin: Origin,
 }
 
@@ -729,6 +734,7 @@ impl RemoteValue {
             duration,
             output_archive,
             left_in_place,
+            folders,
             origin,
         } = self;
         CacheEntryValue {
@@ -738,6 +744,7 @@ impl RemoteValue {
             globbed_inputs,
             output_archive,
             left_in_place,
+            folders,
             origin,
         }
     }
@@ -753,6 +760,7 @@ pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadErro
         globbed_inputs: _,
         output_archive,
         left_in_place,
+        folders,
         origin,
     } = value;
     compress_record(&RemoteValue {
@@ -761,6 +769,7 @@ pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadErro
         duration,
         output_archive,
         left_in_place,
+        folders,
         origin,
     })
 }
@@ -865,7 +874,9 @@ mod tests {
 
     /// A result in the remote cache goes without the files that matched its
     /// input globs, and the reader fills them in from its workspace. It
-    /// keeps the files its run left in place, which the reader checks.
+    /// keeps the files its run left in place, which the reader checks, and
+    /// what its run did to the outputs of the task's other configurations,
+    /// which the reader's hit does too.
     #[test]
     fn a_remote_result_leaves_out_the_matched_files() {
         let files = |count: u64| -> BTreeMap<RelativePathBuf, u64> {
@@ -876,6 +887,10 @@ mod tests {
                 })
                 .collect()
         };
+        let folders = || -> BTreeMap<RelativePathBuf, Seen> {
+            let folder = |path| RelativePathBuf::new(path).unwrap();
+            [(folder("dist"), Seen::Cleans), (folder("dist/assets"), Seen::Spares)].into()
+        };
         let result = |globbed_inputs| CacheEntryValue {
             post_run_fingerprint: PostRunFingerprint::default(),
             std_outputs: Arc::new([]),
@@ -883,6 +898,7 @@ mod tests {
             globbed_inputs,
             output_archive: Some(Str::from("archives/ab/result.tar.zst")),
             left_in_place: files(3),
+            folders: folders(),
             origin: Origin::unknown(),
         };
         let encoded = encode_value(result(files(1000))).unwrap();
@@ -891,6 +907,7 @@ mod tests {
         let decoded = decode_value(&encoded).unwrap().into_value(files(2));
         assert_eq!(decoded.globbed_inputs, files(2));
         assert_eq!(decoded.left_in_place, files(3));
+        assert_eq!(decoded.folders, folders());
         assert_eq!(decoded.duration, Duration::from_millis(7));
         assert_eq!(decoded.output_archive.as_deref(), Some("archives/ab/result.tar.zst"));
     }

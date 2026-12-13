@@ -106,8 +106,9 @@ impl Observations {
 }
 
 /// Observes selectors in the current workspace. One lookup's candidate
-/// selectors share most of their paths, so each path is fingerprinted once
-/// (see [`SeenPaths`]).
+/// selectors share most of their paths, so each path is fingerprinted once,
+/// and a file that the task's input globs matched keeps the hash it got
+/// before the lookup (see [`SeenPaths`]).
 pub struct Observer {
     /// The task's input negative globs, which leave entries out of listings.
     pub input_negative_globs: Arc<PathGlobSet<'static>>,
@@ -120,12 +121,20 @@ pub struct Observer {
 }
 
 impl Observer {
+    /// An observer for a lookup whose input globs matched `globbed_inputs`
+    /// under `workspace_root`, each with its content hash.
     pub fn new(
         input_negative_globs: Arc<PathGlobSet<'static>>,
         workspace_root: Arc<AbsolutePath>,
         cache_root: Option<RelativePathBuf>,
+        globbed_inputs: Arc<BTreeMap<RelativePathBuf, u64>>,
     ) -> Self {
-        Self { input_negative_globs, workspace_root, cache_root, seen: SeenPaths::default() }
+        Self {
+            input_negative_globs,
+            workspace_root,
+            cache_root,
+            seen: SeenPaths::with_hashed(globbed_inputs),
+        }
     }
 
     /// The paths this observer has read, for the checks of the same lookup
@@ -198,10 +207,71 @@ impl Observer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use vt_path::AbsolutePathBuf;
+
+    use super::{
+        super::glob::{compute_globbed_inputs, file_hashes},
+        *,
+    };
 
     fn reading(path: &str) -> Selector {
         Selector { paths: [(RelativePathBuf::new(path).unwrap(), PathSelector::Read)].into() }
+    }
+
+    /// The task's input globs match `optional.txt`, which is hashed before
+    /// the lookup starts. The task also looked for the file, so its
+    /// selectors name it. The lookup takes the glob's hash for it, and
+    /// hashes a file that no glob matches once for all its selectors.
+    #[test]
+    fn a_lookup_hashes_a_file_once_whether_a_glob_or_a_selector_names_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let rel = |path| RelativePathBuf::new(path).unwrap();
+        std::fs::write(root.join("optional.txt"), "present").unwrap();
+        std::fs::write(root.join("dep.js"), "dep").unwrap();
+        let globs = [Str::from("*.txt")].into();
+        let globbed = compute_globbed_inputs(&root, &globs, &BTreeSet::new()).unwrap();
+        assert_eq!(globbed.keys().collect::<Vec<_>>(), [&rel("optional.txt")]);
+        let hash = globbed[&rel("optional.txt")];
+
+        let observer = Observer::new(
+            Arc::new(PathGlobSet::default()),
+            Arc::from(&*root),
+            None,
+            Arc::new(globbed),
+        );
+        // Two candidate selectors of one lookup, and a path a later run
+        // listed where an earlier one read it.
+        let both = Selector {
+            paths: [(rel("optional.txt"), PathSelector::Read), (rel("dep.js"), PathSelector::Read)]
+                .into(),
+        };
+        let listed = PathSelector::List { ignored_entries: BTreeSet::new() };
+        let listing = Selector {
+            paths: [(rel("optional.txt"), listed.clone()), (rel("dep.js"), listed)].into(),
+        };
+        for selector in [&both, &reading("optional.txt"), &listing, &both] {
+            let fingerprints = observer.observe(selector).unwrap();
+            assert_eq!(
+                fingerprints.paths[&rel("optional.txt")],
+                PathFingerprint::FileContentHash(hash)
+            );
+        }
+        assert_eq!(file_hashes(&root.join("optional.txt")), 1);
+        // Once for the selectors that read it, and once for the one that
+        // lists it.
+        assert_eq!(file_hashes(&root.join("dep.js")), 2);
+
+        // The next lookup starts over.
+        let next = Observer::new(
+            Arc::new(PathGlobSet::default()),
+            Arc::from(&*root),
+            None,
+            Arc::default(),
+        );
+        next.observe(&both).unwrap();
+        assert_eq!(file_hashes(&root.join("optional.txt")), 2);
+        assert_eq!(file_hashes(&root.join("dep.js")), 3);
     }
 
     /// A selector from the remote cache may name any path. One that leaves

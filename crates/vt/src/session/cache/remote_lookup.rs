@@ -47,7 +47,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use vt_casefold::EnvName;
-use vt_path::AbsolutePath;
+use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_plan::remote_cache::ResolvedRemoteCacheConfig;
 use vt_remote_cache::{Class, Entry};
 use vt_str::Str;
@@ -535,7 +535,7 @@ fn check_result(
             dir,
         )
     };
-    match lookup.validation.check(&value) {
+    match lookup.check(&value) {
         Ok(checked) if checked.changes.is_empty() => {
             let baseline = describe(&value);
             let used = Used {
@@ -824,7 +824,10 @@ impl ExecutionCache {
         };
         let located = Located { used, pre_run: lookup.pre_run, selector, view };
         // A result has an archive exactly when it has a blob to download, so
-        // the hit a dry run shows says whether it restores outputs.
+        // the hit a dry run shows says whether it restores outputs. Without
+        // the archive, nothing tells which folders the result writes to, so
+        // a dry run doesn't check them against the outputs of the task's
+        // other configurations: a real run may refuse the hit it shows.
         if lookup.run_kind == RunKind::Dry {
             return Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located });
         }
@@ -837,6 +840,16 @@ impl ExecutionCache {
                 .await
                 .map_err(ReadError::into_miss)?;
             value.output_archive = Some(name);
+            // With the archive here, the lookup can tell whether the result
+            // writes next to an output of another configuration that its
+            // run tells nothing about. If so the task runs, and its result
+            // takes the archive's place in the local store.
+            let refused;
+            (refused, value) = self.unknown_folder(lookup, used.envs, value, cancel_token).await?;
+            if let Some(folder) = refused {
+                let comparison = Lookup::refused(&value, folder).with_baseline(baseline);
+                return Err(CacheMiss::Changed(comparison).into());
+            }
             // Now that the archive is here, `-vv` lists its files, as for a
             // local hit. If the run is cancelled meanwhile, it isn't reported.
             if let Some(details) = baseline {
@@ -849,6 +862,24 @@ impl ExecutionCache {
             }
         }
         Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located })
+    }
+
+    /// [`Lookup::unknown_folder`] for `value`, a result of the configuration
+    /// that `envs` names whose archive is in the store, off the scheduler's
+    /// thread. Returns `value` with the answer.
+    async fn unknown_folder(
+        &self,
+        lookup: &Arc<Lookup>,
+        envs: Digest,
+        value: CacheEntryValue,
+        cancel_token: &CancellationToken,
+    ) -> Result<(Option<RelativePathBuf>, CacheEntryValue), Missed> {
+        let (store, worktree, shared) =
+            (Arc::clone(&self.store), self.worktree.clone(), Arc::clone(lookup));
+        let work = move || (shared.unknown_folder(&store, &worktree, &envs, &value), value);
+        self.run_off_thread(cancel_token, work)
+            .await
+            .ok_or_else(|| ReadError::Cancelled.into_miss().into())
     }
 
     /// Check `probes` off the scheduler's thread, as [`check_probes`] does.

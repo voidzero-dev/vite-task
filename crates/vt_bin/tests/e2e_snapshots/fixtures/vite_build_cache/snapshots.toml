@@ -316,7 +316,7 @@ steps = [
 [[e2e]]
 name = "vite_build_of_one_mode_replaces_the_other"
 comment = """
-Two modes build into one folder, which Vite empties, under file names that differ. The build of mode `b` removed what mode `a` put there, so a hit of `a` removes what `b` left.
+Two modes build into one folder, which Vite empties, under file names that differ. The build of mode `b` removed what mode `a` put there, and its result says so. The first build of mode `a` found no file of `b`, so mode `a` builds once more next to one. From then on a hit of either mode removes what the other left.
 """
 ignore = true
 steps = [
@@ -354,7 +354,32 @@ steps = [
       "APP_MODE",
       "a",
     ],
-  ], comment = "a hit of the result of `a`" },
+  ], comment = "the first result of `a` tells nothing about `assets/main-b.js`: the task runs, and Vite removes the file" },
+  { argv = [
+    "vt",
+    "run",
+    "build-mode",
+  ], envs = [
+    [
+      "APP_MODE",
+      "b",
+    ],
+  ], comment = "a hit of the result of `b`" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist-mode/assets",
+  ], comment = "without `main-a.js`" },
+  { argv = [
+    "vt",
+    "run",
+    "build-mode",
+  ], envs = [
+    [
+      "APP_MODE",
+      "a",
+    ],
+  ], comment = "a hit of the last result of `a`" },
   { argv = [
     "vtt",
     "list-dir",

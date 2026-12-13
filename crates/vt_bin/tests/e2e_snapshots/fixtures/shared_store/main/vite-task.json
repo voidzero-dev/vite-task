@@ -11,6 +11,10 @@
     "emit": {
       "command": "vtt fs copy pending dist",
       "cache": true
+    },
+    "gen": {
+      "command": "node gen.mjs",
+      "cache": { "input": ["mode.txt", "gen.mjs"] }
     }
   }
 }

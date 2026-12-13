@@ -22,6 +22,12 @@ pub fn format_change(change: &Change) -> Str {
         Change::Env { mismatch, .. } => vt_str::format!("{mismatch}"),
         Change::File { kind, path } => format_input_change_str(*kind, path.as_str()),
         Change::InputFiles => Str::from("input files changed"),
+        Change::OutputFolder { folder } if folder.as_str().is_empty() => {
+            Str::from("the workspace root holds another run's outputs")
+        }
+        Change::OutputFolder { folder } => {
+            vt_str::format!("'{folder}' holds another run's outputs")
+        }
     }
 }
 
@@ -189,6 +195,20 @@ mod tests {
         assert_eq!(
             format_cache_status_inline(&miss(vec![Change::InputFiles]), RunKind::Real).as_deref(),
             Some("○ cache miss: input files changed, executing")
+        );
+    }
+
+    /// The cached run's outputs go into a folder that holds an output of
+    /// another run of the task, which the cached run tells nothing about.
+    #[test]
+    fn output_folder_change_names_the_folder() {
+        let folder =
+            |path| Change::OutputFolder { folder: vt_path::RelativePathBuf::new(path).unwrap() };
+        assert_eq!(format_change(&folder("")), "the workspace root holds another run's outputs");
+        assert_eq!(
+            format_cache_status_inline(&miss(vec![folder("dist/client")]), RunKind::Real)
+                .as_deref(),
+            Some("○ cache miss: 'dist/client' holds another run's outputs, executing")
         );
     }
 

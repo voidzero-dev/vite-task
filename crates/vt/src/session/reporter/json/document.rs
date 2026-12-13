@@ -319,6 +319,12 @@ pub enum Change {
     /// aren't named: the cached run comes from the remote cache, which keeps a digest of
     /// those files without their paths.
     InputFiles,
+
+    /// A folder that the cached run's outputs go into holds an output of another run of the
+    /// task, such as a build in another mode, and the cached run doesn't tell whether a run
+    /// removes that file: it met none there. The task runs, and its result tells. `folder` is
+    /// relative to the workspace root, `"."` for the root itself.
+    OutputFolder { folder: Str },
 }
 
 /// A task setting that affects caching.

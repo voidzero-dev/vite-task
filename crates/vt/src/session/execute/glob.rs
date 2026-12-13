@@ -139,6 +139,11 @@ pub fn hash_file_content(path: &AbsolutePath) -> io::Result<u64> {
     super::hash::hash_file_content(path, io::BufReader::new(File::open(path.as_path())?))
 }
 
+/// How many times the file at `path` was hashed so far, by a glob, a
+/// selector or a check.
+#[cfg(test)]
+pub use super::hash::counted::file_hashes;
+
 #[cfg(test)]
 mod tests {
     use std::fs;

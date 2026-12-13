@@ -45,7 +45,8 @@
 //!   didn't own: that may be a source file it edits in place, as a formatter
 //!   does.
 //! - After a hit: the files its archive holds, as the hit restored them, and
-//!   the files its result names as left in place (see below).
+//!   the files it owned before that its result names as left in place (see
+//!   below).
 //!
 //! # Files that were there before a hit
 //!
@@ -81,49 +82,57 @@
 //!   where they were and that its archive lacks, each with its content
 //!   hash. A lookup takes the result only where each of them is there with
 //!   that content. Elsewhere the task runs.
-//! - A hit leaves those files alone and takes each into the record as a
-//!   failed run's file, whether or not the worktree's record held it, so
-//!   the result of the next successful run there names it again.
+//! - A hit leaves those files alone. Checking a file gives the
+//!   configuration no claim to it, so the hit adds none of them to the
+//!   record. A file that the configuration owned before the hit, and that is
+//!   still as recorded, keeps its entry, so the result of the next
+//!   successful run there names it again.
 //!
 //! # What a hit removes
 //!
 //! Before it unpacks, a hit removes the files that its archive lacks among:
 //!
 //! - the files its configuration owns, a failed run's too, and
-//! - the files a sibling owns directly in a folder that a run of the
-//!   configuration cleans.
+//! - the files a sibling owns directly in a folder that the run of the
+//!   hit's result cleaned.
 //!
-//! The store keeps what a run of each configuration was seen to do to its
-//! siblings' files in a folder. Before a run starts, the cache notes the
-//! siblings' files that are as recorded (see [`OwnedOutputs::intact`]). When
-//! the run is done, each folder that directly held some of them tells one of
-//! three things (see [`seen_in_folders`]):
+//! A result records what its run did to the files of its siblings. Before a
+//! run starts, the cache notes the siblings' files that are as recorded (see
+//! [`OwnedOutputs::intact`]). When the run is done, each folder that
+//! directly held some of them tells one of three things (see
+//! [`seen_in_folders`]):
 //!
-//! - The run removed at least one and left none as it was: it cleans the
+//! - The run removed at least one and left none as it was: it cleaned the
 //!   folder, as a build tool empties the one output folder all its modes
 //!   write to.
-//! - The run left at least one as it was: it spares the folder, whatever
+//! - The run left at least one as it was: it spared the folder, whatever
 //!   else it removed there, as a tool that writes next to another target's
 //!   files, or that removes one stale file by name.
 //! - The run wrote them all again: nothing. Two targets that write side by
 //!   side may both write one common file.
 //!
-//! A failed run may have stopped before it cleaned a folder, so it tells
-//! only the first of these. The latest run that tells something replaces
-//! what the store holds. A hit of a configuration that cleans a folder
-//! removes its siblings' files there, and a hit of one that spares it
-//! removes none. A configuration that no run showed next to a sibling's file
-//! in a folder is taken to do what its siblings do: its hit removes their
-//! files there if one of them cleans the folder. The first mode that built
-//! into an empty folder is such a configuration. What a run does in a folder
-//! says nothing about the folders below it. The store keeps what its runs
-//! showed for every worktree that uses it, so the hits of one worktree use
-//! what the runs of another showed.
+//! The result keeps the first two, by folder. Whether a tool cleans a
+//! folder can depend on its inputs, such as a config file, so what one run
+//! did holds for the result of that run and for no other result of the
+//! configuration. A hit removes its siblings' files from the folders its
+//! result marks as cleaned, and leaves them in every other folder. What a
+//! run did in a folder says nothing about the folders below it.
 //!
 //! A hit never removes a file that changed since its configuration left it,
 //! a file that was there before a hit restored it, a file its result names
 //! as an input or as left in place, a file the `output` config doesn't
 //! take, or a file outside the workspace.
+//!
+//! # A sibling's file that a result says nothing about
+//!
+//! The run of a result may have started in an empty tree. Its result then
+//! doesn't tell whether a run in that state removes a sibling's file from a
+//! folder it writes to. A lookup refuses a result whose archive holds a file
+//! directly in a folder where a sibling owns a file that the archive lacks
+//! and that the result has no record of (see [`unknown_folder`]). The task
+//! runs next to the sibling's file instead, and its result, stored under the
+//! same key, records what the run did in the folder. A sibling's file in a
+//! folder that the archive puts no file into stays, as a run would leave it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -133,6 +142,7 @@ use std::{
 
 use anyhow::Context as _;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Serialize;
 use vt_glob::path::{PathGlobError, PathGlobSet};
 use vt_graph::config::ResolvedGlobConfig;
 use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
@@ -380,26 +390,27 @@ impl OwnedOutputs {
         Self { files }
     }
 
-    /// Start a restore of `result`, a result of the configuration. Remove
-    /// the files under `root` that the result's archive doesn't hold, that
-    /// the result names neither as an input nor as left in place, and that
-    /// `filter` takes, among the files the configuration owns and the files
-    /// its `siblings` own directly in a folder that a run of it cleans.
-    /// Each goes only while it is as its owner left it, and a file that was
-    /// there before a hit restored it stays. Then remove the folders this
-    /// leaves empty.
+    /// Start a restore of `result`, a result of the configuration whose
+    /// archive holds `archive_files`. Remove the files under `root` that
+    /// the archive doesn't hold, that the result names neither as an input
+    /// nor as left in place, and that `filter` takes, among the files the
+    /// configuration owns and the files its `siblings` own directly in a
+    /// folder that the result's run cleaned. Each goes only while it is as
+    /// its owner left it, and a file that was there before a hit restored it
+    /// stays. Then remove the folders this leaves empty.
     ///
     /// # Errors
     ///
     /// Returns an error if a file can't be removed.
     pub fn begin_restore(
         &self,
-        siblings: &Siblings,
+        siblings: &[&Self],
         filter: &OutputFilter<'_>,
+        archive_files: &[RelativePathBuf],
         result: RestoredResult<'_>,
         root: &AbsolutePath,
     ) -> anyhow::Result<Restoring> {
-        let RestoredResult { archive_files, is_input, left_in_place } = result;
+        let RestoredResult { is_input, left_in_place, folders } = result;
         // Unpacking skips a name that leaves the workspace, and a file out
         // there is never a configuration's, whatever a downloaded result
         // lists.
@@ -410,7 +421,7 @@ impl OwnedOutputs {
         // else's. It stays so though the restore overwrites it.
         let is_the_caches = |path: &RelativePathBuf| {
             iter::once(self)
-                .chain(&siblings.outputs)
+                .chain(siblings.iter().copied())
                 .filter_map(|outputs| outputs.files.get(path))
                 .any(|owned| owned.mark != Mark::Found)
         };
@@ -421,21 +432,23 @@ impl OwnedOutputs {
             .collect();
         let in_archive: FxHashSet<&RelativePathBuf> = archive_files.iter().collect();
         // The lookup found each of these files with the content the result
-        // names. The result's run left them where a failed run wrote them,
-        // and so does the restore.
-        let left_in_place: Vec<RelativePathBuf> = left_in_place
+        // names. The result's run left them where they were, and so does
+        // the restore.
+        let named: FxHashSet<&RelativePathBuf> = left_in_place
             .keys()
             .filter(|path| stays_inside(path) && filter.takes(path) && !in_archive.contains(path))
-            .cloned()
             .collect();
-        let named: FxHashSet<&RelativePathBuf> = left_in_place.iter().collect();
-        // A run of the configuration removes its siblings' files from the
-        // folders it cleans, and leaves their other files.
-        let cleaned = siblings
-            .outputs
+        // The result's run removed its siblings' files from the folders it
+        // cleaned, and a run tells nothing about the folders below one.
+        let cleaned_folders: FxHashSet<&str> = folders
             .iter()
-            .flat_map(|outputs| outputs.taken(filter))
-            .filter(|(path, _)| siblings.cleans_folder_of(path));
+            .filter(|(_, seen)| **seen == Seen::Cleans)
+            .map(|(folder, _)| folder.as_str())
+            .collect();
+        let cleaned =
+            siblings.iter().flat_map(|outputs| outputs.taken(filter)).filter(|(path, _)| {
+                path.parent().is_some_and(|folder| cleaned_folders.contains(folder.as_str()))
+            });
         let stale: BTreeSet<&RelativePathBuf> = self
             .taken(filter)
             .chain(cleaned)
@@ -449,48 +462,85 @@ impl OwnedOutputs {
             .map(|(path, _)| path)
             .collect();
         remove_files(root, stale)?;
-        Ok(Restoring { archive_files, found, left_in_place })
+        // The restore only checked the files left in place, which gives the
+        // configuration no claim to them. The entries its record holds for
+        // them already stay.
+        let kept = named
+            .into_iter()
+            .filter_map(|path| Some((path.clone(), *self.files.get(path)?)))
+            .collect();
+        Ok(Restoring { archive_files, found, kept })
     }
 }
 
-/// What a hit takes from the result it restores.
+/// What a result says about the files that a hit of it finds in the tree,
+/// besides the files its archive holds.
 #[derive(Clone, Copy)]
 pub struct RestoredResult<'a> {
-    /// The files the result's archive holds.
-    pub archive_files: &'a [RelativePathBuf],
     /// Whether the result names a path as an input.
     pub is_input: &'a dyn Fn(&RelativePathBuf) -> bool,
     /// The files that the result's run left in place: a failed run wrote
     /// them, and the result names each with its content hash without
     /// holding it.
     pub left_in_place: &'a BTreeMap<RelativePathBuf, u64>,
-}
-
-/// The other configurations of the task whose result a hit restores.
-#[derive(Debug, Default)]
-pub struct Siblings {
-    /// The files each of them owns.
-    pub outputs: Vec<OwnedOutputs>,
-    /// The folders that a run of the configuration that hit cleans of its
-    /// siblings' files: a run showed that it does, or no run showed what it
-    /// does there and a run of a sibling cleans the folder. The empty
+    /// What the result's run did to the files that its siblings owned
+    /// directly in a folder, by folder (see [`seen_in_folders`]). The empty
     /// folder is the workspace root.
-    pub cleaned: Vec<RelativePathBuf>,
+    pub folders: &'a BTreeMap<RelativePathBuf, Seen>,
 }
 
-impl Siblings {
-    /// Whether `path` sits directly in a cleaned folder. What a run does in
-    /// a folder says nothing about the folders below it.
-    fn cleans_folder_of(&self, path: &RelativePathBuf) -> bool {
-        path.parent().is_some_and(|parent| {
-            self.cleaned.iter().any(|folder| folder.as_str() == parent.as_str())
+/// The folder that keeps a lookup from taking `result`, if one does: a
+/// folder that the result's archive puts a file directly into, and where a
+/// sibling owns a file that the archive lacks and that the result's run
+/// tells nothing about. The run saw no sibling's file there, so nothing
+/// shows whether a run in the result's state removes the file or leaves it.
+///
+/// `siblings` are the files that the result's siblings own and that are as
+/// recorded (see [`OwnedOutputs::intact`]). A file that was there before a
+/// hit restored it, one that `filter` doesn't take, and one that the result
+/// names as an input or as left in place don't count: no hit removes them. A
+/// folder that the result marks as cleaned or as spared is settled too.
+///
+/// `archive_files` lists the files of the result's archive. It is called
+/// only if a sibling's file is left to decide on.
+#[must_use]
+pub fn unknown_folder(
+    siblings: &[&OwnedOutputs],
+    filter: &OutputFilter<'_>,
+    result: RestoredResult<'_>,
+    archive_files: impl FnOnce() -> Vec<RelativePathBuf>,
+) -> Option<RelativePathBuf> {
+    let RestoredResult { is_input, left_in_place, folders } = result;
+    let settled: FxHashSet<&str> = folders.keys().map(|folder| folder.as_str()).collect();
+    let unknown: BTreeSet<&RelativePathBuf> = siblings
+        .iter()
+        .flat_map(|outputs| outputs.taken(filter))
+        .filter(|(path, owned)| {
+            owned.mark != Mark::Found
+                && !is_input(path)
+                && !left_in_place.contains_key(*path)
+                && path.parent().is_some_and(|folder| !settled.contains(folder.as_str()))
         })
+        .map(|(path, _)| path)
+        .collect();
+    if unknown.is_empty() {
+        return None;
     }
+    let archive_files = archive_files();
+    let in_archive: FxHashSet<&RelativePathBuf> = archive_files.iter().collect();
+    let written: FxHashSet<&str> =
+        archive_files.iter().filter_map(|path| path.parent()).map(RelativePath::as_str).collect();
+    unknown
+        .into_iter()
+        .filter(|path| !in_archive.contains(path))
+        .filter_map(|path| path.parent())
+        .find(|folder| written.contains(folder.as_str()))
+        .map(RelativePath::to_relative_path_buf)
 }
 
 /// What a run did to the files that its siblings owned directly in a
 /// folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead, Serialize)]
 pub enum Seen {
     /// It removed at least one of them and left none as it was.
     Cleans,
@@ -560,30 +610,27 @@ pub struct Restoring {
     /// The archive's files that were there before the restore and weren't
     /// the cache's.
     found: FxHashSet<RelativePathBuf>,
-    /// The files the result names as left in place.
-    left_in_place: Vec<RelativePathBuf>,
+    /// The entries that the configuration's record held for the files the
+    /// result names as left in place.
+    kept: Vec<(RelativePathBuf, Owned)>,
 }
 
 impl Restoring {
     /// What the configuration owns once the archive is unpacked under
     /// `root`: the archive's files, as the restore left them, and the files
-    /// the result names as left in place, as a failed run's.
+    /// left in place that it owned before and that are still as recorded,
+    /// each with the entry it had.
     #[must_use]
     pub fn finish(self, root: &AbsolutePath) -> OwnedOutputs {
-        let Self { archive_files, found, left_in_place } = self;
-        let left = left_in_place.into_iter().map(|path| (path, Mark::Failed));
-        let restored = archive_files.into_iter().map(|path| {
+        let Self { archive_files, found, kept } = self;
+        let stamp = |path: &RelativePathBuf| Stamp::of(&root.join(path.as_str()));
+        let kept = kept.into_iter().filter(|(path, owned)| stamp(path) == Some(owned.stamp));
+        let restored = archive_files.into_iter().filter_map(|path| {
             let mark = if found.contains(&path) { Mark::Found } else { Mark::Made };
-            (path, mark)
+            let stamp = stamp(&path)?;
+            Some((path, Owned { stamp, mark }))
         });
-        let files = left
-            .chain(restored)
-            .filter_map(|(path, mark)| {
-                let stamp = Stamp::of(&root.join(path.as_str()))?;
-                Some((path, Owned { stamp, mark }))
-            })
-            .collect();
-        OwnedOutputs { files }
+        OwnedOutputs { files: kept.chain(restored).collect() }
     }
 }
 
@@ -698,12 +745,6 @@ mod tests {
         OwnedOutputs { files }
     }
 
-    /// Siblings that own `outputs`, next to a configuration whose runs clean
-    /// the folders `cleaned`.
-    fn siblings<const N: usize>(outputs: [OwnedOutputs; N], cleaned: &[&str]) -> Siblings {
-        Siblings { outputs: outputs.into(), cleaned: cleaned.iter().copied().map(rel).collect() }
-    }
-
     fn names(owned: &OwnedOutputs) -> Vec<&str> {
         owned.files.keys().map(|path| path.as_str()).collect()
     }
@@ -722,12 +763,14 @@ mod tests {
     }
 
     /// A result whose archive holds `archive_files`, that names the path
-    /// `input` as an input, and that names `left_in_place` as the files its
-    /// run left in place.
+    /// `input` as an input, that names `left_in_place` as the files its
+    /// run left in place, and whose run did `folders` to its siblings'
+    /// files.
     struct Result {
         archive_files: Vec<RelativePathBuf>,
         input: Option<RelativePathBuf>,
         left_in_place: BTreeMap<RelativePathBuf, u64>,
+        folders: BTreeMap<RelativePathBuf, Seen>,
     }
 
     impl Result {
@@ -736,6 +779,7 @@ mod tests {
                 archive_files: archive_files.iter().copied().map(rel).collect(),
                 input: None,
                 left_in_place: BTreeMap::new(),
+                folders: BTreeMap::new(),
             }
         }
 
@@ -748,22 +792,54 @@ mod tests {
             Self { left_in_place, ..self }
         }
 
+        /// The result of a run that did `seen` in `folder`.
+        fn seen(mut self, folder: &str, seen: Seen) -> Self {
+            self.folders.insert(rel(folder), seen);
+            self
+        }
+
         /// Start a restore of the result, as a hit of a configuration that
         /// owns `previous` does next to `siblings`.
         fn begin(
             &self,
             previous: &OwnedOutputs,
-            siblings: &Siblings,
+            siblings: &[OwnedOutputs],
             config: &ResolvedGlobConfig,
             root: &AbsolutePath,
         ) -> Restoring {
             let filter = OutputFilter::new(config).unwrap();
-            let result = RestoredResult {
-                archive_files: &self.archive_files,
-                is_input: &|path| self.input.as_ref() == Some(path),
-                left_in_place: &self.left_in_place,
-            };
-            previous.begin_restore(siblings, &filter, result, root).unwrap()
+            let siblings: Vec<&OwnedOutputs> = siblings.iter().collect();
+            let is_input = self.is_input();
+            previous
+                .begin_restore(&siblings, &filter, &self.archive_files, self.says(&is_input), root)
+                .unwrap()
+        }
+
+        /// The folder that keeps a lookup from taking the result next to
+        /// the files of `siblings` that are as recorded under `root`.
+        fn unknown_folder(
+            &self,
+            siblings: &[OwnedOutputs],
+            config: &ResolvedGlobConfig,
+            root: &AbsolutePath,
+        ) -> Option<RelativePathBuf> {
+            let filter = OutputFilter::new(config).unwrap();
+            let intact: Vec<OwnedOutputs> =
+                siblings.iter().map(|outputs| outputs.intact(root)).collect();
+            let intact: Vec<&OwnedOutputs> = intact.iter().collect();
+            let is_input = self.is_input();
+            unknown_folder(&intact, &filter, self.says(&is_input), || self.archive_files.clone())
+        }
+
+        fn is_input(&self) -> impl Fn(&RelativePathBuf) -> bool + '_ {
+            |path| self.input.as_ref() == Some(path)
+        }
+
+        fn says<'a>(
+            &'a self,
+            is_input: &'a dyn Fn(&RelativePathBuf) -> bool,
+        ) -> RestoredResult<'a> {
+            RestoredResult { is_input, left_in_place: &self.left_in_place, folders: &self.folders }
         }
     }
 
@@ -772,7 +848,7 @@ mod tests {
     /// Returns what the configuration owns then.
     fn restore_next_to(
         previous: &OwnedOutputs,
-        siblings: &Siblings,
+        siblings: &[OwnedOutputs],
         config: &ResolvedGlobConfig,
         from: &AbsolutePath,
         files: &[&str],
@@ -796,7 +872,7 @@ mod tests {
         files: &[&str],
         root: &AbsolutePath,
     ) -> OwnedOutputs {
-        restore_next_to(previous, &Siblings::default(), config, from, files, root)
+        restore_next_to(previous, &[], config, from, files, root)
     }
 
     /// A run with output globs, from the files they matched before it.
@@ -1020,20 +1096,22 @@ mod tests {
     }
 
     /// A result names the files its run left in place. A hit of it never
-    /// removes them, and takes each into the record as a failed run's file,
-    /// whether or not the configuration owned it, so the result of the next
-    /// successful run names it again.
+    /// removes them, and adds none of them to the record: checking a file
+    /// gives the configuration no claim to it. The ones the configuration
+    /// owned already keep their entries, so the result of the next
+    /// successful run names the failed run's file again.
     #[test]
-    fn a_restore_spares_and_adopts_the_files_its_result_left_in_place() {
+    fn a_restore_spares_the_files_its_result_left_in_place_and_adopts_none() {
         let (_tmp, root) = workspace();
         let config = config(true, &[], &["dist/skipped.js"]);
         write(&root, "dist/a.js", "a", 50);
         write(&root, "dist/junk.log", "junk", 50);
+        write(&root, "dist/edited.js", "half", 50);
         let failed = tracked_run(
             &root,
             &OwnedOutputs::default(),
             &config,
-            &["dist/a.js", "dist/junk.log"],
+            &["dist/a.js", "dist/junk.log", "dist/edited.js"],
             true,
         );
         write(&root, "dist/b.js", "b", 40);
@@ -1041,18 +1119,19 @@ mod tests {
         write(&root, "dist/made.js", "made", 40);
         let written = ["dist/b.js", "dist/old.js", "dist/made.js"];
         let record = tracked_run(&root, &failed, &config, &written, false);
-        // A sibling's file in a folder that the configuration cleans, a
+        // A sibling's file in a folder that the result's run cleaned, a
         // file from before the store knew the tree, and one the `output`
         // config leaves out.
         write(&root, "dist/theirs.js", "theirs", 40);
         write(&root, "dist/copied.js", "copied", 40);
         write(&root, "dist/skipped.js", "skipped", 40);
-        let siblings = siblings([owned(&root, &["dist/theirs.js"])], &["dist"]);
+        let siblings = [owned(&root, &["dist/theirs.js"])];
 
         // The result holds `b.js`, and names these as left in place. It
         // names neither `junk.log` nor `old.js`, which go.
-        let result = Result::of(&["dist/b.js"]).leaving(&[
+        let result = Result::of(&["dist/b.js"]).seen("dist", Seen::Cleans).leaving(&[
             "dist/a.js",
+            "dist/edited.js",
             "dist/made.js",
             "dist/theirs.js",
             "dist/copied.js",
@@ -1062,20 +1141,39 @@ mod tests {
         ]);
         let restoring = result.begin(&record, &siblings, &config, &root);
         let expected =
-            ["a.js", "b.js", "copied.js", "made.js", "skipped.js", "theirs.js"].map(Str::from);
-        assert_eq!(listed(&root, "dist"), expected.into());
+            ["a.js", "b.js", "copied.js", "edited.js", "made.js", "skipped.js", "theirs.js"];
+        assert_eq!(listed(&root, "dist"), expected.map(Str::from).into());
 
+        // Someone edits a file left in place while the archive is unpacked.
+        write(&root, "dist/edited.js", "by hand", 0);
         write(&root, "dist/b.js", "restored", 0);
         let next = restoring.finish(&root);
-        assert_eq!(marked(&next, Mark::Made), ["dist/b.js"]);
-        let left = ["dist/a.js", "dist/copied.js", "dist/made.js", "dist/theirs.js"];
-        assert_eq!(marked(&next, Mark::Failed), left);
-        assert_eq!(names(&next).len(), 5);
+        // The record held `a.js` as a failed run's file and `made.js` as a
+        // successful run's. Each keeps its mark and its stamp. The sibling's
+        // file, the copied one and the edited one aren't the
+        // configuration's.
+        assert_eq!(marked(&next, Mark::Made), ["dist/b.js", "dist/made.js"]);
+        assert_eq!(marked(&next, Mark::Failed), ["dist/a.js"]);
+        assert_eq!(names(&next).len(), 3);
+        for kept in ["dist/a.js", "dist/made.js"] {
+            assert_eq!(next.files[&rel(kept)], record.files[&rel(kept)], "{kept}");
+        }
 
         // The next successful run leaves them all, and its result names
-        // the same four.
+        // the failed run's file again.
         let after = tracked_run(&root, &next, &config, &[], false);
-        assert_eq!(after.left_in_place().map(|path| path.as_str()).collect::<Vec<_>>(), left);
+        assert_eq!(
+            after.left_in_place().map(|path| path.as_str()).collect::<Vec<_>>(),
+            ["dist/a.js"]
+        );
+
+        // A later hit of a result that names none of them removes what the
+        // configuration owns, and leaves the files it only checked.
+        Result::of(&["dist/b.js"])
+            .seen("dist", Seen::Spares)
+            .begin(&next, &siblings, &config, &root);
+        let expected = ["b.js", "copied.js", "edited.js", "skipped.js", "theirs.js"];
+        assert_eq!(listed(&root, "dist"), expected.map(Str::from).into());
     }
 
     #[test]
@@ -1090,7 +1188,7 @@ mod tests {
         let failed = tracked_run(&root, &first, &config, &["tmp/b.txt"], true);
         assert_eq!(names(&failed), ["tmp/b.txt"]);
 
-        Result::of(&["tmp/done.txt"]).begin(&failed, &Siblings::default(), &config, &root);
+        Result::of(&["tmp/done.txt"]).begin(&failed, &[], &config, &root);
         assert!(!root.join("tmp").as_path().exists());
     }
 
@@ -1158,7 +1256,7 @@ mod tests {
 
         let restoring = Result::of(&["dist/archived.js"]).with_input("dist/input.js").begin(
             &previous,
-            &Siblings::default(),
+            &[],
             &config,
             &root,
         );
@@ -1178,7 +1276,7 @@ mod tests {
         write(&root, "lib/b.js", "b", 50);
         let previous = owned(&root, &["dist/a.js", "lib/b.js"]);
         let config = config(false, &["dist/**"], &[]);
-        Result::of(&[]).begin(&previous, &Siblings::default(), &config, &root);
+        Result::of(&[]).begin(&previous, &[], &config, &root);
         assert!(!root.join("dist").as_path().exists());
         assert!(root.join("lib/b.js").as_path().exists());
     }
@@ -1216,7 +1314,7 @@ mod tests {
         write(&root, "gen/theirs.txt", "sibling", 50);
         write(&root, "gen/hand.txt", "mine", 50);
         let previous = owned(&root, &["gen/owned.txt", "gen/edited.txt"]);
-        let siblings = siblings([owned(&root, &["gen/theirs.txt"])], &[]);
+        let siblings = [owned(&root, &["gen/theirs.txt"])];
         write(&root, "gen/edited.txt", "by hand", 40);
         let (_cached, cached) = workspace();
         let files =
@@ -1274,17 +1372,20 @@ mod tests {
         assert_eq!(built.archived().map(|path| path.as_str()).collect::<Vec<_>>(), files);
 
         // A hit of a result without the files removes `b.js`, which a run
-        // made, and leaves the found ones. So does the hit of a sibling
-        // whose runs clean `dist`.
-        Result::of(&[]).begin(&built, &Siblings::default(), &config, &root);
+        // made, and leaves the found ones. So does the hit of a sibling's
+        // result whose run cleaned `dist`, and no lookup refuses a result
+        // over them.
+        Result::of(&[]).begin(&built, &[], &config, &root);
         assert_eq!(listed(&root, "dist"), ["a.js", "c.js"].map(Str::from).into());
-        let cleaning = siblings([built], &["dist"]);
-        Result::of(&[]).begin(&OwnedOutputs::default(), &cleaning, &config, &root);
+        let cleaning = Result::of(&[]).seen("dist", Seen::Cleans);
+        cleaning.begin(&OwnedOutputs::default(), std::slice::from_ref(&built), &config, &root);
         assert_eq!(listed(&root, "dist"), ["a.js", "c.js"].map(Str::from).into());
+        let beside = Result::of(&["dist/d.js"]);
+        assert_eq!(beside.unknown_folder(std::slice::from_ref(&built), &config, &root), None);
 
         // A found file at a path where a sibling made a file since is the
         // cache's once a hit restores it.
-        let sibling = siblings([owned(&root, &["dist/a.js"])], &[]);
+        let sibling = [owned(&root, &["dist/a.js"])];
         let next = restore_next_to(&found, &sibling, &config, &cached, &["dist/a.js"], &root);
         assert_eq!(marked(&next, Mark::Made), ["dist/a.js"]);
         // A failed run that writes a found file marks it as its own.
@@ -1293,9 +1394,9 @@ mod tests {
         assert_eq!(marked(&failed, Mark::Failed), ["dist/c.js"]);
     }
 
-    /// A hit removes a sibling's file only directly in a folder that a run
-    /// of its configuration cleans, and only while the file is as the
-    /// sibling left it.
+    /// A hit removes a sibling's file only directly in a folder that the
+    /// run of its result cleaned, and only while the file is as the sibling
+    /// left it.
     #[test]
     fn a_restore_removes_a_siblings_file_only_directly_in_a_cleaned_folder() {
         let (_tmp, root) = workspace();
@@ -1318,17 +1419,21 @@ mod tests {
         let outputs = [owned(&root, &theirs), owned(&root, &["out/f.txt"])];
         write(&root, "out/changed.txt", "by hand", 10);
 
-        // Without a cleaned folder, every file stays.
+        // A result whose run cleaned no folder, or spared this one, leaves
+        // every file.
         let result = Result::of(&["out/a.txt", "out/index.txt"]).with_input("out/input.txt");
-        result.begin(&OwnedOutputs::default(), &siblings(outputs.clone(), &[]), &config, &root);
+        result.begin(&OwnedOutputs::default(), &outputs, &config, &root);
+        assert_eq!(listed(&root, "out").len(), 7);
+        let sparing = Result { folders: [(rel("out"), Seen::Spares)].into(), ..result };
+        sparing.begin(&OwnedOutputs::default(), &outputs, &config, &root);
         assert_eq!(listed(&root, "out").len(), 7);
 
-        let restoring =
-            result.begin(&OwnedOutputs::default(), &siblings(outputs, &["out"]), &config, &root);
+        let result = sparing.seen("out", Seen::Cleans);
+        let restoring = result.begin(&OwnedOutputs::default(), &outputs, &config, &root);
         // `out/b.txt` and `out/f.txt` went, the files of both siblings.
         // What stays in `out`: the archive's file, the changed one, the
         // input, the one the `output` config doesn't take, and the folder
-        // below, where a run of the configuration may remove nothing.
+        // below, where the run may have removed nothing.
         let expected = ["changed.txt", "index.txt", "input.txt", "keep.txt", "sub"].map(Str::from);
         assert_eq!(listed(&root, "out"), expected.into());
         for kept in ["out/sub/c.txt", "outside/d.txt", "out2/e.txt", "top.txt"] {
@@ -1346,15 +1451,120 @@ mod tests {
     /// The workspace root as a cleaned folder covers the files directly in
     /// it.
     #[test]
-    fn a_restore_removes_a_siblings_top_level_files_once_its_runs_clean_the_root() {
+    fn a_restore_removes_a_siblings_top_level_files_once_its_run_cleaned_the_root() {
         let (_tmp, root) = workspace();
         let config = config(true, &[], &[]);
         write(&root, "top.txt", "sibling", 50);
         write(&root, "dist/a.txt", "sibling", 50);
-        let siblings = siblings([owned(&root, &["top.txt", "dist/a.txt"])], &[""]);
-        Result::of(&[]).begin(&OwnedOutputs::default(), &siblings, &config, &root);
+        let siblings = [owned(&root, &["top.txt", "dist/a.txt"])];
+        let result = Result::of(&[]).seen("", Seen::Cleans);
+        result.begin(&OwnedOutputs::default(), &siblings, &config, &root);
         assert!(!root.join("top.txt").as_path().exists());
         assert!(root.join("dist/a.txt").as_path().exists());
+    }
+
+    /// A result whose run saw no sibling's file in a folder tells nothing
+    /// about one there. A lookup refuses it where its archive puts a file
+    /// directly into a folder that holds such a file, and nowhere else.
+    #[test]
+    fn a_lookup_refuses_a_result_that_writes_next_to_a_siblings_file_it_knows_nothing_of() {
+        let (_tmp, root) = workspace();
+        let config = config(true, &[], &["out/keep.txt"]);
+        let theirs = [
+            "out/b.txt",
+            "out/index.txt",
+            "out/input.txt",
+            "out/left.txt",
+            "out/keep.txt",
+            "out/sub/c.txt",
+            "elsewhere/d.txt",
+        ];
+        for path in theirs {
+            write(&root, path, "sibling", 50);
+        }
+        let siblings = [owned(&root, &theirs)];
+        let refused = |result: &Result| result.unknown_folder(&siblings, &config, &root);
+        let archived = ["out/a.txt", "out/index.txt"];
+
+        // The run of this result started in an empty tree. Its archive
+        // writes into `out`, where the sibling's `b.txt` is.
+        assert_eq!(refused(&Result::of(&archived)), Some(rel("out")));
+        // A run that saw a sibling's file in `out` settled what it does
+        // there, one way or the other.
+        assert_eq!(refused(&Result::of(&archived).seen("out", Seen::Cleans)), None);
+        assert_eq!(refused(&Result::of(&archived).seen("out", Seen::Spares)), None);
+        // What a run did in a folder says nothing about another one.
+        let above = Result::of(&archived).seen("", Seen::Cleans).seen("out/sub", Seen::Cleans);
+        assert_eq!(refused(&above), Some(rel("out")));
+
+        // A result that puts no file directly into a folder leaves the
+        // sibling's files there: one without an archive, one that writes
+        // elsewhere, and one that writes below the folder alone.
+        assert_eq!(refused(&Result::of(&[])), None);
+        assert_eq!(refused(&Result::of(&["other/a.txt"])), None);
+        assert_eq!(refused(&Result::of(&["out/sub/deeper/a.txt"])), None);
+        assert_eq!(refused(&Result::of(&["out/sub/a.txt"])), Some(rel("out/sub")));
+
+        // The files that no hit removes don't count: the ones the archive
+        // overwrites, an input, one left in place, and one the `output`
+        // config doesn't take. Only `b.txt` is left to decide on.
+        let result = Result::of(&["out/a.txt", "out/b.txt", "out/index.txt"])
+            .with_input("out/input.txt")
+            .leaving(&["out/left.txt"]);
+        assert_eq!(refused(&result), None);
+        let result = Result { archive_files: archived.map(rel).into(), ..result };
+        assert_eq!(refused(&result), Some(rel("out")));
+
+        // A file that changed since the sibling left it is no longer the
+        // sibling's, and neither is one that went.
+        write(&root, "out/b.txt", "by hand", 10);
+        assert_eq!(refused(&result), None);
+        assert_eq!(refused(&Result::of(&archived)), Some(rel("out")));
+        fs::remove_file(root.join("out/input.txt")).unwrap();
+        fs::remove_file(root.join("out/left.txt")).unwrap();
+        assert_eq!(refused(&Result::of(&archived)), None);
+    }
+
+    /// A top-level file of a sibling is directly in the workspace root.
+    #[test]
+    fn a_lookup_refuses_a_result_that_writes_next_to_a_siblings_top_level_file() {
+        let (_tmp, root) = workspace();
+        let config = config(true, &[], &[]);
+        write(&root, "top.txt", "sibling", 50);
+        let siblings = [owned(&root, &["top.txt"])];
+        let refused = |result: &Result| result.unknown_folder(&siblings, &config, &root);
+        assert_eq!(refused(&Result::of(&["mine.txt"])), Some(rel("")));
+        assert_eq!(refused(&Result::of(&["dist/mine.txt"])), None);
+        assert_eq!(refused(&Result::of(&["mine.txt"]).seen("", Seen::Spares)), None);
+    }
+
+    /// The archive is listed only when a sibling's file is left to decide
+    /// on, so a lookup next to no such file reads no archive.
+    #[test]
+    fn a_lookup_lists_the_archive_only_for_a_siblings_file_it_knows_nothing_of() {
+        let (_tmp, root) = workspace();
+        let config = config(true, &[], &[]);
+        let filter = OutputFilter::new(&config).unwrap();
+        write(&root, "out/b.txt", "sibling", 50);
+        let sibling = owned(&root, &["out/b.txt"]);
+        let listed = std::cell::Cell::new(0);
+        let refused = |siblings: &[&OwnedOutputs], result: &Result| {
+            let is_input = result.is_input();
+            unknown_folder(siblings, &filter, result.says(&is_input), || {
+                listed.set(listed.get() + 1);
+                result.archive_files.clone()
+            })
+        };
+
+        let result = Result::of(&["out/a.txt"]);
+        assert_eq!(refused(&[], &result), None);
+        assert_eq!(
+            refused(&[&sibling], &Result::of(&["out/a.txt"]).seen("out", Seen::Spares)),
+            None
+        );
+        assert_eq!(listed.get(), 0);
+        assert_eq!(refused(&[&sibling], &result), Some(rel("out")));
+        assert_eq!(listed.get(), 1);
     }
 
     /// What a run did to its siblings' files tells, folder by folder,
@@ -1434,7 +1644,7 @@ mod tests {
         let config = config(true, &[], &[]);
         let restoring = Result::of(&["../outside.txt", "dist/../../outside.txt"]).begin(
             &OwnedOutputs::default(),
-            &Siblings::default(),
+            &[],
             &config,
             &root,
         );
@@ -1455,7 +1665,7 @@ mod tests {
         let previous = owned(&root, &["dist/pkg"]);
         assert_eq!(names(&previous), ["dist/pkg"]);
 
-        Result::of(&[]).begin(&previous, &Siblings::default(), &config, &root);
+        Result::of(&[]).begin(&previous, &[], &config, &root);
         assert!(!root.join("dist").as_path().exists());
         assert!(root.join("store/pkg/index.js").as_path().exists());
     }

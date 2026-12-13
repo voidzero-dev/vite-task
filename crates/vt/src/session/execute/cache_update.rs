@@ -30,7 +30,7 @@ use crate::{
     collections::HashMap,
     session::{
         cache::{
-            CacheEntryValue, ExecutionCache, archive,
+            CacheEntryValue, ExecutionCache, RecordedRun, archive,
             model::{self, Origin},
             owned::{self, FinishedRun, OwnedOutputs, Stamps},
         },
@@ -102,9 +102,10 @@ pub(super) struct Observed {
     /// names the run's configuration, and of its result's fingerprint.
     tracked_reports: anyhow::Result<(TrackedEnvValues, TrackedEnvQueryValues)>,
     /// The files the run's configuration owns now that the run is done,
-    /// which the archive of the run's result takes. `None` if they couldn't
-    /// be recorded.
-    owned_outputs: Option<OwnedOutputs>,
+    /// which the archive of the run's result takes, and what the run did to
+    /// the files of its siblings, which the result keeps. `None` if they
+    /// couldn't be recorded.
+    recorded: Option<RecordedRun>,
 }
 
 /// Read what a finished spawn in cached mode left, and record the files it
@@ -180,7 +181,7 @@ pub(super) fn observe(
         .outputs_before
         .as_ref()
         .zip(globbed_outputs.as_ref().and_then(|outputs| outputs.as_ref().ok()));
-    let owned_outputs = envs.and_then(|envs| {
+    let recorded = envs.and_then(|envs| {
         cache.record_owned_outputs(
             metadata,
             &envs,
@@ -203,8 +204,42 @@ pub(super) fn observe(
         fspy_outcome,
         globbed_outputs,
         tracked_reports,
-        owned_outputs,
+        recorded,
     }
+}
+
+/// Why a finished, exit-0 spawn isn't cached whatever it wrote, if a reason
+/// holds: the first of the guard clauses of [`update_cache`] that applies.
+fn not_cached_reason(
+    #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
+    reports: Option<&Reports>,
+    stop_token: &CancellationToken,
+) -> Option<CacheNotUpdatedReason> {
+    if reports.is_some_and(|reports| reports.cache_disabled) {
+        // A runner-aware tool short-circuited caching via `disableCache()`
+        // (e.g. a dev server with no deterministic output).
+        return Some(CacheNotUpdatedReason::ToolRequested);
+    }
+
+    if stop_token.is_cancelled() {
+        // Cancelled (Ctrl-C or sibling failure): the result is untrustworthy.
+        return Some(CacheNotUpdatedReason::Cancelled);
+    }
+
+    // Tracking that could not record everything the task did leaves a subset
+    // of what it touched, and an entry built from a subset would replay with
+    // inputs and outputs missing.
+    #[cfg(fspy)]
+    match path_accesses {
+        Some(TrackedAccesses::Incomplete(reason)) => {
+            return Some(CacheNotUpdatedReason::TrackingIncomplete(reason.clone()));
+        }
+        Some(TrackedAccesses::NestedTracking) => {
+            return Some(CacheNotUpdatedReason::NestedTracking);
+        }
+        Some(TrackedAccesses::Recorded(_)) | None => {}
+    }
+    None
 }
 
 /// Decide whether a finished, exit-0 spawn may be cached, and store it if so.
@@ -239,33 +274,13 @@ pub(super) async fn update_cache(
     } = state;
     let fspy = tracking.fspy.as_ref();
 
-    if let Some(reports) = reports
-        && reports.cache_disabled
-    {
-        // A runner-aware tool short-circuited caching via `disableCache()`
-        // (e.g. a dev server with no deterministic output).
-        return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::ToolRequested);
-    }
-
-    if stop_token.is_cancelled() {
-        // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
-        return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled);
-    }
-
-    // Tracking that could not record everything the task did leaves a subset
-    // of what it touched, and an entry built from a subset would replay with
-    // inputs and outputs missing.
-    #[cfg(fspy)]
-    match path_accesses {
-        Some(TrackedAccesses::Incomplete(reason)) => {
-            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
-                reason.clone(),
-            ));
-        }
-        Some(TrackedAccesses::NestedTracking) => {
-            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking);
-        }
-        Some(TrackedAccesses::Recorded(_)) | None => {}
+    if let Some(reason) = not_cached_reason(
+        #[cfg(fspy)]
+        path_accesses,
+        reports,
+        stop_token,
+    ) {
+        return CacheUpdateOutcome::NotUpdated(reason);
     }
 
     let Observed {
@@ -274,8 +289,14 @@ pub(super) async fn update_cache(
         fspy_outcome,
         globbed_outputs,
         tracked_reports,
-        owned_outputs,
+        recorded,
     } = observed;
+    // Without a record, the result tells nothing about the files of the
+    // run's siblings, and a lookup refuses it next to one.
+    let (owned_outputs, folders) = match recorded {
+        Some(RecordedRun { owned, folders }) => (Some(owned), folders),
+        None => (None, BTreeMap::new()),
+    };
 
     if fspy_outcome.is_none() && fspy.is_some() {
         // Task requested fspy auto-inference but this binary was built without
@@ -339,6 +360,7 @@ pub(super) async fn update_cache(
         globbed_inputs,
         output_archive,
         left_in_place,
+        folders,
         // Set when the result is recorded.
         origin: Origin::unknown(),
     };

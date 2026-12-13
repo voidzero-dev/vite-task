@@ -1,6 +1,6 @@
 # worktree_removes_the_outputs_of_a_mode_another_worktree_ran
 
-`mode` empties `out`, then writes `out/<MODE>.txt` and `out/index.txt`. The runs in the main checkout show that a run of mode `b` cleans `out`, and the store keeps that for every worktree: the worktree only ever hits, and its hit of `b` removes what its hit of `a` restored.
+`mode` empties `out`, then writes `out/<MODE>.txt` and `out/index.txt`. The run of mode `b` in the main checkout removed the files of mode `a`, and its result says so in every worktree that uses it: the worktree only ever hits, and its hit of `b` removes what its hit of `a` restored.
 
 ## `cd main && MODE=a VITE_CACHE_PATH=../store vt run mode`
 

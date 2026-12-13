@@ -82,7 +82,9 @@ impl CacheEntryValue {
     ///   their names are known after the run, and a selector that listed
     ///   them would make every task depend on an index.
     ///
-    /// Returns what changed, as [`Self::validate`] does.
+    /// Returns what changed, as [`Self::validate`] does. `seen` holds the
+    /// paths the lookup read already: the results a lookup checks often name
+    /// the same self-written paths, and each is read once.
     ///
     /// # Errors
     ///
@@ -95,6 +97,7 @@ impl CacheEntryValue {
         workspace_root: &AbsolutePath,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
+        seen: &SeenPaths,
     ) -> anyhow::Result<Checked> {
         let mut changes = Vec::new();
         let input_changes = self.post_run_fingerprint.self_written_changes(
@@ -102,6 +105,7 @@ impl CacheEntryValue {
             input_negative_globs,
             cache_root,
             file_check,
+            seen,
         );
         let mut partial = add_checked(&mut changes, input_changes, "self-written inputs")?;
         if changes.is_empty() || file_check != FileCheck::First {
@@ -309,6 +313,7 @@ mod tests {
             globbed_inputs: BTreeMap::from([(path.clone(), 1)]),
             output_archive: None,
             left_in_place: BTreeMap::new(),
+            folders: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let unfiltered_envs = FxHashMap::from_iter([(
@@ -354,6 +359,7 @@ mod tests {
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
             left_in_place: BTreeMap::new(),
+            folders: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let env = |name: &str, value: OsString| {
@@ -405,6 +411,7 @@ mod tests {
             globbed_inputs: BTreeMap::from([(RelativePathBuf::new("a.txt").unwrap(), 1)]),
             output_archive: None,
             left_in_place: BTreeMap::new(),
+            folders: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let workspace_root = vt_path::current_dir().unwrap();
@@ -425,6 +432,7 @@ mod tests {
                     &workspace_root,
                     None,
                     FileCheck::First,
+                    &SeenPaths::default(),
                 )
                 .unwrap()
         };
@@ -436,6 +444,69 @@ mod tests {
         assert_eq!(changed.changes, [tracked(EnvMismatch::Changed { name: name() })]);
         assert!(!changed.partial);
         assert_eq!(check(None).changes, [tracked(EnvMismatch::Removed { name: name() })]);
+    }
+
+    /// A strong fingerprint holds a result for each state of the envs the
+    /// task's tools asked for, and a lookup checks them one after another.
+    /// They name the same self-written file, which the lookup hashes once.
+    #[test]
+    fn checks_of_one_lookup_hash_a_self_written_file_once() {
+        use vt_plan::cache_metadata::EnvValueHash;
+
+        use crate::session::execute::{
+            fingerprint::{InferredInput, PathFingerprint},
+            glob::file_hashes,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_root = vt_path::AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let state = workspace_root.join("state.txt");
+        std::fs::write(&state, "value").unwrap();
+        let written = InferredInput {
+            fingerprint: PathFingerprint::FileContentHash(hash_file_content(&state).unwrap()),
+            may_be_missing: true,
+        };
+        let result = |mode: &str| CacheEntryValue {
+            post_run_fingerprint: PostRunFingerprint {
+                inferred_inputs: crate::collections::HashMap::from_iter([(
+                    RelativePathBuf::new("state.txt").unwrap(),
+                    written.clone(),
+                )]),
+                tracked_envs: BTreeMap::from([(Str::from("MODE"), Some(EnvValueHash::new(mode)))]),
+                ..PostRunFingerprint::default()
+            },
+            std_outputs: Arc::new([]),
+            duration: Duration::ZERO,
+            globbed_inputs: BTreeMap::new(),
+            output_archive: None,
+            left_in_place: BTreeMap::new(),
+            folders: BTreeMap::new(),
+            origin: Origin::unknown(),
+        };
+        let results = ["a", "b", "c", "d"].map(result);
+        let envs = FxHashMap::from_iter([(
+            EnvName::new(Arc::<OsStr>::from(OsStr::new("MODE"))),
+            Arc::<OsStr>::from(OsStr::new("d")),
+        )]);
+        let globs = PathGlobSet::default();
+        // The results that match, of those one lookup checks with `seen`.
+        let matching = |seen: &SeenPaths| {
+            let check = |result: &CacheEntryValue| {
+                result.check(&envs, &globs, &workspace_root, None, FileCheck::All, seen).unwrap()
+            };
+            results.iter().filter(|result| check(result).changes.is_empty()).count()
+        };
+
+        let hashed = file_hashes(&state);
+        let lookup = SeenPaths::default();
+        assert_eq!(matching(&lookup), 1);
+        assert_eq!(file_hashes(&state) - hashed, 1);
+        // A change after that shows in the next lookup, which hashes the
+        // file once more.
+        std::fs::write(&state, "other").unwrap();
+        assert_eq!(matching(&lookup), 1);
+        assert_eq!(matching(&SeenPaths::default()), 0);
+        assert_eq!(file_hashes(&state) - hashed, 2);
     }
 
     /// A result names the files its run left in place. Its checks pass only
@@ -465,12 +536,16 @@ mod tests {
                 (rel("dist/a.js"), hash("dist/a.js")),
                 (rel("dist/b.js"), hash("dist/b.js")),
             ]),
+            folders: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let envs = FxHashMap::default();
         let globs = PathGlobSet::default();
-        let check =
-            |file_check| value.check(&envs, &globs, &workspace_root, None, file_check).unwrap();
+        let check = |file_check| {
+            value
+                .check(&envs, &globs, &workspace_root, None, file_check, &SeenPaths::default())
+                .unwrap()
+        };
         let validate = |file_check| {
             value
                 .validate(
@@ -532,6 +607,7 @@ mod tests {
             globbed_inputs: BTreeMap::from([(rel("a.txt"), 1), (rel("b.txt"), 1)]),
             output_archive: None,
             left_in_place: BTreeMap::new(),
+            folders: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let current = BTreeMap::from([(rel("a.txt"), 2), (rel("c.txt"), 1)]);
@@ -600,6 +676,7 @@ mod tests {
             globbed_inputs: BTreeMap::new(),
             output_archive: None,
             left_in_place: BTreeMap::new(),
+            folders: BTreeMap::new(),
             origin: Origin::unknown(),
         };
         let validate = |file_check| {

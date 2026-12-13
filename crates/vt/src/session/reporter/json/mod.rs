@@ -488,6 +488,7 @@ fn change_of(change: &cache::Change) -> Change {
             },
         },
         cache::Change::InputFiles => Change::InputFiles,
+        cache::Change::OutputFolder { folder } => Change::OutputFolder { folder: relative(folder) },
     }
 }
 
@@ -536,8 +537,9 @@ mod tests {
         json::check_schema::<RunPlan>("run-plan.json");
     }
 
-    /// Command changes keep what they changed from and to, and several
-    /// `untrackedEnv` names are one setting change.
+    /// Command changes keep what they changed from and to, several
+    /// `untrackedEnv` names are one setting change, and an output folder is
+    /// named as the other paths are.
     #[test]
     fn changes_keep_their_details() {
         let rel = |path| vt_path::RelativePathBuf::new(path).unwrap();
@@ -549,6 +551,8 @@ mod tests {
                 cache::Change::Cwd { from: rel(""), to: rel("src") },
                 untracked("A"),
                 untracked("B"),
+                cache::Change::OutputFolder { folder: rel("dist") },
+                cache::Change::OutputFolder { folder: rel("") },
             ],
             baseline_duration: Some(Duration::from_millis(1830)),
             changes_partial: false,
@@ -565,6 +569,8 @@ mod tests {
                     { "kind": "args", "from": [], "to": ["-w"] },
                     { "kind": "cwd", "from": ".", "to": "src" },
                     { "kind": "config", "setting": "untrackedEnv" },
+                    { "kind": "outputFolder", "folder": "dist" },
+                    { "kind": "outputFolder", "folder": "." },
                 ],
             })
         );

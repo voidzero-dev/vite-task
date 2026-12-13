@@ -227,7 +227,7 @@ steps = [
 [[e2e]]
 name = "worktree_removes_the_outputs_of_a_mode_another_worktree_ran"
 comment = """
-`mode` empties `out`, then writes `out/<MODE>.txt` and `out/index.txt`. The runs in the main checkout show that a run of mode `b` cleans `out`, and the store keeps that for every worktree: the worktree only ever hits, and its hit of `b` removes what its hit of `a` restored.
+`mode` empties `out`, then writes `out/<MODE>.txt` and `out/index.txt`. The run of mode `b` in the main checkout removed the files of mode `a`, and its result says so in every worktree that uses it: the worktree only ever hits, and its hit of `b` removes what its hit of `a` restored.
 """
 steps = [
   { argv = [
@@ -371,4 +371,122 @@ steps = [
     "list-dir",
     "dist",
   ], cwd = "linked", comment = "both files are back" },
+]
+
+[[e2e]]
+name = "hit_never_removes_a_file_it_only_checked"
+comment = """
+A failed run in `main` wrote `dist/marker.txt`, and the next run left it, so that run's result is used only where the file is there. `linked` has a file of its own with the same content. A hit there checks the file and doesn't take it for the cache's: a later hit of another result leaves it.
+"""
+ignore = true
+steps = [
+  [
+    "vtt",
+    "write-file",
+    "main/.git/HEAD",
+    "ref: refs/heads/main",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "main/.git/worktrees/linked/HEAD",
+    "ref: refs/heads/feature",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "main/.git/worktrees/linked/commondir",
+    "../..",
+  ],
+  { argv = [
+    "vtt",
+    "write-file",
+    "linked/.git",
+    "gitdir: ../main/.git/worktrees/linked",
+  ], comment = "two worktrees of one repository share a store" },
+  { argv = [
+    "vt",
+    "run",
+    "gen",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "writes `dist/app.txt`" },
+  [
+    "vtt",
+    "write-file",
+    "main/mode.txt",
+    "fail",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "gen",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "writes `dist/marker.txt` and fails" },
+  [
+    "vtt",
+    "write-file",
+    "main/mode.txt",
+    "new",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "gen",
+  ], cwd = "main", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "writes `dist/app.txt` and leaves `dist/marker.txt`" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "linked/dist/marker.txt",
+    "",
+  ], comment = "the other worktree has a file of its own at that path" },
+  [
+    "vtt",
+    "write-file",
+    "linked/mode.txt",
+    "new",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "gen",
+  ], cwd = "linked", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "a hit of the last result: `dist/marker.txt` is there with the same content" },
+  [
+    "vtt",
+    "write-file",
+    "linked/mode.txt",
+    "old",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "gen",
+  ], cwd = "linked", envs = [
+    [
+      "VT_CACHE_DIR",
+      "../cache-home",
+    ],
+  ], comment = "a hit of the first result, which doesn't name the file" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "linked/dist",
+  ], comment = "`dist/marker.txt` is still there" },
 ]

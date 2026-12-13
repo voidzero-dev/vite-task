@@ -24,6 +24,9 @@ const USAGE: &str = "Usage: vtt fs <op> <arg>... [<op> <arg>...]...";
 /// - `rm <path>`: remove the file, or the folder and everything in it, like
 ///   `rm -r`. A missing path isn't an error, like a tool cleaning its output
 ///   folder.
+/// - `rm-listed <file>`: remove each path that a line of the file names, as
+///   `rm` does, like a tool whose config says which folders it empties
+///   before it writes. An empty file removes nothing.
 /// - `mkdir <dir>`: create the folder and any missing parents, like
 ///   `mkdir -p`.
 /// - `rename <from> <to>`: move the file or folder `<from>` to `<to>`, like
@@ -55,6 +58,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ["list", dir, rest @ ..] => (allow_missing(list(dir)), rest),
             ["walk", dir, rest @ ..] => (allow_missing(walk(Path::new(dir))), rest),
             ["rm", path, rest @ ..] => (allow_missing(remove(path)), rest),
+            ["rm-listed", file, rest @ ..] => (remove_listed(file), rest),
             ["mkdir", dir, rest @ ..] => (fs::create_dir_all(dir), rest),
             ["rename", from, to, rest @ ..] => (fs::rename(from, to), rest),
             ["copy", from, to, rest @ ..] => (copy(Path::new(from), Path::new(to)), rest),
@@ -117,6 +121,14 @@ fn remove(path: &str) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+fn remove_listed(file: &str) -> io::Result<()> {
+    fs::read_to_string(file)?
+        .lines()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .try_for_each(|path| allow_missing(remove(path)))
 }
 
 fn allow_missing<T>(result: io::Result<T>) -> io::Result<()> {
