@@ -340,6 +340,7 @@ fn compile_time_cfgs() -> Vec<cargo_platform::Cfg> {
         cargo_platform::Cfg::Name(cfg_ident(std::env::consts::FAMILY)),
         cargo_platform::Cfg::KeyPair(cfg_ident("target_os"), std::env::consts::OS.to_owned()),
         cargo_platform::Cfg::KeyPair(cfg_ident("target_env"), target_env.to_owned()),
+        cargo_platform::Cfg::KeyPair(cfg_ident("target_arch"), std::env::consts::ARCH.to_owned()),
     ]
 }
 
