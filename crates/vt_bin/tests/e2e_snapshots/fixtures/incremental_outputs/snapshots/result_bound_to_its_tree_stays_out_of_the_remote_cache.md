@@ -19,7 +19,6 @@ $ tsc --incremental
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vt cache clean`
@@ -45,7 +44,6 @@ $ tsc --incremental ○ cache miss: 'src/b.ts' modified, executing
 
 ---
 vt run: incremental-outputs-fixture#build-portable cached for this worktree only. (Run `vt run --last-details` for full details)
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [1]
