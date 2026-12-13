@@ -2215,7 +2215,13 @@ mod tests {
     /// `state` the files that carried state into it.
     fn classified(made: &[&str], state: &[&str], whole: bool) -> Classified {
         let paths = |paths: &[&str]| paths.iter().copied().map(rel).collect();
-        Classified { made: paths(made), state: paths(state), read_only: BTreeSet::new(), whole }
+        Classified {
+            made: paths(made),
+            state: paths(state),
+            read_only: BTreeSet::new(),
+            unvouched: BTreeSet::new(),
+            whole,
+        }
     }
 
     /// The state entries of `outputs`, each with whether its file carried

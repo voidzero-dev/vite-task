@@ -43,6 +43,8 @@ the build writes `dist/b.js` alone, and nothing is uploaded
 ```
 $ tsc --incremental ○ cache miss: 'src/b.ts' modified, executing
 
+---
+vt run: incremental-outputs-fixture#build-portable cached for this worktree only. (Run `vt run --last-details` for full details)
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]

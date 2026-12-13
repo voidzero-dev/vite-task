@@ -30,6 +30,9 @@ the build writes `dist/b.js` and leaves `dist/a.js`, which the cache doesn't kno
 
 ```
 $ tsc --incremental
+
+---
+vt run: incremental-outputs-fixture#build-portable cached for this worktree only. (Run `vt run --last-details` for full details)
 ```
 
 ## `node dist/b.js`
@@ -51,6 +54,9 @@ the build writes `dist/a.js`
 
 ```
 $ tsc --incremental ○ cache miss: 'src/a.ts' modified, executing
+
+---
+vt run: incremental-outputs-fixture#build-portable cached for this worktree only. (Run `vt run --last-details` for full details)
 ```
 
 ## `node dist/b.js`
@@ -72,6 +78,9 @@ the build info isn't the one the second build left: the task runs
 
 ```
 $ tsc --incremental ○ cache miss: 'tsconfig.tsbuildinfo' modified, executing
+
+---
+vt run: incremental-outputs-fixture#build-portable cached for this worktree only. (Run `vt run --last-details` for full details)
 ```
 
 ## `node dist/b.js`

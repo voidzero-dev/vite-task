@@ -35,7 +35,9 @@ use crate::{
             owned::{self, Accesses, FinishedRun, OutputFilter, OwnedOutputs, Stamps},
             state::{Classified, StateFile, Tracked},
         },
-        event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
+        event::{
+            BoundTo, CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError,
+        },
     },
 };
 
@@ -329,13 +331,15 @@ pub(super) async fn update_cache(
         Some(RecordedRun { owned, folders, classified }) => (Some(owned), folders, classified),
         None => (None, BTreeMap::new(), None),
     };
-    // Whether the result is bound to this tree (see
+    // Whether the result is bound to this tree, and to which files (see
     // `crate::session::cache::state`). Without a classification, nothing
     // tells whether the archive of a task with inferred outputs holds every
     // file its outputs go with.
-    let bound = classified
-        .as_ref()
-        .map_or(metadata.output_config.includes_auto, |classified| !classified.whole);
+    let bound_to = match &classified {
+        Some(classified) if classified.whole => None,
+        Some(classified) => Some(BoundTo::files(&classified.unvouched)),
+        None => metadata.output_config.includes_auto.then(BoundTo::default),
+    };
 
     if fspy_outcome.is_none() && fspy.is_some() {
         // Task requested fspy auto-inference but this binary was built without
@@ -402,12 +406,12 @@ pub(super) async fn update_cache(
         left_in_place,
         folders,
         state,
-        bound,
+        bound: bound_to.is_some(),
         // Set when the result is recorded.
         origin: Origin::unknown(),
     };
     match cache.update(metadata, new_cache_value, cache_dir).await {
-        Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error },
+        Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error, bound_to },
         Err(err) => CacheUpdateOutcome::Failed(ExecutionError::Cache {
             kind: CacheErrorKind::Update,
             source: err,
@@ -1009,6 +1013,7 @@ mod tests {
             made: BTreeSet::new(),
             state: state.iter().map(rel).collect(),
             read_only: read_only.iter().map(rel).collect(),
+            unvouched: BTreeSet::new(),
             whole,
         };
         let config = output_config(true, &[]);

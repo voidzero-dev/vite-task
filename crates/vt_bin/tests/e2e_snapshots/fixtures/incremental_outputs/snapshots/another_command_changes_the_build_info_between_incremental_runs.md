@@ -23,6 +23,9 @@ the other command writes `dist/a.js`
 
 ```
 $ tsc --incremental --pretty false
+
+---
+vt run: incremental-outputs-fixture#check-explicit cached for this worktree only. (Run `vt run --last-details` for full details)
 ```
 
 ## `vtt replace-file-content src/b.ts 'a + 1' 'a + 2'`
@@ -38,6 +41,9 @@ the build writes `dist/b.js` and leaves the `dist/a.js` of the other command
 
 ```
 $ tsc --incremental ○ cache miss: 'src/a.ts' modified, executing
+
+---
+vt run: incremental-outputs-fixture#build-explicit cached for this worktree only. (Run `vt run --last-details` for full details)
 ```
 
 ## `node dist/b.js`

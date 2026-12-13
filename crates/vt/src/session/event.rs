@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use vt_path::RelativePathBuf;
 use vt_server::Error as IpcServerError;
 use vt_str::Str;
 
@@ -125,6 +126,30 @@ pub enum CacheNotUpdatedReason {
     NestedTracking,
 }
 
+/// The files that bind a result to the tree of its run: the state files of
+/// the run that no record vouches for (see
+/// [`state`](super::cache::state)). Without one, the cache couldn't record
+/// the files the run left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundTo {
+    /// The first [`Self::NAMED`] of them, in path order.
+    pub files: Vec<RelativePathBuf>,
+    /// How many more there are.
+    pub more: usize,
+}
+
+impl BoundTo {
+    /// How many files a summary names.
+    const NAMED: usize = 3;
+
+    /// `files`, in their order.
+    pub fn files<'a>(files: impl IntoIterator<Item = &'a RelativePathBuf>) -> Self {
+        let mut files = files.into_iter();
+        let named = files.by_ref().take(Self::NAMED).cloned().collect();
+        Self { files: named, more: files.count() }
+    }
+}
+
 /// Outcome of the post-run cache update after a spawned process exited with
 /// status 0.
 #[derive(Debug)]
@@ -138,6 +163,10 @@ pub enum CacheUpdateOutcome {
         /// [`ExecutionCache::wait_for_uploads`](super::cache::ExecutionCache::wait_for_uploads)
         /// returns.
         upload_error: Arc<OnceLock<UploadError>>,
+        /// For a result that is bound to the tree of its run: the files
+        /// that bind it. The cache uses such a result only next to them,
+        /// and doesn't upload it.
+        bound_to: Option<BoundTo>,
     },
     /// Cache was not updated for a non-error reason.
     NotUpdated(CacheNotUpdatedReason),

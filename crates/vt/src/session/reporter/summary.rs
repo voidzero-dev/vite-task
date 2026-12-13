@@ -142,12 +142,26 @@ pub enum SavedCacheOutcome {
         /// Why uploading the entry to the remote cache failed, if it did.
         /// The local cache was still updated.
         upload_error: Option<SavedError>,
+        /// For a result that is cached for this worktree only: the files
+        /// that bind it to the tree of its run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_to: Option<SavedBoundTo>,
     },
     /// Cache was not updated for a non-error reason.
     NotUpdated(SavedCacheNotUpdatedReason),
     /// Updating the cache failed with a post-run infrastructure error
     /// (fingerprint creation, output archiving, or cache write).
     Failed(SavedError),
+}
+
+/// The files that bind a result to the tree of its run (see
+/// [`BoundTo`](crate::session::event::BoundTo)).
+#[derive(Serialize, Deserialize)]
+pub struct SavedBoundTo {
+    /// The first of them, in path order.
+    files: Vec<Str>,
+    /// How many more there are.
+    more: usize,
 }
 
 /// Why the cache was not updated after a successful spawned execution.
@@ -217,6 +231,8 @@ struct SummaryStats {
     total_saved: Duration,
     /// Tasks whose upload to the remote cache failed.
     upload_failures: Vec<UploadFailure>,
+    /// The tasks whose result is cached for this worktree only.
+    bound: Vec<Str>,
 }
 
 struct UploadFailure {
@@ -235,6 +251,7 @@ impl SummaryStats {
             failed: 0,
             total_saved: Duration::ZERO,
             upload_failures: Vec::new(),
+            bound: Vec::new(),
         };
 
         for task in tasks {
@@ -259,12 +276,18 @@ impl SummaryStats {
                         SpawnOutcome::Success(SavedCacheOutcome::Failed(_))
                         | SpawnOutcome::Failed { .. }
                         | SpawnOutcome::SpawnError(_) => stats.failed += 1,
-                        SpawnOutcome::Success(SavedCacheOutcome::Updated { upload_error }) => {
+                        SpawnOutcome::Success(SavedCacheOutcome::Updated {
+                            upload_error,
+                            bound_to,
+                        }) => {
                             if let Some(error) = upload_error {
                                 stats.upload_failures.push(UploadFailure {
                                     task_name: task.format_task_display(),
                                     reason: error.message.clone(),
                                 });
+                            }
+                            if bound_to.is_some() {
+                                stats.bound.push(task.format_task_display());
                             }
                         }
                         SpawnOutcome::Success(SavedCacheOutcome::NotUpdated(_))
@@ -318,11 +341,44 @@ impl SavedCacheMissReason {
 impl SavedCacheOutcome {
     fn from_cache_update(cache_update: &CacheUpdateOutcome) -> Self {
         match cache_update {
-            CacheUpdateOutcome::Updated { .. } => Self::Updated { upload_error: None },
+            CacheUpdateOutcome::Updated { bound_to, .. } => Self::Updated {
+                upload_error: None,
+                bound_to: bound_to.as_ref().map(|bound_to| SavedBoundTo {
+                    files: bound_to.files.iter().map(|path| Str::from(path.as_str())).collect(),
+                    more: bound_to.more,
+                }),
+            },
             CacheUpdateOutcome::NotUpdated(reason) => {
                 Self::NotUpdated(SavedCacheNotUpdatedReason::from_reason(reason))
             }
             CacheUpdateOutcome::Failed(error) => Self::Failed(SavedError::new(error)),
+        }
+    }
+}
+
+impl SavedBoundTo {
+    /// The detail line of the full summary: the files the result is bound
+    /// to, why, and how the next result gets out of it.
+    fn format_detail(&self) -> Str {
+        const LABEL: &str = "⚠ Cached for this worktree only:";
+        const WAY_OUT: &str = "or list the task's outputs in `output`.";
+        let mut names = self.files.iter().map(|file| vt_str::format!("'{file}'"));
+        let Some(first) = names.next() else {
+            return vt_str::format!("{LABEL} the cache couldn't record the files this run left.");
+        };
+        let mut files = names.fold(first, |files, name| vt_str::format!("{files}, {name}"));
+        if self.more > 0 {
+            let more = count_noun(self.more, "more file", "more files");
+            files = vt_str::format!("{files} and {more}");
+        }
+        if self.files.len() + self.more == 1 {
+            vt_str::format!(
+                "{LABEL} {files} was there before the run, and the cache has no full record of the outputs that go with it. Delete it once if the task can rebuild it, {WAY_OUT}"
+            )
+        } else {
+            vt_str::format!(
+                "{LABEL} {files} were there before the run, and the cache has no full record of the outputs that go with them. Delete them once if the task can rebuild them, {WAY_OUT}"
+            )
         }
     }
 }
@@ -402,7 +458,7 @@ impl LeafSummaryOutcome {
                 let (saved_outcome, upload_error) = match outcome {
                     SpawnLeafOutcome::Success { cache_update } => {
                         let upload_error = match cache_update {
-                            CacheUpdateOutcome::Updated { upload_error } => {
+                            CacheUpdateOutcome::Updated { upload_error, .. } => {
                                 Some(Arc::clone(upload_error))
                             }
                             CacheUpdateOutcome::NotUpdated(_) | CacheUpdateOutcome::Failed(_) => {
@@ -446,7 +502,7 @@ impl TaskResult {
     /// uploads an entry, so other results are left as they are.
     pub fn set_upload_error(&mut self, error: SavedError) {
         if let Self::Spawned {
-            outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated { upload_error }),
+            outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated { upload_error, .. }),
             ..
         } = self
         {
@@ -684,9 +740,21 @@ impl TaskResult {
     const fn upload_error(&self) -> Option<&SavedError> {
         match self {
             Self::Spawned {
-                outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated { upload_error }),
+                outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated { upload_error, .. }),
                 ..
             } => upload_error.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// For a result that is cached for this worktree only: the files that
+    /// bind it to the tree of its run.
+    const fn bound_to(&self) -> Option<&SavedBoundTo> {
+        match self {
+            Self::Spawned {
+                outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated { bound_to, .. }),
+                ..
+            } => bound_to.as_ref(),
             _ => None,
         }
     }
@@ -918,6 +986,11 @@ pub fn format_full_summary(summary: &LastRunSummary, run_kind: RunKind) -> Vec<u
             }
         }
 
+        if let Some(bound_to) = task.result.bound_to() {
+            let detail = bound_to.format_detail();
+            let _ = writeln!(buf, "      {}", detail.style(Style::new().yellow()));
+        }
+
         if let Some(error) = task.result.upload_error() {
             let style = Style::new().yellow();
             write_error_lines(
@@ -1088,6 +1161,8 @@ fn write_causes(buf: &mut Vec<u8>, causes: &[Str], style: Style) {
 ///   with caching disabled, and `successful` includes cache hits. The hit count is left out
 ///   when `cacheable` is 0, and has an optional remote hit count ("({rate}%, {remote} remote)").
 ///   Followed by the `--last-details` hint.
+/// - A task whose upload failed, or whose result is cached for this worktree only, adds a notice
+///   to the line, which a single task that missed then gets too.
 ///
 /// A dry run's summary follows the same rules, with "nothing was run" in place of the
 /// successful count and saved time. Its tasks print no output, so a blank line comes before the
@@ -1106,7 +1181,8 @@ pub fn format_compact_summary(
     let is_single_task = summary.tasks.len() == 1;
 
     // Single task + not cache hit + no notice → no summary
-    if is_single_task && stats.cache_hits == 0 && stats.upload_failures.is_empty() {
+    let has_notice = !stats.upload_failures.is_empty() || !stats.bound.is_empty();
+    if is_single_task && stats.cache_hits == 0 && !has_notice {
         return Vec::new();
     }
 
@@ -1202,6 +1278,9 @@ pub fn format_compact_summary(
     if !stats.upload_failures.is_empty() {
         format_upload_failed_notice(&mut buf, &stats.upload_failures);
     }
+    if !stats.bound.is_empty() {
+        format_bound_notice(&mut buf, &stats.bound);
+    }
 
     if show_last_details_hint {
         let last_details_cmd = vt_str::format!("`{program_name} run --last-details`");
@@ -1233,6 +1312,18 @@ fn format_upload_failed_notice(buf: &mut Vec<u8>, failures: &[UploadFailure]) {
     let _ = write!(buf, ".");
 }
 
+/// Write the "cached for this worktree only" notice inline, for the tasks
+/// `tasks` whose result is bound to the tree of its run. The full summary
+/// names the files and the way out.
+fn format_bound_notice(buf: &mut Vec<u8>, tasks: &[Str]) {
+    let _ = write!(buf, " {}", tasks[0].as_str().style(Style::new().bold()));
+    let remaining = tasks.len() - 1;
+    if remaining > 0 {
+        let _ = write!(buf, " (and {remaining} more)");
+    }
+    let _ = write!(buf, " cached for this worktree only.");
+}
+
 /// Render the line shown when all tasks are done, but `count` uploads to the
 /// remote cache are still running.
 pub fn format_uploads_pending(count: NonZeroUsize) -> Vec<u8> {
@@ -1254,7 +1345,10 @@ mod tests {
     use vt_path::RelativePathBuf;
 
     use super::*;
-    use crate::session::{cache::Comparison, event::ExecutionError};
+    use crate::session::{
+        cache::Comparison,
+        event::{BoundTo, ExecutionError},
+    };
 
     fn saved_error(message: &str, causes: &[&str]) -> SavedError {
         SavedError {
@@ -1273,8 +1367,24 @@ mod tests {
                 cache_status: SpawnedCacheStatus::Miss(SavedCacheMissReason::NotFound),
                 outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated {
                     upload_error: Some(error),
+                    bound_to: None,
                 }),
             },
+        }
+    }
+
+    /// A task whose result is bound to `files` and `more` more of them.
+    fn bound_task(task_name: &str, files: &[&str], more: usize) -> TaskSummary {
+        let files = files.iter().copied().map(Str::from).collect();
+        TaskSummary {
+            result: TaskResult::Spawned {
+                cache_status: SpawnedCacheStatus::Miss(SavedCacheMissReason::NotFound),
+                outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated {
+                    upload_error: None,
+                    bound_to: Some(SavedBoundTo { files, more }),
+                }),
+            },
+            ..cache_miss_task(task_name)
         }
     }
 
@@ -1300,7 +1410,10 @@ mod tests {
             cwd: Str::default(),
             result: TaskResult::Spawned {
                 cache_status: SpawnedCacheStatus::Miss(SavedCacheMissReason::NotFound),
-                outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated { upload_error: None }),
+                outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated {
+                    upload_error: None,
+                    bound_to: None,
+                }),
             },
         }
     }
@@ -1582,6 +1695,78 @@ mod tests {
         );
     }
 
+    /// A result that is bound to the tree of its run gets a notice, with or
+    /// without other tasks. The notice sends the reader to the details.
+    #[test]
+    fn bound_result_notice_names_the_tasks() {
+        let summary = compact_summary(vec![bound_task("a", &["tsconfig.tsbuildinfo"], 0)]);
+        assert_eq!(
+            summary.as_str(),
+            "---\nvp run: pkg#a cached for this worktree only. (Run `vp run --last-details` for full \
+             details)\n"
+        );
+
+        let summary = compact_summary(vec![
+            bound_task("a", &["tsconfig.tsbuildinfo"], 0),
+            cache_miss_task("b"),
+            bound_task("c", &[], 0),
+        ]);
+        assert_eq!(
+            summary.as_str(),
+            "---\nvp run: 0/3 cache hit (0%), 3/3 successful. pkg#a (and 1 more) cached for this worktree \
+             only. (Run `vp run --last-details` for full details)\n"
+        );
+    }
+
+    /// The details name the files a result is bound to, and the ways out.
+    #[test]
+    fn full_summary_names_the_files_a_result_is_bound_to() {
+        let detail = |files: &[&str], more| {
+            let task = bound_task("a", files, more);
+            let summary = LastRunSummary { tasks: vec![task], exit_code: 0 };
+            let summary = strip(&format_full_summary(&summary, RunKind::Real));
+            let line = summary.lines().find(|line| line.contains("⚠")).unwrap();
+            Str::from(line)
+        };
+        assert_eq!(
+            detail(&["tsconfig.tsbuildinfo"], 0).as_str(),
+            "      ⚠ Cached for this worktree only: 'tsconfig.tsbuildinfo' was there before the run, and \
+             the cache has no full record of the outputs that go with it. Delete it once if the task \
+             can rebuild it, or list the task's outputs in `output`."
+        );
+        assert_eq!(
+            detail(&[".eslintcache", "tsconfig.tsbuildinfo"], 0).as_str(),
+            "      ⚠ Cached for this worktree only: '.eslintcache', 'tsconfig.tsbuildinfo' were there \
+             before the run, and the cache has no full record of the outputs that go with them. Delete \
+             them once if the task can rebuild them, or list the task's outputs in `output`."
+        );
+        assert!(
+            detail(&["a", "b", "c"], 1)
+                .as_str()
+                .contains(": 'a', 'b', 'c' and 1 more file were there before the run, ")
+        );
+        assert!(
+            detail(&["a", "b", "c"], 4)
+                .as_str()
+                .contains(": 'a', 'b', 'c' and 4 more files were there before the run, ")
+        );
+        assert_eq!(
+            detail(&[], 0).as_str(),
+            "      ⚠ Cached for this worktree only: the cache couldn't record the files this run left."
+        );
+    }
+
+    /// A summary saved before results could be bound to a tree still reads.
+    #[test]
+    fn saved_summary_without_bound_files_still_reads() {
+        let outcome: SavedCacheOutcome =
+            serde_json::from_str(r#"{"Updated":{"upload_error":null}}"#).unwrap();
+        assert!(matches!(outcome, SavedCacheOutcome::Updated { bound_to: None, .. }));
+        // And a result that isn't bound is saved as before.
+        let saved = serde_json::to_string(&outcome).unwrap();
+        assert_eq!(saved, r#"{"Updated":{"upload_error":null}}"#);
+    }
+
     #[test]
     fn uploads_pending_names_the_count() {
         let pending = |count| strip(&format_uploads_pending(NonZeroUsize::new(count).unwrap()));
@@ -1773,6 +1958,27 @@ mod tests {
         assert!(matches!(cancelled, LeafSummaryOutcome::Cancelled));
     }
 
+    /// The files that bind a result to its tree go into the summary.
+    #[test]
+    fn from_leaf_outcome_keeps_the_files_a_result_is_bound_to() {
+        let build_info = RelativePathBuf::new("tsconfig.tsbuildinfo").unwrap();
+        let bound = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
+            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound.into()),
+            outcome: SpawnLeafOutcome::Success {
+                cache_update: CacheUpdateOutcome::Updated {
+                    upload_error: Arc::new(OnceLock::new()),
+                    bound_to: Some(BoundTo { files: vec![build_info], more: 2 }),
+                },
+            },
+        });
+        let LeafSummaryOutcome::Recorded { result, .. } = bound else {
+            panic!("a spawned task is recorded");
+        };
+        let bound_to = result.bound_to().unwrap();
+        assert_eq!(bound_to.files, ["tsconfig.tsbuildinfo"]);
+        assert_eq!(bound_to.more, 2);
+    }
+
     #[test]
     fn from_leaf_outcome_maps_spawned_variants() {
         let updated = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
@@ -1780,6 +1986,7 @@ mod tests {
             outcome: SpawnLeafOutcome::Success {
                 cache_update: CacheUpdateOutcome::Updated {
                     upload_error: Arc::new(OnceLock::new()),
+                    bound_to: None,
                 },
             },
         });
@@ -1790,6 +1997,7 @@ mod tests {
                     cache_status: SpawnedCacheStatus::Miss(SavedCacheMissReason::NotFound),
                     outcome: SpawnOutcome::Success(SavedCacheOutcome::Updated {
                         upload_error: None,
+                        bound_to: None,
                     }),
                 },
                 upload_error: Some(_),

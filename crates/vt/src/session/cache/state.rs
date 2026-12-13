@@ -318,6 +318,9 @@ pub struct Classified {
     /// The known state that the run read without writing. The archive of a
     /// whole result takes these files too.
     pub read_only: BTreeSet<RelativePathBuf>,
+    /// The state files that no owner vouches for. A result with one is
+    /// bound, unless the task's `output` globs cover the run's outputs.
+    pub unvouched: BTreeSet<RelativePathBuf>,
     /// Whether the result is whole. Otherwise it is bound to its tree.
     pub whole: bool,
 }
@@ -348,10 +351,13 @@ pub fn classify(
         run.outputs.iter().all(covered)
             && own.is_none_or(|own| own.before.files.keys().all(covered))
     });
-    let whole = state.is_empty()
-        || covers_outputs
-        || state.iter().all(|path| owners.iter().any(|owner| owner.vouches_for(path)));
-    Classified { made, state, read_only: run.read_only.clone(), whole }
+    let unvouched: BTreeSet<RelativePathBuf> = state
+        .iter()
+        .filter(|path| !owners.iter().any(|owner| owner.vouches_for(path)))
+        .cloned()
+        .collect();
+    let whole = covers_outputs || unvouched.is_empty();
+    Classified { made, state, read_only: run.read_only.clone(), unvouched, whole }
 }
 
 /// A state file of a result.
@@ -590,6 +596,7 @@ mod tests {
         let classified = classify(&run, &[], None);
         assert_eq!(sorted(&classified.state), ["tsconfig.tsbuildinfo"]);
         assert_eq!(sorted(&classified.read_only), ["tsconfig.tsbuildinfo"]);
+        assert_eq!(sorted(&classified.unvouched), ["tsconfig.tsbuildinfo"]);
         assert!(!classified.whole);
 
         // The record that lists it vouches for it.
@@ -649,10 +656,12 @@ mod tests {
         // One owner is enough.
         let stale = record(&[], &[("tsconfig.tsbuildinfo", held(Was::Changed, None))]);
         assert!(classify(&run, &[own(&stale), sibling(&before, false)], None).whole);
-        // Each state file needs one.
+        // Each state file needs one, and the result names those without.
         let mut two = run.clone();
         two.candidates.insert(rel(".eslintcache"), OLD);
-        assert!(!classify(&two, &[sibling(&before, false)], None).whole);
+        let classified = classify(&two, &[sibling(&before, false)], None);
+        assert!(!classified.whole);
+        assert_eq!(sorted(&classified.unvouched), [".eslintcache"]);
     }
 
     /// Positive output globs that match every output the run wrote and every

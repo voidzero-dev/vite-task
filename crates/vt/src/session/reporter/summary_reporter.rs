@@ -313,6 +313,7 @@ mod tests {
             outcome: SpawnLeafOutcome::Success {
                 cache_update: CacheUpdateOutcome::Updated {
                     upload_error: Arc::clone(&upload_error),
+                    bound_to: None,
                 },
             },
         });
@@ -373,7 +374,10 @@ mod tests {
                 late_reason: Some(late_reason.clone()),
             }),
             outcome: SpawnLeafOutcome::Success {
-                cache_update: CacheUpdateOutcome::Updated { upload_error: Arc::default() },
+                cache_update: CacheUpdateOutcome::Updated {
+                    upload_error: Arc::default(),
+                    bound_to: None,
+                },
             },
         });
         late_reason.set(CacheMiss::Changed(Comparison {

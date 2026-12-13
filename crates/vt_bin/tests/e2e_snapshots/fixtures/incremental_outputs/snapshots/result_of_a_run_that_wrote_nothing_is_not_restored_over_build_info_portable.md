@@ -38,6 +38,9 @@ the build writes `dist/a.js`
 
 ```
 $ tsc --incremental ○ cache miss: 'src/a.ts' modified, executing
+
+---
+vt run: incremental-outputs-fixture#build-portable cached for this worktree only. (Run `vt run --last-details` for full details)
 ```
 
 ## `node dist/b.js`
@@ -59,6 +62,9 @@ the result of the build that wrote nothing isn't used: the task runs
 
 ```
 $ tsc --incremental ○ cache miss: 'tsconfig.tsbuildinfo' holds state the cached result doesn't cover, executing
+
+---
+vt run: incremental-outputs-fixture#build-portable cached for this worktree only. (Run `vt run --last-details` for full details)
 ```
 
 ## `vtt list-dir dist`

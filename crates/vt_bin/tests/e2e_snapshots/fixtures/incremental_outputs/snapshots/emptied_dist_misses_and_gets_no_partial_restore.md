@@ -51,6 +51,9 @@ a miss: `dist/a.js` is gone, so the compiler runs
 
 ```
 $ tsc --incremental --pretty false ○ cache miss: 'a.js' removed from 'dist', executing
+
+---
+vt run: incremental-outputs-fixture#build-plain cached for this worktree only. (Run `vt run --last-details` for full details)
 ```
 
 ## `vtt list-dir dist`
