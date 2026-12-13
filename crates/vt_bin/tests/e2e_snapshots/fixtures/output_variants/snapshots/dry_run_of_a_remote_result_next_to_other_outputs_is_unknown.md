@@ -51,16 +51,16 @@ $ vtt fs rm out copy modes/{MODE} out ○ cache miss: env 'MODE' changed, execut
 [remote-cache] POST /store 200
 ```
 
-## `MODE=a VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 vtt pipe-stdout -- remote-cache-server run --github-actions vt run --dry-run --json mode`
+## `MODE=a VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vtt pipe-stdout -- vt run --dry-run --json mode`
 
 mode A's result is in the remote cache: a hit, unless its archive lacks the files that are in `out`
 
 ```
+--- stdout ---
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"mode":{"package":".","name":"mode","steps":[{"program":"<vtt>","args":["fs","rm","out","copy","modes/{MODE}","out"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>},"changes":[{"kind":"outputFolder","folder":"out"}]}}]}}}
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [1]
---- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"mode":{"package":".","name":"mode","steps":[{"program":"<vtt>","args":["fs","rm","out","copy","modes/{MODE}","out"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>},"changes":[{"kind":"outputFolder","folder":"out"}]}}]}}}
 ```
 
 ## `MODE=a VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_MISS_REASON=1 VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run mode`
