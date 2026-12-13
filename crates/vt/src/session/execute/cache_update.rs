@@ -573,7 +573,6 @@ fn normalize_ignored_paths(
 
 /// Whether `path` is covered by any `ignored` entry. An ignored entry matches
 /// itself (exact file) and everything under it (directory subtree).
-#[cfg(fspy)]
 fn is_ignored(path: &RelativePathBuf, ignored: &FxHashSet<RelativePathBuf>) -> bool {
     if ignored.is_empty() {
         return false;
