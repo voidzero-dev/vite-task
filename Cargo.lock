@@ -1490,7 +1490,6 @@ dependencies = [
  "bumpalo",
  "csv-async",
  "ctor",
- "derive_more",
  "flate2",
  "fspy_detours_sys",
  "fspy_elf_loader",
@@ -1503,7 +1502,6 @@ dependencies = [
  "fspy_shared",
  "fspy_shared_unix",
  "fspy_test_bin",
- "futures-util",
  "libc",
  "linux-raw-sys 0.12.1",
  "nix 0.32.0",
@@ -1517,7 +1515,6 @@ dependencies = [
  "test-log",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "vt_casefold",
  "vt_materialized_artifact",
  "vt_subprocess_test",
@@ -1541,7 +1538,6 @@ version = "0.0.0"
 dependencies = [
  "fspy",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -1582,7 +1578,6 @@ dependencies = [
  "rustc-hash",
  "serde",
  "tokio",
- "tokio-util",
  "toml",
 ]
 

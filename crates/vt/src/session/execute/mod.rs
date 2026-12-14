@@ -33,7 +33,7 @@ use vt_server::{Recorder, Reports, ServerHandle, StopAccepting, serve};
 use self::{
     glob::compute_globbed_inputs,
     pipe::{PipeSinks, StdOutput, pipe_stdio},
-    spawn::{ChildOutcome, ChildWait, PipedChild, PipedMode, spawn_inherited, spawn_piped},
+    spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
 };
 use super::{
     cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
@@ -221,14 +221,8 @@ impl<'a> ExecutionMode<'a> {
                 } else {
                     PipedMode::Plain
                 };
-                let child = spawn_piped(
-                    spawn_command,
-                    piped_mode,
-                    kill_token.clone(),
-                    &state.tracking.injected_envs(),
-                )
-                .await
-                .map_err(ExecutionError::Spawn)?;
+                let child = spawn_piped(spawn_command, piped_mode, &state.tracking.injected_envs())
+                    .map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = (piped_mode == PipedMode::Tracked),
                     elapsed = ?start.elapsed(),
@@ -267,8 +261,7 @@ impl<'a> ExecutionMode<'a> {
                 })
             }
             Self::Uncached { pipe_writers: Some(mut pipe_writers) } => {
-                let child = spawn_piped(spawn_command, PipedMode::Plain, kill_token.clone(), &[])
-                    .await
+                let child = spawn_piped(spawn_command, PipedMode::Plain, &[])
                     .map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = false,
@@ -285,8 +278,7 @@ impl<'a> ExecutionMode<'a> {
                 Ok(RunOutcome::Uncached { outcome: child_work.await? })
             }
             Self::Uncached { pipe_writers: None } => {
-                let child = spawn_inherited(spawn_command, kill_token.clone())
-                    .map_err(ExecutionError::Spawn)?;
+                let mut process = spawn_inherited(spawn_command).map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = false,
                     elapsed = ?start.elapsed(),
@@ -295,7 +287,8 @@ impl<'a> ExecutionMode<'a> {
 
                 // Measure post-spawn runtime for the exit debug log, matching
                 // `run_piped_child` rather than including spawn overhead.
-                Ok(RunOutcome::Uncached { outcome: wait_child(child.wait, Instant::now()).await? })
+                let outcome = wait_child(&mut process, kill_token, Instant::now()).await?;
+                Ok(RunOutcome::Uncached { outcome })
             }
         }
     }
@@ -746,9 +739,17 @@ async fn replay_cache_hit(
     }
 }
 
-/// Wait for an already-spawned child to exit and log its exit status.
-async fn wait_child(wait: ChildWait, start: Instant) -> Result<ChildOutcome, ExecutionError> {
-    let wait_result = wait.await.map_err(|err| ExecutionError::WaitForTaskProcessExit(err.into()));
+/// Wait for an already-spawned child to exit, killing it if
+/// `cancellation_token` fires, and log its exit status.
+async fn wait_child(
+    process: &mut TaskProcess,
+    cancellation_token: &CancellationToken,
+    start: Instant,
+) -> Result<ChildOutcome, ExecutionError> {
+    let wait_result = process
+        .wait(cancellation_token)
+        .await
+        .map_err(|err| ExecutionError::WaitForTaskProcessExit(err.into()));
     if let Ok(outcome) = &wait_result {
         tracing::debug!(
             success = outcome.exit_status.success(),
@@ -760,31 +761,35 @@ async fn wait_child(wait: ChildWait, start: Instant) -> Result<ChildOutcome, Exe
     wait_result
 }
 
-/// Phase 6 (piped): drain the child's stdout/stderr pipes and wait for exit.
-/// A pipe failure cancels `kill_token` so the wait future kills the child
-/// instead of orphaning it.
+/// Phase 6 (piped): drain the child's stdout/stderr pipes while waiting for
+/// it to exit.
+///
+/// The wait runs alongside the drain rather than after it: fspy tracking ends
+/// when the process exits, and descendants can keep the pipes open longer.
+/// A pipe failure cancels `kill_token` so the wait kills the child instead
+/// of orphaning it.
 async fn run_piped_child(
     child: PipedChild,
     sinks: PipeSinks<'_>,
     kill_token: CancellationToken,
 ) -> Result<ChildOutcome, ExecutionError> {
+    let PipedChild { pipes, mut process } = child;
     let start = Instant::now();
-    #[expect(
-        clippy::large_futures,
-        reason = "pipe_stdio streams child I/O and creates a large future"
-    )]
-    let pipe_result = pipe_stdio(child.pipes.stdout, child.pipes.stderr, sinks, kill_token.clone())
-        .await
-        .map_err(|err| ExecutionError::ForwardTaskProcessOutput(err.into()));
-
-    match pipe_result {
-        Ok(()) => wait_child(child.wait, start).await,
-        Err(err) => {
-            // Pipe failed — cancel so `child.wait` kills the child instead of
-            // orphaning it.
+    let drain = async {
+        #[expect(
+            clippy::large_futures,
+            reason = "pipe_stdio streams child I/O and creates a large future"
+        )]
+        let result = pipe_stdio(pipes.stdout, pipes.stderr, sinks, kill_token.clone())
+            .await
+            .map_err(|err| ExecutionError::ForwardTaskProcessOutput(err.into()));
+        if result.is_err() {
             kill_token.cancel();
-            let _ = child.wait.await;
-            Err(err)
         }
-    }
+        result
+    };
+    let (pipe_result, wait_result) =
+        tokio::join!(drain, wait_child(&mut process, &kill_token, start));
+    pipe_result?;
+    wait_result
 }

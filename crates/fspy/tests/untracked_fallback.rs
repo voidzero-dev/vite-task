@@ -25,8 +25,6 @@ use linux_raw_sys::{
 };
 use syscalls::Sysno;
 use test_log::test;
-use tokio::io::AsyncReadExt as _;
-use tokio_util::sync::CancellationToken;
 use vt_subprocess_test::command_for_fn;
 
 /// An authentic exec error (`ENOEXEC` for a script without a `#!` line) keeps
@@ -42,13 +40,10 @@ async fn exec_errors_are_not_reported_as_lost() {
 
     let mut command = fspy::Command::new("/bin/sh");
     command.arg("-c").arg(script.as_os_str()).stdin(Stdio::null());
-    let tracked = command.spawn(CancellationToken::new()).await.expect("failed to spawn /bin/sh");
-    let termination = tracked.wait_handle.await.expect("failed to wait for /bin/sh");
-    assert!(termination.status.success(), "the script without a shebang did not run");
-    assert!(
-        termination.path_accesses.is_ok(),
-        "an authentic exec error was reported as an untracked exec"
-    );
+    let (mut child, tracker) = command.spawn().expect("failed to spawn /bin/sh");
+    let status = child.wait().await.expect("failed to wait for /bin/sh");
+    assert!(status.success(), "the script without a shebang did not run");
+    assert!(tracker.finish().is_ok(), "an authentic exec error was reported as an untracked exec");
 }
 
 /// When an outer sandbox blocks `SYS_seccomp` with `EPERM`, the launcher
@@ -94,17 +89,12 @@ fn seccomp_blocked_sandbox_falls_back_to_untracked() {
         rt.block_on(async {
             let mut command = fspy::Command::new("/bin/echo");
             command.arg("sandbox-ok").stdout(Stdio::piped()).stdin(Stdio::null());
-            let mut tracked = command
-                .spawn(CancellationToken::new())
-                .await
-                .expect("sandboxed spawn should fall back untracked");
-            let mut stdout = Vec::new();
-            tracked.stdout.take().unwrap().read_to_end(&mut stdout).await.unwrap();
-            let termination = tracked.wait_handle.await.unwrap();
-            assert!(termination.status.success());
-            assert_eq!(stdout, b"sandbox-ok\n");
-            let Err(TrackingIncomplete::SeccompInstallFailed { program, errno }) =
-                termination.path_accesses
+            let (child, tracker) =
+                command.spawn().expect("sandboxed spawn should fall back untracked");
+            let output = child.wait_with_output().await.unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"sandbox-ok\n");
+            let Err(TrackingIncomplete::SeccompInstallFailed { program, errno }) = tracker.finish()
             else {
                 panic!("the untracked spawn did not report the failed seccomp install");
             };
