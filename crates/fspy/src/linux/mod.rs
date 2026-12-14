@@ -89,11 +89,10 @@ impl SpyImpl {
             .transpose()
             .map_err(SpawnError::OsSpawn)?;
         // Paths are reported absolute, as the launcher reports them.
-        let report_dir = match command.get_current_dir() {
-            Some(dir) => std::path::absolute(dir),
-            None => std::env::current_dir(),
-        }
-        .map_err(SpawnError::OsSpawn)?;
+        let report_dir = command
+            .get_current_dir()
+            .map_or_else(std::env::current_dir, std::path::absolute)
+            .map_err(SpawnError::OsSpawn)?;
         // SAFETY: `cwd` stays open until resolution returns, and `AT_FDCWD` is
         // a reserved value the resolution's calls accept.
         let cwd_fd = unsafe {
