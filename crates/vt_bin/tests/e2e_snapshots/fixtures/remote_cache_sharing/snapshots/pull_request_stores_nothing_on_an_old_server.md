@@ -21,7 +21,6 @@ vt: the remote cache server implements protocol version 1, and this vt expects v
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vt cache clean`
@@ -41,7 +40,6 @@ $ vtt print-file src/a.txt ◉ remote cache hit, replaying
 ---
 vt run: remote cache hit.
 vt: the remote cache server implements protocol version 1, and this vt expects version 2. Upgrade the server: until then, pull requests and merge queue runs read the cache and store nothing.
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 400

@@ -19,7 +19,6 @@ $ vtt fs rm out copy modes/{MODE} out
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vt cache clean`
@@ -48,7 +47,6 @@ $ vtt fs rm out copy modes/{MODE} out ○ cache miss: env 'MODE' changed, execut
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `MODE=a VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run mode`
@@ -58,7 +56,6 @@ the remote result of `a` would write next to `out/b.txt`: the task runs, and rem
 ```
 $ vtt fs rm out copy modes/{MODE} out ○ cache miss: env 'MODE' changed, executing
 
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [1]
 [remote-cache] GET /blob/1 200

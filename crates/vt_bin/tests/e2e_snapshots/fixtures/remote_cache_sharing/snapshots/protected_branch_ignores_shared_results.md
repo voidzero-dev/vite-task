@@ -19,7 +19,6 @@ $ vtt print-file src/a.txt
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
-[remote-cache] POST /store 200
 ```
 
 ## `vtt write-file src/a.txt 2`
@@ -55,7 +54,6 @@ The push to `main` with the same content asks for a `protected` result only, so 
 ```
 $ vtt print-file src/a.txt ○ cache miss: 'src/a.txt' modified, executing
 2
-[remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [-]
