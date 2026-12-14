@@ -78,6 +78,13 @@
 //! change none of this: they match the files that are in the tree, which
 //! doesn't tell that the tool's state describes those files alone.
 //!
+//! A candidate that the run made, or that has an owner, is an output of the
+//! task: the run's configuration owns it from then on (see
+//! [`super::owned`]), so the archive of a later run that skips it still
+//! holds it. The run gives its configuration no claim to another
+//! candidate: it may be a source file that the run edited in place, as a
+//! formatter does.
+//!
 //! A result names its state files, each with the hash of its content after
 //! the run and whether the archive holds it, and whether it is bound.
 //!
@@ -317,6 +324,17 @@ pub struct Classified {
     pub unvouched: BTreeSet<RelativePathBuf>,
     /// Whether the result is whole. Otherwise it is bound to its tree.
     pub whole: bool,
+}
+
+impl Classified {
+    /// Whether the candidate `path` is an output of the task, which the
+    /// run's configuration owns from then on: the run made it, or an owner
+    /// vouches for it. Any other candidate may be a source file that the
+    /// run edited in place.
+    #[must_use]
+    pub fn is_output(&self, path: &RelativePathBuf) -> bool {
+        self.made.contains(path) || (self.state.contains(path) && !self.unvouched.contains(path))
+    }
 }
 
 /// Classify `run` next to the records of `owners`, the configurations of

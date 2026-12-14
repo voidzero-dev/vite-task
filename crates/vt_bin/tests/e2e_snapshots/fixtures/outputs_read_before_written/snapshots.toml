@@ -1,0 +1,166 @@
+# The task's tool builds `dist/<name>.out` from `src/<name>.txt` and keeps a
+# state file, `state.txt`, that tells which outputs are up to date. It reads
+# an output before it writes it, as a bundler that compares with what is on
+# disk does, and skips the outputs the state file lists. The task's outputs
+# are inferred from what the tool writes.
+
+[[e2e]]
+name = "hit_restores_the_outputs_a_tool_read_before_it_wrote_them"
+comment = """
+The task lists its inputs. The result of a build that skipped an output holds that output too, so a hit of it leaves every output the state file describes.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the first build writes `dist/a.out` and `dist/b.out`" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.txt",
+    "b1",
+    "b2",
+  ], comment = "only `src/b.txt` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the build writes `dist/b.out` and leaves `dist/a.out`" },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+    "state.txt",
+  ], comment = "the outputs and the state file go" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the inputs are the ones of the last build" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "both outputs are there" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "state.txt",
+  ], comment = "and the state file describes both" },
+]
+
+[[e2e]]
+name = "outputs_a_tool_read_before_it_wrote_them_come_back_with_inferred_inputs"
+comment = """
+The task's inputs are inferred too. After the outputs and the state file go, the next run leaves every output the state file describes, by a hit or by a build.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build-auto",
+  ], comment = "the first build writes `dist/a.out` and `dist/b.out`" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.txt",
+    "b1",
+    "b2",
+  ], comment = "only `src/b.txt` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build-auto",
+  ], comment = "the build writes `dist/b.out` and leaves `dist/a.out`" },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+    "state.txt",
+  ], comment = "the outputs and the state file go" },
+  [
+    "vt",
+    "run",
+    "build-auto",
+  ],
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "both outputs are there" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "state.txt",
+  ], comment = "and the state file describes both" },
+]
+
+[[e2e]]
+name = "hit_restores_the_outputs_of_another_mode_that_a_tool_read_and_wrote_again"
+comment = """
+A build in another mode starts from the outputs of the first mode: the tool reads each of them and writes it again in place. The result of the next build in that mode, which skips an output, holds that output too.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the first build writes `dist/a.out` and `dist/b.out`" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "MODE",
+      "min",
+    ],
+  ], comment = "the other mode writes both outputs again, in place" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.txt",
+    "b1",
+    "b2",
+  ], comment = "only `src/b.txt` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "MODE",
+      "min",
+    ],
+  ], comment = "the build writes `dist/b.out` and leaves `dist/a.out`" },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+    "state.txt",
+  ], comment = "the outputs and the state file go" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "MODE",
+      "min",
+    ],
+  ], comment = "the inputs are the ones of the last build" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "both outputs are there" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "state.txt",
+  ], comment = "and the state file describes both" },
+]

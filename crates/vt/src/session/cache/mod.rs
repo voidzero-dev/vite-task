@@ -3369,10 +3369,10 @@ mod tests {
     }
 
     /// A build info that wasn't there when the run started carried nothing
-    /// into it: the run made it, and its result has no state file. A later
-    /// build that finds nothing to do reads the build info without writing
-    /// it. The file is known state by then, so the result names it, and its
-    /// archive takes it though the configuration doesn't own it.
+    /// into it: the run made it, the configuration owns it, and the result
+    /// has no state file. A later build that finds nothing to do reads the
+    /// build info without writing it. The file is known state by then, so
+    /// the result names it, and its archive takes it.
     #[test]
     fn a_run_that_only_reads_known_state_archives_it() {
         let tree = Worktree::new();
@@ -3383,7 +3383,7 @@ mod tests {
         assert!(full.state.is_empty());
         let record = tree.record(&MODE_A);
         assert!(record.is_whole());
-        assert_eq!(paths(&record), ["dist/a.js", "dist/b.js"]);
+        assert_eq!(paths(&record), COMPILED);
         assert_eq!(record.carried_state().count(), 0);
 
         let idle = tree.tracked_run(b"build", &MODE_A, || {}, &[], &[], &[INFO]);
@@ -3399,6 +3399,91 @@ mod tests {
         assert!(!unaware.bound);
         assert!(unaware.state.is_empty());
         assert!(unaware.files().is_empty());
+    }
+
+    /// The state file of the tool of [`read_and_build`].
+    const STATE: &str = "state.txt";
+
+    /// The outputs of a full build by the tool of [`read_and_build`].
+    const BUILT: [&str; 3] = ["dist/a.out", "dist/b.out", STATE];
+
+    /// A run of an incremental tool as `config` under the task `b"build"`
+    /// that reads each of the files `rewritten` before it writes it in
+    /// place, its state file among them: a bundler that compares an output
+    /// with what is on disk.
+    fn read_and_build(tree: &Worktree, config: &Digest, rewritten: &[&str]) -> Stored {
+        let tool = || {
+            for path in rewritten {
+                tree.write(path, "built");
+            }
+        };
+        tree.tracked_run(b"build", config, tool, rewritten, rewritten, &[])
+    }
+
+    /// A tool that reads an output before it makes it still makes it: the
+    /// configuration owns the file. The result of the next build, which
+    /// skips that output, is whole, so its archive has to hold the output.
+    #[test]
+    fn a_run_owns_the_outputs_it_read_before_it_made_them() {
+        let tree = Worktree::new();
+        // The record tells that nothing is at the paths when the run
+        // starts, as a creation time does in a new tree.
+        tree.hit(b"build", &MODE_A, &Stored::holding(&BUILT).with_state(&[STATE]));
+        for path in BUILT {
+            std::fs::remove_file(tree.root.join(path)).unwrap();
+        }
+        let full = read_and_build(&tree, &MODE_A, &BUILT);
+        assert!(!full.bound);
+        assert!(full.state.is_empty());
+        assert_eq!(full.files(), BUILT);
+        let record = tree.record(&MODE_A);
+        assert!(record.is_whole());
+        assert_eq!(paths(&record), BUILT);
+
+        let next = read_and_build(&tree, &MODE_A, &["dist/b.out", STATE]);
+        assert!(!next.bound);
+        assert_eq!(next.files(), BUILT);
+        assert_eq!(paths(&tree.record(&MODE_A)), BUILT);
+    }
+
+    /// So does a build in another mode that starts from the outputs of a
+    /// sibling, reads each of them and writes it again in place: the
+    /// sibling's record vouches for the files, and the run's configuration
+    /// owns them from then on.
+    #[test]
+    fn a_run_owns_the_outputs_of_a_sibling_that_it_read_and_wrote_again() {
+        let tree = Worktree::new();
+        tree.hit(b"build", &MODE_A, &Stored::holding(&BUILT).with_state(&[STATE]));
+        let full = read_and_build(&tree, &MODE_B, &BUILT);
+        assert!(!full.bound);
+        assert_eq!(full.files(), BUILT);
+        let record = tree.record(&MODE_B);
+        assert!(record.is_whole());
+        assert_eq!(paths(&record), BUILT);
+
+        let next = read_and_build(&tree, &MODE_B, &["dist/b.out", STATE]);
+        assert!(!next.bound);
+        assert_eq!(next.files(), BUILT);
+        assert_eq!(paths(&tree.record(&MODE_B)), BUILT);
+    }
+
+    /// A file that a run read and wrote in place, and that no record of the
+    /// task vouches for, may be a source file: no configuration owns it,
+    /// and the result is bound to its tree.
+    #[test]
+    fn a_run_does_not_own_a_file_it_edited_in_place() {
+        let tree = Worktree::new();
+        tree.write("src/a.ts", "unformatted");
+        let format = || tree.write("src/a.ts", "formatted");
+        let result =
+            tree.tracked_run(b"format", &MODE_A, format, &["src/a.ts"], &["src/a.ts"], &[]);
+        assert!(result.bound);
+        assert_eq!(paths(&tree.record(&MODE_A)), [""; 0]);
+
+        // Nor after a second run that finds the file as the first left it.
+        let again = tree.tracked_run(b"format", &MODE_A, format, &["src/a.ts"], &["src/a.ts"], &[]);
+        assert!(again.bound);
+        assert_eq!(paths(&tree.record(&MODE_A)), [""; 0]);
     }
 
     /// The result of a run, as far as a lookup's state rule goes.

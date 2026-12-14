@@ -1,0 +1,15 @@
+{
+  "tasks": {
+    "build": {
+      "command": "vtt incremental-build src dist state.txt",
+      "cache": {
+        "env": ["MODE"],
+        "input": ["src/**"]
+      }
+    },
+    "build-auto": {
+      "command": "vtt incremental-build src dist state.txt",
+      "cache": true
+    }
+  }
+}
