@@ -41,9 +41,10 @@
 //!   its `output` config takes, and that the run's tools didn't report as
 //!   ignored outputs. The files a run wrote are the ones its output globs
 //!   match that are new or changed since the task started, and its tracked
-//!   writes, except a file the task also read and that the configuration
-//!   didn't own: that may be a source file it edits in place, as a formatter
-//!   does.
+//!   writes, except a file the task also read that the configuration didn't
+//!   own, that the run didn't make, and that no owner vouches for (see
+//!   [`super::state`]): that may be a source file it edits in place, as a
+//!   formatter does.
 //! - After a hit: the files its archive holds, as the hit restored them, and
 //!   the files it owned before that the hit left where they were: the ones
 //!   its result names as left in place, and the ones the result's run left
@@ -692,10 +693,13 @@ impl OwnedOutputs {
     ///
     /// It owns the files it owned that are unchanged, each with its mark,
     /// and the files the run wrote, as they are now and marked with whether
-    /// the run failed. So a file that a failed run wrote keeps its mark
-    /// until a successful run writes it again, and a file that was there
-    /// before a hit is the cache's once a run writes it. The archive of a
-    /// successful run's result holds the files without the mark (see
+    /// the run failed. Of the files the run also read, it owns the ones it
+    /// owned before and the ones that `classified` tells are outputs (see
+    /// [`Classified::is_output`]): another one may be a source file that
+    /// the run edited in place. So a file that a failed run wrote keeps its
+    /// mark until a successful run writes it again, and a file that was
+    /// there before a hit is the cache's once a run writes it. The archive
+    /// of a successful run's result holds the files without the mark (see
     /// [`Self::archived`]), and the result names the others (see
     /// [`Self::left_in_place`]).
     ///
@@ -736,8 +740,12 @@ impl OwnedOutputs {
         if let Some((written, read)) = run.tracked {
             for path in written {
                 // A file the task read and wrote may be a source file it
-                // edits in place, unless the configuration made it earlier.
-                if read.contains(path) && !self.files.contains_key(path) {
+                // edits in place, unless the configuration made it earlier,
+                // the run made it, or an owner vouches for it.
+                if read.contains(path)
+                    && !self.files.contains_key(path)
+                    && !classified.is_some_and(|classified| classified.is_output(path))
+                {
                     continue;
                 }
                 if let Some(stamp) = now.stamp(path) {
@@ -2888,14 +2896,15 @@ mod tests {
     }
 
     /// How the candidates of a run divide: `made` are the ones it made, and
-    /// `state` the files that carried state into it.
+    /// `state` the files that carried state into it. No owner vouches for
+    /// a state file of a result that isn't whole.
     fn classified(made: &[&str], state: &[&str], whole: bool) -> Classified {
         let paths = |paths: &[&str]| paths.iter().copied().map(rel).collect();
         Classified {
             made: paths(made),
             state: paths(state),
             read_only: BTreeSet::new(),
-            unvouched: BTreeSet::new(),
+            unvouched: if whole { BTreeSet::new() } else { paths(state) },
             whole,
         }
     }
@@ -3048,8 +3057,9 @@ mod tests {
         let classified = classified(&["made.info", "gone.info"], &["carried.info"], false);
 
         let next = previous.after_run_at(&filter, &run, Some(&classified), &mut Now::new(&root));
-        // A file that the run read and wrote is owned only if the
-        // configuration owned it before. `gone.info` isn't there.
+        // A file that the run read and wrote is owned if the configuration
+        // owned it before, the run made it, or an owner vouches for it. No
+        // owner vouches for `carried.info`, and `gone.info` isn't there.
         assert_eq!(names(&next), ["dist/a.js", "made.info"]);
         assert_eq!(state_of(&next), [("carried.info", true), ("made.info", false)]);
         assert!(!next.is_whole());
@@ -3058,10 +3068,12 @@ mod tests {
         assert_eq!(entry.id, FileId::of(&root.join("carried.info")));
         assert_eq!(next.files[&rel("dist/a.js")].id, FileId::of(&root.join("dist/a.js")));
 
-        // The record of a whole result is whole.
-        let whole = Classified { whole: true, ..classified };
+        // The record of a whole result is whole, and owns the state files
+        // that the run wrote: an owner vouches for each.
+        let whole = Classified { whole: true, unvouched: BTreeSet::new(), ..classified };
         let next = next.after_run_at(&filter, &run, Some(&whole), &mut Now::new(&root));
         assert!(next.is_whole());
+        assert_eq!(names(&next), ["carried.info", "dist/a.js", "made.info"]);
 
         // A run that tracking didn't record in full tells nothing: the
         // record keeps the entries whose files are as recorded, and isn't

@@ -253,6 +253,12 @@ pub struct CacheHit {
     pub baseline: Option<Arc<BaselineDetails>>,
     /// The records the hit used.
     pub(crate) located: Located,
+    /// The result's archive, as a real run's lookup opened it. The restore
+    /// reads it from here, so it finds the archive though another
+    /// worktree's run removes the file in between. `None` for a result
+    /// without an archive, in a dry run, and where the archive couldn't be
+    /// opened: the restore then opens it by its path.
+    pub(crate) archive: Option<std::fs::File>,
     /// In a dry run, whether a hit of the result removes a file from the
     /// worktree though the result has no archive to restore (see
     /// [`owned::removes_any`]): the plan of the dry run counts such a hit
@@ -2053,9 +2059,11 @@ impl ExecutionCache {
     ///
     /// A remote hit is recorded locally once its outputs are restored. If
     /// they can't be, its downloaded archive is removed instead, so the next
-    /// run fetches it again. A local hit whose archive is gone by now is
-    /// forgotten, so the next run's task runs. Returns an error if the
-    /// outputs can't be restored.
+    /// run fetches it again. The lookup opened the archive of `hit` (see
+    /// [`CacheHit::archive`]), so the restore reads it though its file is
+    /// gone by now. A local hit whose archive the lookup couldn't open and
+    /// that is gone by now is forgotten, so the next run's task runs.
+    /// Returns an error if the outputs can't be restored.
     pub fn restore(
         &self,
         cache_metadata: &CacheMetadata,
@@ -2088,9 +2096,11 @@ impl ExecutionCache {
 
         // The result names the files of its archive, so the restore plans
         // by them without reading the archive, and the unpacking below fails
-        // on an archive that holds other files. An archive that is gone
-        // fails the restore before a file is removed.
+        // on an archive that holds other files. An archive that the lookup
+        // didn't open and that is gone fails the restore before a file is
+        // removed.
         if let Some(archive_path) = &archive_path
+            && hit.archive.is_none()
             && !archive_path.as_path().exists()
         {
             let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
@@ -2115,7 +2125,7 @@ impl ExecutionCache {
             workspace_root,
         )?;
         if let Some(archive_path) = &archive_path {
-            archive::extract_output_archive(workspace_root, archive_path, &value.output_files)
+            unpack_archive(hit, archive_path, workspace_root)
                 .map_err(|err| unpack_failed(archive_path, err))?;
             tracing::debug!(
                 bytes = archive::file_size(archive_path),
@@ -2312,16 +2322,14 @@ fn lookup_local(
             }
             for StoredResult { envs, value } in results {
                 let value: CacheEntryValue = deserialize_cache(&value)?;
-                if let Some(archive) = &value.output_archive
-                    && !store.dir().join(archive.as_str()).as_path().exists()
-                {
+                let Ok(archive) = open_archive(store, &value, lookup.run_kind) else {
                     // The archive is gone, so the task runs. Its result takes
                     // this one's place.
                     if lookup.run_kind == RunKind::Real {
                         store.remove_result(trust, &strong, &envs)?;
                     }
                     continue;
-                }
+                };
                 let checked = match lookup.check(&value) {
                     Ok(checked) => checked,
                     Err(err) => {
@@ -2354,6 +2362,7 @@ fn lookup_local(
                             view: None,
                             endorsement: None,
                         },
+                        archive,
                         removes_outputs,
                     }),
                     computed,
@@ -2399,6 +2408,45 @@ fn explain_local(
     }
     let baseline = ExecutionCache::describe(lookup.validation.file_check, &lookup.key, &value);
     Ok(CacheMiss::Changed(Comparison::of_value(&value, checked).with_baseline(baseline)))
+}
+
+/// Unpack the archive of `hit` into `workspace_root`: from the handle the
+/// lookup opened, or else from the file at `archive_path`.
+fn unpack_archive(
+    hit: &CacheHit,
+    archive_path: &AbsolutePath,
+    workspace_root: &AbsolutePath,
+) -> anyhow::Result<()> {
+    let files = &hit.value.output_files;
+    hit.archive.as_ref().map_or_else(
+        || archive::extract_output_archive(workspace_root, archive_path, files),
+        |archive| archive::extract_output_archive_from(workspace_root, archive, files),
+    )
+}
+
+/// Open the archive of the result `value` in `store` for a lookup. A real
+/// run keeps the archive open until its restore, which then reads it even if
+/// another worktree's run removes the file in between. A dry run restores
+/// nothing and looks whether the file is there. `Ok(None)` for a result
+/// without an archive, in a dry run, and for an archive that is there and
+/// can't be opened, which the restore reports.
+///
+/// # Errors
+///
+/// Returns an error if the archive is gone.
+fn open_archive(
+    store: &LocalStore,
+    value: &CacheEntryValue,
+    run_kind: RunKind,
+) -> std::io::Result<Option<std::fs::File>> {
+    let Some(name) = &value.output_archive else { return Ok(None) };
+    let path = store.dir().join(name.as_str());
+    if run_kind == RunKind::Real
+        && let Ok(archive) = std::fs::File::open(path.as_path())
+    {
+        return Ok(Some(archive));
+    }
+    if path.as_path().exists() { Ok(None) } else { Err(std::io::ErrorKind::NotFound.into()) }
 }
 
 #[cfg(test)]
@@ -3369,10 +3417,10 @@ mod tests {
     }
 
     /// A build info that wasn't there when the run started carried nothing
-    /// into it: the run made it, and its result has no state file. A later
-    /// build that finds nothing to do reads the build info without writing
-    /// it. The file is known state by then, so the result names it, and its
-    /// archive takes it though the configuration doesn't own it.
+    /// into it: the run made it, the configuration owns it, and the result
+    /// has no state file. A later build that finds nothing to do reads the
+    /// build info without writing it. The file is known state by then, so
+    /// the result names it, and its archive takes it.
     #[test]
     fn a_run_that_only_reads_known_state_archives_it() {
         let tree = Worktree::new();
@@ -3383,7 +3431,7 @@ mod tests {
         assert!(full.state.is_empty());
         let record = tree.record(&MODE_A);
         assert!(record.is_whole());
-        assert_eq!(paths(&record), ["dist/a.js", "dist/b.js"]);
+        assert_eq!(paths(&record), COMPILED);
         assert_eq!(record.carried_state().count(), 0);
 
         let idle = tree.tracked_run(b"build", &MODE_A, || {}, &[], &[], &[INFO]);
@@ -3399,6 +3447,91 @@ mod tests {
         assert!(!unaware.bound);
         assert!(unaware.state.is_empty());
         assert!(unaware.files().is_empty());
+    }
+
+    /// The state file of the tool of [`read_and_build`].
+    const STATE: &str = "state.txt";
+
+    /// The outputs of a full build by the tool of [`read_and_build`].
+    const BUILT: [&str; 3] = ["dist/a.out", "dist/b.out", STATE];
+
+    /// A run of an incremental tool as `config` under the task `b"build"`
+    /// that reads each of the files `rewritten` before it writes it in
+    /// place, its state file among them: a bundler that compares an output
+    /// with what is on disk.
+    fn read_and_build(tree: &Worktree, config: &Digest, rewritten: &[&str]) -> Stored {
+        let tool = || {
+            for path in rewritten {
+                tree.write(path, "built");
+            }
+        };
+        tree.tracked_run(b"build", config, tool, rewritten, rewritten, &[])
+    }
+
+    /// A tool that reads an output before it makes it still makes it: the
+    /// configuration owns the file. The result of the next build, which
+    /// skips that output, is whole, so its archive has to hold the output.
+    #[test]
+    fn a_run_owns_the_outputs_it_read_before_it_made_them() {
+        let tree = Worktree::new();
+        // The record tells that nothing is at the paths when the run
+        // starts, as a creation time does in a new tree.
+        tree.hit(b"build", &MODE_A, &Stored::holding(&BUILT).with_state(&[STATE]));
+        for path in BUILT {
+            std::fs::remove_file(tree.root.join(path)).unwrap();
+        }
+        let full = read_and_build(&tree, &MODE_A, &BUILT);
+        assert!(!full.bound);
+        assert!(full.state.is_empty());
+        assert_eq!(full.files(), BUILT);
+        let record = tree.record(&MODE_A);
+        assert!(record.is_whole());
+        assert_eq!(paths(&record), BUILT);
+
+        let next = read_and_build(&tree, &MODE_A, &["dist/b.out", STATE]);
+        assert!(!next.bound);
+        assert_eq!(next.files(), BUILT);
+        assert_eq!(paths(&tree.record(&MODE_A)), BUILT);
+    }
+
+    /// So does a build in another mode that starts from the outputs of a
+    /// sibling, reads each of them and writes it again in place: the
+    /// sibling's record vouches for the files, and the run's configuration
+    /// owns them from then on.
+    #[test]
+    fn a_run_owns_the_outputs_of_a_sibling_that_it_read_and_wrote_again() {
+        let tree = Worktree::new();
+        tree.hit(b"build", &MODE_A, &Stored::holding(&BUILT).with_state(&[STATE]));
+        let full = read_and_build(&tree, &MODE_B, &BUILT);
+        assert!(!full.bound);
+        assert_eq!(full.files(), BUILT);
+        let record = tree.record(&MODE_B);
+        assert!(record.is_whole());
+        assert_eq!(paths(&record), BUILT);
+
+        let next = read_and_build(&tree, &MODE_B, &["dist/b.out", STATE]);
+        assert!(!next.bound);
+        assert_eq!(next.files(), BUILT);
+        assert_eq!(paths(&tree.record(&MODE_B)), BUILT);
+    }
+
+    /// A file that a run read and wrote in place, and that no record of the
+    /// task vouches for, may be a source file: no configuration owns it,
+    /// and the result is bound to its tree.
+    #[test]
+    fn a_run_does_not_own_a_file_it_edited_in_place() {
+        let tree = Worktree::new();
+        tree.write("src/a.ts", "unformatted");
+        let format = || tree.write("src/a.ts", "formatted");
+        let result =
+            tree.tracked_run(b"format", &MODE_A, format, &["src/a.ts"], &["src/a.ts"], &[]);
+        assert!(result.bound);
+        assert_eq!(paths(&tree.record(&MODE_A)), [""; 0]);
+
+        // Nor after a second run that finds the file as the first left it.
+        let again = tree.tracked_run(b"format", &MODE_A, format, &["src/a.ts"], &["src/a.ts"], &[]);
+        assert!(again.bound);
+        assert_eq!(paths(&tree.record(&MODE_A)), [""; 0]);
     }
 
     /// The result of a run, as far as a lookup's state rule goes.

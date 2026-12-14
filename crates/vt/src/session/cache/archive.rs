@@ -109,8 +109,23 @@ pub fn extract_output_archive(
     archive_path: &AbsolutePath,
     files: &[RelativePathBuf],
 ) -> anyhow::Result<()> {
-    let file = File::open(archive_path.as_path())?;
-    let mut archive = tar::Archive::new(zstd::Decoder::new(file)?);
+    extract_output_archive_from(workspace_root, File::open(archive_path.as_path())?, files)
+}
+
+/// [`extract_output_archive`], from an archive that is open already. An open
+/// archive stays readable when its file is removed, so a lookup that opened
+/// the archive of its hit restores it whatever happens to the file.
+///
+/// # Errors
+///
+/// Returns an error if extracting entries fails, or if the archive's files
+/// aren't the ones in `files`.
+pub fn extract_output_archive_from(
+    workspace_root: &AbsolutePath,
+    archive: impl Read,
+    files: &[RelativePathBuf],
+) -> anyhow::Result<()> {
+    let mut archive = tar::Archive::new(zstd::Decoder::new(archive)?);
     // As `tar::Archive::unpack` does: the canonical root is a verbatim (`\\?\`)
     // path on Windows, which lifts its path length limit.
     let root = std::fs::canonicalize(workspace_root.as_path())
@@ -305,6 +320,26 @@ mod tests {
         } else {
             std::os::windows::fs::symlink_file(target, link.as_path()).unwrap();
         }
+    }
+
+    /// An archive that was opened before its file was removed still
+    /// extracts: another worktree's run may trim the store between a lookup
+    /// and its restore.
+    #[test]
+    fn extracting_reads_an_open_archive_whose_file_was_removed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::write(dir.join("dist/a.js"), "a").unwrap();
+        let files = [RelativePathBuf::new("dist/a.js").unwrap()];
+        let archive_path = dir.join("output.tar.zst");
+        create_output_archive(&dir, &files, &[], &archive_path).unwrap();
+        fs::remove_dir_all(dir.join("dist")).unwrap();
+
+        let archive = File::open(archive_path.as_path()).unwrap();
+        fs::remove_file(archive_path.as_path()).unwrap();
+        extract_output_archive_from(&dir, &archive, &files).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("dist/a.js")).unwrap(), "a");
     }
 
     // Unix only: Windows doesn't resolve a relative link target with `/`

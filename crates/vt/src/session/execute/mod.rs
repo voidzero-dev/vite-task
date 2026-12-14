@@ -789,9 +789,10 @@ fn replay_cache_hit(
         let _ = writer.flush();
     }
 
-    // Failure here means the archive is missing or unreadable, or its files
-    // can't be written. The task fails because the cache promised the
-    // outputs would be restored.
+    // Failure here means the archive can't be read, or its files can't be
+    // written. The task fails because the cache promised the outputs would
+    // be restored. An archive whose file went after the lookup is no such
+    // failure: the lookup opened it.
     if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root, cache_dir) {
         let error = match hit.source {
             CacheHitSource::Local => {

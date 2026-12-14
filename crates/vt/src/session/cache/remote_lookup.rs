@@ -719,6 +719,20 @@ fn compute_listed(
     (computed, unusable)
 }
 
+/// What the newest of `manifests` that lists `task` says of it. The
+/// manifests come one partition after another, so the newest isn't always
+/// the first: among manifests of one age, the first one counts.
+fn newest_listing<'a>(manifests: &'a [Manifest], task: &[u8]) -> Option<&'a ManifestTask> {
+    manifests
+        .iter()
+        .filter_map(|manifest| {
+            let listed = manifest.tasks.iter().find(|listed| listed.task == task)?;
+            Some((manifest.created, listed))
+        })
+        .min_by_key(|(created, _)| std::cmp::Reverse(*created))
+        .map(|(_, listed)| listed)
+}
+
 /// What explains a miss from the run manifests. It owns what it reads, so it
 /// can go on in the background once its task has started.
 struct Explanation {
@@ -748,10 +762,7 @@ impl Explanation {
         let accept = lookup.scope.accepted_remote().to_vec();
         for lineage in lookup.scope.read_lineages() {
             let manifests = manifests.of(&endpoint, &lineage, &accept, &cancel_token).await;
-            let Some(task) = manifests
-                .iter()
-                .find_map(|manifest| manifest.tasks.iter().find(|task| task.task == lookup.task))
-            else {
+            let Some(task) = newest_listing(&manifests, &lookup.task) else {
                 continue;
             };
             if task.key != lookup.key_bytes {
@@ -912,6 +923,7 @@ impl ExecutionCache {
             return Err(CacheMiss::Changed(refused.with_baseline(baseline)).into());
         }
         // A dry run restores nothing, so it downloads no archive.
+        let mut archive = None;
         if lookup.run_kind != RunKind::Dry
             && let Some(blob_id) = blob_id
         {
@@ -925,9 +937,12 @@ impl ExecutionCache {
                 .download_archive(&blob_id, &files, &path, cancel_token)
                 .await
                 .map_err(ReadError::into_miss)?;
+            // Open until the restore, as a local hit's archive is.
+            archive = std::fs::File::open(path.as_path()).ok();
             value.output_archive = Some(name);
         }
-        Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located, removes_outputs })
+        let source = CacheHitSource::Remote;
+        Ok(CacheHit { value, source, baseline, located, archive, removes_outputs })
     }
 
     /// Check the remote result `value` against the workspace as a local
@@ -1289,6 +1304,37 @@ mod tests {
     }
 
     /// An entry from a server that states no partition.
+    /// A manifest that lists the task `task`, with a strong fingerprint
+    /// that tells the manifests apart.
+    fn manifest(created: i64, task: &[u8], strong: u8) -> Manifest {
+        let listed = ManifestTask {
+            task: task.to_vec(),
+            key: Vec::new(),
+            pre_run: digest(0),
+            selector: digest(0),
+            strong: digest(strong),
+        };
+        Manifest { created, tasks: vec![listed] }
+    }
+
+    /// A miss is explained against the newest manifest that lists its task,
+    /// whichever partition holds it: the manifests of a later partition
+    /// follow the ones of an earlier partition, each newest first.
+    #[test]
+    fn a_miss_is_explained_by_the_newest_manifest_that_lists_its_task() {
+        let manifests = [
+            manifest(30, b"other", 1),
+            manifest(20, b"build", 2),
+            manifest(10, b"build", 3),
+            manifest(40, b"build", 4),
+            manifest(40, b"build", 5),
+        ];
+        assert_eq!(newest_listing(&manifests, b"build").unwrap().strong, digest(4));
+        assert_eq!(newest_listing(&manifests[..3], b"build").unwrap().strong, digest(2));
+        assert_eq!(newest_listing(&manifests, b"other").unwrap().strong, digest(1));
+        assert!(newest_listing(&manifests, b"test").is_none());
+    }
+
     fn entry(selector: u8, created: i64) -> ListedEntry {
         ListedEntry { selector: digest(selector), created, inline: None, partition: None }
     }
