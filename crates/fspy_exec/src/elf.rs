@@ -184,6 +184,9 @@ fn check_interpreter(cwd: BorrowedFd<'_>, path: CStr<'_, Fat>) -> Result<()> {
         return Err(Error::ACCES);
     }
     drop(location);
+    // The kernel needs only exec permission here, but the launcher reads the
+    // interpreter to load it, so an unreadable one fails now with `EACCES`
+    // rather than in the launcher.
     let file = openat(cwd, path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     let file = file.as_fd();
     let mut header = [0; EHDR_SIZE];
