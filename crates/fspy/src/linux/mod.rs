@@ -88,10 +88,11 @@ impl SpyImpl {
             })
             .transpose()
             .map_err(SpawnError::OsSpawn)?;
-        // Paths are reported absolute, as the launcher reports them.
+        // Paths are reported absolute, joined onto the directory as `getcwd`
+        // names it, symlinks and `..` resolved, as the launcher reports them.
         let report_dir = command
             .get_current_dir()
-            .map_or_else(std::env::current_dir, std::path::absolute)
+            .map_or_else(std::env::current_dir, std::fs::canonicalize)
             .map_err(SpawnError::OsSpawn)?;
         // SAFETY: `cwd` stays open until resolution returns, and `AT_FDCWD` is
         // a reserved value the resolution's calls accept.

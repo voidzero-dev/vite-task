@@ -114,6 +114,11 @@ async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
     let tmp_dir = tempfile::TempDir::new()?;
     let dir = tmp_dir.path().join("sub");
     fs::create_dir(&dir).await?;
+    // Run it through a symlink: paths are reported under the directory's
+    // real path, as `getcwd` names it.
+    let link = tmp_dir.path().join("link");
+    fs::symlink(&dir, &link).await?;
+    let dir = dir.canonicalize()?;
     // Named `sh` for BusyBox, which picks its applet by name.
     fs::copy("/bin/sh", dir.join("sh")).await?;
     let script_path = dir.join("script.sh");
@@ -121,7 +126,7 @@ async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
     fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
 
     let mut command = fspy::Command::new(&script_path);
-    command.current_dir(&dir).stdout(Stdio::null());
+    command.current_dir(&link).stdout(Stdio::null());
     let accesses = track(command).await?;
 
     assert_contains(&accesses, &script_path, PathAccess::Read);
