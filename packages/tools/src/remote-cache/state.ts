@@ -37,6 +37,11 @@ export interface RunConfig {
   requiredHeaders: RequiredHeader[];
   holdStores: number;
   releaseAfterFetches: number;
+  /**
+   * The absolute path of the file whose appearance releases the answers to
+   * fetches that find only entries without a blob, or none to hold no answer.
+   */
+  holdManifestsUntil: string | null;
   summary: boolean;
 }
 

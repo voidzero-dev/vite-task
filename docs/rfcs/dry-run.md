@@ -66,7 +66,8 @@ vp run: 0/2 cache hit (0%), 2/2 successful. (Run `vp run --last-details` for ful
 
 - Nothing runs and nothing is written: no process, no cache entry, no change to `vp run --last-details`.
 - Everything else is a real run's: the plan, the cache check, every run flag and the args after the task name. The remote cache is read exactly when a real run would read it. Outputs are never downloaded or restored, since that would write files.
-- Each step is checked against the files as they are now. In the JSON, a step that waits on one that would write files first, by running or by restoring outputs on a hit, is `unknown`: its files may change before it starts. The text shows today's check for it.
+- Each step is checked against the files as they are now. In the JSON, a step that waits on one that would write files first is `unknown`: its files may change before it starts. A step writes files by running, and as a hit that restores outputs or removes files: a hit removes the outputs of an earlier run that the cached run removed. The text shows today's check for it.
+- A step that matches a cached run in the remote cache is checked without that run's archive. When the check needs the files of the archive, the step is `unknown` in the JSON, and its `changes` name the folder or the state file in question. A real run downloads the archive, then replays the cached run or runs the step. The text shows the hit.
 
 ### `-v`
 
@@ -325,7 +326,8 @@ type RunPlan = {
              * Whether the cache would be used. Absent for a built-in such as `echo`.
              *
              * The check looks at the files as they are now. `unknown` marks a step whose files an
-             * earlier step may change before it starts.
+             * earlier step may change before it starts, and a step whose check needs files that a
+             * dry run doesn't download.
              */
             cache?:
               | {
@@ -333,10 +335,13 @@ type RunPlan = {
                    * - `hit`: matches `baseline`, so it would replay `baseline` instead of running.
                    * - `changed`: differs from `baseline`, so it would run. `changes` lists the differences.
                    * - `unknown`: can't be predicted yet, because a step it waits on would write files before
-                   *   it starts, by running or by being a hit that restores outputs. A step waits on the
-                   *   earlier steps of its task, on the tasks in its `dependsOn`, and, in a nested plan, on
-                   *   the steps before the enclosing step. Only a step that would otherwise be `hit` or
-                   *   `changed` can be `unknown`, and `changes` still shows today's check.
+                   *   it starts, by running or by being a hit that restores outputs or removes files. A step
+                   *   waits on the earlier steps of its task, on the tasks in its `dependsOn`, and, in a
+                   *   nested plan, on the steps before the enclosing step. Only a step that would otherwise
+                   *   be `hit` or `changed` can be `unknown`, and `changes` still shows today's check.
+                   *   A step is also `unknown` when it matches a cached run in the remote cache, and whether
+                   *   a real run takes it depends on the files of its archive, which a dry run doesn't
+                   *   download. `changes` then names the folder or the state file in question.
                    */
                   status: 'hit' | 'changed' | 'unknown';
 
@@ -420,7 +425,8 @@ type RunPlan = {
                    * cached run's command, config and env, in the order the kinds are listed below,
                    * then by name or path. Undoing all of them would make the step a hit, unless
                    * `changesPartial` is set. Present for `changed`, and for
-                   * `unknown` when today's check found differences. Absent for `hit`.
+                   * `unknown` when today's check found differences or needs the files of an
+                   * archive in the remote cache. Absent for `hit`.
                    */
                   changes?: (
                     | {
@@ -449,10 +455,37 @@ type RunPlan = {
                         change: 'added' | 'removed' | 'changed';
                       }
                     | {
+                        /**
+                         * Files that the task's `input` globs match were added, removed or
+                         * changed. They aren't named: the cached run comes from the remote
+                         * cache, which keeps a digest of those files without their paths.
+                         */
+                        kind: 'inputFiles';
+                      }
+                    | {
                         kind: 'file';
                         path: string;
                         /** `added` also covers a new file in a directory the task listed. */
                         change: 'added' | 'removed' | 'changed';
+                      }
+                    | {
+                        /**
+                         * A folder that the cached run's outputs go into holds an output of
+                         * another run of the task, such as a build in another mode, and the
+                         * cached run doesn't tell whether a run removes that file: it met none
+                         * there. `folder` is relative to the workspace root, `.` for the root.
+                         */
+                        kind: 'outputFolder';
+                        folder: string;
+                      }
+                    | {
+                        /**
+                         * The file holds state that a tool of the task keeps from run to run,
+                         * such as a compiler's build info, and the cached run knows nothing
+                         * about it, so its outputs may not go with the file.
+                         */
+                        kind: 'uncoveredState';
+                        path: string;
                       }
                   )[];
 

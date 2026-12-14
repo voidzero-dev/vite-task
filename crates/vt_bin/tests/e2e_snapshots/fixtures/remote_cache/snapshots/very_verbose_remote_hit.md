@@ -12,7 +12,9 @@ With `-vv`, a remote hit's outputs are listed once its archive is downloaded. A 
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -22,7 +24,9 @@ $ vtt write-file dist/output.txt built
 $ vtt print checked
 checked
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 

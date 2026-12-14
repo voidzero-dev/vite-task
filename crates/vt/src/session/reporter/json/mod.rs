@@ -341,8 +341,9 @@ fn depends_on_writes(
 }
 
 /// Whether a step would write files before the steps that wait on it start:
-/// it would run, or it's a hit that restores outputs. A nested plan writes if
-/// any of its steps does. A built-in writes nothing.
+/// it would run, or it's a hit that restores outputs or removes files. A
+/// step that is `unknown` may run. A nested plan writes if any of its steps
+/// does. A built-in writes nothing.
 fn step_writes(step: &Step) -> bool {
     match step {
         Step::Command(CommandStep { cache, .. }) => match cache {
@@ -376,8 +377,13 @@ fn mark_step_unknown(cache: &mut Cache) {
 }
 
 /// How the plan shows a cache status. `None` for a built-in, which isn't cached.
+///
+/// A hit that a real run may refuse is `unknown`: its result is in the remote
+/// cache, and the check that decides needs the files of its archive, which a
+/// dry run doesn't download. Its `changes` name what the check is about.
 fn cache_of(status: &CacheStatus) -> Option<Cache> {
     Some(match status {
+        CacheStatus::Hit { unchecked: Some(refusal), .. } => Cache::Unknown(differences(refusal)),
         CacheStatus::Hit { replayed_duration, restores_outputs, baseline: details, .. } => {
             Cache::Hit(Hit {
                 baseline: baseline(*replayed_duration, details.as_deref()),
@@ -385,7 +391,9 @@ fn cache_of(status: &CacheStatus) -> Option<Cache> {
             })
         }
         CacheStatus::Miss(CacheMiss::NotFound) => Cache::NoBaseline,
-        CacheStatus::Miss(CacheMiss::Changed(comparison)) => changed(comparison),
+        CacheStatus::Miss(CacheMiss::Changed(comparison)) => {
+            Cache::Changed(differences(comparison))
+        }
         CacheStatus::Miss(CacheMiss::RemoteReadFailed(error)) => {
             Cache::Error { message: vt_str::format!("{error}") }
         }
@@ -394,20 +402,20 @@ fn cache_of(status: &CacheStatus) -> Option<Cache> {
     })
 }
 
-/// A step that differs from its cached run. After a command, config or env
+/// How a step differs from its cached run. After a command, config or env
 /// change, only the key of the task's previous run is compared, so there's
 /// no `baseline`.
-fn changed(comparison: &Comparison) -> Cache {
+fn differences(comparison: &Comparison) -> Changed {
     let mut changes: Vec<Change> = comparison.changes.iter().map(change_of).collect();
     // Untracked env names are one `untrackedEnv` setting.
     changes.dedup();
-    Cache::Changed(Changed {
+    Changed {
         baseline: comparison
             .baseline_duration
             .map(|duration| baseline(duration, comparison.baseline.as_deref())),
         changes,
         changes_partial: comparison.changes_partial,
-    })
+    }
 }
 
 /// The cached run a step is compared with, described with `-vv`. As
@@ -487,6 +495,11 @@ fn change_of(change: &cache::Change) -> Change {
                 InputChangeKind::ContentModified => HowChanged::Changed,
             },
         },
+        cache::Change::InputFiles => Change::InputFiles,
+        cache::Change::OutputFolder { folder } => Change::OutputFolder { folder: relative(folder) },
+        cache::Change::UncoveredState { path } => {
+            Change::UncoveredState { path: Str::from(path.as_str()) }
+        }
     }
 }
 
@@ -535,8 +548,9 @@ mod tests {
         json::check_schema::<RunPlan>("run-plan.json");
     }
 
-    /// Command changes keep what they changed from and to, and several
-    /// `untrackedEnv` names are one setting change.
+    /// Command changes keep what they changed from and to, several
+    /// `untrackedEnv` names are one setting change, and an output folder and
+    /// a state file are named as the other paths are.
     #[test]
     fn changes_keep_their_details() {
         let rel = |path| vt_path::RelativePathBuf::new(path).unwrap();
@@ -548,12 +562,15 @@ mod tests {
                 cache::Change::Cwd { from: rel(""), to: rel("src") },
                 untracked("A"),
                 untracked("B"),
+                cache::Change::OutputFolder { folder: rel("dist") },
+                cache::Change::OutputFolder { folder: rel("") },
+                cache::Change::UncoveredState { path: rel("tsconfig.tsbuildinfo") },
             ],
             baseline_duration: Some(Duration::from_millis(1830)),
             changes_partial: false,
             baseline: None,
         };
-        let json = serde_json::to_value(changed(&comparison)).unwrap();
+        let json = serde_json::to_value(Cache::Changed(differences(&comparison))).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -564,6 +581,9 @@ mod tests {
                     { "kind": "args", "from": [], "to": ["-w"] },
                     { "kind": "cwd", "from": ".", "to": "src" },
                     { "kind": "config", "setting": "untrackedEnv" },
+                    { "kind": "outputFolder", "folder": "dist" },
+                    { "kind": "outputFolder", "folder": "." },
+                    { "kind": "uncoveredState", "path": "tsconfig.tsbuildinfo" },
                 ],
             })
         );
@@ -610,8 +630,8 @@ mod tests {
 
     /// A step is `unknown` when a step it waits on writes files: an earlier
     /// step of its task, a step of a task in its `dependsOn` (transitively),
-    /// or a step before the nested run it's in. A hit without outputs and a
-    /// built-in write nothing.
+    /// or a step before the nested run it's in. A hit that neither restores
+    /// nor removes a file and a built-in write nothing.
     #[test]
     fn steps_after_a_write_are_unknown() {
         let nested_plan =
@@ -649,6 +669,59 @@ mod tests {
                 "through": [null],
             })
         );
+    }
+
+    /// A dry run doesn't download the archive of a remote result. A hit
+    /// that a real run may refuse once it has the archive's files is
+    /// `unknown`, with the cached run as its baseline and with what the
+    /// check is about as its changes. The step may run, so a step that
+    /// waits on it is `unknown` too.
+    #[test]
+    fn a_hit_that_depends_on_its_archive_is_unknown() {
+        let folder = vt_path::RelativePathBuf::new("out").unwrap();
+        let refusal = Comparison {
+            changes: vec![cache::Change::OutputFolder { folder }],
+            baseline_duration: Some(Duration::from_millis(40)),
+            changes_partial: false,
+            baseline: None,
+        };
+        let status = |restores_outputs, unchecked| CacheStatus::Hit {
+            replayed_duration: Duration::from_millis(40),
+            source: cache::CacheHitSource::Remote,
+            restores_outputs,
+            unchecked,
+            baseline: None,
+        };
+        let unchecked = cache_of(&status(true, Some(refusal))).unwrap();
+        assert_eq!(
+            serde_json::to_value(&unchecked).unwrap(),
+            serde_json::json!({
+                "status": "unknown",
+                "baseline": { "durationMs": 40 },
+                "changes": [{ "kind": "outputFolder", "folder": "out" }],
+            })
+        );
+        // A hit that every check passed stays a hit, and keeps whether it
+        // writes files.
+        let checked = cache_of(&status(true, None)).unwrap();
+        assert!(matches!(checked, Cache::Hit(Hit { restores_outputs: true, .. })));
+
+        let mut plan = BTreeMap::from([
+            (Str::from("remote"), task(&[], vec![command(Some(unchecked))])),
+            (Str::from("after-remote"), task(&["remote"], vec![command(Some(hit(false)))])),
+        ]);
+        mark_unknown(&mut plan, false);
+        assert_eq!(
+            statuses(&plan),
+            serde_json::json!({ "after-remote": ["unknown"], "remote": ["unknown"] })
+        );
+        // The step keeps its changes when the plan is marked.
+        let Step::Command(CommandStep { cache: Some(Cache::Unknown(remote)), .. }) =
+            &plan[&Str::from("remote")].steps[0]
+        else {
+            panic!("the step of an unchecked hit must be unknown");
+        };
+        assert_eq!(remote.changes, [Change::OutputFolder { folder: Str::from("out") }]);
     }
 
     /// A cached run that depends on nothing and has no outputs has neither
@@ -717,7 +790,7 @@ mod tests {
             baseline: None,
         };
         assert_eq!(
-            serde_json::to_value(changed(&comparison)).unwrap(),
+            serde_json::to_value(Cache::Changed(differences(&comparison))).unwrap(),
             serde_json::json!({
                 "status": "changed",
                 "changes": [{ "kind": "config", "setting": "input" }],

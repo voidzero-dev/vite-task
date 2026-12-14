@@ -251,7 +251,7 @@ steps = [
   ["vtt", "replace-file-content", "src/main.ts", "initial", "modified"],
   # Cache miss: direct file changed
   ["vt", "run", "folder-slash-input"],
-  # Reset and run again to re-establish cache
+  # Reset. The result of the first run is still stored, so this is a cache hit
   ["vtt", "replace-file-content", "src/main.ts", "modified", "initial"],
   ["vt", "run", "folder-slash-input"],
   # Modify a nested file in src/sub/

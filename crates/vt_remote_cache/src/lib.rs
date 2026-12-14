@@ -6,7 +6,10 @@ pub mod auth;
 mod test_server;
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,15 +23,16 @@ use reqwest::{
     header::{CONTENT_TYPE, RETRY_AFTER},
     multipart::{Form, Part},
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use url::{ParseError, Url};
 use vt_path::AbsolutePath;
 use vt_str::Str;
 
 use crate::auth::{Auth, AuthError, Operation};
 
-/// Headers reserved for HTTP framing, routing, transport, or body encoding
-/// that cannot be configured on a [`Client`].
+/// Headers reserved for HTTP framing, routing, transport, or body encoding,
+/// or for the protocol version that the client states, that cannot be
+/// configured on a [`Client`].
 pub const BLOCKED_HEADER_NAMES: &[&str] = &[
     "host",
     "content-length",
@@ -45,7 +49,28 @@ pub const BLOCKED_HEADER_NAMES: &[&str] = &[
     "expect",
     "range",
     "proxy-authorization",
+    PROTOCOL_HEADER,
 ];
+
+/// The version of the server API this client speaks.
+///
+/// A server of version 2 keeps each entry in the partition of its writer's
+/// [`Class`], answers a fetch from the classes it names, accepts stores from
+/// stacked pull requests and merge queue runs, and takes requests without
+/// `secondary_key`.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// The header in which each side states the protocol version it implements:
+/// the client on every request, the server on every response. Clients and
+/// servers of version 1 predate the header and send none.
+const PROTOCOL_HEADER: &str = "vp-remote-cache-protocol";
+
+/// The protocol version of a server whose answer carries no
+/// [`PROTOCOL_HEADER`].
+const UNSTATED_PROTOCOL_VERSION: u32 = 1;
+
+/// [`Client::server_protocol`]'s state before the server's first answer.
+const NO_ANSWER: u32 = u32::MAX;
 
 /// Time allowed to establish a connection, including the TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,9 +84,18 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// within the caller's read retry budget instead of stalling for `READ_TIMEOUT`.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Idle timeout for pooled HTTP/1.1 keep-alive connections, kept below typical
-/// NAT and edge proxy idle cutoffs to reduce stale-socket resets on reuse.
+/// Idle timeout for pooled connections, kept below typical NAT and edge proxy
+/// idle cutoffs to reduce stale-socket resets on reuse.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often an HTTP/2 connection with fetches in flight pings the server.
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long an HTTP/2 connection waits for a ping's answer before it closes.
+/// With [`HTTP2_KEEP_ALIVE_INTERVAL`], a stalled connection closes within
+/// [`FETCH_TIMEOUT`], so the retry of a fetch that timed out on it opens
+/// another connection.
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A failed remote cache operation. The messages name only the kind of
 /// failure, so they are the same on every platform. The details, if any, are
@@ -72,7 +106,7 @@ pub enum Error {
     /// source is the parse error if it isn't a URL at all.
     #[error("invalid endpoint")]
     InvalidEndpoint(#[source] Option<ParseError>),
-    /// A custom header is reserved for HTTP framing, routing, or transport.
+    /// A custom header is one of the [`BLOCKED_HEADER_NAMES`].
     #[error("header '{0}' cannot be configured on the remote cache client")]
     InvalidHeader(HeaderName),
     /// A custom header value is not a valid HTTP header value. The value
@@ -189,9 +223,50 @@ impl Download {
     }
 }
 
+/// The class of the runs whose entries one partition of a server holds. The
+/// server takes it from the credentials of each store, so a writer can't
+/// choose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    /// Pushes to a protected branch and the runs of its merge queue.
+    Protected,
+    /// Every other run that stores, such as a pull request's.
+    Shared,
+}
+
+impl Class {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "protected" => Some(Self::Protected),
+            "shared" => Some(Self::Shared),
+            _ => None,
+        }
+    }
+}
+
+/// The fields a request carries: the ones a server of that version reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// `secondary_key`, always empty, and no `accept`. A version 1 server
+    /// requires the first and refuses the second.
+    Version1,
+    /// No `secondary_key`, and the classes a fetch accepts.
+    Version2,
+}
+
 /// The `metadata` part of a store request.
 #[derive(Serialize)]
 struct StoreMetadata<'a> {
+    #[serde(with = "serde_bytes")]
+    key: &'a [u8],
+    #[serde(with = "serde_bytes")]
+    value: &'a [u8],
+}
+
+/// [`StoreMetadata`] in [`Shape::Version1`].
+#[derive(Serialize)]
+struct StoreMetadataVersion1<'a> {
     #[serde(with = "serde_bytes")]
     key: &'a [u8],
     #[serde(with = "serde_bytes")]
@@ -200,9 +275,17 @@ struct StoreMetadata<'a> {
     value: &'a [u8],
 }
 
-/// The keys a fetch looks up.
+/// The key a fetch looks up, and the classes whose entries it accepts.
 #[derive(Serialize)]
 struct FetchRequest<'a> {
+    #[serde(with = "serde_bytes")]
+    key: &'a [u8],
+    accept: &'a [Class],
+}
+
+/// [`FetchRequest`] in [`Shape::Version1`].
+#[derive(Serialize)]
+struct FetchRequestVersion1<'a> {
     #[serde(with = "serde_bytes")]
     key: &'a [u8],
     #[serde(with = "serde_bytes")]
@@ -210,35 +293,89 @@ struct FetchRequest<'a> {
 }
 
 /// One of the entries stored under a key.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     /// The stored value.
-    #[serde(with = "serde_bytes")]
     pub value: Vec<u8>,
-    /// The ID to download the entry's blob with, if it has one. The field
-    /// must be present, with null for no blob.
-    #[serde(deserialize_with = "Option::deserialize")]
+    /// The ID to download the entry's blob with, if it has one.
     pub blob_id: Option<Str>,
+    /// The class of the run that stored the entry, as the server states it.
+    /// `None` from a server that states none: one of version 1.
+    pub class: Option<Class>,
+}
+
+/// An [`Entry`] as a response carries it.
+#[derive(Deserialize)]
+struct WireEntry {
+    #[serde(with = "serde_bytes")]
+    value: Vec<u8>,
+    /// The field must be present, with null for no blob.
+    #[serde(deserialize_with = "Option::deserialize")]
+    blob_id: Option<Str>,
+    #[serde(default)]
+    class: Option<Str>,
 }
 
 /// The body of a 200 fetch response: an exact or fallback match.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(try_from = "WireFetched")]
 pub enum Fetched {
-    /// The entries stored under the requested key, newest first.
+    /// The entries stored under the requested key, newest first within a
+    /// class.
     Exact {
-        /// At least one entry. An empty list is a malformed response.
-        #[serde(deserialize_with = "non_empty")]
+        /// The entries of the classes this client knows.
         entries: Vec<Entry>,
     },
-    /// No entry is stored under the requested key, but the secondary key is
-    /// associated with the entries stored under `key`. Their values and blob
-    /// IDs aren't decoded.
+    /// No entry is stored under the requested key. A version 1 server
+    /// associates a secondary key with the key it stored last, and answers
+    /// with that key. The client sends an empty secondary key and reads this
+    /// as a miss.
     Fallback {
         /// The key the fallback entry is stored under.
-        #[serde(with = "serde_bytes")]
         key: Vec<u8>,
     },
+}
+
+/// A [`Fetched`] as a response carries it. Fields this client doesn't know
+/// are ignored, so a later protocol version can add one.
+#[derive(Deserialize)]
+struct WireFetched {
+    /// `exact` or `fallback`. A response without it is an exact match.
+    #[serde(default)]
+    kind: Option<Str>,
+    #[serde(default)]
+    entries: Option<Vec<WireEntry>>,
+    #[serde(default, with = "serde_bytes")]
+    key: Option<Vec<u8>>,
+}
+
+impl TryFrom<WireFetched> for Fetched {
+    type Error = &'static str;
+
+    fn try_from(WireFetched { kind, entries, key }: WireFetched) -> Result<Self, Self::Error> {
+        match kind.as_deref() {
+            Some("exact") | None => {
+                let entries = entries.ok_or("an exact match has entries")?;
+                if entries.is_empty() {
+                    return Err("an exact match has at least one entry");
+                }
+                // An entry of a class this client doesn't know is skipped.
+                let entries = entries
+                    .into_iter()
+                    .filter_map(|WireEntry { value, blob_id, class }| {
+                        let class = match class {
+                            Some(name) => Some(Class::from_name(&name)?),
+                            None => None,
+                        };
+                        Some(Entry { value, blob_id, class })
+                    })
+                    .collect();
+                Ok(Self::Exact { entries })
+            }
+            Some("fallback") => Ok(Self::Fallback { key: key.ok_or("a fallback names a key")? }),
+            Some(_) => Err("unknown kind of fetch response"),
+        }
+    }
 }
 
 /// How remote cache requests verify certificates.
@@ -276,11 +413,20 @@ impl Default for TlsRoots {
 
 /// A client for one remote cache endpoint.
 ///
-/// Each method sends a single HTTP/1.1 request and leaves retry, rate-limit,
+/// Each method sends a single request and leaves retry, rate-limit,
 /// circuit-breaker, and concurrency policies to the caller.
+///
+/// Fetches are small and come in bursts, so they share one HTTP/2 connection
+/// where the server offers HTTP/2, and use pooled HTTP/1.1 connections where
+/// it doesn't. Stores and blob downloads carry large bodies and always use
+/// pooled HTTP/1.1 connections: an upload that stalls or fails then takes no
+/// fetch with it.
 #[derive(Debug)]
 pub struct Client {
+    /// Sends stores, blob downloads and `auth`'s own requests, over HTTP/1.1.
     http: reqwest::Client,
+    /// Sends fetches, over HTTP/2 where the server offers it.
+    fetch_http: reqwest::Client,
     auth: Arc<dyn Auth>,
     /// Custom headers sent on every remote cache request, with every value
     /// marked sensitive. Kept off `http`'s `default_headers` so `auth` token
@@ -290,6 +436,14 @@ pub struct Client {
     store_url: Url,
     /// `{endpoint}/blob`, to which each download appends a blob ID.
     blob_url: Url,
+    /// The lowest protocol version the server's answers stated so far, or
+    /// [`NO_ANSWER`].
+    server_protocol: AtomicU32,
+    /// Held by the first fetch until it ends, so the fetches that start with
+    /// it wait for it. See [`Client::fetch`].
+    first_fetch: tokio::sync::Mutex<()>,
+    /// Whether the first fetch ended, with an answer or without.
+    first_fetch_ended: AtomicBool,
 }
 
 impl Client {
@@ -340,30 +494,75 @@ impl Client {
         #[cfg(not(windows))]
         let _ = crypto_provider().install_default();
         // A redirect fails like any other status. Following one could turn a
-        // store into a GET of a login page that responds with 200. Force
-        // HTTP/1.1 connection pooling (even if another crate enables reqwest's
-        // `http2` feature) so concurrent uploads and fetches get independent
-        // sockets instead of sharing fate on one multiplexed H2 connection.
-        // reqwest's default 15s TCP keep-alive stays enabled.
-        let builder = reqwest::Client::builder()
-            .http1_only()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs);
-        let builder = match &tls.roots {
-            TlsRoots::System { extra } => builder.tls_certs_merge(extra.iter().cloned()),
-            TlsRoots::Only(roots) => builder.tls_certs_only(roots.iter().cloned()),
+        // store into a GET of a login page that responds with 200. reqwest's
+        // default 15s TCP keep-alive stays enabled.
+        let builder = || {
+            let builder = reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_danger_accept_invalid_certs(tls.danger_accept_invalid_certs);
+            let builder = match &tls.roots {
+                TlsRoots::System { extra } => builder.tls_certs_merge(extra.iter().cloned()),
+                TlsRoots::Only(roots) => builder.tls_certs_only(roots.iter().cloned()),
+            };
+            // reqwest picks native-tls whenever another crate in the build
+            // enables it, so name the backend this crate configures.
+            #[cfg(windows)]
+            let builder = builder.tls_backend_native();
+            #[cfg(not(windows))]
+            let builder = builder.tls_backend_rustls();
+            builder
         };
-        // reqwest picks native-tls whenever another crate in the build enables
-        // it, so name the backend this crate configures.
-        #[cfg(windows)]
-        let builder = builder.tls_backend_native();
-        #[cfg(not(windows))]
-        let builder = builder.tls_backend_rustls();
-        let http = builder.build().map_err(Error::HttpClient)?;
-        Ok(Self { http, auth, headers: sanitized_headers, fetch_url, store_url, blob_url })
+        // Uploads and downloads get a socket each, so one that stalls or
+        // fails takes no other request with it.
+        let http = builder().http1_only().build().map_err(Error::HttpClient)?;
+        // This client offers HTTP/2 in its TLS handshake and falls back to
+        // HTTP/1.1. Fetches that start before any connection is open each
+        // open one. The first that turns out to be HTTP/2 then carries every
+        // fetch, and the others close. Pings stop while no fetch is in
+        // flight, and the idle timeout closes the connection.
+        let fetch_http = builder()
+            .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+            .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(false)
+            .build()
+            .map_err(Error::HttpClient)?;
+        Ok(Self {
+            http,
+            fetch_http,
+            auth,
+            headers: sanitized_headers,
+            fetch_url,
+            store_url,
+            blob_url,
+            server_protocol: AtomicU32::new(NO_ANSWER),
+            first_fetch: tokio::sync::Mutex::new(()),
+            first_fetch_ended: AtomicBool::new(false),
+        })
+    }
+
+    /// The protocol version the server implements, going by its answers to
+    /// the fetches and stores so far: the lowest version they stated, and 1
+    /// for an answer that stated none. `None` before the first such answer.
+    #[must_use]
+    pub fn server_protocol(&self) -> Option<u32> {
+        let version = self.server_protocol.load(Ordering::Relaxed);
+        (version != NO_ANSWER).then_some(version)
+    }
+
+    /// Take the server's protocol version from `response`. `answers` are the
+    /// statuses with which the server itself answers the request. A response
+    /// with another status and no version may come from a proxy in front of
+    /// the server, and says nothing about it.
+    fn note_protocol(&self, response: &Response, answers: &[StatusCode]) {
+        let version = match stated_protocol(response) {
+            Some(version) => version,
+            None if answers.contains(&response.status()) => UNSTATED_PROTOCOL_VERSION,
+            None => return,
+        };
+        self.server_protocol.fetch_min(version, Ordering::Relaxed);
     }
 
     async fn request_headers(&self, operation: Operation) -> Result<HeaderMap, Error> {
@@ -378,12 +577,34 @@ impl Client {
                 headers.append(name, value);
             }
         }
+        // The version the client implements, whatever shape the request has:
+        // it says which answers the client reads.
+        headers
+            .insert(HeaderName::from_static(PROTOCOL_HEADER), HeaderValue::from(PROTOCOL_VERSION));
         Ok(headers)
     }
 
+    /// The shape of the next request: version 1's for a server whose answers
+    /// say it is one, and version 2's otherwise.
+    fn shape(&self) -> Shape {
+        if self.server_protocol() == Some(UNSTATED_PROTOCOL_VERSION) {
+            Shape::Version1
+        } else {
+            Shape::Version2
+        }
+    }
+
     /// Fetch the entries stored under `key` with `POST {endpoint}/fetch`,
-    /// falling back to the key associated with `secondary_key`. Returns
-    /// `None` for a 404 response, which means neither key matched.
+    /// from the partitions of the classes in `accept`, the first class first.
+    /// Returns `None` for a 404 response, which means no such entry is
+    /// stored under it.
+    ///
+    /// The first fetch goes alone, and the ones that start with it wait
+    /// until it ends. It opens the HTTP/2 connection the others share, where
+    /// fetches that find none open would open one each, and its answer says
+    /// which shape the server takes. A version 1 server answers a version 2
+    /// request with 400 and no version: the request is then sent again in
+    /// version 1's shape, which carries no `accept`.
     ///
     /// # Errors
     ///
@@ -391,12 +612,41 @@ impl Client {
     /// fails, the server responds with a status other than 200 or 404, or the
     /// body of a 200 response isn't an exact or fallback match.
     #[tracing::instrument(level = "debug", skip_all)]
-    pub async fn fetch(&self, key: &[u8], secondary_key: &[u8]) -> Result<Option<Fetched>, Error> {
+    pub async fn fetch(&self, key: &[u8], accept: &[Class]) -> Result<Option<Fetched>, Error> {
+        let alone = if self.first_fetch_ended.load(Ordering::Relaxed) {
+            None
+        } else {
+            let first = self.first_fetch.lock().await;
+            (!self.first_fetch_ended.load(Ordering::Relaxed)).then_some(first)
+        };
+        let fetched = match self.fetch_as(key, accept, self.shape()).await {
+            Err(Failure { refused_shape: true, .. }) => {
+                tracing::debug!("the server refused a version 2 fetch, sending version 1's");
+                self.fetch_as(key, accept, Shape::Version1).await
+            }
+            fetched => fetched,
+        };
+        if alone.is_some() {
+            self.first_fetch_ended.store(true, Ordering::Relaxed);
+        }
+        drop(alone);
+        fetched.map_err(|failure| failure.error)
+    }
+
+    async fn fetch_as(
+        &self,
+        key: &[u8],
+        accept: &[Class],
+        shape: Shape,
+    ) -> Result<Option<Fetched>, Failure> {
         let start = Instant::now();
         let headers = self.request_headers(Operation::Fetch).await?;
-        let body = encode_cbor(&FetchRequest { key, secondary_key });
+        let body = match shape {
+            Shape::Version1 => encode_cbor(&FetchRequestVersion1 { key, secondary_key: &[] }),
+            Shape::Version2 => encode_cbor(&FetchRequest { key, accept }),
+        };
         let response = self
-            .http
+            .fetch_http
             .post(self.fetch_url.clone())
             .headers(headers)
             .header(CONTENT_TYPE, "application/cbor")
@@ -406,19 +656,42 @@ impl Client {
             .await
             .map_err(network_error)?;
         log_response(&response, start);
+        self.note_protocol(&response, &[StatusCode::OK, StatusCode::NOT_FOUND]);
         if response.status() == StatusCode::NOT_FOUND {
             // Read the body so the connection can be reused. It doesn't matter
             // if that fails, because the status alone is the answer.
             let _ = response.bytes().await;
             return Ok(None);
         }
-        let body = check_status(response).await?.bytes().await.map_err(network_error)?;
+        let refused_shape = shape == Shape::Version2 && refuses_shape(&response);
+        // A server that keeps partitions states the class of each entry.
+        let states_classes = stated_protocol(&response).is_some_and(|version| version >= 2);
+        let body = check_status(response)
+            .await
+            .map_err(|error| Failure { error, refused_shape })?
+            .bytes()
+            .await
+            .map_err(network_error)?;
         tracing::debug!(
             bytes = body.len(),
             elapsed = ?start.elapsed(),
             "remote cache fetch received"
         );
-        decode_fetched(&body).map(Some)
+        Ok(match decode_fetched(&body)? {
+            Fetched::Exact { mut entries } => {
+                // The server answers from the classes the request names. An
+                // entry of another class, or of none where the server keeps
+                // partitions, isn't one the caller accepts.
+                entries.retain(|entry| {
+                    entry.class.map_or(!states_classes, |class| accept.contains(&class))
+                });
+                entries.sort_by_key(|entry| {
+                    accept.iter().position(|class| Some(*class) == entry.class)
+                });
+                (!entries.is_empty()).then_some(Fetched::Exact { entries })
+            }
+            fallback @ Fetched::Fallback { .. } => Some(fallback),
+        })
     }
 
     /// Start downloading the blob `blob_id` with
@@ -441,8 +714,11 @@ impl Client {
     }
 
     /// Store `value` under `key` with `POST {endpoint}/store`, uploading the
-    /// file at `blob` as its blob. Fetches that match no key fall back to this
-    /// entry through `secondary_key`.
+    /// file at `blob` as its blob. The server keeps the entry in the
+    /// partition of the class it takes from the request's credentials.
+    ///
+    /// A store that a version 1 server refuses for its shape is sent again in
+    /// version 1's, as [`Self::fetch`] does.
     ///
     /// # Errors
     ///
@@ -453,14 +729,35 @@ impl Client {
     pub async fn store(
         &self,
         key: &[u8],
-        secondary_key: &[u8],
         value: &[u8],
         blob: Option<&AbsolutePath>,
     ) -> Result<(), Error> {
+        let stored = match self.store_as(key, value, blob, self.shape()).await {
+            Err(Failure { refused_shape: true, .. }) => {
+                tracing::debug!("the server refused a version 2 store, sending version 1's");
+                self.store_as(key, value, blob, Shape::Version1).await
+            }
+            stored => stored,
+        };
+        stored.map_err(|failure| failure.error)
+    }
+
+    async fn store_as(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        blob: Option<&AbsolutePath>,
+        shape: Shape,
+    ) -> Result<(), Failure> {
         let start = Instant::now();
         let headers = self.request_headers(Operation::Store).await?;
         let auth = start.elapsed();
-        let metadata = encode_cbor(&StoreMetadata { key, secondary_key, value });
+        let metadata = match shape {
+            Shape::Version1 => {
+                encode_cbor(&StoreMetadataVersion1 { key, secondary_key: &[], value })
+            }
+            Shape::Version2 => encode_cbor(&StoreMetadata { key, value }),
+        };
         let mut form = Form::new().part("metadata", metadata_part(metadata));
         let blob_bytes = if let Some(blob) = blob {
             let (part, length) = blob_part(blob).await?;
@@ -484,11 +781,49 @@ impl Client {
             .await
             .map_err(network_error)?;
         log_response(&response, start);
+        self.note_protocol(&response, &[StatusCode::OK]);
+        let refused_shape = shape == Shape::Version2 && refuses_shape(&response);
         // The response's blob ID isn't needed. Read the body anyway, so the
         // connection can be reused.
-        check_status(response).await?.bytes().await.map_err(network_error)?;
+        check_status(response)
+            .await
+            .map_err(|error| Failure { error, refused_shape })?
+            .bytes()
+            .await
+            .map_err(network_error)?;
         Ok(())
     }
+}
+
+/// A request that failed.
+struct Failure {
+    error: Error,
+    /// The request was in [`Shape::Version2`] and the answer was a 400 that
+    /// states no protocol version: what a version 1 server answers to a
+    /// field it doesn't know or to a missing `secondary_key`.
+    refused_shape: bool,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self { error, refused_shape: false }
+    }
+}
+
+/// The protocol version `response` states, if it states a valid one.
+fn stated_protocol(response: &Response) -> Option<u32> {
+    response
+        .headers()
+        .get(PROTOCOL_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|version| *version > 0)
+}
+
+/// Whether `response` may be a version 1 server refusing a request for its
+/// shape.
+fn refuses_shape(response: &Response) -> bool {
+    response.status() == StatusCode::BAD_REQUEST && stated_protocol(response).is_none()
 }
 
 /// The rustls crypto provider for remote cache requests: aws-lc-rs with the
@@ -550,14 +885,6 @@ fn network_error(err: reqwest::Error) -> Error {
     Error::Network(err.without_url())
 }
 
-fn non_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Entry>, D::Error> {
-    let entries = Vec::<Entry>::deserialize(deserializer)?;
-    if entries.is_empty() {
-        return Err(serde::de::Error::invalid_length(0, &"at least one entry"));
-    }
-    Ok(entries)
-}
-
 fn decode_fetched(body: &[u8]) -> Result<Fetched, Error> {
     ciborium::from_reader(body).map_err(Error::MalformedResponse)
 }
@@ -608,7 +935,8 @@ mod tests {
     use crate::{
         auth::{Anonymous, AuthHeaders},
         test_server::{
-            TestCa, contains, no_request_waiting, serve_once, serve_raw_once, serve_tls_once,
+            TestCa, contains, no_request_waiting, read_request, serve_once, serve_raw_once,
+            serve_tls_once,
         },
     };
 
@@ -664,14 +992,38 @@ mod tests {
         }
     }
 
+    /// The classes of a run that accepts every entry.
+    const BOTH: &[Class] = &[Class::Protected, Class::Shared];
+
     #[test]
     fn metadata_is_a_cbor_map_of_byte_strings() {
-        let metadata = StoreMetadata { key: b"k", secondary_key: b"", value: &[0x00, 0xff] };
+        let metadata = StoreMetadata { key: b"k", value: &[0x00, 0xff] };
+        let mut expected = vec![0xa2];
+        expected.extend(b"\x63key\x41k");
+        expected.extend(b"\x65value\x42\x00\xff");
+        assert_eq!(encode_cbor(&metadata), expected);
+
+        // A version 1 server requires the secondary key.
+        let metadata = StoreMetadataVersion1 { key: b"k", secondary_key: b"", value: b"v" };
         let mut expected = vec![0xa3];
         expected.extend(b"\x63key\x41k");
         expected.extend(b"\x6dsecondary_key\x40");
-        expected.extend(b"\x65value\x42\x00\xff");
+        expected.extend(b"\x65value\x41v");
         assert_eq!(encode_cbor(&metadata), expected);
+    }
+
+    #[test]
+    fn a_fetch_names_the_classes_it_accepts() {
+        let mut expected = vec![0xa2];
+        expected.extend(b"\x63key\x41k");
+        expected.extend(b"\x66accept\x82\x69protected\x66shared");
+        assert_eq!(encode_cbor(&FetchRequest { key: b"k", accept: BOTH }), expected);
+
+        // A version 1 server refuses a field it doesn't know.
+        let mut expected = vec![0xa2];
+        expected.extend(b"\x63key\x41k");
+        expected.extend(b"\x6dsecondary_key\x40");
+        assert_eq!(encode_cbor(&FetchRequestVersion1 { key: b"k", secondary_key: b"" }), expected);
     }
 
     fn cbor_map(fields: Vec<(&str, ciborium::Value)>) -> Vec<u8> {
@@ -699,8 +1051,12 @@ mod tests {
             decode_fetched(&entries).unwrap(),
             Fetched::Exact {
                 entries: vec![
-                    Entry { value: b"\x00newest".to_vec(), blob_id: Some(Str::from("2")) },
-                    Entry { value: b"older".to_vec(), blob_id: None },
+                    Entry {
+                        value: b"\x00newest".to_vec(),
+                        blob_id: Some(Str::from("2")),
+                        class: None,
+                    },
+                    Entry { value: b"older".to_vec(), blob_id: None, class: None },
                 ]
             }
         );
@@ -715,6 +1071,85 @@ mod tests {
             decode_fetched(&fallback).unwrap(),
             Fetched::Fallback { key: b"stored key".to_vec() }
         );
+    }
+
+    /// A server that keeps partitions states each entry's class. An entry of
+    /// a class this client doesn't know is skipped, and so is a field it
+    /// doesn't know: a later protocol version can add either.
+    #[test]
+    fn entries_carry_the_class_the_server_states() {
+        let entry = |value: &[u8], class: &str| {
+            cbor_value(vec![
+                ("value", ciborium::Value::Bytes(value.to_vec())),
+                ("blob_id", ciborium::Value::Null),
+                ("class", class.into()),
+                ("stored_at", 1.into()),
+            ])
+        };
+        let entries = vec![entry(b"p", "protected"), entry(b"r", "release"), entry(b"s", "shared")];
+        let expected = Fetched::Exact {
+            entries: vec![
+                Entry { value: b"p".to_vec(), blob_id: None, class: Some(Class::Protected) },
+                Entry { value: b"s".to_vec(), blob_id: None, class: Some(Class::Shared) },
+            ],
+        };
+        assert_eq!(decode_fetched(&exact(entries.clone())).unwrap(), expected);
+        // A response that names no kind is an exact match.
+        let unnamed = cbor_map(vec![
+            ("entries", ciborium::Value::Array(entries)),
+            ("next", ciborium::Value::Null),
+        ]);
+        assert_eq!(decode_fetched(&unnamed).unwrap(), expected);
+        // Entries of unknown classes alone leave none, which isn't malformed.
+        assert_eq!(
+            decode_fetched(&exact(vec![entry(b"r", "release")])).unwrap(),
+            Fetched::Exact { entries: Vec::new() }
+        );
+    }
+
+    /// A version 2 server answers a fetch in the shape the client of protocol
+    /// version 1 decodes, whose types these are. That client requires
+    /// `kind`, and it ignores each entry's `class`.
+    #[test]
+    fn a_version_1_client_reads_a_version_2_fetch_response() {
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        struct Version1Entry {
+            #[serde(with = "serde_bytes")]
+            value: Vec<u8>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            blob_id: Option<Str>,
+        }
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Version1Fetched {
+            Exact { entries: Vec<Version1Entry> },
+        }
+
+        let entry = |value: &[u8], blob_id: ciborium::Value| {
+            cbor_value(vec![
+                ("value", ciborium::Value::Bytes(value.to_vec())),
+                ("blob_id", blob_id),
+                ("class", "protected".into()),
+            ])
+        };
+        let entries = vec![entry(b"newest", "2".into()), entry(b"older", ciborium::Value::Null)];
+        let fetched: Version1Fetched =
+            ciborium::from_reader(exact(entries.clone()).as_slice()).unwrap();
+        assert_eq!(
+            fetched,
+            Version1Fetched::Exact {
+                entries: vec![
+                    Version1Entry { value: b"newest".to_vec(), blob_id: Some(Str::from("2")) },
+                    Version1Entry { value: b"older".to_vec(), blob_id: None },
+                ]
+            }
+        );
+
+        // The same entries without `kind`, which this client reads, are no
+        // response to that one.
+        let unnamed = cbor_map(vec![("entries", ciborium::Value::Array(entries))]);
+        assert!(matches!(decode_fetched(&unnamed).unwrap(), Fetched::Exact { .. }));
+        assert!(ciborium::from_reader::<Version1Fetched, _>(unnamed.as_slice()).is_err());
     }
 
     #[test]
@@ -810,13 +1245,15 @@ mod tests {
         .unwrap()
     }
 
-    /// The `metadata` part of a store request for key `k`, secondary key `s`,
-    /// and value `v`.
+    /// The `metadata` part of a store request for key `k` and value `v`.
     fn metadata_part_bytes() -> Vec<u8> {
-        let metadata = StoreMetadata { key: b"k", secondary_key: b"s", value: b"v" };
+        metadata_part_of(&encode_cbor(&StoreMetadata { key: b"k", value: b"v" }))
+    }
+
+    fn metadata_part_of(metadata: &[u8]) -> Vec<u8> {
         [
             b"name=\"metadata\"\r\nContent-Type: application/cbor\r\n\r\n".as_slice(),
-            &encode_cbor(&metadata),
+            metadata,
             b"\r\n",
         ]
         .concat()
@@ -833,14 +1270,16 @@ mod tests {
         let server = std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 200 OK", &body));
 
         assert_eq!(
-            client.fetch(b"k", b"s").await.unwrap(),
-            Some(Fetched::Exact { entries: vec![Entry { value: b"v".to_vec(), blob_id: None }] })
+            client.fetch(b"k", BOTH).await.unwrap(),
+            Some(Fetched::Exact {
+                entries: vec![Entry { value: b"v".to_vec(), blob_id: None, class: None }]
+            })
         );
 
         let request = server.join().unwrap();
         assert!(request.starts_with(b"POST /projects/test/fetch HTTP/1.1\r\n"));
         assert!(contains(&request, b"content-type: application/cbor\r\n"));
-        let keys = encode_cbor(&FetchRequest { key: b"k", secondary_key: b"s" });
+        let keys = encode_cbor(&FetchRequest { key: b"k", accept: BOTH });
         assert!(request.ends_with(&[b"\r\n\r\n".as_slice(), &keys].concat()));
     }
 
@@ -852,7 +1291,7 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"Not found")
         });
 
-        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
         server.join().unwrap();
     }
 
@@ -865,7 +1304,7 @@ mod tests {
             serve_raw_once(&listener, b"HTTP/1.1 404 Not Found\r\ncontent-length: 100\r\n\r\nNot")
         });
 
-        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
         server.join().unwrap();
     }
 
@@ -880,7 +1319,7 @@ mod tests {
             )
         });
 
-        let error = client.fetch(b"k", b"s").await.unwrap_err();
+        let error = client.fetch(b"k", BOTH).await.unwrap_err();
         assert!(
             matches!(
                 error,
@@ -895,6 +1334,297 @@ mod tests {
         assert_eq!(error.to_string(), "HTTP status 503");
         assert_eq!(std::error::Error::source(&error).unwrap().to_string(), "try later");
         server.join().unwrap();
+    }
+
+    /// A response with `status_line`, the header lines `headers`, and no
+    /// body.
+    fn head_only(status_line: &str, headers: &str) -> Vec<u8> {
+        vt_str::format!("{status_line}\r\n{headers}connection: close\r\ncontent-length: 0\r\n\r\n")
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// A server that predates the protocol header answers without it: a
+    /// missing key, entries, and a store.
+    #[tokio::test]
+    async fn an_answer_without_the_protocol_header_is_from_a_version_1_server() {
+        let body = exact(vec![cbor_value(vec![
+            ("value", ciborium::Value::Bytes(b"v".to_vec())),
+            ("blob_id", ciborium::Value::Null),
+        ])]);
+        for answer in ["missing key", "entries", "store"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = client_for(&listener);
+            assert_eq!(client.server_protocol(), None, "{answer}");
+            let body = body.clone();
+            let server = std::thread::spawn(move || match answer {
+                "missing key" => serve_once(&listener, "HTTP/1.1 404 Not Found", b"Not found"),
+                "entries" => serve_once(&listener, "HTTP/1.1 200 OK", &body),
+                _ => serve_once(&listener, "HTTP/1.1 200 OK", b""),
+            });
+            if answer == "store" {
+                client.store(b"k", b"v", None).await.unwrap();
+            } else {
+                client.fetch(b"k", BOTH).await.unwrap();
+            }
+            server.join().unwrap();
+            assert_eq!(client.server_protocol(), Some(1), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_protocol_header_states_the_servers_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let server = std::thread::spawn(move || {
+            serve_raw_once(
+                &listener,
+                &head_only("HTTP/1.1 404 Not Found", "VP-Remote-Cache-Protocol: 2\r\n"),
+            );
+            // The server states its version on a rejected store too.
+            serve_raw_once(
+                &listener,
+                &head_only("HTTP/1.1 403 Forbidden", "vp-remote-cache-protocol: 3\r\n"),
+            );
+        });
+
+        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        assert_eq!(client.server_protocol(), Some(2));
+        client.store(b"k", b"v", None).await.unwrap_err();
+        // The oldest version the answers stated stands.
+        assert_eq!(client.server_protocol(), Some(2));
+        server.join().unwrap();
+    }
+
+    /// A proxy in front of the server can answer with an error of its own,
+    /// which says nothing about the server behind it.
+    #[tokio::test]
+    async fn an_error_without_the_protocol_header_says_nothing_about_the_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let server = std::thread::spawn(move || {
+            serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"try later");
+            serve_once(&listener, "HTTP/1.1 403 Forbidden", b"");
+            serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+        });
+
+        client.fetch(b"k", BOTH).await.unwrap_err();
+        client.store(b"k", b"v", None).await.unwrap_err();
+        // The protocol has no `404` answer to a store.
+        client.store(b"k", b"v", None).await.unwrap_err();
+        assert_eq!(client.server_protocol(), None);
+        server.join().unwrap();
+    }
+
+    /// A version that isn't a positive integer counts as none.
+    #[tokio::test]
+    async fn a_malformed_protocol_header_counts_as_missing() {
+        for value in ["0", "v2", ""] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = client_for(&listener);
+            let header = vt_str::format!("vp-remote-cache-protocol: {value}\r\n");
+            let server = std::thread::spawn(move || {
+                serve_raw_once(&listener, &head_only("HTTP/1.1 404 Not Found", &header));
+            });
+
+            assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+            assert_eq!(client.server_protocol(), Some(1), "{value:?}");
+            server.join().unwrap();
+        }
+    }
+
+    /// The body of `request`, which follows its headers.
+    fn body_of(request: &[u8]) -> &[u8] {
+        let end = request.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+        &request[end + 4..]
+    }
+
+    fn entry_of(value: &[u8], class: Option<&str>) -> ciborium::Value {
+        let mut fields = vec![
+            ("value", ciborium::Value::Bytes(value.to_vec())),
+            ("blob_id", ciborium::Value::Null),
+        ];
+        if let Some(class) = class {
+            fields.push(("class", class.into()));
+        }
+        cbor_value(fields)
+    }
+
+    /// A 200 response with `body` that states protocol version 2.
+    fn version_2_response(body: &[u8]) -> Vec<u8> {
+        let head = vt_str::format!(
+            "HTTP/1.1 200 OK\r\nvp-remote-cache-protocol: 2\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        [head.as_bytes(), body].concat()
+    }
+
+    /// A version 1 server answers a request with a field it doesn't know, or
+    /// without `secondary_key`, with 400. The client sends it again in
+    /// version 1's shape, and keeps that shape once the server answered it.
+    #[tokio::test]
+    async fn a_fetch_that_a_version_1_server_refuses_is_sent_again_in_its_shape() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let body = exact(vec![entry_of(b"v", None)]);
+        let server = std::thread::spawn(move || {
+            let refused = serve_once(&listener, "HTTP/1.1 400 Bad Request", b"Invalid CBOR body");
+            let repeated = serve_once(&listener, "HTTP/1.1 200 OK", &body);
+            let next = serve_once(&listener, "HTTP/1.1 404 Not Found", b"Not found");
+            assert!(no_request_waiting(&listener));
+            (refused, repeated, next)
+        });
+
+        assert_eq!(
+            client.fetch(b"k", BOTH).await.unwrap(),
+            Some(Fetched::Exact {
+                entries: vec![Entry { value: b"v".to_vec(), blob_id: None, class: None }]
+            })
+        );
+        assert_eq!(client.server_protocol(), Some(1));
+        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+
+        let (refused, repeated, next) = server.join().unwrap();
+        let version_1 = encode_cbor(&FetchRequestVersion1 { key: b"k", secondary_key: b"" });
+        assert_eq!(body_of(&refused), encode_cbor(&FetchRequest { key: b"k", accept: BOTH }));
+        assert_eq!(body_of(&repeated), version_1);
+        assert_eq!(body_of(&next), version_1);
+    }
+
+    #[tokio::test]
+    async fn a_store_that_a_version_1_server_refuses_is_sent_again_in_its_shape() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let server = std::thread::spawn(move || {
+            let refused = serve_once(&listener, "HTTP/1.1 400 Bad Request", b"Invalid metadata");
+            let repeated = serve_once(&listener, "HTTP/1.1 200 OK", b"");
+            assert!(no_request_waiting(&listener));
+            (refused, repeated)
+        });
+
+        client.store(b"k", b"v", None).await.unwrap();
+        assert_eq!(client.server_protocol(), Some(1));
+
+        let (refused, repeated) = server.join().unwrap();
+        assert!(contains(&refused, &metadata_part_bytes()));
+        let version_1 = StoreMetadataVersion1 { key: b"k", secondary_key: b"", value: b"v" };
+        assert!(contains(&repeated, &metadata_part_of(&encode_cbor(&version_1))));
+    }
+
+    /// A server that states its version refused the request for another
+    /// reason than its shape.
+    #[tokio::test]
+    async fn a_400_that_states_a_version_is_not_sent_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let server = std::thread::spawn(move || {
+            serve_raw_once(
+                &listener,
+                &head_only("HTTP/1.1 400 Bad Request", "vp-remote-cache-protocol: 2\r\n"),
+            );
+            serve_raw_once(
+                &listener,
+                &head_only("HTTP/1.1 400 Bad Request", "vp-remote-cache-protocol: 2\r\n"),
+            );
+            assert!(no_request_waiting(&listener));
+        });
+
+        let error = client.fetch(b"k", BOTH).await.unwrap_err();
+        assert!(matches!(error, Error::Status { status: StatusCode::BAD_REQUEST, .. }));
+        let error = client.store(b"k", b"v", None).await.unwrap_err();
+        assert!(matches!(error, Error::Status { status: StatusCode::BAD_REQUEST, .. }));
+        server.join().unwrap();
+    }
+
+    /// The entries come back by class in the order the fetch names them,
+    /// whatever order the server sent. An entry of a class the fetch didn't
+    /// name is dropped, and so is one whose class a version 2 server left
+    /// out.
+    #[tokio::test]
+    async fn a_fetch_returns_the_entries_of_the_classes_it_names() {
+        let entries = exact(vec![
+            entry_of(b"shared", Some("shared")),
+            entry_of(b"unstated", None),
+            entry_of(b"protected", Some("protected")),
+        ]);
+        let entry = |value: &[u8], class| Entry { value: value.to_vec(), blob_id: None, class };
+        for (accept, expected) in [
+            (
+                BOTH,
+                Some(vec![
+                    entry(b"protected", Some(Class::Protected)),
+                    entry(b"shared", Some(Class::Shared)),
+                ]),
+            ),
+            (&[Class::Protected][..], Some(vec![entry(b"protected", Some(Class::Protected))])),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = client_for(&listener);
+            let response = version_2_response(&entries);
+            let server = std::thread::spawn(move || serve_raw_once(&listener, &response));
+            assert_eq!(
+                client.fetch(b"k", accept).await.unwrap(),
+                expected.map(|entries| Fetched::Exact { entries })
+            );
+            server.join().unwrap();
+        }
+
+        // Nothing is left of a response that holds only what the fetch
+        // doesn't accept.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let response = version_2_response(&exact(vec![entry_of(b"shared", Some("shared"))]));
+        let server = std::thread::spawn(move || serve_raw_once(&listener, &response));
+        assert_eq!(client.fetch(b"k", &[Class::Protected]).await.unwrap(), None);
+        server.join().unwrap();
+    }
+
+    /// The fetches that start with the first wait for it to end, so a run's
+    /// first burst opens one connection and learns the server's version
+    /// once.
+    #[tokio::test]
+    async fn the_first_fetch_goes_alone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let (received, first_received) = tokio::sync::oneshot::channel();
+        let (checked, check) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream).unwrap();
+            received.send(()).unwrap();
+            // The test lets the other fetches run before it asks.
+            check.recv().unwrap();
+            let alone = no_request_waiting(&listener);
+            std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+            )
+            .unwrap();
+            drop(stream);
+            for _ in 0..2 {
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+            }
+            alone
+        });
+
+        let fetches = async {
+            tokio::join!(
+                client.fetch(b"a", BOTH),
+                client.fetch(b"b", BOTH),
+                client.fetch(b"c", BOTH)
+            )
+        };
+        let release = async {
+            first_received.await.unwrap();
+            // Fetches that didn't wait would connect while this yields.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            checked.send(()).unwrap();
+        };
+        let ((first, second, third), ()) = tokio::join!(fetches, release);
+        assert_eq!((first.unwrap(), second.unwrap(), third.unwrap()), (None, None, None));
+        assert!(server.join().unwrap(), "a fetch didn't wait for the first");
     }
 
     async fn read_to_end(mut download: Download) -> Result<Vec<u8>, Error> {
@@ -958,7 +1688,7 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 500 Internal Server Error", b"storage failed\n")
         });
 
-        let err = client.store(b"k", b"s", b"v", Some(&blob)).await.unwrap_err();
+        let err = client.store(b"k", b"v", Some(&blob)).await.unwrap_err();
         assert!(matches!(err, Error::Status { status: StatusCode::INTERNAL_SERVER_ERROR, .. }));
         assert_eq!(err.to_string(), "HTTP status 500");
         assert_eq!(std::error::Error::source(&err).unwrap().to_string(), "storage failed");
@@ -980,7 +1710,7 @@ mod tests {
         let server =
             std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 200 OK", b"\xffnot cbor"));
 
-        client.store(b"k", b"s", b"v", None).await.unwrap();
+        client.store(b"k", b"v", None).await.unwrap();
 
         let request = server.join().unwrap();
         assert!(request.starts_with(b"POST /projects/test/store HTTP/1.1\r\n"));
@@ -999,7 +1729,7 @@ mod tests {
             )
         });
 
-        let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
+        let error = client.store(b"k", b"v", None).await.unwrap_err();
         assert!(
             matches!(error, Error::Status { status: StatusCode::FOUND, message: None, .. }),
             "{error:?}"
@@ -1044,7 +1774,7 @@ mod tests {
     async fn each_request_carries_the_auth_headers_for_its_operation() {
         let auth: Arc<dyn Auth> = Arc::new(NamesOperation);
         let fetch = request_with_auth(Arc::clone(&auth), |client| async move {
-            assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+            assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
         })
         .await;
         assert!(contains(&fetch, b"x-operation: fetch\r\n"));
@@ -1056,7 +1786,7 @@ mod tests {
         assert!(contains(&download, b"x-operation: download\r\n"));
 
         let store = request_with_auth(auth, |client| async move {
-            client.store(b"k", b"s", b"v", None).await.unwrap_err();
+            client.store(b"k", b"v", None).await.unwrap_err();
         })
         .await;
         assert!(contains(&store, b"x-operation: store\r\n"));
@@ -1079,9 +1809,9 @@ mod tests {
         let client = client_with_auth(&listener, Arc::new(Unavailable));
 
         let errors = [
-            client.fetch(b"k", b"s").await.unwrap_err(),
+            client.fetch(b"k", BOTH).await.unwrap_err(),
             client.download("7").await.unwrap_err(),
-            client.store(b"k", b"s", b"v", None).await.unwrap_err(),
+            client.store(b"k", b"v", None).await.unwrap_err(),
         ];
         for error in errors {
             assert!(matches!(error, Error::Auth(_)), "{error:?}");
@@ -1104,31 +1834,89 @@ mod tests {
         record
     }
 
+    /// A client for an HTTPS endpoint on `listener`'s port, which verifies
+    /// certificates as `tls` configures.
+    fn https_client(listener: &TcpListener, tls: &TlsConfig) -> Client {
+        let port = listener.local_addr().unwrap().port();
+        Client::new(
+            &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
+            Arc::new(Anonymous),
+            HeaderMap::new(),
+            tls,
+        )
+        .unwrap()
+    }
+
     /// The `ClientHello` record that a fetch from an HTTPS endpoint starts
     /// its connection with.
     async fn client_hello_of_a_fetch() -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let client = Client::new(
-            &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
-            Arc::new(Anonymous),
-            HeaderMap::new(),
-            &TlsConfig::default(),
-        )
-        .unwrap();
+        let client = https_client(&listener, &TlsConfig::default());
         let server = std::thread::spawn(move || read_client_hello(&listener));
 
-        let error = client.fetch(b"k", b"s").await.unwrap_err();
+        let error = client.fetch(b"k", BOTH).await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
         server.join().unwrap()
     }
 
+    /// The ALPN extension of a fetch's `ClientHello` offers HTTP/2, and
+    /// HTTP/1.1 for servers without it.
     #[tokio::test]
-    async fn uses_http1_only_over_tls() {
-        // HTTP/1.1 only: the ALPN extension lists http/1.1 and must not offer h2.
+    async fn fetch_offers_http2_and_http1_over_tls() {
         let client_hello = client_hello_of_a_fetch().await;
+        assert!(contains(&client_hello, b"\x02h2"));
         assert!(contains(&client_hello, b"\x08http/1.1"));
-        assert!(!contains(&client_hello, b"\x02h2"));
+    }
+
+    /// Stores and downloads carry large bodies, and each gets its own
+    /// HTTP/1.1 connection: their `ClientHello` must not offer HTTP/2.
+    #[tokio::test]
+    async fn store_and_download_use_http1_only_over_tls() {
+        for download in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = https_client(&listener, &TlsConfig::default());
+            let server = std::thread::spawn(move || read_client_hello(&listener));
+
+            let error = if download {
+                client.download("blob").await.map(|_| ()).unwrap_err()
+            } else {
+                client.store(b"k", b"v", None).await.unwrap_err()
+            };
+            assert!(matches!(error, Error::Network(_)), "{error:?}");
+            let client_hello = server.join().unwrap();
+            assert!(contains(&client_hello, b"\x08http/1.1"));
+            assert!(!contains(&client_hello, b"\x02h2"));
+        }
+    }
+
+    /// A fetch from a server that offers HTTP/2 starts an HTTP/2 connection.
+    #[tokio::test]
+    async fn fetch_uses_http2_where_the_server_offers_it() {
+        /// What an HTTP/2 client sends first.
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+        let ca = TestCa::new("vp test root");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls =
+            TlsConfig { roots: TlsRoots::Only(vec![ca.certificate()]), ..TlsConfig::default() };
+        let client = https_client(&listener, &tls);
+        let mut config = (*ca.server_config()).clone();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        // The server reads the start of the connection and closes it.
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut tls = rustls::StreamOwned::new(connection, stream);
+            let mut preface = vec![0; PREFACE.len()];
+            tls.read_exact(&mut preface).unwrap();
+            (tls.conn.alpn_protocol().map(<[u8]>::to_vec), preface)
+        });
+
+        let error = client.fetch(b"k", BOTH).await.unwrap_err();
+        assert!(matches!(error, Error::Network(_)), "{error:?}");
+        let (protocol, preface) = server.join().unwrap();
+        assert_eq!(protocol.as_deref(), Some(b"h2".as_slice()));
+        assert_eq!(preface, PREFACE);
     }
 
     /// A server whose certificate has an ECDSA P-521 key, such as a
@@ -1174,20 +1962,13 @@ mod tests {
         tls: &TlsConfig,
     ) -> (Result<Option<Fetched>, Error>, bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let client = Client::new(
-            &vt_str::format!("https://127.0.0.1:{port}/projects/test"),
-            Arc::new(Anonymous),
-            HeaderMap::new(),
-            tls,
-        )
-        .unwrap();
+        let client = https_client(&listener, tls);
         let config = ca.server_config();
         let server = std::thread::spawn(move || {
             serve_tls_once(&listener, config, "HTTP/1.1 404 Not Found").is_some()
         });
 
-        let fetched = client.fetch(b"k", b"s").await;
+        let fetched = client.fetch(b"k", BOTH).await;
         (fetched, server.join().unwrap())
     }
 
@@ -1285,7 +2066,7 @@ mod tests {
             Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default())
                 .unwrap();
 
-        let error = client.fetch(b"k", b"s").await.unwrap_err();
+        let error = client.fetch(b"k", BOTH).await.unwrap_err();
         assert!(matches!(error, Error::Network(_)), "{error:?}");
         let messages =
             std::iter::successors(Some(&error as &dyn std::error::Error), |err| err.source())
@@ -1347,13 +2128,39 @@ mod tests {
             ]
         });
 
-        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
         client.download("7").await.unwrap_err();
-        client.store(b"k", b"s", b"v", None).await.unwrap();
+        client.store(b"k", b"v", None).await.unwrap();
 
         for request in server.join().unwrap() {
             assert!(contains(&request, b"cf-access-client-id: client-id-value\r\n"));
             assert!(contains(&request, b"cf-access-client-secret: super-secret-value\r\n"));
+        }
+    }
+
+    /// A server can tell this client's version from any request, a blob
+    /// download included, and from a request in version 1's shape.
+    #[tokio::test]
+    async fn every_request_states_the_client_protocol_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = client_for(&listener);
+        let server = std::thread::spawn(move || {
+            [
+                serve_once(&listener, "HTTP/1.1 400 Bad Request", b"Invalid request"),
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b""),
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b""),
+                serve_once(&listener, "HTTP/1.1 200 OK", b""),
+            ]
+        });
+
+        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
+        client.download("7").await.unwrap_err();
+        client.store(b"k", b"v", None).await.unwrap();
+
+        let requests = server.join().unwrap();
+        assert!(contains(&requests[1], b"secondary_key"), "the fallback request");
+        for request in requests {
+            assert!(contains(&request, b"vp-remote-cache-protocol: 2\r\n"));
         }
     }
 
@@ -1400,7 +2207,7 @@ mod tests {
         let cache_server =
             std::thread::spawn(move || serve_once(&cache_listener, "HTTP/1.1 200 OK", b""));
 
-        client.store(b"k", b"s", b"v", None).await.unwrap();
+        client.store(b"k", b"v", None).await.unwrap();
 
         let token_request = token_server.join().unwrap();
         assert!(!contains(&token_request, b"cf-access-client-id"));
@@ -1437,7 +2244,7 @@ mod tests {
         let server =
             std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 404 Not Found", b""));
 
-        assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(client.fetch(b"k", BOTH).await.unwrap(), None);
         let request = server.join().unwrap();
         assert!(contains(&request, b"x-keep: kept\r\n"));
         assert!(!contains(&request, b"custom-old"));

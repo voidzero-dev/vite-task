@@ -8,7 +8,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{self, BufRead},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
 
@@ -40,6 +40,66 @@ pub enum TrackedEnvQuery {
 #[derive(Debug, Clone, Copy)]
 pub struct PathRead {
     pub read_dir_entries: bool,
+}
+
+/// The fingerprints of the paths that one cache lookup read under a
+/// workspace root, each read once. The candidate selectors of a lookup share
+/// most of their paths, the results it checks name the same self-written
+/// paths, and the reason for a miss checks the last run's paths, which are
+/// mostly the same ones.
+///
+/// The files that the task's input globs match are hashed before the lookup
+/// starts. The table takes those hashes as they are, so a file that a glob
+/// matches and that a selector or a result names too is hashed once.
+///
+/// The table is good for one lookup: the task may write a path it read, and
+/// so may the tasks that run next to it.
+#[derive(Debug, Default)]
+pub struct SeenPaths {
+    /// The content hashes of the files that the input globs match, by path,
+    /// as `glob::compute_globbed_inputs` gives them.
+    hashed: Arc<BTreeMap<RelativePathBuf, u64>>,
+    /// By path and by whether a folder's entries are read, before any entry
+    /// is left out of a listing.
+    seen: Mutex<FxHashMap<(RelativePathBuf, bool), PathFingerprint>>,
+}
+
+impl SeenPaths {
+    /// A table for a lookup whose input globs matched the files `hashed`
+    /// under the workspace root, each with its content hash.
+    #[must_use]
+    pub fn with_hashed(hashed: Arc<BTreeMap<RelativePathBuf, u64>>) -> Self {
+        Self { hashed, seen: Mutex::default() }
+    }
+
+    /// The fingerprint of `relative_path` under `root`, as
+    /// [`fingerprint_path`] gives it the first time the table is asked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path can't be fingerprinted.
+    pub fn fingerprint(
+        &self,
+        root: &AbsolutePath,
+        relative_path: &RelativePathBuf,
+        path_read: PathRead,
+    ) -> anyhow::Result<PathFingerprint> {
+        // A glob matches files alone, and both hash a file's content the
+        // same way.
+        if let Some(hash) = self.hashed.get(relative_path) {
+            return Ok(PathFingerprint::FileContentHash(*hash));
+        }
+        let key = (relative_path.clone(), path_read.read_dir_entries);
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
+        if let Some(seen) = seen {
+            return Ok(seen);
+        }
+        // Two threads may read one path at once. Both get what is there.
+        let full_path = Arc::<AbsolutePath>::from(root.join(relative_path));
+        let fingerprint = fingerprint_path(&full_path, path_read)?;
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).insert(key, fingerprint.clone());
+        Ok(fingerprint)
+    }
 }
 
 /// Post-run fingerprint capturing file state after execution.
@@ -224,7 +284,9 @@ impl PostRunFingerprint {
     /// task's input negative globs, part of the cache key and so the same as
     /// when the fingerprint was created. `cache_root` is the workspace-relative
     /// task cache root, left out of listings alongside other built-in ignored
-    /// paths.
+    /// paths. `seen` holds the paths the lookup read under `base_dir`
+    /// already: the check takes their fingerprints from it and adds the ones
+    /// it reads.
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn input_changes(
         &self,
@@ -232,6 +294,43 @@ impl PostRunFingerprint {
         input_negative_globs: &PathGlobSet<'_>,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
+        seen: &SeenPaths,
+    ) -> Vec<anyhow::Result<Change>> {
+        self.changes_of(base_dir, input_negative_globs, cache_root, file_check, seen, |_| true)
+    }
+
+    /// As [`Self::input_changes`], for the inputs the task wrote and then
+    /// read alone. A selector leaves them out, so a result found through one
+    /// still has to pass this check. The results under one strong
+    /// fingerprint, one for each state of the envs the task's tools asked
+    /// for, mostly name the same ones, and `seen` has each read once for the
+    /// lookup.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub fn self_written_changes(
+        &self,
+        base_dir: &AbsolutePath,
+        input_negative_globs: &PathGlobSet<'_>,
+        cache_root: Option<&RelativePath>,
+        file_check: FileCheck,
+        seen: &SeenPaths,
+    ) -> Vec<anyhow::Result<Change>> {
+        if !self.inferred_inputs.values().any(|input| input.may_be_missing) {
+            return Vec::new();
+        }
+        self.changes_of(base_dir, input_negative_globs, cache_root, file_check, seen, |input| {
+            input.may_be_missing
+        })
+    }
+
+    /// The changes of the inferred inputs that `checks` selects.
+    fn changes_of(
+        &self,
+        base_dir: &AbsolutePath,
+        input_negative_globs: &PathGlobSet<'_>,
+        cache_root: Option<&RelativePath>,
+        file_check: FileCheck,
+        seen: &SeenPaths,
+        checks: impl Fn(&InferredInput) -> bool + Sync,
     ) -> Vec<anyhow::Result<Change>> {
         let start = Instant::now();
         // As in `create`, the per-input events name this span as their parent.
@@ -240,15 +339,18 @@ impl PostRunFingerprint {
         let check_input = |(input_relative_path, input): (&RelativePathBuf, &InferredInput),
                            limit: usize|
          -> Vec<anyhow::Result<Change>> {
+            if !checks(input) {
+                return Vec::new();
+            }
             let InferredInput { fingerprint: path_fingerprint, may_be_missing } = input;
-            let input_full_path = Arc::<AbsolutePath>::from(base_dir.join(input_relative_path));
             let path_read = PathRead {
                 read_dir_entries: matches!(path_fingerprint, PathFingerprint::Folder(Some(_))),
             };
-            let mut current_path_fingerprint = match fingerprint_path(&input_full_path, path_read) {
-                Ok(ok) => ok,
-                Err(err) => return vec![Err(err)],
-            };
+            let mut current_path_fingerprint =
+                match seen.fingerprint(base_dir, input_relative_path, path_read) {
+                    Ok(ok) => ok,
+                    Err(err) => return vec![Err(err)],
+                };
             // The ignored entries may be missing or present, so the current
             // listing records and leaves out the same names, built-in ignored
             // paths, and the entries the input negative globs exclude.
@@ -532,7 +634,7 @@ fn ignored_input_names<'a>(
 /// folder itself, since `**` matches zero or more components, so it leaves out
 /// the entry, while `build/*` or `build/**/*.js` exclude only what is in the
 /// folder and leave the entry in.
-fn leave_out_excluded_entries(
+pub(super) fn leave_out_excluded_entries(
     listing: &mut DirListing,
     dir: &RelativePath,
     input_negative_globs: &PathGlobSet<'_>,
@@ -881,6 +983,57 @@ mod tests {
         assert_eq!(changes.is_empty(), cfg!(windows));
     }
 
+    /// The check of an input takes its fingerprint from the paths the
+    /// lookup read already, and adds the ones it reads: one lookup hashes a
+    /// file once. A change after that shows in the next lookup.
+    #[test]
+    fn input_changes_hash_a_path_once_for_each_lookup() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let path = RelativePathBuf::new("dep.txt").unwrap();
+        let full_path = workspace_root.join(&path);
+        std::fs::write(full_path.as_path(), "v1").unwrap();
+        let path_reads = HashMap::from([(path.clone(), PathRead { read_dir_entries: false })]);
+        let fingerprint = PostRunFingerprint::create(
+            &path_reads,
+            &Rebuildable::default(),
+            &PathGlobSet::default(),
+            &FxHashSet::default(),
+            &workspace_root,
+            None,
+            &BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let changes = |seen: &SeenPaths| {
+            fingerprint
+                .input_changes(
+                    &workspace_root,
+                    &PathGlobSet::default(),
+                    None,
+                    FileCheck::First,
+                    seen,
+                )
+                .len()
+        };
+
+        // The lookup's selector named the path, so the table holds it.
+        let lookup = SeenPaths::default();
+        let read = PathRead { read_dir_entries: false };
+        let seen = lookup.fingerprint(&workspace_root, &path, read).unwrap();
+        assert_eq!(seen, fingerprint.inferred_inputs[&path].fingerprint);
+        std::fs::write(full_path.as_path(), "v2").unwrap();
+        assert_eq!(changes(&lookup), 0);
+
+        // A lookup that didn't read the path has the check read it, once.
+        let next = SeenPaths::default();
+        assert_eq!(changes(&next), 1);
+        std::fs::write(full_path.as_path(), "v1").unwrap();
+        assert_eq!(changes(&next), 1);
+        assert_eq!(changes(&SeenPaths::default()), 0);
+    }
+
     #[test]
     fn validate_allows_a_written_input_to_be_missing_but_not_changed() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -914,7 +1067,13 @@ mod tests {
         let read_only = create(FxHashSet::default());
         let validate = |fingerprint: &PostRunFingerprint| {
             fingerprint
-                .input_changes(&workspace_root, &PathGlobSet::default(), None, FileCheck::First)
+                .input_changes(
+                    &workspace_root,
+                    &PathGlobSet::default(),
+                    None,
+                    FileCheck::First,
+                    &SeenPaths::default(),
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -1234,7 +1393,13 @@ mod tests {
 
         let validate = || {
             fingerprint
-                .input_changes(&workspace_root, &PathGlobSet::default(), None, FileCheck::First)
+                .input_changes(
+                    &workspace_root,
+                    &PathGlobSet::default(),
+                    None,
+                    FileCheck::First,
+                    &SeenPaths::default(),
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -1294,7 +1459,13 @@ mod tests {
 
         let validate = || {
             fingerprint
-                .input_changes(&workspace_root, &input_negative_globs, None, FileCheck::First)
+                .input_changes(
+                    &workspace_root,
+                    &input_negative_globs,
+                    None,
+                    FileCheck::First,
+                    &SeenPaths::default(),
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -1370,6 +1541,7 @@ mod tests {
                     &PathGlobSet::default(),
                     Some(&cache_root),
                     FileCheck::First,
+                    &SeenPaths::default(),
                 )
                 .pop()
                 .map(Result::unwrap)

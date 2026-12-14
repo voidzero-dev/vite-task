@@ -9,6 +9,16 @@
 # steps that upload hide the message about pending uploads. The cases that
 # test it stall the uploads instead, with stalled-remote-cache in front of the
 # backend.
+#
+# The backend implements protocol version 1, so the tool in front of it
+# answers fetches and stores as a version 2 server does, and states version 2
+# on each answer. A backend started with `--old-server` answers as a version 1
+# server, which states no version.
+#
+# A request line shows a fetch that finds no record as `miss`, and lists the
+# entries of one that does by blob number, newest first, with `-` for a record
+# without a blob. A lookup sends its fetches in parallel, so each run of fetch
+# lines is sorted.
 [[e2e]]
 name = "read_write"
 cfg = 'not(target_env = "musl")'
@@ -34,7 +44,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The fetch finds no entry. The new execution is uploaded with one store request, and vt run waits for it after the task finishes." },
+  ], comment = "The task names its inputs, so its lookup is one fetch, which finds no result. No run manifest explains the miss. The run stores the result alone, and then its manifest. vt run waits for both after the task finishes." },
   { argv = [
     "remote-cache-server",
     "run",
@@ -148,7 +158,7 @@ steps = [
       "VP_REMOTE_CACHE",
       "read-write",
     ],
-  ], comment = "A remote hit downloads the output archive. Hits never upload." },
+  ], comment = "A remote hit downloads the output archive. No task ran, so the run stores nothing: no result and no manifest." },
   { argv = [
     "vtt",
     "print-file",
@@ -178,7 +188,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The exact entry fails validation, so the archive isn't downloaded." },
+  ], comment = "No result is stored for the changed input. The newest run manifest lists the task's last run on the main branch, which matched other files under the input globs. The manifest holds a digest of them, so the miss reason names no file. No archive is downloaded." },
   [
     "remote-cache-server",
     "stop",
@@ -240,7 +250,7 @@ steps = [
 ]
 
 [[e2e]]
-name = "fallback"
+name = "miss_reason_from_manifest"
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -283,7 +293,60 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The entry stored for this task has a different key. The miss reason compares it with the current key." },
+  ], comment = "No result is stored for the changed command. The newest run manifest lists the task with its earlier command, and the miss reason compares the two." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "old_server_notice"
+comment = "A server states the protocol version it implements in the `VP-Remote-Cache-Protocol` header of each response, and one that predates version 2 sends no header. A run that such a server answers says once, below its summary, that the server needs an upgrade."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+    "--old-server",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "The server refuses the first fetch, which names the classes it accepts, with a `400` that states no version. vt sends it again in version 1's shape, and the rest of its requests in that shape. The server holds no record yet, so each fetch gets a `404`, and the run ends with the notice." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "build",
+  ], comment = "A local hit makes no requests, so nothing tells this run about the server." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "build",
+  ], comment = "Each run learns the server's version from its first fetch. A remote hit gets its answers from the same server, and the run ends with the notice too." },
   [
     "remote-cache-server",
     "stop",
@@ -592,6 +655,18 @@ steps = [
       "http://127.0.0.1:0/projects/test",
     ],
     [
+      "GITHUB_ACTIONS",
+      "true",
+    ],
+    [
+      "GITHUB_EVENT_NAME",
+      "push",
+    ],
+    [
+      "GITHUB_REF",
+      "refs/heads/main",
+    ],
+    [
       "ACTIONS_ID_TOKEN_REQUEST_URL",
       "http://127.0.0.1:0/token?api-version=2.0",
     ],
@@ -603,7 +678,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The job can request GitHub Actions OIDC tokens, so the upload needs one first. Nothing can listen on port 0, so the token request fails, and the upload fails without being sent. The task succeeds." },
+  ], comment = "The job runs for a push to the main branch and can request GitHub Actions OIDC tokens, so the upload needs one first. Nothing can listen on port 0, so the token request fails, and the upload fails without being sent. The task succeeds." },
   { argv = [
     "vt",
     "run",
@@ -676,7 +751,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "Outside GitHub Actions, the upload has no token, so the backend rejects it. The task succeeds." },
+  ], comment = "Outside GitHub Actions, the upload has no token, so the backend rejects it. The task succeeds. The workspace isn't in a repository, so the run writes to the lineage that the runs without a branch share, and says so." },
   { argv = [
     "vt",
     "run",

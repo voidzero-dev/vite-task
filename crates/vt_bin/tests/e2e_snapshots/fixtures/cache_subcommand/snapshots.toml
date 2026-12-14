@@ -22,3 +22,23 @@ steps = [
     "cached-task",
   ], comment = "cache miss after clean" },
 ]
+
+[[e2e]]
+name = "cache_dir"
+steps = [
+  { argv = [
+    "vt",
+    "cache",
+    "dir",
+  ], comment = "Without a cache directory from the program that embeds the task runner, the task cache is in the workspace." },
+  { argv = [
+    "vt",
+    "cache",
+    "dir",
+  ], envs = [
+    [
+      "VITE_CACHE_PATH",
+      "custom/cache",
+    ],
+  ], comment = "`VITE_CACHE_PATH` names the folder. A relative path is in the current directory." },
+]

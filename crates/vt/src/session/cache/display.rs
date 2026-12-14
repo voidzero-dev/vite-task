@@ -21,6 +21,16 @@ pub fn format_change(change: &Change) -> Str {
         Change::UntrackedEnvRemoved { name } => vt_str::format!("untracked env '{name}' removed"),
         Change::Env { mismatch, .. } => vt_str::format!("{mismatch}"),
         Change::File { kind, path } => format_input_change_str(*kind, path.as_str()),
+        Change::InputFiles => Str::from("input files changed"),
+        Change::OutputFolder { folder } if folder.as_str().is_empty() => {
+            Str::from("the workspace root holds another run's outputs")
+        }
+        Change::OutputFolder { folder } => {
+            vt_str::format!("'{folder}' holds another run's outputs")
+        }
+        Change::UncoveredState { path } => {
+            vt_str::format!("'{path}' holds state the cached result doesn't cover")
+        }
     }
 }
 
@@ -180,6 +190,46 @@ mod tests {
         );
     }
 
+    /// A cold machine learns from a run manifest that the files matching the
+    /// input globs changed, without their names.
+    #[test]
+    fn input_files_change_names_no_file() {
+        assert_eq!(format_change(&Change::InputFiles).as_str(), "input files changed");
+        assert_eq!(
+            format_cache_status_inline(&miss(vec![Change::InputFiles]), RunKind::Real).as_deref(),
+            Some("○ cache miss: input files changed, executing")
+        );
+    }
+
+    /// The cached run's outputs go into a folder that holds an output of
+    /// another run of the task, which the cached run tells nothing about.
+    #[test]
+    fn output_folder_change_names_the_folder() {
+        let folder =
+            |path| Change::OutputFolder { folder: vt_path::RelativePathBuf::new(path).unwrap() };
+        assert_eq!(format_change(&folder("")), "the workspace root holds another run's outputs");
+        assert_eq!(
+            format_cache_status_inline(&miss(vec![folder("dist/client")]), RunKind::Real)
+                .as_deref(),
+            Some("○ cache miss: 'dist/client' holds another run's outputs, executing")
+        );
+    }
+
+    /// A tool's state file is in the tree, and the cached run knows nothing
+    /// about it.
+    #[test]
+    fn uncovered_state_change_names_the_file() {
+        let path = vt_path::RelativePathBuf::new("tsconfig.tsbuildinfo").unwrap();
+        assert_eq!(
+            format_cache_status_inline(&miss(vec![Change::UncoveredState { path }]), RunKind::Real)
+                .as_deref(),
+            Some(
+                "○ cache miss: 'tsconfig.tsbuildinfo' holds state the cached result doesn't \
+                 cover, executing"
+            )
+        );
+    }
+
     #[test]
     fn inline_env_change_reason_reports_names_only() {
         let first = Str::from("API_KEY");
@@ -197,6 +247,7 @@ mod tests {
             replayed_duration: std::time::Duration::ZERO,
             source,
             restores_outputs: false,
+            unchecked: None,
             baseline: None,
         };
 

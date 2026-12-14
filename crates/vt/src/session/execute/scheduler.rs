@@ -4,7 +4,11 @@
 
 use std::{cell::RefCell, ffi::OsStr, io::Write as _, num::NonZeroUsize, sync::Arc, time::Instant};
 
-use futures_util::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{LocalBoxFuture, join},
+    stream::FuturesUnordered,
+};
 use petgraph::Direction;
 use rustc_hash::FxHashMap;
 use tokio::sync::Semaphore;
@@ -344,13 +348,19 @@ impl Session<'_> {
             }
         };
 
+        // The workspace's config names branches and trust settings. A plan
+        // comes from the task graph, so it's loaded by now.
+        if let Some(task_graph) = self.loaded_task_graph() {
+            cache.configure_sharing(&task_graph.global_cache_config().sharing);
+        }
+
         let reporter = RefCell::new(builder.build());
 
         let execution_context = ExecutionContext {
             reporter: &reporter,
             cache,
             workspace_root: &self.workspace_path,
-            cache_dir: &self.cache_path,
+            cache_dir: cache.dir(),
             program_name: self.program_name.as_str(),
             run_kind,
             file_check,
@@ -362,6 +372,12 @@ impl Session<'_> {
         // needed here.
         let scope = CancelScope::root(&interrupt_token, execution_graph.bail);
         execution_context.execute_expanded_graph(&execution_graph, &[], &scope).await;
+
+        // A real run that wasn't interrupted leaves its manifests to upload
+        // and tidies the store.
+        if run_kind == RunKind::Real && !interrupt_token.is_cancelled() {
+            cache.finish_run(&interrupt_token).await;
+        }
 
         // Nested graphs share the cache, so this waits for their uploads too.
         // After Ctrl-C, the uploads are cancelled without a message.
@@ -376,10 +392,22 @@ impl Session<'_> {
             }
             vt_pty_terminal_test_client::mark_milestone("uploads-pending");
         }
-        cache.wait_for_uploads(&interrupt_token).await;
+        // While the uploads finish, the reasons of the misses whose tasks
+        // started without them get their last wait, so the summary has them.
+        join(
+            cache.wait_for_uploads(&interrupt_token),
+            cache.wait_for_late_miss_reasons(&interrupt_token),
+        )
+        .await;
 
         // Leaf-level errors, non-zero exit statuses, and failed uploads are
         // tracked internally by the reporter.
-        reporter.finish()
+        let result = reporter.finish();
+        if !interrupt_token.is_cancelled() {
+            // Last, below the summary, where a CI log ends.
+            self.warn_about_the_remote_cache(cache);
+        }
+        self.save_last_summary(cache);
+        result
     }
 }

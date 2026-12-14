@@ -10,7 +10,9 @@
 ```
 $ vtt write-file dist/output.txt built
 
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
+[remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```
 
@@ -26,7 +28,7 @@ $ vtt write-file dist/output.txt built
 
 ## `VP_REMOTE_CACHE=read-write remote-cache-server run --github-actions vt run build`
 
-A remote hit downloads the output archive. Hits never upload.
+A remote hit downloads the output archive. No task ran, so the run stores nothing: no result and no manifest.
 
 ```
 $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
@@ -68,12 +70,14 @@ vt run: cache hit.
 
 ## `remote-cache-server run vt run build`
 
-The exact entry fails validation, so the archive isn't downloaded.
+No result is stored for the changed input. The newest run manifest lists the task's last run on the main branch, which matched other files under the input globs. The manifest holds a digest of them, so the miss reason names no file. No archive is downloaded.
 
 ```
-$ vtt write-file dist/output.txt built ○ cache miss: 'src/a.txt' modified, executing
+$ vtt write-file dist/output.txt built ○ cache miss: input files changed, executing
 
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

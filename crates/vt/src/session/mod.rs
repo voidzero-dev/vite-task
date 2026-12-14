@@ -6,18 +6,21 @@ pub(crate) mod reporter;
 mod task_graph_json;
 
 // Re-export types that are part of the public API
-use std::{ffi::OsStr, fmt::Debug, io::IsTerminal, rc::Rc, sync::Arc};
+use std::{cell::RefCell, ffi::OsStr, fmt::Debug, io::IsTerminal, rc::Rc, sync::Arc};
 
 use anyhow::Context as _;
 pub use cache::{CacheMiss, Change, Comparison};
-use cache::{ExecutionCache, FileCheck, REMOTE_CACHE_NO_BACKOFF_ENV};
+use cache::{
+    CacheOptions, ExecutionCache, FileCheck, REMOTE_CACHE_NO_BACKOFF_ENV, git::GitRepository,
+    location::StoreLocation,
+};
 use event::RunKind;
 use once_cell::sync::OnceCell;
 pub use reporter::ExitStatus;
 use reporter::{
     ColorSupport, GroupedReporterBuilder, InterleavedReporterBuilder, JsonReporterBuilder,
     LabeledReporterBuilder, RUN_PLAN_SCHEMA, SummaryReporterBuilder,
-    summary::{LastRunSummary, ReadSummaryError, format_full_summary},
+    summary::{IncompatibleSummary, LastRunSummary, format_full_summary},
 };
 use rustc_hash::FxHashMap;
 use vt_casefold::EnvName;
@@ -115,6 +118,11 @@ pub struct SessionConfig<'a> {
     /// when the first remote cache client is created, so commands without a
     /// remote cache never call it.
     pub remote_cache_tls: Arc<dyn Fn() -> TlsConfig + Send + Sync>,
+    /// The embedding program's cache directory, such as `~/.cache/vite-plus`.
+    /// The task cache of each repository takes one directory under it, which
+    /// the repository's worktrees share. With `None`, the task cache stays in
+    /// the workspace's `node_modules/.vite/task-cache`.
+    pub cache_dir: Option<AbsolutePathBuf>,
 }
 
 /// The result of a [`CommandHandler::handle_command`] call.
@@ -219,23 +227,19 @@ pub struct Session<'a> {
     /// Cache is lazily initialized to avoid `SQLite` race conditions when multiple
     /// processes (e.g., parallel `vt lib` commands) start simultaneously.
     cache: OnceCell<ExecutionCache>,
-    /// Per-schema-version cache directory (e.g. `node_modules/.vite/task-cache/v13`)
-    /// that holds the database and output archives for this build.
-    cache_path: AbsolutePathBuf,
-    /// Root task-cache directory (parent of all `vN` version directories).
-    /// Used by `cache clean` to remove every version's cache (and any leftover
-    /// from a pre-versioned layout) in one shot.
-    cache_root: AbsolutePathBuf,
+    /// The repository that holds the workspace, if one does.
+    repository: Option<GitRepository>,
+    /// Where the task cache is. Its root holds one folder per schema version
+    /// (e.g. `v13`), each with the database and output archives of the
+    /// builds that pin it.
+    store_location: StoreLocation,
+    /// The summary of the run that just ended, until the store keeps it for
+    /// `vp run --last-details`.
+    last_summary: Rc<RefCell<Option<Vec<u8>>>>,
 }
 
-fn get_cache_path_of_workspace(workspace_root: &AbsolutePath) -> AbsolutePathBuf {
-    std::env::var("VITE_CACHE_PATH").map_or_else(
-        |_| workspace_root.join("node_modules/.vite/task-cache"),
-        |env_cache_path| {
-            AbsolutePathBuf::new(env_cache_path.into()).expect("Cache path should be absolute")
-        },
-    )
-}
+/// The env that names the folder of the task cache.
+const CACHE_PATH_ENV: &str = "VITE_CACHE_PATH";
 
 impl<'a> Session<'a> {
     /// Initialize a session with real environment variables and cwd
@@ -268,6 +272,11 @@ impl<'a> Session<'a> {
         self.task_graph.get().await
     }
 
+    /// The workspace's task graph, if it's loaded.
+    pub(crate) fn loaded_task_graph(&self) -> Option<&IndexedTaskGraph<'a>> {
+        self.task_graph.graph.get()
+    }
+
     /// Initialize a session with custom cwd, environment variables. Useful for testing.
     ///
     /// # Errors
@@ -280,10 +289,18 @@ impl<'a> Session<'a> {
         config: SessionConfig<'a>,
     ) -> anyhow::Result<Self> {
         let (workspace_root, _) = find_workspace_root(&cwd)?;
-        let cache_root = get_cache_path_of_workspace(&workspace_root.path);
-        // Nest the cache in a per-schema-version subdirectory so builds that pin
-        // different schema versions don't share (and corrupt) one database.
-        let cache_path = cache_root.join(cache::cache_schema_dir_name().as_str());
+        let repository = GitRepository::find(&workspace_root.path);
+        // A relative path names a folder in the current directory.
+        let named_cache_path = envs
+            .get(EnvName::from_ref(OsStr::new(CACHE_PATH_ENV)))
+            .filter(|path| !path.is_empty())
+            .map(|path| cwd.join(path.as_ref()).clean());
+        let store_location = StoreLocation::resolve(
+            &workspace_root.path,
+            repository.as_ref(),
+            named_cache_path.as_deref(),
+            config.cache_dir.as_deref(),
+        );
 
         // Prepend workspace's node_modules/.bin to PATH
         let workspace_node_modules_bin = workspace_root.path.join("node_modules").join(".bin");
@@ -310,8 +327,9 @@ impl<'a> Session<'a> {
             program_name: config.program_name,
             remote_cache_tls: config.remote_cache_tls,
             cache: OnceCell::new(),
-            cache_path,
-            cache_root,
+            repository,
+            store_location,
+            last_summary: Rc::default(),
         })
     }
 
@@ -414,10 +432,29 @@ impl<'a> Session<'a> {
         match subcmd {
             CacheSubcommand::Clean => {
                 // Remove the whole task-cache directory (every version), not just
-                // the current build's `vN` subdirectory.
-                if self.cache_root.as_path().exists() {
-                    std::fs::remove_dir_all(&self.cache_root)?;
+                // the current build's `vN` subdirectory, and the folder that
+                // earlier versions kept in the workspace. A folder that a
+                // running task runner holds open can't be removed on Windows,
+                // so each folder is tried before the first failure is
+                // reported.
+                let StoreLocation { root, legacy, .. } = &self.store_location;
+                let mut failure = None;
+                for folder in std::iter::once(root).chain(legacy) {
+                    if folder.as_path().exists()
+                        && let Err(err) = std::fs::remove_dir_all(folder)
+                    {
+                        failure.get_or_insert(err);
+                    }
                 }
+                if let Some(err) = failure {
+                    return Err(err.into());
+                }
+            }
+            CacheSubcommand::Dir => {
+                use std::io::Write as _;
+
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{}", self.store_location.root.as_path().display())?;
             }
         }
         Ok(())
@@ -659,6 +696,30 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// Tell the user, once per run, what the run's remote cache lacks: a
+    /// server which answered it implements an older protocol version than
+    /// this client speaks, or the run stored without knowing its branch.
+    #[expect(clippy::print_stderr, reason = "the notice is for the user, whatever the reporter")]
+    fn warn_about_the_remote_cache(&self, cache: &ExecutionCache) {
+        if let Some(server) = cache.old_remote_server_protocol() {
+            eprintln!(
+                "{program}: the remote cache server implements protocol version {server}, and \
+                 this {program} expects version {expected}. Upgrade the server: until then, \
+                 pull requests and merge queue runs read the cache and store nothing.",
+                program = self.program_name,
+                expected = vt_remote_cache::PROTOCOL_VERSION,
+            );
+        }
+        if cache.wrote_remote_without_branch() {
+            eprintln!(
+                "{program}: this run knows no branch, so its remote cache index is shared with \
+                 every other run that knows none. Set `cache.sharing.branch`, for example from \
+                 the CI system's branch variable.",
+                program = self.program_name,
+            );
+        }
+    }
+
     /// Lazily initializes and returns the execution cache.
     /// The cache is only created when first accessed to avoid `SQLite` race conditions
     /// when multiple processes start simultaneously.
@@ -666,12 +727,39 @@ impl<'a> Session<'a> {
     /// # Errors
     ///
     /// Returns an error if the cache database cannot be loaded or created.
+    #[expect(clippy::print_stderr, reason = "the notice is for the user, whatever the reporter")]
     pub fn cache(&self) -> anyhow::Result<&ExecutionCache> {
         let no_backoff =
             self.envs.contains_key(EnvName::from_ref(OsStr::new(REMOTE_CACHE_NO_BACKOFF_ENV)));
         self.cache.get_or_try_init(|| {
-            let tls = Arc::clone(&self.remote_cache_tls);
-            ExecutionCache::load_from_path_with_remote(&self.cache_path, no_backoff, move || tls())
+            let StoreLocation { project, .. } = &self.store_location;
+            // Nest the store in a per-schema-version folder so builds that pin
+            // different schema versions don't share (and corrupt) one database.
+            let dir = self.store_location.store_dir(cache::cache_schema_dir_name().as_str());
+            let options = || CacheOptions {
+                dir: dir.clone(),
+                workspace_root: Arc::clone(&self.workspace_path),
+                envs: Arc::clone(&self.envs),
+                repository: self.repository.clone(),
+                project: project.clone(),
+                no_backoff,
+            };
+            let tls = || {
+                let tls = Arc::clone(&self.remote_cache_tls);
+                move || tls()
+            };
+            if let Some(project) = project {
+                project.mark_used();
+            }
+            ExecutionCache::open(options(), tls()).or_else(|err| {
+                // The run still executes its tasks and uses the remote cache.
+                eprintln!(
+                    "{}: can't use the task cache at {}: {err:#}. This run keeps no local cache.",
+                    self.program_name,
+                    dir.as_path().display(),
+                );
+                ExecutionCache::open_ephemeral(options(), tls())
+            })
         })
     }
 
@@ -679,22 +767,31 @@ impl<'a> Session<'a> {
         Arc::clone(&self.workspace_path)
     }
 
-    /// Path to the `last-summary.json` file inside the cache directory.
-    fn summary_file_path(&self) -> AbsolutePathBuf {
-        self.cache_path.join("last-summary.json")
+    /// Create a callback that takes the summary of a run. The store keeps it
+    /// as this worktree's last one once the run ends (see
+    /// [`Self::save_last_summary`]).
+    ///
+    /// The returned closure handles errors internally (logging failures
+    /// without propagating).
+    fn make_summary_writer(&self) -> Box<dyn FnOnce(&LastRunSummary)> {
+        let last_summary = Rc::clone(&self.last_summary);
+        Box::new(move |summary: &LastRunSummary| match summary.to_json() {
+            Ok(json) => *last_summary.borrow_mut() = Some(json),
+            Err(err) => tracing::warn!("Failed to encode the run summary: {err}"),
+        })
     }
 
-    /// Create a callback that persists the summary to `last-summary.json`.
-    ///
-    /// The returned closure captures the file path and handles errors internally
-    /// (logging failures without propagating).
-    fn make_summary_writer(&self) -> Box<dyn FnOnce(&LastRunSummary)> {
-        let path = self.summary_file_path();
-        Box::new(move |summary: &LastRunSummary| {
-            if let Err(err) = summary.write_atomic(&path) {
-                tracing::warn!("Failed to write summary to {}: {err}", path.as_path().display());
-            }
-        })
+    /// Keep the summary of the run that just ended in `cache`'s store, for
+    /// `vp run --last-details`. A run that keeps no local cache saves none.
+    pub(crate) fn save_last_summary(&self, cache: &ExecutionCache) {
+        let Some(summary) = self.last_summary.take() else {
+            return;
+        };
+        if cache.is_persistent()
+            && let Err(err) = cache.save_summary(&summary)
+        {
+            tracing::warn!("Failed to save the run summary: {err}");
+        }
     }
 
     /// Display the saved summary from the last run (`--last-details`).
@@ -703,9 +800,9 @@ impl<'a> Session<'a> {
         reason = "--last-details error messages are user-facing diagnostics, not debug output"
     )]
     fn show_last_run_details(&self) -> Result<(), SessionError> {
-        let path = self.summary_file_path();
-        match LastRunSummary::read_from_path(&path) {
-            Ok(Some(summary)) => {
+        let saved = self.cache()?.summary()?;
+        match saved.as_deref().map(LastRunSummary::from_json) {
+            Some(Ok(summary)) => {
                 // `format_full_summary` decides colour vs plain text per
                 // styled span via `ColorizeExt` (which consults
                 // `supports-color`), so the buffer already matches the
@@ -719,18 +816,17 @@ impl<'a> Session<'a> {
                 }
                 Err(SessionError::EarlyExit(ExitStatus(summary.exit_code)))
             }
-            Ok(None) => {
+            None => {
                 eprintln!("No previous run summary found. Run a task first to generate a summary.");
                 Err(SessionError::EarlyExit(ExitStatus::FAILURE))
             }
-            Err(ReadSummaryError::IncompatibleVersion) => {
+            Some(Err(IncompatibleSummary)) => {
                 eprintln!(
                     "Summary data was saved by a different version of vite-task and cannot be read. \
                      Run a task to generate a new summary."
                 );
                 Err(SessionError::EarlyExit(ExitStatus::FAILURE))
             }
-            Err(ReadSummaryError::Io(err)) => Err(err.into()),
         }
     }
 
@@ -777,6 +873,12 @@ impl<'a> Session<'a> {
 
         // Initialize cache (needed for cache-aware execution)
         let cache = self.cache()?;
+        // A synthetic command doesn't load the task graph. When an earlier
+        // command of the session did, its config names the run's branches
+        // and trust settings.
+        if let Some(task_graph) = self.loaded_task_graph() {
+            cache.configure_sharing(&task_graph.global_cache_config().sharing);
+        }
 
         // Create a plain (standalone) reporter — no graph awareness, no summary
         let plain_reporter = reporter::PlainReporter::new(
@@ -794,7 +896,7 @@ impl<'a> Session<'a> {
             &spawn_execution,
             cache,
             &self.workspace_path,
-            &self.cache_path,
+            cache.dir(),
             self.program_name.as_str(),
             RunKind::Real,
             FileCheck::First,
@@ -803,8 +905,13 @@ impl<'a> Session<'a> {
         )
         .await;
         // Nothing interrupts the upload, if any. The plain reporter has no
-        // summary, so it isn't told about the upload or its result.
-        cache.wait_for_uploads(&tokio_util::sync::CancellationToken::new()).await;
+        // summary, so it isn't told about the upload or its result, and a
+        // miss reason still on its way has nowhere to show.
+        let uninterrupted = tokio_util::sync::CancellationToken::new();
+        cache.drop_late_miss_reasons();
+        cache.finish_run(&uninterrupted).await;
+        cache.wait_for_uploads(&uninterrupted).await;
+        self.warn_about_the_remote_cache(cache);
         match outcome {
             // Cache hit or process exited 0 — success. This is a real run,
             // so nothing is `WouldSpawn`.
@@ -1119,6 +1226,7 @@ mod tests {
                 program_name: Str::from("vt"),
                 extra_untracked_env,
                 remote_cache_tls: Arc::new(TlsConfig::default),
+                cache_dir: None,
             },
         )
         .unwrap();

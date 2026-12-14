@@ -9,6 +9,7 @@ $ vtt write-file dist/output.txt built ○ cache miss: remote cache fetch failed
 
 ---
 vt run: remote-cache#build not uploaded to the remote cache: network error. (Run `vt run --last-details` for full details)
+vt: this run knows no branch, so its remote cache index is shared with every other run that knows none. Set `cache.sharing.branch`, for example from the CI system's branch variable.
 ```
 
 ## `vt run --last-details`

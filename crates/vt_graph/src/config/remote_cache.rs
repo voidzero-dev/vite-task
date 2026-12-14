@@ -45,8 +45,9 @@ impl Serialize for Secret {
 /// cache headers (`VP_REMOTE_CACHE_HEADER_<NAME>=<VALUE>`).
 pub const HEADER_ENV_PREFIX: &str = "VP_REMOTE_CACHE_HEADER_";
 
-/// Headers that control HTTP framing, routing, transport, or body encoding and
-/// cannot be configured as custom remote cache headers.
+/// Headers that control HTTP framing, routing, transport, or body encoding, or
+/// that state the protocol version `vp` implements, and cannot be configured as
+/// custom remote cache headers.
 pub const BLOCKED_HEADER_NAMES: &[&str] = &[
     "host",
     "content-length",
@@ -63,6 +64,7 @@ pub const BLOCKED_HEADER_NAMES: &[&str] = &[
     "expect",
     "range",
     "proxy-authorization",
+    "vp-remote-cache-protocol",
 ];
 
 /// Maximum byte length of an HTTP header name accepted by the `http` crate
@@ -81,7 +83,7 @@ impl HeaderName {
     /// Parse and normalize an HTTP header name.
     ///
     /// Rejects empty names, names longer than 65,535 bytes, characters outside
-    /// RFC 9110 `tchar`, and headers reserved for HTTP framing or transport.
+    /// RFC 9110 `tchar`, and the [`BLOCKED_HEADER_NAMES`].
     ///
     /// # Errors
     ///

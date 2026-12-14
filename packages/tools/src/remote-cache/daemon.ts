@@ -1,4 +1,6 @@
 import { decode } from 'cbor2/decoder';
+import { encode } from 'cbor2/encoder';
+import { verify } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import {
@@ -10,8 +12,9 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startBackend } from './backend.ts';
-import { createSigningKey, repository } from './github.ts';
+import { createSigningKey, defaultRequestToken, repository } from './github.ts';
 import {
   basePath,
   serverFile,
@@ -22,16 +25,36 @@ import {
 } from './state.ts';
 
 // The process that `remote-cache-server start` leaves running for one e2e case.
-// It serves the backend at the endpoint through a tap that forwards requests
-// and responses unchanged and records a line for each response. Blob IDs in
-// the lines become numbers in upload order, so they're the same on every run.
-// A control server hands the lines to `remote-cache-server run` and `stop`,
-// changes blobs and entries for `remote-cache-server corrupt-blob` and
-// `expire-entry`, and stands in for GitHub Actions' token service.
+// It serves the backend at the endpoint through a tap that records a line for
+// each response. Blob IDs in the lines become numbers in upload order, so
+// they're the same on every run. A control server hands the lines to
+// `remote-cache-server run` and `stop`, changes blobs and entries for
+// `remote-cache-server corrupt-blob` and `expire-entry`, and stands in for
+// GitHub Actions' token service.
+//
+// The backend implements protocol version 1. The tap answers fetches and
+// stores as a version 2 server does, with the backend's storage: it keeps the
+// entries of each trust class under a key of their own, takes a store's class
+// from its token, and applies version 2's write policy. Started with
+// `--old-server`, the tap forwards requests and responses unchanged.
 
 const directory = process.argv[2]!;
 /** The number of entries the namespace keeps per key, if not the Worker's default. */
-const entriesPerKey = process.argv[3] === undefined ? undefined : Number(process.argv[3]);
+const entriesPerKey =
+  process.argv[3] === undefined || process.argv[3] === 'default'
+    ? undefined
+    : Number(process.argv[3]);
+/** Whether the namespace also takes uploads from pull requests that target the main branch. */
+const pullRequests = process.argv[4] === 'pull-requests';
+/** Whether the tap answers as a version 2 server. See the top of this file. */
+const currentServer = process.argv[5] !== 'old-server';
+/**
+ * The protocol version each answer carries. The Worker this tool pins predates
+ * the header, as every version 1 server does.
+ */
+const protocolHeader: Record<string, string> = currentServer
+  ? { 'vp-remote-cache-protocol': '2' }
+  : {};
 /** Stop after this long without requests, e.g. when a case timed out before its stop step. */
 const idleTimeout = 10 * 60 * 1000;
 /** Headers about a single connection. Node sets them for each hop itself. */
@@ -70,6 +93,11 @@ interface StoreGate {
 }
 
 let storeGate: StoreGate | undefined;
+/**
+ * The file whose appearance releases the answers that this run holds: those to
+ * fetches that find only entries without a blob, as a run manifest's does.
+ */
+let manifestHold: { path: string; released: boolean } | undefined;
 let summaryMode = false;
 let lastUse = Date.now();
 let stopping = false;
@@ -107,7 +135,16 @@ function resetRunConfig(): void {
     for (const wake of storeGate.waiters.splice(0)) wake();
     storeGate = undefined;
   }
+  if (manifestHold !== undefined) {
+    manifestHold.released = true;
+    manifestHold = undefined;
+  }
   summaryMode = false;
+}
+
+/** Wait until the file of `hold` exists, or the run that holds answers is over. */
+async function untilReleased(hold: { path: string; released: boolean }): Promise<void> {
+  while (!hold.released && !existsSync(hold.path)) await sleep(10);
 }
 
 function hasAllRequiredHeaders(headers: IncomingHttpHeaders): boolean {
@@ -129,6 +166,25 @@ function summarizeRequests(taken: string[], maxConcurrentStores: number | undefi
   return lines;
 }
 
+/**
+ * `taken` with each run of consecutive fetch lines sorted. A lookup sends its
+ * fetches in parallel, so the order they finish in varies between runs.
+ */
+function orderFetches(taken: string[]): string[] {
+  const lines: string[] = [];
+  let fetches: string[] = [];
+  for (const line of [...taken, '']) {
+    if (line.startsWith('POST /fetch ')) {
+      fetches.push(line);
+      continue;
+    }
+    lines.push(...fetches.sort());
+    fetches = [];
+    if (line !== '') lines.push(line);
+  }
+  return lines;
+}
+
 function endToEnd(headers: IncomingHttpHeaders): IncomingHttpHeaders {
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !hopByHop.has(name)));
 }
@@ -145,19 +201,19 @@ function cborFields(body: Buffer): Record<string, unknown> {
 }
 
 /**
- * The blob numbers of an exact fetch's entries, newest first, e.g. `[3, 1]`.
- * An entry without a blob shows `-`.
+ * The blob numbers of an exact fetch's entries, newest first within a class,
+ * e.g. `[3, 1]`. An entry without a blob shows `-`, and one in the `shared`
+ * partition is marked, e.g. `[3, shared 2]`.
  */
 function entryBlobs(entries: unknown): string | undefined {
   if (!Array.isArray(entries)) return undefined;
   const numbers = entries.map((entry: unknown) => {
-    const id =
-      typeof entry === 'object' && entry !== null
-        ? (entry as Record<string, unknown>)['blob_id']
-        : undefined;
-    if (id === null) return '-';
+    const fields =
+      typeof entry === 'object' && entry !== null ? (entry as Record<string, unknown>) : {};
+    const id = fields['blob_id'];
     const index = typeof id === 'string' ? blobs.indexOf(id) : -1;
-    return index === -1 ? '?' : String(index + 1);
+    const number = id === null ? '-' : index === -1 ? '?' : String(index + 1);
+    return fields['class'] === 'shared' ? `shared ${number}` : number;
   });
   return `[${numbers.join(', ')}]`;
 }
@@ -167,6 +223,194 @@ function numbered(route: string): string {
   const id = /^\/blob\/(.+)$/.exec(route)?.[1];
   const index = id === undefined ? -1 : blobs.indexOf(id);
   return index === -1 ? route : `/blob/${index + 1}`;
+}
+
+/** The trust classes of a version 2 server, in the order it answers a fetch. */
+const classes = ['protected', 'shared'] as const;
+type Class = (typeof classes)[number];
+
+/**
+ * `data` as a plain `Uint8Array`, which cbor2 encodes as a byte string. It
+ * decodes byte strings as Buffers, and encodes a Buffer as a map.
+ */
+function bytes(data: Uint8Array): Uint8Array {
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+}
+
+/**
+ * The key under which the backend keeps the entries of `key` in the partition
+ * of `trust`. The backend keeps the newest entries of each key, so each
+ * partition keeps its own.
+ */
+function partitionKey(key: Uint8Array, trust: Class): Uint8Array {
+  return bytes(trust === 'protected' ? key : Buffer.concat([key, Buffer.from('\0shared')]));
+}
+
+/** The claims of a token that the stand-in token service signed. */
+interface Claims {
+  aud?: string;
+  event_name?: string;
+  ref?: string;
+}
+
+/** The claims of the request's token, if it carries one this tool issued. */
+function verifiedClaims(headers: IncomingHttpHeaders): Claims | undefined {
+  const token = /^Bearer (.+)$/.exec(headers.authorization ?? '')?.[1];
+  const [header, payload, signature] = token?.split('.') ?? [];
+  if (header === undefined || payload === undefined || signature === undefined) return undefined;
+  const signed = Buffer.from(`${header}.${payload}`);
+  if (!verify('sha256', signed, signingKey.publicKey, Buffer.from(signature, 'base64url'))) {
+    return undefined;
+  }
+  return JSON.parse(Buffer.from(payload, 'base64url').toString()) as Claims;
+}
+
+/**
+ * The class of the entries that the run of `claims` stores, by version 2's
+ * write policy, or none if the policy rejects the run: pushes to the
+ * registered branch and runs of its merge queue store `protected` entries,
+ * pull requests of any base `shared` ones, where the namespace takes them.
+ */
+function writerClass(claims: Claims): Class | undefined {
+  const branch = repository.branch.slice('refs/heads/'.length);
+  const ref = claims.ref ?? '';
+  if (claims.event_name === 'push' && ref === repository.branch) return 'protected';
+  if (
+    claims.event_name === 'merge_group' &&
+    ref.startsWith(`refs/heads/gh-readonly-queue/${branch}/`)
+  ) {
+    return 'protected';
+  }
+  if (
+    claims.event_name === 'pull_request' &&
+    pullRequests &&
+    /^refs\/pull\/[1-9]\d*\/merge$/.test(ref)
+  ) {
+    return 'shared';
+  }
+  return undefined;
+}
+
+/** An answer of the tap. */
+interface Answer {
+  status: number;
+  body: Uint8Array;
+  /** The request's line, without its label. */
+  line: string;
+  /** Whether a fetch found entries, none of them with a blob. */
+  blobless?: boolean;
+}
+
+function textAnswer(status: number, text: string): Answer {
+  return { status, body: Buffer.from(text), line: String(status) };
+}
+
+/** An entry of a fetch response. */
+interface WireEntry {
+  value: Uint8Array;
+  blob_id: string | null;
+  class?: Class;
+}
+
+/**
+ * Answer a fetch from the partitions of the classes its `accept` field names,
+ * and from `protected` alone without one, `protected` entries first.
+ */
+async function partitionedFetch(url: string, payload: Buffer): Promise<Answer> {
+  const fields = cborFields(payload);
+  const key = fields['key'];
+  if (!(key instanceof Uint8Array)) return textAnswer(400, 'Invalid request');
+  const named = Array.isArray(fields['accept']) ? (fields['accept'] as unknown[]) : ['protected'];
+  const accept = classes.filter((trust) => named.includes(trust));
+  const replies = await Promise.all(
+    accept.map(async (trust) => {
+      const reply = await fetch(`${backend.origin}${url}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/cbor' },
+        body: encode({ key: partitionKey(key, trust), secondary_key: new Uint8Array() }),
+      });
+      return { trust, status: reply.status, body: Buffer.from(await reply.arrayBuffer()) };
+    }),
+  );
+  const entries: WireEntry[] = [];
+  for (const { trust, status, body } of replies) {
+    if (status === 404) continue;
+    if (status !== 200) return { status, body, line: String(status) };
+    const found = cborFields(body);
+    // A version 1 backend answers a key without entries with the key that
+    // last shares its empty secondary key.
+    if (found['kind'] !== 'exact' || !Array.isArray(found['entries'])) continue;
+    for (const entry of found['entries'] as WireEntry[]) {
+      entries.push({ value: bytes(entry.value), blob_id: entry.blob_id, class: trust });
+    }
+  }
+  if (entries.length === 0) return { ...textAnswer(404, 'Not found'), line: 'miss' };
+  return {
+    status: 200,
+    body: encode({ kind: 'exact', entries }),
+    line: `200 exact ${entryBlobs(entries)}`,
+    blobless: entries.every((entry) => entry.blob_id === null),
+  };
+}
+
+/**
+ * `payload`, a multipart body with `boundary`, with the body of its
+ * `metadata` part passed through `change`. None if the part is missing or
+ * `change` rejects it.
+ */
+function changeMetadata(
+  payload: Buffer,
+  boundary: string,
+  change: (metadata: Buffer) => Uint8Array | undefined,
+): Buffer | undefined {
+  const header = payload.indexOf('name="metadata"');
+  const start = header === -1 ? -1 : payload.indexOf('\r\n\r\n', header);
+  const end = start === -1 ? -1 : payload.indexOf(`\r\n--${boundary}`, start + 4);
+  if (end === -1) return undefined;
+  const changed = change(payload.subarray(start + 4, end));
+  return changed && Buffer.concat([payload.subarray(0, start + 4), changed, payload.subarray(end)]);
+}
+
+/**
+ * Store an entry in the partition of the class that the request's token
+ * earns. The backend takes it with a token of a push to the registered
+ * branch, the one run its write policy accepts.
+ */
+async function partitionedStore(
+  url: string,
+  headers: IncomingHttpHeaders,
+  payload: Buffer,
+): Promise<Answer> {
+  const claims = verifiedClaims(headers);
+  if (claims?.aud === undefined) return textAnswer(401, 'Invalid credentials');
+  const trust = writerClass(claims);
+  if (trust === undefined) return textAnswer(403, 'Write not permitted');
+  const contentType = headers['content-type'] ?? '';
+  const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/.exec(contentType);
+  const body = changeMetadata(payload, boundary?.[1] ?? boundary?.[2] ?? '', (metadata) => {
+    const fields = cborFields(metadata);
+    const key = fields['key'];
+    const value = fields['value'];
+    if (!(key instanceof Uint8Array) || !(value instanceof Uint8Array)) return undefined;
+    return encode({
+      key: partitionKey(key, trust),
+      secondary_key: new Uint8Array(),
+      value: bytes(value),
+    });
+  });
+  if (body === undefined) return textAnswer(400, 'Invalid request');
+  const token = signingKey.issue(defaultRequestToken, claims.aud);
+  const reply = await fetch(`${backend.origin}${url}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': contentType },
+    body,
+  });
+  const answer = Buffer.from(await reply.arrayBuffer());
+  if (reply.status !== 200)
+    return { status: reply.status, body: answer, line: String(reply.status) };
+  const blobId = cborFields(answer)['blob_id'];
+  if (typeof blobId === 'string') blobs.push(blobId);
+  return { status: 200, body: answer, line: trust === 'shared' ? '200 shared' : '200' };
 }
 
 const tap = createServer((request, response) => {
@@ -294,6 +538,33 @@ function pass(
         return;
       }
     }
+    if (currentServer && (route === '/fetch' || route === '/store')) {
+      const answered =
+        route === '/fetch'
+          ? partitionedFetch(request.url!, payload)
+          : partitionedStore(request.url!, request.headers, payload);
+      let answer: Answer;
+      try {
+        answer = await answered;
+      } catch (error) {
+        releaseInFlight();
+        anomalies.push(`${label} failed: ${String(error)}`);
+        if (!clientGone) response.writeHead(502).end();
+        return;
+      }
+      if (answer.status >= 500) anomalies.push(`${label} got ${answer.status} from the backend`);
+      if (answer.blobless === true && manifestHold !== undefined) await untilReleased(manifestHold);
+      // As below, before the headers go out.
+      releaseInFlight();
+      if (clientGone) return;
+      requests.push(`${label} ${answer.line}`);
+      response.writeHead(answer.status, {
+        'content-length': String(answer.body.length),
+        ...protocolHeader,
+      });
+      response.end(answer.body);
+      return;
+    }
     upstream = forward(
       `${backend.origin}${request.url}`,
       { method: request.method!, headers: endToEnd(request.headers) },
@@ -321,7 +592,7 @@ function pass(
         // Decrement in-flight count strictly before writing headers so the
         // client cannot release its upload slot and overlap the next store.
         releaseInFlight();
-        response.writeHead(status, endToEnd(reply.headers));
+        response.writeHead(status, { ...endToEnd(reply.headers), ...protocolHeader });
         // Fetch and store responses are CBOR maps with the kind and entries, or
         // the blob ID.
         const chunks: Buffer[] = [];
@@ -335,8 +606,16 @@ function pass(
           if (route === '/store' && typeof blobId === 'string') blobs.push(blobId);
           const kind = route === '/fetch' ? fields['kind'] : undefined;
           const entries = route === '/fetch' ? entryBlobs(fields['entries']) : undefined;
+          // A key without entries gets a 404 while the namespace holds no
+          // record that shares its empty secondary key, and the name of such a
+          // record afterwards. vp reads both as a miss. Which of them a fetch
+          // gets depends on the stores that finished before it, so both show
+          // as `miss`.
+          const missed = route === '/fetch' && (status === 404 || kind === 'fallback');
           requests.push(
-            [label, status, kind, entries].filter((part) => part !== undefined).join(' '),
+            missed
+              ? `${label} miss`
+              : [label, status, kind, entries].filter((part) => part !== undefined).join(' '),
           );
         });
       },
@@ -379,6 +658,9 @@ const control = createServer((request, response) => {
       for (const header of config.requiredHeaders) {
         requiredHeaders.set(header.name, header.value);
       }
+      if (config.holdManifestsUntil !== null) {
+        manifestHold = { path: config.holdManifestsUntil, released: false };
+      }
       if (config.holdStores > 0) {
         storeGate = {
           holdTarget: config.holdStores,
@@ -419,7 +701,7 @@ const control = createServer((request, response) => {
   const [, change, number] =
     /^\/(corrupt-blob|expire-entry|expire-before-download)\/(\d+)$/.exec(request.url ?? '') ?? [];
   if (request.method === 'POST' && request.url === '/take') {
-    const taken = requests.splice(0);
+    const taken = orderFetches(requests.splice(0));
     const lines = summaryMode ? summarizeRequests(taken, storeGate?.maxInFlight) : taken;
     resetRunConfig();
     reply(lines);
@@ -447,7 +729,7 @@ const control = createServer((request, response) => {
     );
   } else if (request.method === 'POST' && request.url === '/stop') {
     response.on('finish', () => void stop());
-    reply({ requests: requests.splice(0), anomalies });
+    reply({ requests: orderFetches(requests.splice(0)), anomalies });
   } else {
     response.writeHead(404).end();
   }
@@ -487,6 +769,7 @@ const backend = await startBackend({
   directory,
   endpoint: info.url,
   entriesPerKey,
+  pullRequests,
   key: signingKey,
   registered: repository,
 });

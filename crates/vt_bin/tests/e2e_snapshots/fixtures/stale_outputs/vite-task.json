@@ -1,0 +1,26 @@
+{
+  "tasks": {
+    "build": {
+      "command": "vtt fs rm out copy src out",
+      "cache": true
+    },
+    "build-globs": {
+      "command": "vtt fs rm dist copy src dist",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/**"]
+      }
+    },
+    "copy": {
+      "command": "vtt cp -r src gen",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["gen/**"]
+      }
+    },
+    "flaky": {
+      "command": "vtt fs rm tmp copy src tmp rename tmp/a.txt tmp/done.txt",
+      "cache": true
+    }
+  }
+}

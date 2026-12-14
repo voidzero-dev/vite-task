@@ -31,7 +31,8 @@ $ vtt exit 1 ⊘ cache disabled
 Waiting for 1 remote cache upload to finish...
 ---
 vt run: 0/1 cache hit (0%), 1/2 successful. remote-cache#build not uploaded to the remote cache: interrupted. (Run `vt run --last-details` for full details)
-[remote-cache] POST /fetch 404
+[remote-cache] POST /fetch miss
+[remote-cache] POST /fetch miss
 ```
 
 ## `remote-cache-server stop`

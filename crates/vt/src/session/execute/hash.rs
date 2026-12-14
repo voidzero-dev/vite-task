@@ -23,10 +23,43 @@ pub(super) fn hash_content(mut stream: impl io::Read) -> io::Result<u64> {
 /// content is noise hash as empty, so only whether they exist is
 /// fingerprinted; see [`super::redact`].
 pub(super) fn hash_file_content(path: &AbsolutePath, stream: impl io::Read) -> io::Result<u64> {
+    #[cfg(test)]
+    counted::record(path);
     if pnpm_modules_manifest::matches(path) || node_modules_bin::matches(path) {
         return hash_content(io::empty());
     }
     hash_content(stream)
+}
+
+/// How many times each file was hashed, for the tests that prove a lookup
+/// hashes a file once. A test hashes files in a temporary folder of its own,
+/// so it sees the counts of its files alone.
+#[cfg(test)]
+pub(super) mod counted {
+    use std::sync::{Mutex, PoisonError};
+
+    use rustc_hash::FxHashMap;
+    use vt_path::{AbsolutePath, AbsolutePathBuf};
+
+    static HASHED: Mutex<Option<FxHashMap<AbsolutePathBuf, usize>>> = Mutex::new(None);
+
+    pub(super) fn record(path: &AbsolutePath) {
+        let mut hashed = HASHED.lock().unwrap_or_else(PoisonError::into_inner);
+        *hashed.get_or_insert_default().entry(path.to_absolute_path_buf()).or_default() += 1;
+    }
+
+    /// How many times the file at `path` was hashed so far. The paths are
+    /// compared by their components, so the separators that the caller of
+    /// the hash joined them with make no difference.
+    pub fn file_hashes(path: &AbsolutePath) -> usize {
+        let hashed = HASHED.lock().unwrap_or_else(PoisonError::into_inner);
+        hashed
+            .iter()
+            .flatten()
+            .filter(|(hashed, _)| hashed.as_path() == path.as_path())
+            .map(|(_, count)| count)
+            .sum()
+    }
 }
 
 #[cfg(test)]

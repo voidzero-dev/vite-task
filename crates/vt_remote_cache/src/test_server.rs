@@ -128,7 +128,7 @@ fn response(status_line: &str, body: &[u8]) -> Vec<u8> {
 
 /// Read one HTTP request from `stream`. Returns `None` if the connection
 /// closes or fails before the first byte.
-fn read_request(stream: &mut impl Read) -> Option<Vec<u8>> {
+pub fn read_request(stream: &mut impl Read) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     let mut buf = [0; 4096];
     let header_end = loop {

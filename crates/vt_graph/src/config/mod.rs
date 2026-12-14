@@ -11,10 +11,10 @@ pub use remote_cache::{
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde::Serialize;
 pub use user::{
-    AutoTracking, Command, EnabledCacheConfig, GlobWithBase, InputBase, ResolvedGlobalCacheConfig,
-    UserCacheConfig, UserDependencyType, UserDependsOnEntry, UserDependsOnFrom,
-    UserGlobalCacheConfig, UserInputEntry, UserInputsConfig, UserOutputEntry,
-    UserPackageDependency, UserRunConfig, UserTaskConfig, UserTaskDefinition,
+    AutoTracking, CacheSharingConfig, Command, EnabledCacheConfig, GlobWithBase, InputBase,
+    ResolvedGlobalCacheConfig, UserCacheConfig, UserCacheSharingConfig, UserDependencyType,
+    UserDependsOnEntry, UserDependsOnFrom, UserGlobalCacheConfig, UserInputEntry, UserInputsConfig,
+    UserOutputEntry, UserPackageDependency, UserRunConfig, UserTaskConfig, UserTaskDefinition,
 };
 use vt_path::AbsolutePath;
 use vt_str::Str;

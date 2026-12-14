@@ -5,10 +5,13 @@ use std::{
     time::Duration,
 };
 
+use vt_path::RelativePathBuf;
 use vt_server::Error as IpcServerError;
 use vt_str::Str;
 
-use super::cache::{BaselineDetails, CacheHitSource, CacheMiss, remote::UploadError};
+use super::cache::{
+    BaselineDetails, CacheHitSource, CacheMiss, Comparison, Missed, remote::UploadError,
+};
 
 /// The cache operation that failed.
 #[derive(Debug)]
@@ -125,6 +128,30 @@ pub enum CacheNotUpdatedReason {
     NestedTracking,
 }
 
+/// The files that bind a result to the tree of its run: the state files of
+/// the run that no record vouches for (see
+/// [`state`](super::cache::state)). Without one, the cache couldn't record
+/// the files the run left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundTo {
+    /// The first [`Self::NAMED`] of them, in path order.
+    pub files: Vec<RelativePathBuf>,
+    /// How many more there are.
+    pub more: usize,
+}
+
+impl BoundTo {
+    /// How many files a summary names.
+    const NAMED: usize = 3;
+
+    /// `files`, in their order.
+    pub fn files<'a>(files: impl IntoIterator<Item = &'a RelativePathBuf>) -> Self {
+        let mut files = files.into_iter();
+        let named = files.by_ref().take(Self::NAMED).cloned().collect();
+        Self { files: named, more: files.count() }
+    }
+}
+
 /// Outcome of the post-run cache update after a spawned process exited with
 /// status 0.
 #[derive(Debug)]
@@ -138,6 +165,10 @@ pub enum CacheUpdateOutcome {
         /// [`ExecutionCache::wait_for_uploads`](super::cache::ExecutionCache::wait_for_uploads)
         /// returns.
         upload_error: Arc<OnceLock<UploadError>>,
+        /// For a result that is bound to the tree of its run: the files
+        /// that bind it. The cache uses such a result only next to them,
+        /// and doesn't upload it.
+        bound_to: Option<BoundTo>,
     },
     /// Cache was not updated for a non-error reason.
     NotUpdated(CacheNotUpdatedReason),
@@ -150,8 +181,10 @@ pub enum CacheUpdateOutcome {
 /// spawn one in a dry run).
 #[derive(Debug)]
 pub enum LiveSpawnCacheStatus {
-    /// Cache lookup missed.
-    Miss(CacheMiss),
+    /// Cache lookup missed. `start()` got the reason the lookup knew. A
+    /// reason that was still on its way then is read from
+    /// [`Missed::late_reason`] once the run's tasks are done.
+    Miss(Missed),
     /// Caching was disabled for this task (no cache metadata).
     Disabled,
 }
@@ -244,8 +277,16 @@ pub enum CacheStatus {
     Hit {
         replayed_duration: Duration,
         source: CacheHitSource,
-        /// The hit has output files, which a real run restores.
+        /// The hit writes to the worktree: its result has output files,
+        /// which a real run restores, or a real run's hit removes files that
+        /// the run of its result removed. Only a dry run looks for the
+        /// files that a hit without output files removes.
         restores_outputs: bool,
+        /// In a dry run, what may keep a real run from taking the hit (see
+        /// [`CacheHit::unchecked`](super::cache::CacheHit::unchecked)): the
+        /// result is in the remote cache, and whether a real run takes it
+        /// depends on the files of its archive.
+        unchecked: Option<Comparison>,
         /// With `vp run -vv`, what the cached run depends on and its outputs.
         baseline: Option<Arc<BaselineDetails>>,
     },

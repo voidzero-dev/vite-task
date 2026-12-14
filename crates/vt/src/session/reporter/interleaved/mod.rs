@@ -222,7 +222,7 @@ mod tests {
             reporter.new_leaf_execution(&[], &item.execution_item_display, leaf_kind(item));
         leaf.start(&CacheStatus::Miss(CacheMiss::NotFound));
         leaf.finish(LeafOutcome::Spawned {
-            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
+            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound.into()),
             outcome: SpawnLeafOutcome::WouldSpawn,
         });
 

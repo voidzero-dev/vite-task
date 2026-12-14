@@ -54,4 +54,7 @@ a file that is there must be as the task left it
 
 ```
 $ vtt fs read state.txt write state.txt v1 ○ cache miss: 'state.txt' modified, executing
+
+---
+vt run: rewrite-own-file#rewrite cached for this worktree only. (Run `vt run --last-details` for full details)
 ```

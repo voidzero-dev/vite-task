@@ -35,6 +35,8 @@ In `read-write` mode, a task's upload to the remote cache starts once its result
 - Ctrl-C cancels them. Pressed while `vp run` waits, it cancels the uploads right away. Pressed while tasks are running, it cancels the uploads still running once the tasks stop, without the message. Either way, the tasks keep their local cache entries, and the summary warns that they weren't uploaded because they were interrupted.
 - Fast-fail doesn't cancel them. A task that succeeded before another task failed is still uploaded.
 
+Once the uploads are done, the run stores its manifest: the tasks it ran or restored, which a later run on the same branch reads to explain a cache miss. `vp run` waits for it up to 5 seconds, without a message. Ctrl-C skips it, and so does an upload that failed, since the remote cache would reject the manifest the same way.
+
 ## Why interrupted tasks are not cached
 
 A task that receives Ctrl-C might exit 0 after partial work (e.g., a build tool that flushes what it has so far). Caching this result would mean the next `vp run` replays incomplete output and skips the real execution. By never caching interrupted results, `vp run` guarantees that the next run starts fresh.

@@ -10,6 +10,18 @@
     "build-load-all-env": {
       "command": "vite build --config vite.load-all-env.config.js",
       "cache": { "env": ["APP_LABEL"] }
+    },
+    "build-target": {
+      "command": "vite build --config vite.targets.config.js",
+      "cache": { "env": ["TARGET"] }
+    },
+    "build-mode": {
+      "command": "vite build --config vite.mode.config.js",
+      "cache": { "env": ["APP_MODE"] }
+    },
+    "build-keep": {
+      "command": "vite build --config vite.keep.config.js",
+      "cache": true
     }
   }
 }

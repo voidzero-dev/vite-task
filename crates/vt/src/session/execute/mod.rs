@@ -8,6 +8,7 @@ pub mod pipe;
 mod rebuildable;
 mod redact;
 mod scheduler;
+pub mod selector;
 pub mod spawn;
 #[cfg(fspy)]
 pub mod tracked_accesses;
@@ -36,7 +37,10 @@ use self::{
     spawn::{ChildOutcome, ChildWait, PipedChild, PipedMode, spawn_inherited, spawn_piped},
 };
 use super::{
-    cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
+    cache::{
+        BaselineDetails, CacheHit, CacheHitSource, ExecutionCache, FileCheck, IntactOutputs,
+        Missed, fs_facts::Reference, owned::Stamps,
+    },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
         CacheUpdateOutcome, ExecutionError, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -86,7 +90,7 @@ enum ExecutionMode<'a> {
         pipe_writers: PipeWriters,
         /// Carried through drain into the cache-update phase. Drain writes
         /// into `state.std_outputs` in place via a borrow inside `PipeSinks`.
-        state: CacheState<'a>,
+        state: Box<CacheState<'a>>,
     },
     Uncached {
         /// `Some` iff the reporter suggested piped stdio. `None` means the
@@ -111,6 +115,18 @@ struct CacheState<'a> {
     /// output inference needs it. Parts are borrowed in place during the
     /// wait/join; the struct is never moved out.
     tracking: Tracking<'a>,
+    /// The files the task's output globs matched before it started, to tell
+    /// the files it writes from those (see
+    /// [`cache_update::stamp_globbed_outputs`]).
+    outputs_before: Option<Stamps>,
+    /// The files the task's configurations owned, as recorded, before it
+    /// started, to tell what the run does to them (see
+    /// [`ExecutionCache::intact_outputs`]).
+    intact_outputs: IntactOutputs,
+    /// A time before the task started, to tell the files and folders it
+    /// makes from those that were there. `None` if the file system gave
+    /// none.
+    reference: Option<Reference>,
 }
 
 /// The IPC server's driver future: resolves with the recorded reports after
@@ -167,6 +183,9 @@ impl<'a> ExecutionMode<'a> {
         cache_metadata: Option<&'a CacheMetadata>,
         stdio_config: StdioConfig,
         globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+        cache: &ExecutionCache,
+        workspace_root: &AbsolutePath,
+        reference: Option<Reference>,
     ) -> Result<Self, ExecutionError> {
         let Some(metadata) = cache_metadata else {
             return Ok(Self::Uncached {
@@ -196,9 +215,21 @@ impl<'a> ExecutionMode<'a> {
         let tracking =
             Tracking { fspy, ipc_envs: ipc_envs.collect(), ipc_server_fut: driver, stop_accepting };
 
+        // Last, so nothing comes between these and the task's start.
+        let intact_outputs = cache.intact_outputs(metadata, workspace_root);
+        let outputs_before = cache_update::stamp_globbed_outputs(metadata, workspace_root);
+
         Ok(Self::Cached {
             pipe_writers: stdio_config.writers,
-            state: CacheState { metadata, globbed_inputs, std_outputs: Vec::new(), tracking },
+            state: Box::new(CacheState {
+                metadata,
+                globbed_inputs,
+                std_outputs: Vec::new(),
+                tracking,
+                outputs_before,
+                intact_outputs,
+                reference,
+            }),
         })
     }
 
@@ -261,7 +292,7 @@ impl<'a> ExecutionMode<'a> {
                     tracing::warn!(?e, "IPC server failed; cache will not be updated");
                 }
                 Ok(RunOutcome::Cached {
-                    state: Box::new(state),
+                    state,
                     outcome: wait_result?,
                     ipc_result: join_result.map(Recorder::into_reports),
                 })
@@ -494,7 +525,8 @@ async fn run(
             let mut stdio_config = reporter.start(&CacheStatus::Hit {
                 replayed_duration: hit.value.duration,
                 source: hit.source,
-                restores_outputs: hit.value.output_archive.is_some(),
+                restores_outputs: hit.value.output_archive.is_some() || hit.removes_outputs,
+                unchecked: hit.unchecked.clone(),
                 baseline: hit.baseline.clone(),
             });
             if run_kind == RunKind::Dry {
@@ -506,18 +538,19 @@ async fn run(
             }
             return Ok(replay_cache_hit(
                 &mut stdio_config,
-                hit,
+                *hit,
                 cache,
                 metadata,
                 workspace_root,
                 cache_dir,
                 program_name,
-            )
-            .await);
+            ));
         }
-        CacheLookup::Miss { miss, globbed_inputs } => {
-            let stdio_config = reporter.start(&CacheStatus::Miss(miss.clone()));
-            (stdio_config, LiveSpawnCacheStatus::Miss(miss), globbed_inputs)
+        CacheLookup::Miss { missed, globbed_inputs } => {
+            // The task starts with the reason the lookup has. One still on
+            // its way goes with the outcome, for the run's summary.
+            let stdio_config = reporter.start(&CacheStatus::Miss(missed.miss.clone()));
+            (stdio_config, LiveSpawnCacheStatus::Miss(missed), globbed_inputs)
         }
         CacheLookup::Disabled => {
             let stdio_config =
@@ -537,8 +570,25 @@ async fn run(
         outcome: SpawnLeafOutcome::SpawnError(err),
     };
 
+    // Whether a run made a file or a folder goes by its creation time,
+    // against a time taken before the task starts. A task whose outputs are
+    // inferred may carry state from run to run in a file it reads and
+    // writes, and a tool that empties its output folder may make the folder
+    // anew.
+    let reference = match cache_metadata {
+        Some(_) => Reference::take(cache_dir).await,
+        None => None,
+    };
+
     // 4. Fold the cache/fspy/stdio decisions into the typed mode.
-    let mode = match ExecutionMode::build(cache_metadata, stdio_config, globbed_inputs) {
+    let mode = match ExecutionMode::build(
+        cache_metadata,
+        stdio_config,
+        globbed_inputs,
+        cache,
+        workspace_root,
+        reference,
+    ) {
         Ok(mode) => mode,
         Err(err) => return Err(spawn_err(spawn_cache_status, err)),
     };
@@ -557,12 +607,10 @@ async fn run(
 
     // Non-zero exit: cache is never updated.
     let exit_status = run_outcome.exit_status();
-    if !exit_status.success() {
-        return Ok(SpawnReport::Spawned {
-            cache_status: spawn_cache_status,
-            outcome: SpawnLeafOutcome::Failed { exit_code: non_zero_exit_code(exit_status) },
-        });
-    }
+    let failed = |cache_status| SpawnReport::Spawned {
+        cache_status,
+        outcome: SpawnLeafOutcome::Failed { exit_code: non_zero_exit_code(exit_status) },
+    };
 
     // 7. Decide the cache update (only when we were in `Cached` mode). Cache
     //    update errors do not affect `SpawnOutcome` or fast-fail (the process
@@ -572,6 +620,21 @@ async fn run(
         RunOutcome::Cached { state, outcome, ipc_result } => {
             #[cfg(not(fspy))]
             let _ = outcome;
+            // The files a failed run wrote are recorded too, as a failed
+            // run's, so what the run left is read whatever its exit status.
+            let observed = cache_update::observe(
+                cache,
+                workspace_root,
+                cache_dir,
+                &state,
+                #[cfg(fspy)]
+                outcome.path_accesses.as_ref(),
+                ipc_result.as_ref().ok(),
+                !exit_status.success(),
+            );
+            if !exit_status.success() {
+                return Ok(failed(spawn_cache_status));
+            }
             // Extract reports, or short-circuit when the IPC server failed. An
             // Err here means reports may be incomplete: caching this run would
             // risk stale inputs/outputs, so skip all cache-related computation.
@@ -599,10 +662,14 @@ async fn run(
                 #[cfg(fspy)]
                 outcome.path_accesses.as_ref(),
                 Some(&reports),
+                observed,
                 duration,
                 &stop_token,
             )
             .await
+        }
+        RunOutcome::Uncached { .. } if !exit_status.success() => {
+            return Ok(failed(spawn_cache_status));
         }
         RunOutcome::Uncached { .. } => {
             // Caching was disabled for this task.
@@ -623,10 +690,10 @@ async fn run(
 enum CacheLookup<'a> {
     /// Cache hit — the cached entry to replay, where it came from, and the
     /// metadata that looked it up.
-    Hit { hit: CacheHit, metadata: &'a CacheMetadata },
+    Hit { hit: Box<CacheHit>, metadata: &'a CacheMetadata },
     /// Cache miss — the detailed reason (`NotFound`, `Changed`, or a failed
-    /// remote read).
-    Miss { miss: CacheMiss, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
+    /// remote read), and where a later one arrives.
+    Miss { missed: Missed, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
     /// Caching is disabled for this task (no cache metadata).
     Disabled,
 }
@@ -689,11 +756,11 @@ async fn lookup_cache<'a>(
         )
         .await
     {
-        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit, metadata: cache_metadata }),
+        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit: Box::new(hit), metadata: cache_metadata }),
         // Unless the lookup was cancelled, its checks have finished and
         // dropped their references, so the inputs aren't copied.
-        Ok(Some(Err(miss))) => {
-            Ok(CacheLookup::Miss { miss, globbed_inputs: Arc::unwrap_or_clone(globbed_inputs) })
+        Ok(Some(Err(missed))) => {
+            Ok(CacheLookup::Miss { missed, globbed_inputs: Arc::unwrap_or_clone(globbed_inputs) })
         }
         Ok(None) => Err(SpawnReport::Cancelled),
         Err(err) => Err(SpawnReport::FailedBeforeStart(ExecutionError::Cache {
@@ -705,7 +772,7 @@ async fn lookup_cache<'a>(
 
 /// Phase 3 (cache hit): replay the captured stdout/stderr and restore the
 /// output files.
-async fn replay_cache_hit(
+fn replay_cache_hit(
     stdio_config: &mut StdioConfig,
     hit: CacheHit,
     cache: &ExecutionCache,
@@ -726,7 +793,7 @@ async fn replay_cache_hit(
     // Failure here means the archive is missing or unreadable, or its files
     // can't be written. The task fails because the cache promised the
     // outputs would be restored.
-    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root, cache_dir).await {
+    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root, cache_dir) {
         let error = match hit.source {
             CacheHitSource::Local => {
                 ExecutionError::LocalCacheRestore { program_name: program_name.into(), source: err }

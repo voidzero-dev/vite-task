@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crossSpawn from 'cross-spawn';
-import { defaultRequestToken } from './github.ts';
+import { defaultRequestToken, runEnvironment } from './github.ts';
 import {
   logFile,
   serverFile,
@@ -21,7 +21,7 @@ import {
 } from './state.ts';
 
 const usage =
-  'Usage: remote-cache-server start [--entries-per-key N] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
+  'Usage: remote-cache-server start [--entries-per-key N] [--pull-requests] [--old-server] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--hold-manifests-until PATH] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
 const directory = resolve(stateDirectory);
 
 function fail(message: string): never {
@@ -78,15 +78,31 @@ function printRequests(lines: string[]): void {
 }
 
 async function start(argv: string[]): Promise<void> {
-  // The daemon takes the number of entries per key after the directory.
-  const [option, entriesPerKey] = argv;
-  if (
-    argv.length > 0 &&
-    (argv.length !== 2 || option !== '--entries-per-key' || !/^[1-9]\d*$/.test(entriesPerKey!))
-  ) {
-    fail(usage);
+  let entriesPerKey: string | undefined;
+  let pullRequests = false;
+  let oldServer = false;
+  let index = 0;
+  while (index < argv.length) {
+    const value = argv[index + 1];
+    if (argv[index] === '--entries-per-key' && value !== undefined && /^[1-9]\d*$/.test(value)) {
+      entriesPerKey = value;
+      index += 2;
+    } else if (argv[index] === '--pull-requests') {
+      pullRequests = true;
+      index += 1;
+    } else if (argv[index] === '--old-server') {
+      oldServer = true;
+      index += 1;
+    } else {
+      fail(usage);
+    }
   }
-  const options = argv.length > 0 ? [entriesPerKey!] : [];
+  // The daemon takes these after the directory.
+  const options = [
+    entriesPerKey ?? 'default',
+    pullRequests ? 'pull-requests' : 'pushes',
+    oldServer ? 'old-server' : 'current-server',
+  ];
   if (existsSync(serverFile(directory))) fail('a backend is already running here.');
   mkdirSync(directory, { recursive: true });
   const log = openSync(logFile(directory), 'a');
@@ -150,6 +166,7 @@ async function run(argv: string[]): Promise<void> {
   const requiredHeaders: RequiredHeader[] = [];
   let holdStores = 0;
   let releaseAfterFetches = 0;
+  let holdManifestsUntil: string | null = null;
   let summary = false;
   let index = 0;
   while (index < argv.length) {
@@ -172,6 +189,12 @@ async function run(argv: string[]): Promise<void> {
     } else if (arg === '--release-after-fetches') {
       releaseAfterFetches = parsePositiveInt(argv[index + 1]);
       index += 2;
+    } else if (arg === '--hold-manifests-until') {
+      const path = argv[index + 1];
+      if (path === undefined) fail(usage);
+      // The backend runs in another directory.
+      holdManifestsUntil = resolve(path);
+      index += 2;
     } else if (arg === '--summary') {
       summary = true;
       index += 1;
@@ -190,6 +213,7 @@ async function run(argv: string[]): Promise<void> {
     alwaysFail.length > 0 ||
     requiredHeaders.length > 0 ||
     holdStores > 0 ||
+    holdManifestsUntil !== null ||
     summary;
   if (hasRunConfig) {
     const config: RunConfig = {
@@ -198,15 +222,27 @@ async function run(argv: string[]): Promise<void> {
       requiredHeaders,
       holdStores,
       releaseAfterFetches,
+      holdManifestsUntil,
       summary,
     };
     await control(info, '/configure', 'unknown request', config);
   }
-  const env: NodeJS.ProcessEnv = { ...process.env, VP_REMOTE_CACHE_URL: info.url };
+  const env: NodeJS.ProcessEnv = {
+    // A task waits for its miss reason however long this machine takes, so
+    // the reason a snapshot shows doesn't depend on its speed. With held
+    // manifests the tasks start without their reasons, as outside the tests,
+    // and the run waits for them when it ends, however long that takes.
+    ...(holdManifestsUntil === null
+      ? { VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_MISS_REASON: '1' }
+      : { VP_RUN_INTERNAL_REMOTE_CACHE_AWAIT_LATE_MISS_REASONS: '1' }),
+    ...process.env,
+    VP_REMOTE_CACHE_URL: info.url,
+  };
   if (githubActions) {
     // As in a GitHub Actions job with `id-token: write`.
     env['ACTIONS_ID_TOKEN_REQUEST_URL'] = info.tokenRequestUrl;
     env['ACTIONS_ID_TOKEN_REQUEST_TOKEN'] ??= defaultRequestToken;
+    Object.assign(env, runEnvironment(env['ACTIONS_ID_TOKEN_REQUEST_TOKEN']));
   }
   // Ctrl-C is left to the command.
   process.on('SIGINT', () => {});

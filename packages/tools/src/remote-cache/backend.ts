@@ -49,7 +49,8 @@ async function bundle(main: string): Promise<string> {
  * Like a deployment, the database has every migration applied, and the
  * namespace is registered for `endpoint` and the repository `registered`. It
  * keeps the newest `entriesPerKey` entries of each key, or the Worker's
- * default number. The
+ * default number. It takes uploads from pushes to the registered branch, and
+ * with `pullRequests` also from pull requests that target it. The
  * Worker fetches GitHub's key set to verify upload tokens, and gets one with
  * `key` instead. Any other outbound request fails.
  */
@@ -58,6 +59,7 @@ export async function startBackend({
   directory,
   endpoint,
   entriesPerKey,
+  pullRequests,
   key,
   registered,
 }: {
@@ -65,6 +67,7 @@ export async function startBackend({
   directory: string;
   endpoint: string;
   entriesPerKey: number | undefined;
+  pullRequests: boolean;
   key: TrustedKey;
   registered: typeof repository;
 }): Promise<Backend> {
@@ -118,6 +121,7 @@ export async function startBackend({
       repository_owner_id: registered.ownerId,
       branch: registered.branch,
       ...(entriesPerKey === undefined ? {} : { entries_per_key: entriesPerKey }),
+      ...(pullRequests ? { pull_requests: 1 } : {}),
     };
     const columns = Object.keys(scope);
     await database

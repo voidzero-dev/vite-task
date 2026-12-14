@@ -11,7 +11,7 @@ rust-version.workspace = true
 base64 = { workspace = true }
 bytes = { workspace = true }
 ciborium = { workspace = true }
-reqwest = { workspace = true, features = ["multipart", "stream", "system-proxy"] }
+reqwest = { workspace = true, features = ["http2", "multipart", "stream", "system-proxy"] }
 serde = { workspace = true, features = ["derive"] }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }

@@ -1,0 +1,57 @@
+{
+  "tasks": {
+    "build": {
+      "command": "vtt fs rm dist/{TARGET} copy targets/{TARGET} dist/{TARGET}",
+      "cache": { "env": ["TARGET"] }
+    },
+    "flat": {
+      "command": "vtt fs mkdir flat copy targets/{TARGET}/index.txt flat/{TARGET}.txt copy targets/common.txt flat/common.txt",
+      "cache": { "env": ["TARGET"] }
+    },
+    "mode": {
+      "command": "vtt fs rm out copy modes/{MODE} out",
+      "cache": { "env": ["MODE"] }
+    },
+    "layout": {
+      "command": "vtt fs rm site/{STALE} copy layouts/{TARGET} site",
+      "cache": { "env": ["TARGET", "STALE"] }
+    },
+    "site": {
+      "command": "vtt fs rm site/{STALE} copy layouts/{TARGET} site",
+      "cache": { "env": ["TARGET", "STALE"], "input": ["layouts/**"] }
+    },
+    "log": {
+      "command": "vtt fs copy state logs rename logs/ok.txt logs/done.txt",
+      "cache": true
+    },
+    "emit": {
+      "command": "vtt fs copy targets/client emitted",
+      "cache": true
+    },
+    "bundle": {
+      "command": "vtt fs rm dist/{TARGET} copy bundles/{TARGET}-{MODE} dist/{TARGET}",
+      "cache": { "env": ["TARGET", "MODE"] }
+    },
+    "page": {
+      "command": "vtt fs rm-listed clean.txt copy modes/{MODE} pages",
+      "cache": { "env": ["MODE"] }
+    },
+    "empty": {
+      "command": "vtt fs mkdir web clean web write web/index.txt {MODE} write web/{MODE}.txt {MODE}",
+      "cache": { "env": ["MODE"], "input": [{ "auto": true }, "!web", "!web/**"] }
+    },
+    "pick": {
+      "command": "vtt fs copy-listed target.txt picked",
+      "cache": true
+    },
+    "optional": {
+      "command": "vtt fs rm maps copy-listed emit.txt maps",
+      "cache": { "input": ["emit.txt", "sources/**"], "output": ["maps/**"] }
+    },
+    "after-optional": {
+      "command": "vtt print checked",
+      "dependsOn": ["optional"],
+      "cache": { "input": ["maps/**"] }
+    }
+  }
+}
