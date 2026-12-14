@@ -9,8 +9,9 @@ use std::{
 
 use fspy::PathAccess;
 use test_log::test;
-use test_utils::assert_contains;
+use test_utils::{assert_contains, assert_includes};
 use tokio::fs;
+use tokio_util::sync::CancellationToken;
 
 #[test(tokio::test)]
 async fn spawn_sh_shebang() -> anyhow::Result<()> {
@@ -38,6 +39,27 @@ async fn spawn_sh_shebang() -> anyhow::Result<()> {
 
     assert_contains(&accesses, Path::new(&shebang_script_path), PathAccess::Read);
     assert_contains(&accesses, Path::new("/hello"), PathAccess::Read);
+
+    Ok(())
+}
+
+/// fspy resolves the program it spawns itself, so it records what that reads,
+/// as it does for the execs it traces.
+#[test(tokio::test)]
+async fn spawn_root_shebang_script() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let script_path = tmp_dir.path().join("root_shebang.sh");
+    fs::write(&script_path, "#!/bin/sh\necho ok\n").await?;
+    fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    let mut command = fspy::Command::new(&script_path);
+    command.stdout(Stdio::null());
+    let termination = command.spawn(CancellationToken::new()).await?.wait_handle.await?;
+    assert!(termination.status.success());
+    let accesses = termination.path_accesses?;
+
+    assert_contains(&accesses, &script_path, PathAccess::Read);
+    assert_includes(&accesses, Path::new("/bin/sh"), PathAccess::Read);
 
     Ok(())
 }
