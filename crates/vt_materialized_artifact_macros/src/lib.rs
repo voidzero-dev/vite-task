@@ -7,27 +7,18 @@
 //! `cargo:rustc-env`. Either way the content hash must be computed here, at
 //! macro-expansion time.
 //!
-//! # Why `proc_macro::tracked`
+//! # Keeping the hash and the bytes in sync
 //!
 //! The hash and the embedded bytes are two reads of the same file through
 //! different mechanisms: this macro reads it to hash, and the emitted
-//! `include_bytes!` reads it to embed. Today both stay in sync because
-//! expansion reruns on every compilation, and the emitted
-//! `include_bytes!(env!(…))` registers the file and env var in dep-info. But
-//! a future compiler that caches proc-macro expansions keyed on input tokens
-//! would serve a stale hash next to fresh bytes — a silent mismatch that
-//! ships. The [`tracked`] calls declare this macro's reads to the compiler
-//! so any such cache invalidates correctly. They are load-bearing, not
-//! defensive: do not remove them.
-//!
-//! [`tracked`]: proc_macro::tracked
+//! `include_bytes!` reads it to embed. They stay in sync because rustc
+//! expands this macro every time it compiles the consuming crate, and the
+//! emitted `include_bytes!(env!(…))` puts both the file and the env var in
+//! dep-info, so Cargo recompiles the crate (and so reruns this macro) when
+//! either changes.
 
-#![feature(proc_macro_tracked_env)]
-#![feature(proc_macro_tracked_path)]
+use std::{env, fs};
 
-use std::fs;
-
-use proc_macro::tracked;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{
@@ -47,8 +38,8 @@ use syn::{
 /// Expands to `Artifact::__new(name, include_bytes!(env!(env_var)), "<hash>")`
 /// with the xxh3-128 hex of the file computed during expansion. The expansion
 /// deliberately re-references the env var and file through `env!` +
-/// `include_bytes!` — embedding needs them anyway, and they double as
-/// dep-info registration alongside the `proc_macro::tracked` calls.
+/// `include_bytes!` — embedding needs them anyway, and they register both in
+/// dep-info (see the crate docs for why that matters).
 ///
 /// When the env var is unset the expansion branches on `cfg(rust_analyzer)`:
 /// under rust-analyzer (which never has artifact-dep env vars) it is a
@@ -68,13 +59,7 @@ pub fn artifact(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 fn expand(input: proc_macro::TokenStream) -> syn::Result<TokenStream> {
     let Args { name, env_var } = syn::parse(input)?;
 
-    // `tracked::env_var` both reads the var and declares the read to the
-    // compiler (see crate docs for why that declaration matters).
-    let (content, hash, guard) = if let Ok(file_path) = tracked::env_var(env_var.value()) {
-        // Declare the file read before attempting it: the dependency must
-        // be registered even if the read fails, so a later fix to the file
-        // retriggers this macro.
-        tracked::path(&file_path);
+    let (content, hash, guard) = if let Ok(file_path) = env::var(env_var.value()) {
         let bytes = fs::read(&file_path).map_err(|err| {
             syn::Error::new(
                 env_var.span(),
