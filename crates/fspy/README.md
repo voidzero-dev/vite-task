@@ -2,18 +2,15 @@
 
 Run a command and capture all the paths it tries to access.
 
-## macOS/Linux (glibc) implementation
+## Linux implementation
 
-It uses `DYLD_INSERT_LIBRARIES` on macOS and `LD_PRELOAD` on Linux to inject a shared library that intercepts file system calls.
-The injection process is almost identical on both platforms other than the environment variable name. The implementation is in `src/unix`.
+`fspy` spawns the freestanding launcher in `fspy_preload_linux` in place of the program. The launcher loads the program in-process with `fspy_elf_loader` and traps its file system syscalls with a seccomp `SIGSYS` filter, recording them into the shared-memory channel (`fspy_shared::ipc::channel`). Dynamic, static, glibc and musl programs are tracked the same way, and a traced `execve` runs the new program through the launcher again. The implementation is in `src/linux`.
 
-## Linux-specific implementation for fully static binaries
+When seccomp is unavailable, such as in a sandbox that blocks it, the program runs untracked and `fspy` reports `TrackingIncomplete::SeccompInstallFailed`.
 
-For fully static binaries (such as `esbuild`), `LD_PRELOAD` does not work. In this case, `seccomp_unotify` is used to intercept direct system calls. The handler is implemented in `src/unix/syscall_handler`. It records accesses into the same shared-memory channel as the preload library (`fspy_shared::ipc::channel`).
+## macOS implementation
 
-## Linux musl implementation
-
-On musl targets, only `seccomp_unotify`-based tracking is used (no preload library).
+It uses `DYLD_INSERT_LIBRARIES` to inject a shared library that intercepts file system calls. The implementation is in `src/macos`.
 
 ## Windows implementation
 
@@ -27,4 +24,4 @@ The unified interface of `Command` is in `src/command.rs`.
 
 ## Preload Libraries
 
-`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`, `Detours` all require a shared library to be injected. The shared libraries of macOS/Linux are in the `fspy_preload_unix` crate, and the shared library of Windows is in the `fspy_preload_windows` crate.
+`DYLD_INSERT_LIBRARIES` and `Detours` require a shared library to be injected. The shared library of macOS is in the `fspy_preload_macos` crate, and the shared library of Windows is in the `fspy_preload_windows` crate. The Linux launcher is in the `fspy_preload_linux` crate.

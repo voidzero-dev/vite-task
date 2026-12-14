@@ -27,6 +27,8 @@ mod mapping;
 pub mod sigsys;
 mod stack;
 
+pub use image::is_native_executable;
+
 /// Loads an ELF executable into the current process and enters it.
 ///
 /// Takes ownership of a private executable descriptor and closes it after

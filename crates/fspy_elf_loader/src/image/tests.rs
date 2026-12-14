@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn recognizes_native_executable_headers() {
+    let native = std::fs::read("/proc/self/exe").unwrap();
+    assert!(is_native_executable(&native[..EHDR_SIZE]));
+    assert!(!is_native_executable(&native[..EHDR_SIZE - 1]));
+    assert!(!is_native_executable(b"#!/bin/sh\n"));
+
+    // ELF64 header offsets of `e_type` and `e_machine`.
+    let with_field = |offset: usize, value: u16| {
+        let mut header = native[..EHDR_SIZE].to_vec();
+        header[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        header
+    };
+    assert!(!is_native_executable(&with_field(16, abi::ET_REL)));
+    assert!(!is_native_executable(&with_field(18, abi::EM_RISCV)));
+}
+
+#[test]
 fn zeroes_the_entire_last_file_page_and_anonymous_bss() {
     let page = fspy_nostd::param::page_size();
     // Exercise both direct writes and temporarily writable pages. The final

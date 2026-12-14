@@ -9,6 +9,9 @@ publish = false
 # the environment iterator usable without `alloc` or `std`.
 bstr = { workspace = true }
 bitflags = { workspace = true }
+# `CStr<'_, Thin>` travels in wincode payloads such as the Linux launch
+# description.
+wincode = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }

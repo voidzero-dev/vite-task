@@ -2,8 +2,12 @@ pub mod error;
 
 mod ipc;
 
-#[cfg(unix)]
-#[path = "./unix/mod.rs"]
+#[cfg(target_os = "linux")]
+#[path = "./linux/mod.rs"]
+mod os_impl;
+
+#[cfg(target_os = "macos")]
+#[path = "./macos/mod.rs"]
 mod os_impl;
 
 #[cfg(target_os = "windows")]
