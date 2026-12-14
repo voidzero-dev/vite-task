@@ -6,7 +6,7 @@ use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_nostd::{CStr, CWD, Thin};
 use fspy_nostd_alloc::{CString, pooled_bump};
 use fspy_shared::ipc::{AccessMode, IpcPath};
-use linux_raw_sys::general::{AT_FDCWD, O_ACCMODE, O_RDWR, O_WRONLY, open_how};
+use linux_raw_sys::general::{AT_FDCWD, O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, open_how};
 use syscalls::Sysno;
 
 use crate::launcher::runtime;
@@ -91,6 +91,11 @@ fn send(mode: AccessMode, path: &[u8]) {
 }
 
 const fn open_mode(flags: u32) -> AccessMode {
+    // An `O_PATH` open only looks the file up, like `stat`, and the kernel
+    // ignores its access mode.
+    if flags & O_PATH != 0 {
+        return AccessMode::Read;
+    }
     match flags & O_ACCMODE {
         O_RDWR => AccessMode::ReadWrite,
         O_WRONLY => AccessMode::Write,

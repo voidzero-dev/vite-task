@@ -13,6 +13,7 @@ pub(super) const O_RDWR: u32 = libc::O_RDWR.cast_unsigned();
 pub(super) const O_CREAT: u32 = libc::O_CREAT.cast_unsigned();
 pub(super) const O_EXCL: u32 = libc::O_EXCL.cast_unsigned();
 pub(super) const O_CLOEXEC: u32 = libc::O_CLOEXEC.cast_unsigned();
+pub(super) const O_NOFOLLOW: u32 = libc::O_NOFOLLOW.cast_unsigned();
 pub(super) const AT_REMOVEDIR: u32 = libc::AT_REMOVEDIR.cast_unsigned();
 pub(super) const X_OK: u32 = libc::X_OK.cast_unsigned();
 pub(super) type ModeBits = libc::mode_t;
