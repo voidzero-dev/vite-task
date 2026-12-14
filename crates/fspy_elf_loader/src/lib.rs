@@ -24,6 +24,7 @@ use linux_raw_sys::auxvec::AT_PAGESZ;
 
 mod image;
 mod mapping;
+mod records;
 pub mod sigsys;
 mod stack;
 
@@ -55,8 +56,11 @@ pub use image::is_native_executable;
 /// (`ET_EXEC`) images are supported, with or without `PT_INTERP`.
 /// Fixed-address images must not overlap any existing process mappings.
 /// The new stack has a fixed 8 MiB capacity and a guard page. Existing loader
-/// mappings, the old stack, and kernel process metadata (including `/proc`
-/// identity and `brk`) are retained. This does not emulate a complete exec.
+/// mappings and the old stack are retained. Where the kernel allows it, the
+/// `/proc` records of the code, stack, argument and environment strings, and
+/// auxiliary vector describe the program; the `exe` link, the process name,
+/// and the data and `brk` records stay as they were. This does not emulate a
+/// complete exec.
 /// Processor-specific GNU properties are not applied.
 ///
 /// # Safety
@@ -110,7 +114,7 @@ pub unsafe fn exec_elf<'a>(
     let executable_image = executable.map(page_size);
     let interpreter_image = interpreter.as_ref().map(|file| file.map(page_size));
     // SAFETY: the caller supplies live auxiliary payloads from this process.
-    let stack = unsafe {
+    let (stack, strings) = unsafe {
         stack::build(
             execfn,
             argv,
@@ -130,6 +134,8 @@ pub unsafe fn exec_elf<'a>(
     // so Rust destructors cannot unmap code the target is about to use.
     drop(interpreter);
     drop(executable);
+    // SAFETY: `stack::build` laid out the stack.
+    unsafe { records::publish(&executable_image.code, stack, &strings) };
     executable_image.retain();
     if let Some(image) = interpreter_image {
         image.retain();
