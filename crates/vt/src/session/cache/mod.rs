@@ -155,6 +155,12 @@ pub struct CacheEntryValue {
     /// result's key gives it (see [`model::archive_name`]). `None` if no
     /// output files were produced.
     pub output_archive: Option<Str>,
+    /// The files and symbolic links that the archive holds, sorted by path.
+    /// Empty without an archive, and for an archive of empty folders alone.
+    /// A lookup checks the result against the files in the worktree by this
+    /// list, so it reads no archive, and it downloads the archive of a
+    /// remote result only once the result is taken. `vp run -vv` lists it.
+    pub output_files: Vec<RelativePathBuf>,
     /// The files that the run left in place, each with the hash of its
     /// content, computed as an input file's is: a failed run of the same
     /// configuration wrote them, this run left them as they were, and the
@@ -219,27 +225,10 @@ pub struct BaselineDetails {
     /// Its inputs, by path, with what is checked: the files it matched or
     /// read, the folders it opened, and the paths it found missing.
     pub inputs: BTreeMap<RelativePathBuf, BaselinePath>,
-    /// The output files a hit restores. `None` when its archive couldn't be
-    /// read.
-    pub outputs: Option<BaselineOutputs>,
-}
-
-/// The output files of a cached run, which a hit restores.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BaselineOutputs {
-    /// The files, sorted. Empty when the run has no outputs.
-    Listed(Vec<Str>),
-    /// The run has outputs, but in an archive in the remote cache that wasn't
-    /// downloaded, as in a dry run, so they can't be listed.
-    NotDownloaded,
-}
-
-/// The files in the output archive at `path`, or `None` if it can't be read.
-fn list_outputs(path: &AbsolutePath) -> Option<BaselineOutputs> {
-    archive::list_output_files(path)
-        .inspect_err(|err| tracing::debug!(?err, "failed to list the outputs"))
-        .ok()
-        .map(BaselineOutputs::Listed)
+    /// The output files a hit restores, sorted, as the cached run's result
+    /// names them (see [`CacheEntryValue::output_files`]). Empty when the
+    /// run has no outputs.
+    pub outputs: Vec<Str>,
 }
 
 /// What a cached run recorded of a path it depends on.
@@ -264,22 +253,12 @@ pub struct CacheHit {
     pub baseline: Option<Arc<BaselineDetails>>,
     /// The records the hit used.
     pub(crate) located: Located,
-    /// The files of the result's archive, if the lookup listed them: the
-    /// restore then doesn't read the archive for them again.
-    pub(crate) archive_files: Option<Vec<RelativePathBuf>>,
     /// In a dry run, whether a hit of the result removes a file from the
     /// worktree though the result has no archive to restore (see
     /// [`owned::removes_any`]): the plan of the dry run counts such a hit
     /// as a step that writes files. A real run doesn't ask, and its hit
     /// leaves this unset.
     pub removes_outputs: bool,
-    /// In a dry run, what may keep a real run from taking the hit: the
-    /// result is in the remote cache, a check of it against the worktree
-    /// needs the files of its archive, which a dry run doesn't download,
-    /// and without them the check refuses the result (see
-    /// [`Lookup::refused_in_tree`]). A real run downloads the archive and
-    /// then takes the result or runs the task.
-    pub unchecked: Option<Comparison>,
 }
 
 /// The cache a hit came from.
@@ -624,7 +603,7 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
 /// Bump this whenever any of them changes in an incompatible way.
 ///
 /// The version names the folder of the results (see
-/// [`cache_schema_dir_name`], e.g. `v30`) and is hashed into every record's
+/// [`cache_schema_dir_name`], e.g. `v31`) and is hashed into every record's
 /// key (see [`model`]). Vite+ builds that pin different versions never open
 /// each other's database and share no remote entries: each keeps its own
 /// cache warm across branch switches, and a cache from a different version is
@@ -634,9 +613,9 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
 /// The worktree records have a version and a folder of their own (see
 /// [`owned::WORKTREE_RECORDS_VERSION`]), so a new cache version keeps them:
 /// its runs still know which files in a tree the task runner put there.
-const CACHE_SCHEMA_VERSION: u32 = 30;
+const CACHE_SCHEMA_VERSION: u32 = 31;
 
-/// Name of the per-version subdirectory (e.g. `v30`) under the task-cache
+/// Name of the per-version subdirectory (e.g. `v31`) under the task-cache
 /// directory that holds the database and output archives for the current
 /// [`CACHE_SCHEMA_VERSION`].
 pub fn cache_schema_dir_name() -> Str {
@@ -964,39 +943,34 @@ impl Lookup {
     /// result's configuration, `config`, lists it as state of the
     /// configuration's last run, and the result accounts for it neither as a
     /// state file, nor as an input, nor as a file its run left in place, nor
-    /// as a file of its archive, `archive`.
+    /// as a file of its archive.
     fn uncovered_state(
         &self,
         store: &LocalStore,
         worktree: &str,
         config: &Digest,
         value: &CacheEntryValue,
-        archive: &ArchiveFiles,
     ) -> Option<RelativePathBuf> {
         let record = self.record_of(store, worktree, config)?;
-        uncovered_state(&record, value, &self.validation.workspace_root, archive)
+        uncovered_state(&record, value, &self.validation.workspace_root)
     }
 
     /// The folder that keeps the lookup from taking `value`, if one does
     /// (see [`owned::unsettled_folder`]): it holds an output of a
     /// configuration of the task, the result's own or another, that the
-    /// result's archive, `archive`, doesn't hold and that the result's run
-    /// tells nothing about. `config` names the result's configuration.
-    ///
-    /// The archive is read only when a file in the worktree is left to
-    /// settle.
+    /// result's archive doesn't hold and that the result's run tells nothing
+    /// about. `config` names the result's configuration.
     fn unsettled_folder(
         &self,
         store: &LocalStore,
         worktree: &str,
         config: &Digest,
         value: &CacheEntryValue,
-        archive: &ArchiveFiles,
     ) -> Option<RelativePathBuf> {
         let is_input = |path: &RelativePathBuf| value.names_input(path);
         let result = value.restored(&is_input);
         let unsettled = self.settle(store, worktree, config, |records, filter| {
-            owned::unsettled_folder(records, filter, result, || archive.get())
+            owned::unsettled_folder(records, filter, result, &value.output_files)
         });
         unsettled.flatten()
     }
@@ -1004,20 +978,13 @@ impl Lookup {
     /// Whether a hit of `value` removes a file from `worktree` though it
     /// restores none (see [`owned::removes_any`]): `value` has no archive,
     /// and its run removed a file that a configuration of the task, the
-    /// result's own or another, has recorded there. `archive` is the
-    /// result's archive.
+    /// result's own or another, has recorded there.
     ///
     /// Only the plan of a dry run has a use for the answer: a step that
     /// waits on such a hit may find other files than the ones that are
     /// there now. So the lookup of a real run looks for none, and the
     /// answer is `false` there.
-    fn removes_outputs(
-        &self,
-        store: &LocalStore,
-        worktree: &str,
-        value: &CacheEntryValue,
-        archive: &ArchiveFiles,
-    ) -> bool {
+    fn removes_outputs(&self, store: &LocalStore, worktree: &str, value: &CacheEntryValue) -> bool {
         if self.run_kind != RunKind::Dry || value.output_archive.is_some() || value.bound {
             return false;
         }
@@ -1025,7 +992,7 @@ impl Lookup {
         let is_input = |path: &RelativePathBuf| value.names_input(path);
         let result = value.restored(&is_input);
         let removes = self.settle(store, worktree, &config, |records, filter| {
-            owned::removes_any(records, filter, result, || archive.get())
+            owned::removes_any(records, filter, result, &value.output_files)
         });
         removes.unwrap_or(false)
     }
@@ -1071,9 +1038,13 @@ impl Lookup {
     /// What keeps the lookup from taking `value` once its checks passed, if
     /// anything does: state in the workspace that the result doesn't cover
     /// (see [`Self::uncovered_state`]), or a folder (see
-    /// [`Self::unsettled_folder`]). `archive` is the result's archive. A hit
-    /// of a result that is bound to its tree removes nothing, so no folder
-    /// keeps the lookup from taking one.
+    /// [`Self::unsettled_folder`]). A hit of a result that is bound to its
+    /// tree removes nothing, so no folder keeps the lookup from taking one.
+    ///
+    /// The checks go by the files that the result names as its archive's
+    /// (see [`CacheEntryValue::output_files`]). So they read no archive, and
+    /// a result in the remote cache is checked before its archive is
+    /// downloaded.
     ///
     /// The result's configuration is the lookup's key with the envs that the
     /// tools of the result's run asked for, as the run recorded its files
@@ -1083,17 +1054,16 @@ impl Lookup {
         store: &LocalStore,
         worktree: &str,
         value: &CacheEntryValue,
-        archive: &ArchiveFiles,
     ) -> Option<Comparison> {
         let config = self.configuration_of(value)?;
-        if let Some(path) = self.uncovered_state(store, worktree, &config, value, archive) {
+        if let Some(path) = self.uncovered_state(store, worktree, &config, value) {
             let changes = vec![Change::UncoveredState { path }];
             return Some(Comparison::new(changes, Some(value.duration), false));
         }
         if value.bound {
             return None;
         }
-        let folder = self.unsettled_folder(store, worktree, &config, value, archive)?;
+        let folder = self.unsettled_folder(store, worktree, &config, value)?;
         Some(Self::refused(value, folder))
     }
 
@@ -1107,20 +1077,18 @@ impl Lookup {
 
     /// What keeps the lookup from taking `value`, a result in `store` whose
     /// checks gave `checked`, if anything does: a change that the checks
-    /// found, or what [`Self::refused_in_tree`] finds. `archive` is the
-    /// result's archive.
+    /// found, or what [`Self::refused_in_tree`] finds.
     fn refusal(
         &self,
         store: &LocalStore,
         worktree: &str,
         value: &CacheEntryValue,
         checked: Checked,
-        archive: &ArchiveFiles,
     ) -> Option<Comparison> {
         if !checked.changes.is_empty() {
             return Some(Comparison::of_value(value, checked));
         }
-        self.refused_in_tree(store, worktree, value, archive)
+        self.refused_in_tree(store, worktree, value)
     }
 
     /// The strong fingerprint that the selector `digest` gives in the current
@@ -1198,93 +1166,14 @@ pub struct Located {
     endorsement: Option<Endorsement>,
 }
 
-/// The files that the archive at `path` holds, each relative to the
-/// workspace root.
-fn files_of_archive(path: &AbsolutePath) -> anyhow::Result<Vec<RelativePathBuf>> {
-    let listed = archive::list_output_files(path)?;
-    Ok(listed.iter().filter_map(|path| RelativePathBuf::new(path.as_str()).ok()).collect())
-}
-
-/// The files of a result's archive, listed when a lookup first asks for
-/// them and at most once: the checks of one result share the list, and so
-/// does the restore of a hit.
-struct ArchiveFiles {
-    archive: Archive,
-    /// `None` if the archive can't be listed.
-    listed: OnceLock<Option<Vec<RelativePathBuf>>>,
-}
-
-/// Where the archive of a result is.
-enum Archive {
-    /// The result has none.
-    None,
-    /// In the local store, at this path.
-    Stored(AbsolutePathBuf),
-    /// In the remote cache alone: a dry run doesn't download it, so its
-    /// files can't be listed.
-    NotDownloaded,
-}
-
-impl ArchiveFiles {
-    /// The archive of `value`, a result in the store in the folder `dir`.
-    fn of(dir: &AbsolutePath, value: &CacheEntryValue) -> Self {
-        let path = value.output_archive.as_ref().map(|archive| dir.join(archive.as_str()));
-        Self { archive: path.map_or(Archive::None, Archive::Stored), listed: OnceLock::new() }
-    }
-
-    /// The archive of `value`, a result in the remote cache, as a dry run
-    /// has it: a result without an archive holds no file, and the archive
-    /// of any other result isn't downloaded.
-    const fn not_downloaded(value: &CacheEntryValue) -> Self {
-        let archive =
-            if value.output_archive.is_some() { Archive::NotDownloaded } else { Archive::None };
-        Self { archive, listed: OnceLock::new() }
-    }
-
-    fn listed(&self) -> Option<&Vec<RelativePathBuf>> {
-        let list = || match &self.archive {
-            Archive::None => Some(Vec::new()),
-            // An archive that can't be listed fails the restore, which
-            // reports it.
-            Archive::Stored(path) => files_of_archive(path)
-                .inspect_err(|err| tracing::debug!(?err, "failed to list the outputs"))
-                .ok(),
-            Archive::NotDownloaded => None,
-        };
-        self.listed.get_or_init(list).as_ref()
-    }
-
-    /// The files of the archive: none if it can't be listed.
-    fn get(&self) -> &[RelativePathBuf] {
-        self.listed().map_or(&[], Vec::as_slice)
-    }
-
-    /// Whether a check asked for the files of an archive that isn't
-    /// downloaded. It got none, so what it found may differ from what the
-    /// archive's files give: the files that an archive holds only settle
-    /// more, so a check that passes without them passes with them, and one
-    /// that refuses without them may pass.
-    fn asked_without_archive(&self) -> bool {
-        matches!(self.archive, Archive::NotDownloaded) && self.listed.get().is_some()
-    }
-
-    /// The list, if a check asked for it and the archive could be listed.
-    fn into_listed(self) -> Option<Vec<RelativePathBuf>> {
-        self.listed.into_inner().flatten()
-    }
-}
-
 /// The first file under `workspace_root` that `record`, the record of the
 /// configuration of the result `value`, lists as state of the
 /// configuration's last run, carried into it or made by it, and that the
-/// result doesn't account for (see [`state::uncovered`]). `archive` is the
-/// result's archive, which is read only for a file that nothing else in the
-/// result names.
+/// result doesn't account for (see [`state::uncovered`]).
 fn uncovered_state(
     record: &OwnedOutputs,
     value: &CacheEntryValue,
     workspace_root: &AbsolutePath,
-    archive: &ArchiveFiles,
 ) -> Option<RelativePathBuf> {
     let exists =
         |path: &RelativePathBuf| owned::Stamp::of(&workspace_root.join(path.as_str())).is_some();
@@ -1292,7 +1181,7 @@ fn uncovered_state(
         value.state.contains_key(path)
             || value.left_in_place.contains_key(path)
             || value.names_input(path)
-            || archive.get().contains(path)
+            || value.output_files.binary_search(path).is_ok()
     };
     state::uncovered(record.state_files(), exists, covers).cloned()
 }
@@ -1744,18 +1633,13 @@ impl ExecutionCache {
     }
 
     /// With [`FileCheck::AllAndBaseline`], what `vp run -vv` shows of the
-    /// cached run `value`, stored for executions with `key` in the cache
-    /// `source`. A local run's outputs are listed from its archive in `dir`,
-    /// the local store's folder. A remote run's archive isn't downloaded yet,
-    /// so its outputs are [`BaselineOutputs::NotDownloaded`] until a real run
-    /// downloads it. It reads the archive, so lookups call it off the
-    /// scheduler's thread.
+    /// cached run `value`, stored for executions with `key`. The result
+    /// names its outputs, so those of a run in the remote cache are listed
+    /// without its archive.
     fn describe(
         file_check: FileCheck,
         key: &CacheEntryKey,
         value: &CacheEntryValue,
-        source: CacheHitSource,
-        dir: &AbsolutePath,
     ) -> Option<Arc<BaselineDetails>> {
         if file_check != FileCheck::AllAndBaseline {
             return None;
@@ -1796,11 +1680,7 @@ impl ExecutionCache {
             };
             inputs.insert(path.clone(), recorded);
         }
-        let outputs = match (source, &value.output_archive) {
-            (_, None) => Some(BaselineOutputs::Listed(Vec::new())),
-            (CacheHitSource::Remote, Some(_)) => Some(BaselineOutputs::NotDownloaded),
-            (CacheHitSource::Local, Some(archive)) => list_outputs(&dir.join(archive.as_str())),
-        };
+        let outputs = value.output_files.iter().map(|path| Str::from(path.as_str())).collect();
         Some(Arc::new(BaselineDetails { envs, inputs, outputs }))
     }
 
@@ -2206,18 +2086,20 @@ impl ExecutionCache {
             err.context("failed to extract the output archive")
         };
 
-        // The lookup listed the archive if one of its checks needed the
-        // files.
-        let listed;
-        let archive_files = match (&hit.archive_files, &archive_path) {
-            (Some(archive_files), _) => &archive_files[..],
-            (None, Some(archive_path)) => {
-                listed = files_of_archive(archive_path)
-                    .map_err(|err| unpack_failed(archive_path, err))?;
-                &listed[..]
-            }
-            (None, None) => &[],
-        };
+        // The result names the files of its archive, so the restore plans
+        // by them without reading the archive, and the unpacking below fails
+        // on an archive that holds other files. An archive that is gone
+        // fails the restore before a file is removed.
+        if let Some(archive_path) = &archive_path
+            && !archive_path.as_path().exists()
+        {
+            let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+            return Err(unpack_failed(archive_path, missing.into()));
+        }
+        // Without an archive there is no file to restore.
+        if archive_path.is_none() && !hit.value.output_files.is_empty() {
+            anyhow::bail!("the cached result names output files and has no archive");
+        }
         // The run that stored the result recorded its files under the same
         // key and envs.
         let key_bytes = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
@@ -2228,12 +2110,12 @@ impl ExecutionCache {
             &task,
             &config,
             &OutputFilter::new(&cache_metadata.output_config)?,
-            archive_files,
+            &value.output_files,
             value.restored(&is_input),
             workspace_root,
         )?;
         if let Some(archive_path) = &archive_path {
-            archive::extract_output_archive(workspace_root, archive_path)
+            archive::extract_output_archive(workspace_root, archive_path, &value.output_files)
                 .map_err(|err| unpack_failed(archive_path, err))?;
             tracing::debug!(
                 bytes = archive::file_size(archive_path),
@@ -2447,17 +2329,11 @@ fn lookup_local(
                         continue;
                     }
                 };
-                let baseline = ExecutionCache::describe(
-                    lookup.validation.file_check,
-                    &lookup.key,
-                    &value,
-                    CacheHitSource::Local,
-                    store.dir(),
-                );
-                let archive = ArchiveFiles::of(store.dir(), &value);
+                let baseline =
+                    ExecutionCache::describe(lookup.validation.file_check, &lookup.key, &value);
                 // After a refusal the task runs, and its result takes this
                 // one's place.
-                let refusal = lookup.refusal(store, worktree, &value, checked, &archive);
+                let refusal = lookup.refusal(store, worktree, &value, checked);
                 if let Some(refusal) = refusal {
                     stale.get_or_insert(CacheMiss::Changed(refusal.with_baseline(baseline)));
                     continue;
@@ -2465,7 +2341,7 @@ fn lookup_local(
                 let trust = trust.clone();
                 let used = Used { weak: lookup.weak, selector: digest, trust, strong, envs };
                 lookup.set_last_run(store, worktree, last_run.as_ref(), &used)?;
-                let removes_outputs = lookup.removes_outputs(store, worktree, &value, &archive);
+                let removes_outputs = lookup.removes_outputs(store, worktree, &value);
                 return Ok(LocalLookup {
                     outcome: Ok(CacheHit {
                         value,
@@ -2478,9 +2354,7 @@ fn lookup_local(
                             view: None,
                             endorsement: None,
                         },
-                        archive_files: archive.into_listed(),
                         removes_outputs,
-                        unchecked: None,
                     }),
                     computed,
                 });
@@ -2523,13 +2397,7 @@ fn explain_local(
         // it: its class isn't one this run reads, or its archive is gone.
         return Ok(CacheMiss::NotFound);
     }
-    let baseline = ExecutionCache::describe(
-        lookup.validation.file_check,
-        &lookup.key,
-        &value,
-        CacheHitSource::Local,
-        store.dir(),
-    );
+    let baseline = ExecutionCache::describe(lookup.validation.file_check, &lookup.key, &value);
     Ok(CacheMiss::Changed(Comparison::of_value(&value, checked).with_baseline(baseline)))
 }
 
@@ -2821,7 +2689,7 @@ mod tests {
             let filter = OutputFilter::new(&self.output_config).unwrap();
             let records: Vec<&OwnedOutputs> = intact.recorded(config).collect();
             let folder =
-                owned::unsettled_folder(&records, &filter, result.says(), || &result.archived);
+                owned::unsettled_folder(&records, &filter, result.says(), &result.archived);
             folder.map(|folder| Str::from(folder.as_str()))
         }
 
@@ -3548,6 +3416,7 @@ mod tests {
             duration: Duration::ZERO,
             globbed_inputs: inputs.iter().map(|path| (rel(path), 0)).collect(),
             output_archive: None,
+            output_files: Vec::new(),
             left_in_place: left_in_place.iter().map(|path| (rel(path), 0)).collect(),
             told: Told::default(),
             state: state.iter().map(|path| (rel(path), file)).collect(),
@@ -3573,10 +3442,12 @@ mod tests {
         assert!(!read.bound);
     }
 
-    /// The archive of a result, with its files listed already.
-    fn archive_of(files: &[&str]) -> ArchiveFiles {
-        let files = files.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect();
-        ArchiveFiles { archive: Archive::None, listed: OnceLock::from(Some(files)) }
+    /// `value`, naming `files` as the files of its archive.
+    fn holding(mut value: CacheEntryValue, files: &[&str]) -> CacheEntryValue {
+        value.output_files =
+            files.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect();
+        value.output_files.sort();
+        value
     }
 
     /// A result stored before the cache saw the task keep state, like that
@@ -3589,50 +3460,26 @@ mod tests {
         restore_full_build(&tree, &MODE_A);
         let record = tree.record(&MODE_A);
         let info = Some(RelativePathBuf::new(INFO).unwrap());
-        let uncovered = |value: &CacheEntryValue, archive: &ArchiveFiles| {
-            uncovered_state(&record, value, &tree.root, archive)
-        };
+        let uncovered = |value: &CacheEntryValue| uncovered_state(&record, value, &tree.root);
 
-        let unaware = result_naming(&[], &[], &[], false);
-        assert_eq!(uncovered(&unaware, &archive_of(&[])), info);
-        assert_eq!(uncovered(&unaware, &archive_of(&["dist/a.js"])), info);
+        let unaware = || result_naming(&[], &[], &[], false);
+        assert_eq!(uncovered(&unaware()), info);
+        assert_eq!(uncovered(&holding(unaware(), &["dist/a.js"])), info);
         // A bound result is held to the same.
-        assert_eq!(uncovered(&result_naming(&[], &[], &[], true), &archive_of(&[])), info);
+        assert_eq!(uncovered(&result_naming(&[], &[], &[], true)), info);
 
         // The result accounts for the file as a state file, as an input, as
-        // a file its run left in place, or as a file of its archive.
-        assert_eq!(uncovered(&result_naming(&[INFO], &[], &[], false), &archive_of(&[])), None);
-        assert_eq!(uncovered(&result_naming(&[], &[INFO], &[], false), &archive_of(&[])), None);
-        assert_eq!(uncovered(&result_naming(&[], &[], &[INFO], false), &archive_of(&[])), None);
-        assert_eq!(uncovered(&unaware, &archive_of(&[INFO])), None);
-
-        // The archive is read only for a file that nothing else names.
-        let unread = ArchiveFiles {
-            archive: Archive::Stored(tree.root.join("missing")),
-            listed: OnceLock::new(),
-        };
-        assert_eq!(uncovered(&result_naming(&[INFO], &[], &[], false), &unread), None);
-        assert_eq!(unread.into_listed(), None);
-
-        // A dry run doesn't download the archive of a remote result. A
-        // check that needs its files gets none, and the archive tells that
-        // the check asked. A result without an archive holds no file, which
-        // is known.
-        let mut remote = result_naming(&[], &[], &[], false);
-        remote.output_archive = Some(Str::from("outputs"));
-        let archive = ArchiveFiles::not_downloaded(&remote);
-        assert_eq!(uncovered(&result_naming(&[INFO], &[], &[], false), &archive), None);
-        assert!(!archive.asked_without_archive());
-        assert_eq!(uncovered(&remote, &archive), info);
-        assert!(archive.asked_without_archive());
-        assert_eq!(archive.into_listed(), None);
-        let none = ArchiveFiles::not_downloaded(&unaware);
-        assert_eq!(uncovered(&unaware, &none), info);
-        assert!(!none.asked_without_archive());
+        // a file its run left in place, or as a file of its archive. It
+        // names the files of its archive, so the answer is the same for a
+        // result in the remote cache, whose archive isn't downloaded yet.
+        assert_eq!(uncovered(&result_naming(&[INFO], &[], &[], false)), None);
+        assert_eq!(uncovered(&result_naming(&[], &[INFO], &[], false)), None);
+        assert_eq!(uncovered(&result_naming(&[], &[], &[INFO], false)), None);
+        assert_eq!(uncovered(&holding(unaware(), &[INFO, "dist/a.js"])), None);
 
         // A state file that is gone needs no cover.
         std::fs::remove_file(tree.root.join(INFO)).unwrap();
-        assert_eq!(uncovered(&unaware, &archive_of(&[])), None);
+        assert_eq!(uncovered(&unaware()), None);
     }
 
     /// A build makes its build info, so the result of that build has no
@@ -3656,18 +3503,16 @@ mod tests {
         assert_eq!(record.carried_state().count(), 0);
         assert_eq!(record.state_files().map(|path| path.as_str()).collect::<Vec<_>>(), [INFO]);
         let info = Some(RelativePathBuf::new(INFO).unwrap());
-        let uncovered = |value: &CacheEntryValue, archive: &ArchiveFiles| {
-            uncovered_state(&record, value, &tree.root, archive)
-        };
+        let uncovered = |value: &CacheEntryValue| uncovered_state(&record, value, &tree.root);
 
-        let empty = result_naming(&[], &[], &[], false);
-        assert_eq!(uncovered(&empty, &archive_of(&[])), info);
-        assert_eq!(uncovered(&empty, &archive_of(&["dist/a.js", "dist/b.js"])), info);
+        let empty = || result_naming(&[], &[], &[], false);
+        assert_eq!(uncovered(&empty()), info);
+        assert_eq!(uncovered(&holding(empty(), &["dist/a.js", "dist/b.js"])), info);
         // The result of the build that made the file holds it.
-        assert_eq!(uncovered(&empty, &archive_of(&full.files())), None);
+        assert_eq!(uncovered(&holding(empty(), &full.files())), None);
         // Once the file is gone, nothing is left to cover.
         std::fs::remove_file(tree.root.join(INFO)).unwrap();
-        assert_eq!(uncovered(&empty, &archive_of(&[])), None);
+        assert_eq!(uncovered(&empty()), None);
     }
 
     /// Each mode of a tool writes one common file. Its entry stays in the

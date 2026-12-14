@@ -1,6 +1,6 @@
 # remote_result_is_not_used_next_to_another_modes_files
 
-As on a machine that built mode `b` alone. The remote result of mode `a` comes from a run in an empty folder, so it tells nothing about the files of `b`. Once its archive is here, the lookup finds that it writes into `out`, next to `out/b.txt`, and the task runs.
+As on a machine that built mode `b` alone. The remote result of mode `a` comes from a run in an empty folder, so it tells nothing about the files of `b`. It names the files of its archive, and `out/b.txt` isn't one of them: the task runs, and the archive isn't downloaded.
 
 ## `remote-cache-server start`
 
@@ -58,7 +58,6 @@ $ vtt fs rm out copy modes/{MODE} out ○ cache miss: env 'MODE' changed, execut
 
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch 200 exact [1]
-[remote-cache] GET /blob/1 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```

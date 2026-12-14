@@ -67,7 +67,7 @@ vp run: 0/2 cache hit (0%), 2/2 successful. (Run `vp run --last-details` for ful
 - Nothing runs and nothing is written: no process, no cache entry, no change to `vp run --last-details`.
 - Everything else is a real run's: the plan, the cache check, every run flag and the args after the task name. The remote cache is read exactly when a real run would read it. Outputs are never downloaded or restored, since that would write files.
 - Each step is checked against the files as they are now. In the JSON, a step that waits on one that would write files first is `unknown`: its files may change before it starts. A step writes files by running, and as a hit that restores outputs or removes files: a hit removes the outputs of an earlier run that the cached run removed. The text shows today's check for it.
-- A step that matches a cached run in the remote cache is checked without that run's archive. When the check needs the files of the archive, the step is `unknown` in the JSON, and its `changes` name the folder or the state file in question. A real run downloads the archive, then replays the cached run or runs the step. The text shows the hit.
+- A step that matches a cached run in the remote cache gets the check a real run gives it. The cached run names the files of its archive, so the check needs no download.
 
 ### `-v`
 
@@ -112,7 +112,7 @@ Task Details:
                    'packages/ui/dist/index.js'
 ```
 
-Both lists are in path order. A folder the task listed reads `(listing)`, one it only opened `(folder)`, and a path it looked for and didn't find `(missing)`; the env names it depends on follow, as `env 'NODE_ENV'`. A dry run doesn't download the archive of a cached run from the remote cache, so its outputs read `(not downloaded)`; a real run downloads it and lists them. A miss after a command, config or env change lists neither, since only the key of the step's most recent cached run is compared, not the run itself.
+Both lists are in path order. A folder the task listed reads `(listing)`, one it only opened `(folder)`, and a path it looked for and didn't find `(missing)`; the env names it depends on follow, as `env 'NODE_ENV'`. The cached run names its output files, so a dry run lists those of a run from the remote cache without downloading its archive. A miss after a command, config or env change lists neither, since only the key of the step's most recent cached run is compared, not the run itself.
 
 ### `--json`
 
@@ -326,8 +326,7 @@ type RunPlan = {
              * Whether the cache would be used. Absent for a built-in such as `echo`.
              *
              * The check looks at the files as they are now. `unknown` marks a step whose files an
-             * earlier step may change before it starts, and a step whose check needs files that a
-             * dry run doesn't download.
+             * earlier step may change before it starts.
              */
             cache?:
               | {
@@ -339,9 +338,6 @@ type RunPlan = {
                    *   waits on the earlier steps of its task, on the tasks in its `dependsOn`, and, in a
                    *   nested plan, on the steps before the enclosing step. Only a step that would otherwise
                    *   be `hit` or `changed` can be `unknown`, and `changes` still shows today's check.
-                   *   A step is also `unknown` when it matches a cached run in the remote cache, and whether
-                   *   a real run takes it depends on the files of its archive, which a dry run doesn't
-                   *   download. `changes` then names the folder or the state file in question.
                    */
                   status: 'hit' | 'changed' | 'unknown';
 
@@ -414,10 +410,10 @@ type RunPlan = {
                      * With `-vv`: the files the cached run archived as its outputs, which a hit restores.
                      * Only files are listed: `packages/ui/dist/index.js` appears, but its directory
                      * `packages/ui/dist` doesn't get an entry of its own. Absent when there are none.
-                     * `'notDownloaded'` for a cached run from the remote cache that has outputs: a dry run
-                     * doesn't download its archive, so its files aren't known.
+                     * The cached run names them, so those of a run in the remote cache are listed
+                     * though a dry run doesn't download its archive.
                      */
-                    outputs?: string[] | 'notDownloaded';
+                    outputs?: string[];
                   };
 
                   /**
@@ -425,8 +421,7 @@ type RunPlan = {
                    * cached run's command, config and env, in the order the kinds are listed below,
                    * then by name or path. Undoing all of them would make the step a hit, unless
                    * `changesPartial` is set. Present for `changed`, and for
-                   * `unknown` when today's check found differences or needs the files of an
-                   * archive in the remote cache. Absent for `hit`.
+                   * `unknown` when today's check found differences. Absent for `hit`.
                    */
                   changes?: (
                     | {
@@ -558,4 +553,4 @@ type RunPlan = {
 ## Future
 
 - `--json` without `--dry-run` can print JSON lines as a real run progresses, one event per line.
-- A hit that restores outputs makes every step that waits on it `unknown`, even when the restore rewrites identical files. If cache entries recorded each output's path and hash, a dry run could check those steps against the files the hit will restore, and only a restore that changes files a step reads would make it `unknown`.
+- A hit that restores outputs makes every step that waits on it `unknown`, even when the restore rewrites identical files. Cache entries record each output's path. If they recorded its hash too, a dry run could check those steps against the files the hit will restore, and only a restore that changes files a step reads would make it `unknown`.

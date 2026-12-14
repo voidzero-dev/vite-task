@@ -391,12 +391,7 @@ pub(super) async fn update_cache(
             cache_dir,
         ) {
             Ok(archived) => archived,
-            Err(err) => {
-                return CacheUpdateOutcome::Failed(ExecutionError::Cache {
-                    kind: CacheErrorKind::Update,
-                    source: err,
-                });
-            }
+            Err(err) => return update_failed(err),
         };
 
     let new_cache_value = CacheEntryValue {
@@ -407,6 +402,7 @@ pub(super) async fn update_cache(
         output_archive,
         left_in_place,
         told: told.without_archived(|path| files.binary_search(path).is_ok()),
+        output_files: files,
         state,
         bound: bound_to.is_some(),
         // Set when the result is recorded.
@@ -414,11 +410,13 @@ pub(super) async fn update_cache(
     };
     match cache.update(metadata, new_cache_value, cache_dir).await {
         Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error, bound_to },
-        Err(err) => CacheUpdateOutcome::Failed(ExecutionError::Cache {
-            kind: CacheErrorKind::Update,
-            source: err,
-        }),
+        Err(err) => update_failed(err),
     }
+}
+
+/// The outcome of an update that failed with `source`.
+const fn update_failed(source: anyhow::Error) -> CacheUpdateOutcome {
+    CacheUpdateOutcome::Failed(ExecutionError::Cache { kind: CacheErrorKind::Update, source })
 }
 
 /// Summarize the run's fspy observations. `Some` iff tracking was both
@@ -782,16 +780,22 @@ fn collect_and_archive_outputs(
     }
 
     let start = Instant::now();
-    archive::create_output_archive(workspace_root, &sorted_files, &output_folders, &archive_path)?;
+    // A path that is gone by now, or that is a folder, isn't in the archive.
+    let stored = archive::create_output_archive(
+        workspace_root,
+        &sorted_files,
+        &output_folders,
+        &archive_path,
+    )?;
     tracing::debug!(
-        files = sorted_files.len(),
+        files = stored.len(),
         folders = output_folders.len(),
         bytes = archive::file_size(&archive_path),
         elapsed = ?start.elapsed(),
         "archived the outputs"
     );
 
-    Ok(ArchivedOutputs { archive: Some(archive_name), left_in_place, state, files: sorted_files })
+    Ok(ArchivedOutputs { archive: Some(archive_name), left_in_place, state, files: stored })
 }
 
 #[cfg(test)]

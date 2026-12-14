@@ -489,7 +489,7 @@ steps = [
 [[e2e]]
 name = "remote_result_is_not_used_next_to_another_modes_files"
 comment = """
-As on a machine that built mode `b` alone. The remote result of mode `a` comes from a run in an empty folder, so it tells nothing about the files of `b`. Once its archive is here, the lookup finds that it writes into `out`, next to `out/b.txt`, and the task runs.
+As on a machine that built mode `b` alone. The remote result of mode `a` comes from a run in an empty folder, so it tells nothing about the files of `b`. It names the files of its archive, and `out/b.txt` isn't one of them: the task runs, and the archive isn't downloaded.
 """
 cfg = 'not(target_env = "musl")'
 ignore = true
@@ -1754,11 +1754,11 @@ steps = [
 
 # The backend needs Node.js, and isn't built for musl.
 [[e2e]]
-name = "dry_run_of_a_remote_result_next_to_other_outputs_is_unknown"
+name = "dry_run_of_a_remote_result_next_to_other_outputs_matches_the_run"
 cfg = 'not(target_env = "musl")'
 ignore = true
 comment = """
-Mode A's result is in the remote cache alone, and `out` holds mode B's outputs. Whether a hit of mode A's result may remove them depends on the files of its archive, which a dry run doesn't download. Its JSON shows the step as `unknown` and names the folder. The real run downloads the archive, finds that the result tells nothing about mode B's files, and runs the task.
+Mode A's result is in the remote cache alone, and `out` holds mode B's outputs. The result names the files of its archive, so a dry run checks it against `out` as a real run does: the result tells nothing about mode B's files, so the step would run. The JSON shows it as `changed`, with the reason that the real run prints, and the real run runs the task. Neither downloads the archive: there's no `GET /blob` request.
 """
 steps = [
   [
@@ -1843,7 +1843,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "mode A's result is in the remote cache: a hit, unless its archive lacks the files that are in `out`", redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"', '"durationMs":\d+' = '"durationMs":<ms>' } },
+  ], comment = "mode A's result is in the remote cache, and neither its archive nor its run accounts for the files in `out`: the step would run", redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"', '"durationMs":\d+' = '"durationMs":<ms>' } },
   { argv = [
     "remote-cache-server",
     "run",
@@ -1868,12 +1868,108 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "with the archive here, the result tells nothing about mode B's files: the task runs" },
+  ], comment = "the real run finds the same, and runs the task without downloading the archive" },
   { argv = [
     "vtt",
     "list-dir",
     "out",
   ] },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "dry_run_of_a_remote_result_over_its_own_outputs_is_a_hit"
+cfg = 'not(target_env = "musl")'
+ignore = true
+comment = """
+After `vt cache clean` the result of mode A is in the remote cache alone, and `out` still holds the files that its run wrote, which the worktree's record names. The result names the files of its archive, and they are the files in `out`. So a dry run shows a hit without downloading the archive, and the real run takes the hit.
+"""
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "mode",
+  ], envs = [
+    [
+      "MODE",
+      "a",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "mode A is built, and stored" },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "the results go: `out` and the record of its files stay" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vtt",
+    "pipe-stdout",
+    "--",
+    "vt",
+    "run",
+    "--dry-run",
+    "--json",
+    "mode",
+  ], envs = [
+    [
+      "MODE",
+      "a",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the result's archive holds every file that is in `out`: a hit, and no `GET /blob` request", redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"', '"durationMs":\d+' = '"durationMs":<ms>' } },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "mode",
+  ], envs = [
+    [
+      "MODE",
+      "a",
+    ],
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "the real run takes the hit" },
+  [
+    "vtt",
+    "list-dir",
+    "out",
+  ],
   [
     "remote-cache-server",
     "stop",

@@ -5,6 +5,7 @@ use std::{
     io::{self, Read},
 };
 
+use rustc_hash::FxHashSet;
 use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
 
@@ -18,6 +19,10 @@ use vt_str::Str;
 /// Paths that no longer exist are silently skipped (the task may delete
 /// temporary files during execution).
 ///
+/// Returns the files and symbolic links that the archive holds, in the order
+/// of `output_files`: the result names them, so that a lookup knows what a
+/// hit restores without reading the archive.
+///
 /// # Errors
 ///
 /// Returns an error if creating the archive file or adding entries fails.
@@ -26,10 +31,11 @@ pub fn create_output_archive(
     output_files: &[RelativePathBuf],
     output_folders: &[RelativePathBuf],
     archive_path: &AbsolutePath,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<RelativePathBuf>> {
     let file = File::create(archive_path.as_path())?;
     let encoder = zstd::Encoder::new(file, 0)?.auto_finish();
     let mut builder = tar::Builder::new(encoder);
+    let mut stored = Vec::with_capacity(output_files.len());
 
     for rel_path in output_folders {
         let metadata = match std::fs::symlink_metadata(workspace_root.join(rel_path).as_path()) {
@@ -60,6 +66,7 @@ pub fn create_output_archive(
             header.set_metadata(&metadata);
             header.set_cksum();
             builder.append_data(&mut header, rel_path.as_str(), &mut file)?;
+            stored.push(rel_path.clone());
         } else if metadata.file_type().is_symlink() {
             let target = std::fs::read_link(abs_path.as_path())?;
             let mut header = tar::Header::new_gnu();
@@ -67,11 +74,12 @@ pub fn create_output_archive(
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
             builder.append_link(&mut header, rel_path.as_str(), target)?;
+            stored.push(rel_path.clone());
         }
     }
 
     builder.finish()?;
-    Ok(())
+    Ok(stored)
 }
 
 /// The size of the file at `path`, such as an archive, or `None` if it can't
@@ -85,47 +93,69 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
 ///
 /// Parent directories are created automatically. Existing files are overwritten.
 ///
+/// `files` are the files and symbolic links that the archive's result names
+/// (see [`create_output_archive`]). The lookup took the result by them and
+/// the restore planned by them, so the archive has to hold the same ones. An
+/// entry that the result doesn't name fails the extraction before the entry
+/// is written, and a named file that the archive lacks fails it once the
+/// others are written.
+///
 /// # Errors
 ///
-/// Returns an error if opening the archive or extracting entries fails.
+/// Returns an error if opening the archive or extracting entries fails, or
+/// if the archive's files aren't the ones in `files`.
 pub fn extract_output_archive(
     workspace_root: &AbsolutePath,
     archive_path: &AbsolutePath,
+    files: &[RelativePathBuf],
 ) -> anyhow::Result<()> {
     let file = File::open(archive_path.as_path())?;
-    let decoder = zstd::Decoder::new(file)?;
-    let mut archive = tar::Archive::new(decoder);
-
-    #[cfg(not(windows))]
-    archive.unpack(workspace_root.as_path())?;
-    #[cfg(windows)]
-    unpack_with_directory_links(&mut archive, workspace_root)?;
-    Ok(())
-}
-
-/// [`tar::Archive::unpack`], except that a restored link whose target is a
-/// directory becomes a directory link: `tar` creates every link with
-/// `symlink_file` on Windows, and Windows doesn't follow a file link to a
-/// directory. Links are fixed up once every entry is unpacked, so their targets
-/// exist when they are checked.
-#[cfg(windows)]
-fn unpack_with_directory_links(
-    archive: &mut tar::Archive<impl Read>,
-    workspace_root: &AbsolutePath,
-) -> anyhow::Result<()> {
+    let mut archive = tar::Archive::new(zstd::Decoder::new(file)?);
     // As `tar::Archive::unpack` does: the canonical root is a verbatim (`\\?\`)
-    // path, which lifts Windows' path length limit.
+    // path on Windows, which lifts its path length limit.
     let root = std::fs::canonicalize(workspace_root.as_path())
         .unwrap_or_else(|_| workspace_root.as_path().to_path_buf());
+    let named: FxHashSet<&RelativePathBuf> = files.iter().collect();
+    let mut unpacked = FxHashSet::default();
+    // Folders wait until the files are in, as in `tar::Archive::unpack`: a
+    // folder's permissions may forbid writing into it.
+    let mut folders = Vec::new();
+    #[cfg(windows)]
     let mut links = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
+        if entry.header().entry_type().is_dir() {
+            folders.push(entry);
+            continue;
+        }
+        let path = entry.path()?.into_owned();
+        let Some(name) =
+            RelativePathBuf::new(path.as_path()).ok().and_then(|path| named.get(&path))
+        else {
+            return Err(anyhow::Error::msg(not_named(path.display())));
+        };
+        #[cfg(windows)]
         let is_link = entry.header().entry_type().is_symlink();
-        let link = root.join(entry.path()?);
-        if entry.unpack_in(&root)? && is_link {
-            links.push(link);
+        if entry.unpack_in(&root)? {
+            unpacked.insert(*name);
+            #[cfg(windows)]
+            if is_link {
+                links.push(root.join(&path));
+            }
         }
     }
+    folders.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut folder in folders {
+        folder.unpack_in(&root)?;
+    }
+    if let Some(missing) = files.iter().find(|path| !unpacked.contains(path)) {
+        return Err(anyhow::Error::msg(not_held(missing)));
+    }
+    // `tar` creates every link with `symlink_file` on Windows, and Windows
+    // doesn't follow a file link to a directory, so a restored link whose
+    // target is a directory becomes a directory link. Every entry is
+    // unpacked by now, so the targets exist when they are checked.
+    #[cfg(windows)]
     for link in links {
         let target = std::fs::read_link(&link)?;
         if link.parent().is_some_and(|parent| parent.join(&target).is_dir()) {
@@ -134,6 +164,47 @@ fn unpack_with_directory_links(
         }
     }
     Ok(())
+}
+
+/// What is wrong with an archive that holds a file at `path`, when its result
+/// doesn't name the file.
+fn not_named(path: impl std::fmt::Display) -> Str {
+    vt_str::format!("the archive holds '{path}', which its result doesn't name")
+}
+
+/// What is wrong with an archive that lacks the file at `path`, which its
+/// result names.
+fn not_held(path: &RelativePathBuf) -> Str {
+    vt_str::format!("the archive lacks '{path}', which its result names")
+}
+
+/// Read a tar.zst output archive from `reader` to the end without writing
+/// any files, as [`read_output_archive`] does, and check that its files and
+/// symbolic links are `files`: the ones that the archive's result names, by
+/// which a lookup took the result before it had the archive.
+///
+/// # Errors
+///
+/// Returns an error if reading fails, the archive doesn't decode, or its
+/// files aren't the ones in `files`.
+pub fn check_output_archive(reader: impl Read, files: &[RelativePathBuf]) -> io::Result<()> {
+    let named: FxHashSet<&RelativePathBuf> = files.iter().collect();
+    let mut held = FxHashSet::default();
+    let mut other = None;
+    read_output_archive(reader, |path| {
+        match RelativePathBuf::new(path).ok().and_then(|path| named.get(&path)) {
+            Some(name) => {
+                held.insert(*name);
+            }
+            None => {
+                other.get_or_insert_with(|| not_named(path));
+            }
+        }
+    })?;
+    let mismatch = other.or_else(|| files.iter().find(|path| !held.contains(path)).map(not_held));
+    mismatch.map_or(Ok(()), |mismatch| {
+        Err(io::Error::new(io::ErrorKind::InvalidData, mismatch.as_str()))
+    })
 }
 
 /// Read a tar.zst output archive from `reader` to the end without writing any
@@ -160,11 +231,13 @@ pub fn read_output_archive(reader: impl Read, mut on_file: impl FnMut(&str)) -> 
 }
 
 /// The files and symbolic links in the output archive at `archive_path`,
-/// sorted by path: see [`read_output_archive`].
+/// sorted by path: see [`read_output_archive`]. A result names them (see
+/// [`create_output_archive`]), so only tests read an archive for them.
 ///
 /// # Errors
 ///
 /// Returns an error if reading the archive fails or it doesn't decode.
+#[cfg(test)]
 pub fn list_output_files(archive_path: &AbsolutePath) -> io::Result<Vec<Str>> {
     let mut paths = Vec::new();
     read_output_archive(File::open(archive_path.as_path())?, |path| paths.push(Str::from(path)))?;
@@ -189,13 +262,16 @@ mod tests {
         fs::write(root.join("dist/a.js").as_path(), "a").unwrap();
         let rel = |path: &str| RelativePathBuf::new(path).unwrap();
         let archive = root.join("out.tar.zst");
-        create_output_archive(
+        // The task removed `dist/gone.js` before the archive was made, and
+        // `dist/empty` is a folder: the archive holds neither as a file.
+        let stored = create_output_archive(
             &root,
-            &[rel("dist/b.js"), rel("dist/a.js")],
+            &[rel("dist/b.js"), rel("dist/gone.js"), rel("dist/a.js"), rel("dist/empty")],
             &[rel("dist"), rel("dist/empty")],
             &archive,
         )
         .unwrap();
+        assert_eq!(stored, [rel("dist/b.js"), rel("dist/a.js")]);
 
         let files = list_output_files(&archive).unwrap();
         assert_eq!(files, [Str::from("dist/a.js"), Str::from("dist/b.js")]);
@@ -254,7 +330,7 @@ mod tests {
         create_output_archive(&dir, &files, &[], &archive_path).unwrap();
 
         fs::remove_dir_all(dir.join("dist")).unwrap();
-        extract_output_archive(&dir, &archive_path).unwrap();
+        extract_output_archive(&dir, &archive_path, &files).unwrap();
         for (name, target, _) in links {
             let restored = fs::read_link(dir.join("dist").join(name)).unwrap();
             assert_eq!(
@@ -285,7 +361,7 @@ mod tests {
 
         let restored = dir.join("restored");
         fs::create_dir_all(&restored).unwrap();
-        assert!(extract_output_archive(&restored, &archive_path).is_err());
+        assert!(extract_output_archive(&restored, &archive_path, &files).is_err());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "must remain unchanged");
     }
 
@@ -302,8 +378,61 @@ mod tests {
 
         let target = AbsolutePathBuf::new(tmp.path().join("target")).unwrap();
         std::fs::create_dir_all(target.as_path()).unwrap();
-        extract_output_archive(&target, &archive_path).unwrap();
+        extract_output_archive(&target, &archive_path, &[rel("out/a.txt")]).unwrap();
         assert!(target.join("out/empty").as_path().is_dir());
         assert_eq!(std::fs::read_to_string(target.join("out/a.txt").as_path()).unwrap(), "a");
+    }
+
+    /// A lookup takes a result by the files that the result names, and the
+    /// restore plans by them. An archive with another set of files fails the
+    /// restore, and a file that the result doesn't name isn't written.
+    #[test]
+    fn extracting_fails_when_the_archive_is_not_what_its_result_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = AbsolutePathBuf::new(tmp.path().join("source")).unwrap();
+        let rel = |path: &str| RelativePathBuf::new(path).unwrap();
+        fs::create_dir_all(source.join("out").as_path()).unwrap();
+        fs::write(source.join("out/a.txt").as_path(), "a").unwrap();
+        fs::write(source.join("out/b.txt").as_path(), "b").unwrap();
+        let archive_path = AbsolutePathBuf::new(tmp.path().join("output.tar.zst")).unwrap();
+        let stored = [rel("out/a.txt"), rel("out/b.txt")];
+        assert_eq!(create_output_archive(&source, &stored, &[], &archive_path).unwrap(), stored);
+        let extract_into = |name: &str, files: &[RelativePathBuf]| {
+            let target = AbsolutePathBuf::new(tmp.path().join(name)).unwrap();
+            fs::create_dir_all(target.as_path()).unwrap();
+            let outcome = extract_output_archive(&target, &archive_path, files)
+                .map_err(|err| err.to_string());
+            (target, outcome)
+        };
+
+        let (target, outcome) = extract_into("fewer", &[rel("out/a.txt")]);
+        assert_eq!(
+            outcome.unwrap_err(),
+            "the archive holds 'out/b.txt', which its result doesn't name"
+        );
+        assert!(!target.join("out/b.txt").as_path().exists());
+
+        let more = [rel("out/a.txt"), rel("out/b.txt"), rel("out/c.txt")];
+        let (_, outcome) = extract_into("more", &more);
+        assert_eq!(outcome.unwrap_err(), "the archive lacks 'out/c.txt', which its result names");
+
+        let (target, outcome) = extract_into("same", &stored);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(fs::read_to_string(target.join("out/b.txt").as_path()).unwrap(), "b");
+
+        // A download checks the same before the archive enters the store.
+        let check = |files: &[RelativePathBuf]| {
+            let archive = File::open(archive_path.as_path()).unwrap();
+            check_output_archive(archive, files).map_err(|err| err.to_string())
+        };
+        assert_eq!(
+            check(&[rel("out/a.txt")]).unwrap_err(),
+            "the archive holds 'out/b.txt', which its result doesn't name"
+        );
+        assert_eq!(
+            check(&more).unwrap_err(),
+            "the archive lacks 'out/c.txt', which its result names"
+        );
+        assert_eq!(check(&stored), Ok(()));
     }
 }

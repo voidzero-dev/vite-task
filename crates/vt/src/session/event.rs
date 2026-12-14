@@ -9,9 +9,7 @@ use vt_path::RelativePathBuf;
 use vt_server::Error as IpcServerError;
 use vt_str::Str;
 
-use super::cache::{
-    BaselineDetails, CacheHitSource, CacheMiss, Comparison, Missed, remote::UploadError,
-};
+use super::cache::{BaselineDetails, CacheHitSource, CacheMiss, Missed, remote::UploadError};
 
 /// The cache operation that failed.
 #[derive(Debug)]
@@ -282,11 +280,6 @@ pub enum CacheStatus {
         /// the run of its result removed. Only a dry run looks for the
         /// files that a hit without output files removes.
         restores_outputs: bool,
-        /// In a dry run, what may keep a real run from taking the hit (see
-        /// [`CacheHit::unchecked`](super::cache::CacheHit::unchecked)): the
-        /// result is in the remote cache, and whether a real run takes it
-        /// depends on the files of its archive.
-        unchecked: Option<Comparison>,
         /// With `vp run -vv`, what the cached run depends on and its outputs.
         baseline: Option<Arc<BaselineDetails>>,
     },

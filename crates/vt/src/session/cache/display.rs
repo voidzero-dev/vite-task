@@ -247,7 +247,6 @@ mod tests {
             replayed_duration: std::time::Duration::ZERO,
             source,
             restores_outputs: false,
-            unchecked: None,
             baseline: None,
         };
 
