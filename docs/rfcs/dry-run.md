@@ -64,7 +64,7 @@ $ vp run -r build
 vp run: 0/2 cache hit (0%), 2/2 successful. (Run `vp run --last-details` for full details)
 ```
 
-- Nothing runs and nothing is written: no process, no cache entry, no change to `vp run --last-details`.
+- Nothing runs and no result is written: no process, no cache entry, no change to `vp run --last-details`. Opening the cache creates its folder and empty databases where none exist, as it does for a real run.
 - Everything else is a real run's: the plan, the cache check, every run flag and the args after the task name. The remote cache is read exactly when a real run would read it. Outputs are never downloaded or restored, since that would write files.
 - Each step is checked against the files as they are now. In the JSON, a step that waits on one that would write files first is `unknown`: its files may change before it starts. A step writes files by running, and as a hit that restores outputs or removes files: a hit removes the outputs of an earlier run that the cached run removed. The text shows today's check for it.
 - A step that matches a cached run in the remote cache gets the check a real run gives it. The cached run names the files of its archive, so the check needs no download.
