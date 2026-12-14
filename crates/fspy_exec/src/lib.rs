@@ -11,6 +11,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "none"))]
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(any(target_os = "linux", target_os = "none"))]
+mod elf;
 mod exec;
 mod raw_exec;
 mod shebang;

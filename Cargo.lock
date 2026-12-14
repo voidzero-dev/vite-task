@@ -1492,7 +1492,6 @@ dependencies = [
  "ctor",
  "flate2",
  "fspy_detours_sys",
- "fspy_elf_loader",
  "fspy_exec",
  "fspy_nostd",
  "fspy_nostd_alloc",
@@ -1620,6 +1619,7 @@ version = "0.0.0"
 dependencies = [
  "allocator-api2",
  "bstr",
+ "elf",
  "fspy_nostd",
  "fspy_nostd_alloc",
 ]

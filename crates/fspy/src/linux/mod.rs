@@ -1,8 +1,8 @@
 use std::{
     ffi::{CString, OsStr},
     fs::File,
-    io::{self, Read as _},
-    os::unix::ffi::OsStrExt as _,
+    io,
+    os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _},
     path::{Path, PathBuf},
 };
 
@@ -65,26 +65,24 @@ impl SpyImpl {
         // The kernel names the process after the path it execs, before
         // resolving `#!`.
         let exec_path = c_string(&exec.program)?;
+        // Relative paths resolve in the directory the program runs in.
+        let cwd =
+            command.get_current_dir().map(File::open).transpose().map_err(SpawnError::OsSpawn)?;
+        // SAFETY: `cwd` stays open until resolution returns, and `AT_FDCWD` is
+        // a reserved value the resolution's calls accept.
+        let cwd_fd = unsafe {
+            fspy_nostd::BorrowedFd::borrow_raw(cwd.as_ref().map_or(libc::AT_FDCWD, File::as_raw_fd))
+        };
+        // Fails as `execve` would, since the kernel only execs the launcher:
+        // the launcher could no longer report an error to this spawn.
         exec.resolve(
             |path| sender.send(&PathAccess::Read(Path::new(OsStr::from_bytes(path)).into())),
             // `Command::spawn` has already resolved the program against `PATH`.
-            ExecResolveConfig::search_path_disabled(),
+            ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),
         )
-        .map_err(|errno| {
-            SpawnError::Injection(io::Error::from_raw_os_error(errno.raw_os_error()))
-        })?;
-        let program = Path::new(OsStr::from_bytes(&exec.program));
-        sender.send(&PathAccess::Read(program.into()));
+        .map_err(|errno| SpawnError::OsSpawn(io::Error::from_raw_os_error(errno.raw_os_error())))?;
+        drop(cwd);
         drop(sender);
-
-        // Fail like `execve` for a file the launcher cannot load.
-        let mut header = Vec::with_capacity(64);
-        File::open(program)
-            .and_then(|file| file.take(64).read_to_end(&mut header))
-            .map_err(SpawnError::OsSpawn)?;
-        if !fspy_elf_loader::is_native_executable(&header) {
-            return Err(SpawnError::OsSpawn(io::Error::from_raw_os_error(libc::ENOEXEC)));
-        }
 
         let bump = bumpalo::Bump::new();
         let c_program = c_string(&exec.program)?;
