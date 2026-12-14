@@ -34,7 +34,7 @@ use vt_remote_cache::Partition;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite, error::WriteResult};
 
-use super::{CACHE_SCHEMA_VERSION, serialize_cache};
+use super::{CACHE_SCHEMA_VERSION, owned::WORKTREE_RECORDS_VERSION, serialize_cache};
 use crate::session::execute::{
     fingerprint::{PostRunFingerprint, TrackedEnvQuery},
     selector::{Observations, Selector},
@@ -94,15 +94,20 @@ impl Serialize for Digest {
 }
 
 /// Hashes a record's fields into its key. Every key starts with a domain
-/// tag, the cache version, the OS and the architecture, so records of
-/// different kinds, versions and platforms never share a key.
+/// tag, a version, the OS and the architecture, so records of different
+/// kinds, versions and platforms never share a key. The version is the cache
+/// version, except for a configuration's name (see [`configuration`]).
 struct KeyHasher(Sha256);
 
 impl KeyHasher {
     fn new(domain: &str) -> Self {
+        Self::under(domain, CACHE_SCHEMA_VERSION)
+    }
+
+    fn under(domain: &str, version: u32) -> Self {
         Self(Sha256::new())
             .field(domain.as_bytes())
-            .field(&CACHE_SCHEMA_VERSION.to_le_bytes())
+            .field(&version.to_le_bytes())
             .field(std::env::consts::OS.as_bytes())
             .field(std::env::consts::ARCH.as_bytes())
     }
@@ -173,34 +178,58 @@ pub fn recorded_strong_fingerprint(
 }
 
 /// A digest of the envs that the tools of the run which left `fingerprint`
-/// asked for, with the values they got. The local store tells the results of
-/// one strong fingerprint apart by it.
+/// asked for, with the values they got: the envs they read by name, and
+/// their queries. The local store tells the results of one strong
+/// fingerprint apart by it.
 pub fn envs_digest(fingerprint: &PostRunFingerprint) -> WriteResult<Digest> {
-    tracked_envs_digest(&fingerprint.tracked_envs, &fingerprint.tracked_env_queries)
-}
-
-/// [`envs_digest`], from what a run's tools asked for: the envs they read by
-/// name, and their queries, each with what it got. A run that failed stores
-/// no fingerprint, and names its configuration with this digest too.
-pub fn tracked_envs_digest(
-    tracked_envs: &BTreeMap<Str, Option<EnvValueHash>>,
-    tracked_env_queries: &BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>,
-) -> WriteResult<Digest> {
     Ok(KeyHasher::new("envs")
-        .field(&serialize_cache(tracked_envs)?)
-        .field(&serialize_cache(tracked_env_queries)?)
+        .field(&serialize_cache(&fingerprint.tracked_envs)?)
+        .field(&serialize_cache(&fingerprint.tracked_env_queries)?)
         .finish())
 }
 
-/// What names a configuration in the local store: the executions with the
-/// weak fingerprint `weak` whose tools got the envs that `envs` digests. The
-/// local store keeps a result for each of them under a strong fingerprint, so
-/// the run that stores a result and a hit of that result name the same
-/// configuration. The store keeps the files that a configuration's runs and
-/// hits put into a worktree under it (see `super::owned`).
-#[must_use]
-pub fn configuration(weak: &Digest, envs: &Digest) -> Digest {
-    KeyHasher::new("configuration").field(weak.as_bytes()).field(envs.as_bytes()).finish()
+/// What names a configuration in the worktree records (see `super::owned`):
+/// the executions whose encoded `CacheEntryKey` is `key` and whose tools got
+/// the envs in `tracked_envs` and `tracked_env_queries`, the ones they read
+/// by name and their queries, each with what it got. A run that failed
+/// stores no fingerprint, and names its configuration from its tools'
+/// reports the same way.
+///
+/// The local store keeps a result for each configuration under a strong
+/// fingerprint, so the run that stores a result and a hit of that result
+/// name the same configuration (see [`configuration_of`]).
+///
+/// The name is hashed under the records version, the OS and the
+/// architecture, without the cache version: the records outlive a cache
+/// version, and a run of the next one finds the files that its
+/// configurations own. A file's id means something on one system only, so
+/// the name keeps the platform.
+pub fn configuration(
+    key: &[u8],
+    tracked_envs: &BTreeMap<Str, Option<EnvValueHash>>,
+    tracked_env_queries: &BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>,
+) -> WriteResult<Digest> {
+    configuration_under(WORKTREE_RECORDS_VERSION, key, tracked_envs, tracked_env_queries)
+}
+
+/// The [`configuration`] of the run that left `fingerprint`, when `key` is
+/// its encoded `CacheEntryKey`: what a hit of the run's result names.
+pub fn configuration_of(key: &[u8], fingerprint: &PostRunFingerprint) -> WriteResult<Digest> {
+    configuration(key, &fingerprint.tracked_envs, &fingerprint.tracked_env_queries)
+}
+
+/// [`configuration`], under the records version `version`.
+fn configuration_under(
+    version: u32,
+    key: &[u8],
+    tracked_envs: &BTreeMap<Str, Option<EnvValueHash>>,
+    tracked_env_queries: &BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>,
+) -> WriteResult<Digest> {
+    Ok(KeyHasher::under("configuration", version)
+        .field(key)
+        .field(&serialize_cache(tracked_envs)?)
+        .field(&serialize_cache(tracked_env_queries)?)
+        .finish())
 }
 
 /// Whose build a result is. A run accepts the results of some classes and
@@ -360,8 +389,7 @@ mod tests {
             archive_key(&TrustClass::Queue("main".into()), &digest, &envs),
             archive_key(&TrustClass::Local, &digest, &envs),
             archive_key(&TrustClass::Local, &digest, &digest),
-            configuration(&digest, &envs),
-            configuration(&envs, &digest),
+            configuration(b"key", &BTreeMap::new(), &BTreeMap::new()).unwrap(),
             pre_run_fingerprint(&digest, &BTreeMap::new()).unwrap(),
             index_key("main", &digest),
             index_key("feat", &digest),
@@ -448,11 +476,54 @@ mod tests {
         );
         assert_ne!(envs_digest(&dev).unwrap(), envs_digest(&prod).unwrap());
         assert_eq!(envs_digest(&dev).unwrap(), envs_digest(&ran_with("dev")).unwrap());
-        // A run that stored no result names its envs the same way.
+    }
+
+    /// A configuration's name follows the task's config and the envs its
+    /// tools got, and the records version. The cache version isn't in it:
+    /// the name is the hash of those fields alone, so the records of one
+    /// cache version fit the next.
+    #[test]
+    fn a_configuration_is_named_by_its_key_and_envs() {
+        let asked = |value| BTreeMap::from([(Str::from("MODE"), Some(EnvValueHash::new(value)))]);
+        let (dev, prod, none) = (asked("dev"), asked("prod"), BTreeMap::new());
+        let queries = BTreeMap::new();
+        let named = |key: &[u8], envs: &BTreeMap<_, _>| configuration(key, envs, &queries).unwrap();
+
+        assert_eq!(named(b"key", &dev), named(b"key", &asked("dev")));
+        assert_ne!(named(b"key", &dev), named(b"key", &prod));
+        assert_ne!(named(b"key", &dev), named(b"key", &none));
+        assert_ne!(named(b"key", &dev), named(b"other", &dev));
+
+        // The run that stores a result and a hit of it name one
+        // configuration, and so does a failed run, from its tools' reports.
+        let fingerprint =
+            PostRunFingerprint { tracked_envs: dev.clone(), ..PostRunFingerprint::default() };
+        assert_eq!(configuration_of(b"key", &fingerprint).unwrap(), named(b"key", &dev));
         assert_eq!(
-            tracked_envs_digest(&dev.tracked_envs, &dev.tracked_env_queries).unwrap(),
-            envs_digest(&dev).unwrap()
+            configuration_of(b"key", &PostRunFingerprint::default()).unwrap(),
+            named(b"key", &none)
         );
+
+        let under = |version| configuration_under(version, b"key", &dev, &queries).unwrap();
+        assert_eq!(under(WORKTREE_RECORDS_VERSION), named(b"key", &dev));
+        assert_ne!(under(WORKTREE_RECORDS_VERSION + 1), named(b"key", &dev));
+        let fields = Sha256::new()
+            .chain_update(13u64.to_le_bytes())
+            .chain_update(b"configuration")
+            .chain_update(4u64.to_le_bytes())
+            .chain_update(7u32.to_le_bytes())
+            .chain_update((std::env::consts::OS.len() as u64).to_le_bytes())
+            .chain_update(std::env::consts::OS)
+            .chain_update((std::env::consts::ARCH.len() as u64).to_le_bytes())
+            .chain_update(std::env::consts::ARCH)
+            .chain_update(3u64.to_le_bytes())
+            .chain_update(b"key")
+            .chain_update((serialize_cache(&dev).unwrap().len() as u64).to_le_bytes())
+            .chain_update(serialize_cache(&dev).unwrap())
+            .chain_update((serialize_cache(&queries).unwrap().len() as u64).to_le_bytes())
+            .chain_update(serialize_cache(&queries).unwrap())
+            .finalize();
+        assert_eq!(under(7).as_bytes()[..], fields[..]);
     }
 
     #[test]

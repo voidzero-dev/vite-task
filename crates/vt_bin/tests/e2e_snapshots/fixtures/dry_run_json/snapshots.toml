@@ -353,11 +353,12 @@ steps = [
       "1",
     ],
   ], comment = "`after-build` runs the same command as `after-emit`, so that step hits the entry `after-emit`'s run stored, and nothing is fetched." },
-  [
+  { argv = [
     "vt",
     "cache",
     "clean",
-  ],
+    "--all",
+  ], comment = "as on another machine: no results, and no record of the files in the worktree" },
   { argv = [
     "remote-cache-server",
     "run",

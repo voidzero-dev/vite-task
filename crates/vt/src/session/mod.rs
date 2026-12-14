@@ -231,7 +231,7 @@ pub struct Session<'a> {
     repository: Option<GitRepository>,
     /// Where the task cache is. Its root holds one folder per schema version
     /// (e.g. `v13`), each with the database and output archives of the
-    /// builds that pin it.
+    /// builds that pin it, and the folder of the worktree records.
     store_location: StoreLocation,
     /// The summary of the run that just ended, until the store keeps it for
     /// `vp run --last-details`.
@@ -430,26 +430,7 @@ impl<'a> Session<'a> {
 
     fn handle_cache_command(&self, subcmd: &CacheSubcommand) -> Result<(), SessionError> {
         match subcmd {
-            CacheSubcommand::Clean => {
-                // Remove the whole task-cache directory (every version), not just
-                // the current build's `vN` subdirectory, and the folder that
-                // earlier versions kept in the workspace. A folder that a
-                // running task runner holds open can't be removed on Windows,
-                // so each folder is tried before the first failure is
-                // reported.
-                let StoreLocation { root, legacy, .. } = &self.store_location;
-                let mut failure = None;
-                for folder in std::iter::once(root).chain(legacy) {
-                    if folder.as_path().exists()
-                        && let Err(err) = std::fs::remove_dir_all(folder)
-                    {
-                        failure.get_or_insert(err);
-                    }
-                }
-                if let Some(err) = failure {
-                    return Err(err.into());
-                }
-            }
+            CacheSubcommand::Clean { all } => self.store_location.clean(*all)?,
             CacheSubcommand::Dir => {
                 use std::io::Write as _;
 
@@ -736,8 +717,13 @@ impl<'a> Session<'a> {
             // Nest the store in a per-schema-version folder so builds that pin
             // different schema versions don't share (and corrupt) one database.
             let dir = self.store_location.store_dir(cache::cache_schema_dir_name().as_str());
+            // The worktree records have a version of their own, and a folder
+            // that outlives the cache version's.
+            let records_dir =
+                self.store_location.records_dir(cache::worktree_records_dir_name().as_str());
             let options = || CacheOptions {
                 dir: dir.clone(),
+                records_dir: records_dir.clone(),
                 workspace_root: Arc::clone(&self.workspace_path),
                 envs: Arc::clone(&self.envs),
                 repository: self.repository.clone(),

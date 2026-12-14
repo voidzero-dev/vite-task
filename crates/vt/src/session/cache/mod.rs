@@ -40,7 +40,7 @@ use vt_glob::path::PathGlobSet;
 use vt_graph::config::{CacheSharingConfig, ResolvedGlobConfig};
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_plan::{
-    cache_metadata::{CacheMetadata, SpawnFingerprint},
+    cache_metadata::{CacheMetadata, EnvValueHash, SpawnFingerprint},
     remote_cache::{RemoteCacheAccess, RemoteCacheAuth, ResolvedRemoteCacheConfig},
 };
 use vt_remote_cache::TlsConfig;
@@ -69,7 +69,7 @@ use self::{
 use super::{
     event::RunKind,
     execute::{
-        fingerprint::{PathFingerprint, PostRunFingerprint, SeenPaths},
+        fingerprint::{PathFingerprint, PostRunFingerprint, SeenPaths, TrackedEnvQuery},
         ignored_paths::relative_cache_root,
         pipe::StdOutput,
         selector::{Observer, Selector},
@@ -617,18 +617,23 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// On-disk schema version of the cache: the layout of the local store, the
-/// encoding of its records, and what a fingerprint covers.
+/// On-disk schema version of the cache: the layout of the results database
+/// and the archives, the encoding of their records, and what a fingerprint
+/// covers.
 ///
 /// Bump this whenever any of them changes in an incompatible way.
 ///
-/// The version names the local store's folder (see
+/// The version names the folder of the results (see
 /// [`cache_schema_dir_name`], e.g. `v30`) and is hashed into every record's
 /// key (see [`model`]). Vite+ builds that pin different versions never open
 /// each other's database and share no remote entries: each keeps its own
 /// cache warm across branch switches, and a cache from a different version is
-/// ignored rather than aborting the run. Bumping the version starts a fresh
-/// cache.
+/// ignored rather than aborting the run. Bumping the version starts with no
+/// results.
+///
+/// The worktree records have a version and a folder of their own (see
+/// [`owned::WORKTREE_RECORDS_VERSION`]), so a new cache version keeps them:
+/// its runs still know which files in a tree the task runner put there.
 const CACHE_SCHEMA_VERSION: u32 = 30;
 
 /// Name of the per-version subdirectory (e.g. `v30`) under the task-cache
@@ -636,6 +641,13 @@ const CACHE_SCHEMA_VERSION: u32 = 30;
 /// [`CACHE_SCHEMA_VERSION`].
 pub fn cache_schema_dir_name() -> Str {
     vt_str::format!("v{CACHE_SCHEMA_VERSION}")
+}
+
+/// Name of the subdirectory (e.g. `v1`) that holds the worktree records of
+/// the current [`owned::WORKTREE_RECORDS_VERSION`] (see
+/// [`location::StoreLocation::records_dir`]).
+pub fn worktree_records_dir_name() -> Str {
+    vt_str::format!("v{}", owned::WORKTREE_RECORDS_VERSION)
 }
 
 /// How many selectors a lookup tries in each store, and how many results it
@@ -949,22 +961,19 @@ impl Lookup {
 
     /// The file that keeps the lookup from taking `value`, if one does (see
     /// [`state::uncovered`]): it is in the workspace, the record of the
-    /// result's configuration lists it as state of the configuration's last
-    /// run, and the result accounts for it neither as a state file, nor as
-    /// an input, nor as a file its run left in place, nor as a file of its
-    /// archive, `archive`. `envs` is the digest of the envs that the tools
-    /// of the result's run asked for, which names the result's
-    /// configuration.
+    /// result's configuration, `config`, lists it as state of the
+    /// configuration's last run, and the result accounts for it neither as a
+    /// state file, nor as an input, nor as a file its run left in place, nor
+    /// as a file of its archive, `archive`.
     fn uncovered_state(
         &self,
         store: &LocalStore,
         worktree: &str,
-        envs: &Digest,
+        config: &Digest,
         value: &CacheEntryValue,
         archive: &ArchiveFiles,
     ) -> Option<RelativePathBuf> {
-        let config = model::configuration(&self.weak, envs);
-        let record = self.record_of(store, worktree, &config)?;
+        let record = self.record_of(store, worktree, config)?;
         uncovered_state(&record, value, &self.validation.workspace_root, archive)
     }
 
@@ -972,9 +981,7 @@ impl Lookup {
     /// (see [`owned::unsettled_folder`]): it holds an output of a
     /// configuration of the task, the result's own or another, that the
     /// result's archive, `archive`, doesn't hold and that the result's run
-    /// tells nothing about. `envs` is the digest of the envs that the tools
-    /// of the result's run asked for, which names the result's
-    /// configuration.
+    /// tells nothing about. `config` names the result's configuration.
     ///
     /// The archive is read only when a file in the worktree is left to
     /// settle.
@@ -982,13 +989,13 @@ impl Lookup {
         &self,
         store: &LocalStore,
         worktree: &str,
-        envs: &Digest,
+        config: &Digest,
         value: &CacheEntryValue,
         archive: &ArchiveFiles,
     ) -> Option<RelativePathBuf> {
         let is_input = |path: &RelativePathBuf| value.names_input(path);
         let result = value.restored(&is_input);
-        let unsettled = self.settle(store, worktree, envs, |records, filter| {
+        let unsettled = self.settle(store, worktree, config, |records, filter| {
             owned::unsettled_folder(records, filter, result, || archive.get())
         });
         unsettled.flatten()
@@ -997,9 +1004,8 @@ impl Lookup {
     /// Whether a hit of `value` removes a file from `worktree` though it
     /// restores none (see [`owned::removes_any`]): `value` has no archive,
     /// and its run removed a file that a configuration of the task, the
-    /// result's own or another, has recorded there. `envs` is the digest of
-    /// the envs that the tools of the result's run asked for, which names
-    /// the result's configuration, and `archive` is the result's archive.
+    /// result's own or another, has recorded there. `archive` is the
+    /// result's archive.
     ///
     /// Only the plan of a dry run has a use for the answer: a step that
     /// waits on such a hit may find other files than the ones that are
@@ -1009,23 +1015,23 @@ impl Lookup {
         &self,
         store: &LocalStore,
         worktree: &str,
-        envs: &Digest,
         value: &CacheEntryValue,
         archive: &ArchiveFiles,
     ) -> bool {
         if self.run_kind != RunKind::Dry || value.output_archive.is_some() || value.bound {
             return false;
         }
+        let Some(config) = self.configuration_of(value) else { return false };
         let is_input = |path: &RelativePathBuf| value.names_input(path);
         let result = value.restored(&is_input);
-        let removes = self.settle(store, worktree, envs, |records, filter| {
+        let removes = self.settle(store, worktree, &config, |records, filter| {
             owned::removes_any(records, filter, result, || archive.get())
         });
         removes.unwrap_or(false)
     }
 
     /// Call `settle` with what settles the recorded files next to a result
-    /// of the configuration that `envs` names (see [`owned`]): the records
+    /// of the configuration `config` (see [`owned`]): the records
     /// that the configurations of the task have in `worktree`, the result's
     /// own among them, each as a scan left it, and the task's `output`
     /// config. `None` if no record owns a file there, or if the `output`
@@ -1034,15 +1040,14 @@ impl Lookup {
         &self,
         store: &LocalStore,
         worktree: &str,
-        envs: &Digest,
+        config: &Digest,
         settle: impl FnOnce(&[&OwnedOutputs], &OutputFilter<'_>) -> T,
     ) -> Option<T> {
-        let config = model::configuration(&self.weak, envs);
         let intact = self.intact_outputs(store, worktree);
         let mut records = intact.records_of_task();
         // The result's configuration may have run under another task alone.
-        let unlinked = if intact.record_of(&config).is_none() {
-            let record = self.record_of(store, worktree, &config);
+        let unlinked = if intact.record_of(config).is_none() {
+            let record = self.record_of(store, worktree, config);
             record.map(|record| record.intact(&self.validation.workspace_root))
         } else {
             None
@@ -1069,23 +1074,35 @@ impl Lookup {
     /// [`Self::unsettled_folder`]). `archive` is the result's archive. A hit
     /// of a result that is bound to its tree removes nothing, so no folder
     /// keeps the lookup from taking one.
+    ///
+    /// The result's configuration is the lookup's key with the envs that the
+    /// tools of the result's run asked for, as the run recorded its files
+    /// under it (see [`model::configuration_of`]).
     fn refused_in_tree(
         &self,
         store: &LocalStore,
         worktree: &str,
-        envs: &Digest,
         value: &CacheEntryValue,
         archive: &ArchiveFiles,
     ) -> Option<Comparison> {
-        if let Some(path) = self.uncovered_state(store, worktree, envs, value, archive) {
+        let config = self.configuration_of(value)?;
+        if let Some(path) = self.uncovered_state(store, worktree, &config, value, archive) {
             let changes = vec![Change::UncoveredState { path }];
             return Some(Comparison::new(changes, Some(value.duration), false));
         }
         if value.bound {
             return None;
         }
-        let folder = self.unsettled_folder(store, worktree, envs, value, archive)?;
+        let folder = self.unsettled_folder(store, worktree, &config, value, archive)?;
         Some(Self::refused(value, folder))
+    }
+
+    /// The configuration of the result `value` (see
+    /// [`model::configuration_of`]). `None` if it can't be named.
+    fn configuration_of(&self, value: &CacheEntryValue) -> Option<Digest> {
+        model::configuration_of(&self.key_bytes, &value.post_run_fingerprint)
+            .inspect_err(|err| tracing::debug!(?err, "failed to name a result's configuration"))
+            .ok()
     }
 
     /// What keeps the lookup from taking `value`, a result in `store` whose
@@ -1096,7 +1113,6 @@ impl Lookup {
         &self,
         store: &LocalStore,
         worktree: &str,
-        envs: &Digest,
         value: &CacheEntryValue,
         checked: Checked,
         archive: &ArchiveFiles,
@@ -1104,7 +1120,7 @@ impl Lookup {
         if !checked.changes.is_empty() {
             return Some(Comparison::of_value(value, checked));
         }
-        self.refused_in_tree(store, worktree, envs, value, archive)
+        self.refused_in_tree(store, worktree, value, archive)
     }
 
     /// The strong fingerprint that the selector `digest` gives in the current
@@ -1436,8 +1452,10 @@ fn task_outputs(store: &LocalStore, worktree: &str, task: &[u8]) -> Vec<(Digest,
 
 /// Where a store keeps its records, and whose they are.
 pub struct CacheOptions {
-    /// The folder that holds the database and the output archives.
+    /// The folder that holds the results database and the output archives.
     pub dir: AbsolutePathBuf,
+    /// The folder that holds the worktree records (see [`owned`]).
+    pub records_dir: AbsolutePathBuf,
     /// The workspace root, which names this worktree in the store.
     pub workspace_root: Arc<AbsolutePath>,
     /// The session's environment, which names a CI job's branch and event.
@@ -1488,6 +1506,7 @@ impl ExecutionCache {
         Self::open(
             CacheOptions {
                 dir: path.to_absolute_path_buf(),
+                records_dir: path.join(location::WORKTREE_RECORDS_DIR),
                 workspace_root: Arc::from(path),
                 envs: Arc::default(),
                 repository: None,
@@ -1500,7 +1519,8 @@ impl ExecutionCache {
 
     /// Open a store in a new temporary folder, which is removed when the
     /// cache is dropped: for a run that can't write the store `options`
-    /// names. The run still restores from the remote cache and stores to it.
+    /// names. The folder holds the results and the worktree records. The
+    /// run still restores from the remote cache and stores to it.
     pub fn open_ephemeral(
         options: CacheOptions,
         tls: impl FnOnce() -> TlsConfig + Send + 'static,
@@ -1508,7 +1528,9 @@ impl ExecutionCache {
         let folder = tempfile::Builder::new().prefix("vp-task-cache-").tempdir()?;
         let dir = AbsolutePathBuf::new(folder.path().to_path_buf())
             .ok_or_else(|| anyhow::anyhow!("the temporary folder's path isn't absolute"))?;
-        let mut cache = Self::open(CacheOptions { dir, project: None, ..options }, tls)?;
+        let records_dir = dir.join(location::WORKTREE_RECORDS_DIR);
+        let mut cache =
+            Self::open(CacheOptions { dir, records_dir, project: None, ..options }, tls)?;
         cache.ephemeral = Some(folder);
         Ok(cache)
     }
@@ -1521,9 +1543,17 @@ impl ExecutionCache {
         options: CacheOptions,
         tls: impl FnOnce() -> TlsConfig + Send + 'static,
     ) -> anyhow::Result<Self> {
-        let CacheOptions { dir, workspace_root, envs, repository, project, no_backoff } = options;
+        let CacheOptions {
+            dir,
+            records_dir,
+            workspace_root,
+            envs,
+            repository,
+            project,
+            no_backoff,
+        } = options;
         tracing::info!("Opening the task cache at {}", dir.as_path().display());
-        let store = LocalStore::open(&dir)?;
+        let store = LocalStore::open(&dir, &records_dir)?;
         let scope = RunScope::detect(&envs, repository.as_ref(), &CacheSharingConfig::default());
         tracing::debug!(?scope, "resolved the run's lineage and trust class");
         Ok(Self {
@@ -1547,7 +1577,7 @@ impl ExecutionCache {
         })
     }
 
-    /// The folder that holds the database and the output archives.
+    /// The folder that holds the results database and the output archives.
     pub fn dir(&self) -> &AbsolutePath {
         self.store.dir()
     }
@@ -1974,8 +2004,7 @@ impl ExecutionCache {
             // envs they asked for. Most ask for none, which names this one.
             // Another task with the same command may have left its record.
             let key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
-            let no_envs = model::tracked_envs_digest(&BTreeMap::new(), &BTreeMap::new())?;
-            let likely = model::configuration(&model::weak_fingerprint(&key), &no_envs);
+            let likely = model::configuration(&key, &BTreeMap::new(), &BTreeMap::new())?;
             anyhow::Ok(self.intact_outputs_of(&task, Some(&likely), workspace_root))
         })();
         scanned.unwrap_or_else(|err| {
@@ -2015,18 +2044,19 @@ impl ExecutionCache {
 
     /// Record the files that a finished run put into `workspace_root` (see
     /// [`owned`]), whatever its exit status, under the run's configuration:
-    /// the weak fingerprint of `cache_metadata` with `envs`, the digest of
-    /// the envs the run's tools asked for (see
-    /// [`model::tracked_envs_digest`]). A hit of the run's result names the
-    /// same configuration. `before` is what [`Self::intact_outputs`]
-    /// returned before the run started.
+    /// the key of `cache_metadata` with `tracked_envs` and
+    /// `tracked_env_queries`, the envs the run's tools asked for (see
+    /// [`model::configuration`]). A hit of the run's result names the same
+    /// configuration. `before` is what [`Self::intact_outputs`] returned
+    /// before the run started.
     ///
     /// Returns the files the configuration owns there now, with what the
     /// run did to the files of its siblings: `None` if they can't be told.
     pub fn record_owned_outputs(
         &self,
         cache_metadata: &CacheMetadata,
-        envs: &Digest,
+        tracked_envs: &BTreeMap<Str, Option<EnvValueHash>>,
+        tracked_env_queries: &BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>,
         run: &FinishedRun<'_>,
         before: &IntactOutputs,
         workspace_root: &AbsolutePath,
@@ -2034,7 +2064,7 @@ impl ExecutionCache {
         let recorded = (|| {
             let task = serialize_cache(&cache_metadata.execution_cache_key)?;
             let key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
-            let config = model::configuration(&model::weak_fingerprint(&key), envs);
+            let config = model::configuration(&key, tracked_envs, tracked_env_queries)?;
             let filter = OutputFilter::new(&cache_metadata.output_config)?;
             anyhow::Ok(self.record_run(&task, &config, &filter, run, before, workspace_root))
         })();
@@ -2189,9 +2219,10 @@ impl ExecutionCache {
             (None, None) => &[],
         };
         // The run that stored the result recorded its files under the same
-        // weak fingerprint and envs' digest.
-        let config = model::configuration(&hit.located.used.weak, &hit.located.used.envs);
+        // key and envs.
+        let key_bytes = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
         let value = &hit.value;
+        let config = model::configuration_of(&key_bytes, &value.post_run_fingerprint)?;
         let is_input = |path: &RelativePathBuf| value.names_input(path);
         let restoring = self.begin_restore(
             &task,
@@ -2214,7 +2245,6 @@ impl ExecutionCache {
 
         let Located { used, pre_run, selector, .. } = &hit.located;
         self.used.lock().unwrap_or_else(PoisonError::into_inner).push(used.clone());
-        let key_bytes = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
         let includes_auto = cache_metadata.input_config.includes_auto;
         if hit.source == CacheHitSource::Remote {
             let recorded =
@@ -2267,25 +2297,31 @@ impl ExecutionCache {
     }
 
     /// End a real run: write the last-use times of the records its hits
-    /// used, and trim the store if no run did within the trim interval. The
-    /// run that trims also removes the other projects' directories that
-    /// passed the idle limit.
+    /// used, say that a run used this worktree, and trim each of the
+    /// store's databases if no run did within the trim interval. The run
+    /// that trims the results also removes the other projects' directories
+    /// that passed the idle limit.
     pub async fn finish_run(&self, cancel_token: &CancellationToken) {
         let used = std::mem::take(&mut *self.used.lock().unwrap_or_else(PoisonError::into_inner));
         if self.ephemeral.is_some() {
             return;
         }
         let (store, project) = (Arc::clone(&self.store), self.project.clone());
+        let worktree = self.worktree.clone();
         let finished = self
             .run_off_thread(cancel_token, move || {
                 let now = store::now();
-                store.touch(&used, now)?;
                 let limits = Limits::DEFAULT;
-                let trimmed = store
-                    .trim(now, &limits, |worktree| std::fs::exists(worktree).unwrap_or(true))?;
-                if trimmed && let Some(project) = project {
+                let exists = |worktree: &str| std::fs::exists(worktree).unwrap_or(true);
+                // The records are trimmed whatever happens to the results.
+                let records = store.trim_records(now, &limits, worktree.as_str(), exists);
+                store.touch(&used, now)?;
+                if store.trim(now, &limits, exists)?
+                    && let Some(project) = project
+                {
                     project.remove_idle_siblings(limits.idle_project);
                 }
+                records?;
                 anyhow::Ok(())
             })
             .await;
@@ -2421,7 +2457,7 @@ fn lookup_local(
                 let archive = ArchiveFiles::of(store.dir(), &value);
                 // After a refusal the task runs, and its result takes this
                 // one's place.
-                let refusal = lookup.refusal(store, worktree, &envs, &value, checked, &archive);
+                let refusal = lookup.refusal(store, worktree, &value, checked, &archive);
                 if let Some(refusal) = refusal {
                     stale.get_or_insert(CacheMiss::Changed(refusal.with_baseline(baseline)));
                     continue;
@@ -2429,8 +2465,7 @@ fn lookup_local(
                 let trust = trust.clone();
                 let used = Used { weak: lookup.weak, selector: digest, trust, strong, envs };
                 lookup.set_last_run(store, worktree, last_run.as_ref(), &used)?;
-                let removes_outputs =
-                    lookup.removes_outputs(store, worktree, &envs, &value, &archive);
+                let removes_outputs = lookup.removes_outputs(store, worktree, &value, &archive);
                 return Ok(LocalLookup {
                     outcome: Ok(CacheHit {
                         value,
@@ -2595,21 +2630,41 @@ mod tests {
         fn on(store: Arc<tempfile::TempDir>) -> Self {
             let folder = tempfile::tempdir().unwrap();
             let root = AbsolutePathBuf::new(folder.path().into()).unwrap();
-            let options = CacheOptions {
-                dir: AbsolutePathBuf::new(store.path().into()).unwrap(),
-                workspace_root: Arc::from(&*root),
-                envs: Arc::default(),
-                repository: None,
-                project: None,
-                no_backoff: false,
-            };
-            let cache = ExecutionCache::open(options, TlsConfig::default).unwrap();
+            let cache = Self::open_cache(&store, "v1", &root);
             let output_config = ResolvedGlobConfig {
                 includes_auto: true,
                 positive_globs: [].into(),
                 negative_globs: [].into(),
             };
             Self { _folder: folder, root, store, cache, output_config }
+        }
+
+        /// The cache of the workspace at `root` whose results are in the
+        /// folder `results` of `store`. The worktree records are in one
+        /// folder of the store, whatever the results' folder.
+        fn open_cache(
+            store: &tempfile::TempDir,
+            results: &str,
+            root: &AbsolutePath,
+        ) -> ExecutionCache {
+            let store = AbsolutePathBuf::new(store.path().into()).unwrap();
+            let options = CacheOptions {
+                dir: store.join(results),
+                records_dir: store.join(location::WORKTREE_RECORDS_DIR),
+                workspace_root: Arc::from(root),
+                envs: Arc::default(),
+                repository: None,
+                project: None,
+                no_backoff: false,
+            };
+            ExecutionCache::open(options, TlsConfig::default).unwrap()
+        }
+
+        /// Open the cache again with the results of another folder, which
+        /// holds none yet: as after `vp cache clean`, and as a `vp` with
+        /// another cache version does.
+        fn start_new_results(&mut self) {
+            self.cache = Self::open_cache(&self.store, "v2", &self.root);
         }
 
         /// Write `content` to `path`, making its folders. Each write gets
@@ -3314,10 +3369,28 @@ mod tests {
         assert_eq!(next.files(), COMPILED);
     }
 
-    /// Once the store is cleaned, no record tells which outputs the build
-    /// info goes with. The result of the next incremental run is bound to
-    /// its tree, and its archive holds what the run wrote alone. The record
-    /// it leaves isn't whole, so the result after it is bound too.
+    /// The worktree records outlive the results. After `vp cache clean`, and
+    /// under a `vp` with another cache version, the cache has no result and
+    /// still knows which outputs the build info goes with: the next
+    /// incremental run starts from a whole record, and its result is whole.
+    #[test]
+    fn an_incremental_run_after_the_results_went_has_a_whole_result() {
+        let mut tree = Worktree::new();
+        restore_full_build(&tree, &MODE_A);
+        tree.start_new_results();
+        assert!(tree.record(&MODE_A).is_whole());
+
+        let result = compile(&tree, &MODE_A, &["dist/b.js"]);
+        assert!(!result.bound);
+        assert_eq!(result.files(), COMPILED);
+        assert!(tree.record(&MODE_A).is_whole());
+    }
+
+    /// Once the records are gone too, as after `vp cache clean --all`, no
+    /// record tells which outputs the build info goes with. The result of
+    /// the next incremental run is bound to its tree, and its archive holds
+    /// what the run wrote alone. The record it leaves isn't whole, so the
+    /// result after it is bound too.
     #[test]
     fn an_incremental_run_that_no_record_vouches_for_is_bound() {
         let tree = Worktree::new();

@@ -1066,11 +1066,12 @@ steps = [
       "1",
     ],
   ] },
-  [
+  { argv = [
     "vt",
     "cache",
     "clean",
-  ],
+    "--all",
+  ], comment = "as on another machine: no results, and no record of the files in the worktree" },
   { argv = [
     "remote-cache-server",
     "run",

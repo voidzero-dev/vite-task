@@ -1,5 +1,8 @@
-//! The local store: one SQLite database and one folder of output archives,
-//! shared by every worktree that names the same folder.
+//! The local store: two SQLite databases and one folder of output archives,
+//! shared by every worktree that names the same folders.
+//!
+//! The results database, `cache.db`, is in the folder that the cache version
+//! names, next to the archives:
 //!
 //! | Table            | Key                                           | Value                                   |
 //! | ---------------- | --------------------------------------------- | --------------------------------------- |
@@ -7,16 +10,27 @@
 //! | `selectors`      | Selector digest                               | The compressed selector                 |
 //! | `results`        | Trust class, strong fingerprint, envs' digest | The result, created and last-used times |
 //! | `last_runs`      | Worktree, task identity                       | The run's key, selector and result      |
-//! | `config_outputs` | Worktree, configuration                       | The files its runs and hits put there   |
-//! | `task_configs`   | Worktree, task identity, configuration        | When the task first ran or hit under it |
 //! | `last_summaries` | Worktree                                      | The last run's summary                  |
 //!
-//! Records hold paths relative to the workspace root, so one worktree's
-//! records fit another's. A worktree is named by its workspace root's path.
+//! The records database, `worktrees.db`, is in the folder that the records
+//! version names (see `super::owned::WORKTREE_RECORDS_VERSION`). It holds
+//! what `super::owned` describes:
 //!
-//! `config_outputs` and `task_configs` hold what `super::owned` describes. A
-//! configuration is a weak fingerprint with an envs' digest (see
-//! `super::model::configuration`).
+//! | Table            | Key                                    | Value                                   |
+//! | ---------------- | -------------------------------------- | --------------------------------------- |
+//! | `config_outputs` | Worktree, configuration                | The files its runs and hits put there   |
+//! | `task_configs`   | Worktree, task identity, configuration | When the task first ran or hit under it |
+//! | `worktrees`      | Worktree                               | When a run last used it                 |
+//!
+//! A row of the records database describes a worktree and names no result,
+//! and each use checks each file it lists. So the records outlive the
+//! results: `vp cache clean` and a new cache version leave them. Each
+//! database is opened, read, written and trimmed by itself, and one that is
+//! damaged starts empty without the other.
+//!
+//! Records hold paths relative to the workspace root, so one worktree's
+//! records fit another's. A worktree is named by its workspace root's path. A
+//! configuration is named by `super::model::configuration`.
 //!
 //! A strong fingerprint holds one result for each state of the envs the
 //! task's tools asked for: those envs are in no fingerprint, and a lookup
@@ -28,6 +42,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use anyhow::Context as _;
 use rusqlite::{Connection, ErrorCode, OptionalExtension as _, TransactionBehavior, params};
 use rustc_hash::FxHashSet;
 use vt_path::{AbsolutePath, AbsolutePathBuf};
@@ -56,9 +71,8 @@ pub struct Limits {
     /// Index entries, results and their archives go this long after their
     /// last use, unless a worktree's last run names them.
     pub record_age: Duration,
-    /// A worktree's last runs, owned outputs and summary go this long after
-    /// its last run, and what a configuration does in a folder this long
-    /// after a run last showed it.
+    /// A worktree's last runs, summary and records of owned outputs go this
+    /// long after its last run.
     pub idle_worktree: Duration,
     /// A project's whole directory goes this long after its last run.
     pub idle_project: Duration,
@@ -156,65 +170,106 @@ pub struct Used {
     pub envs: Digest,
 }
 
+/// What tells the store's two databases apart.
 #[derive(Debug)]
-pub struct LocalStore {
-    conn: Mutex<Connection>,
-    /// The folder that holds the database and the output archives.
-    dir: AbsolutePathBuf,
+struct Kind {
+    /// What the logs call the database.
+    name: &'static str,
+    /// The database's file in its folder.
+    file: &'static str,
+    schema: &'static str,
+    /// The folder next to the database whose files its rows name. It goes
+    /// with a damaged database.
+    files: Option<&'static str>,
 }
 
-const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS index_entries (
-        weak BLOB NOT NULL,
-        selector BLOB NOT NULL,
-        created INTEGER NOT NULL,
-        last_used INTEGER NOT NULL,
-        PRIMARY KEY (weak, selector)
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS selectors (digest BLOB PRIMARY KEY, value BLOB NOT NULL);
-    CREATE TABLE IF NOT EXISTS results (
-        trust TEXT NOT NULL,
-        strong BLOB NOT NULL,
-        envs BLOB NOT NULL,
-        value BLOB NOT NULL,
-        archive TEXT,
-        created INTEGER NOT NULL,
-        last_used INTEGER NOT NULL,
-        PRIMARY KEY (strong, trust, envs)
-    );
-    CREATE TABLE IF NOT EXISTS last_runs (
-        worktree TEXT NOT NULL,
-        task BLOB NOT NULL,
-        key BLOB NOT NULL,
-        weak BLOB NOT NULL,
-        selector BLOB NOT NULL,
-        trust TEXT NOT NULL,
-        strong BLOB NOT NULL,
-        envs BLOB NOT NULL,
-        updated INTEGER NOT NULL,
-        PRIMARY KEY (worktree, task)
-    );
-    CREATE TABLE IF NOT EXISTS config_outputs (
-        worktree TEXT NOT NULL,
-        config BLOB NOT NULL,
-        files BLOB NOT NULL,
-        updated INTEGER NOT NULL,
-        PRIMARY KEY (worktree, config)
-    );
-    CREATE TABLE IF NOT EXISTS task_configs (
-        worktree TEXT NOT NULL,
-        task BLOB NOT NULL,
-        config BLOB NOT NULL,
-        updated INTEGER NOT NULL,
-        PRIMARY KEY (worktree, task, config)
-    );
-    CREATE TABLE IF NOT EXISTS last_summaries (
-        worktree TEXT PRIMARY KEY,
-        value BLOB NOT NULL,
-        updated INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
-";
+const RESULTS: Kind = Kind {
+    name: "results",
+    file: "cache.db",
+    schema: "
+        CREATE TABLE IF NOT EXISTS index_entries (
+            weak BLOB NOT NULL,
+            selector BLOB NOT NULL,
+            created INTEGER NOT NULL,
+            last_used INTEGER NOT NULL,
+            PRIMARY KEY (weak, selector)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS selectors (digest BLOB PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS results (
+            trust TEXT NOT NULL,
+            strong BLOB NOT NULL,
+            envs BLOB NOT NULL,
+            value BLOB NOT NULL,
+            archive TEXT,
+            created INTEGER NOT NULL,
+            last_used INTEGER NOT NULL,
+            PRIMARY KEY (strong, trust, envs)
+        );
+        CREATE TABLE IF NOT EXISTS last_runs (
+            worktree TEXT NOT NULL,
+            task BLOB NOT NULL,
+            key BLOB NOT NULL,
+            weak BLOB NOT NULL,
+            selector BLOB NOT NULL,
+            trust TEXT NOT NULL,
+            strong BLOB NOT NULL,
+            envs BLOB NOT NULL,
+            updated INTEGER NOT NULL,
+            PRIMARY KEY (worktree, task)
+        );
+        CREATE TABLE IF NOT EXISTS last_summaries (
+            worktree TEXT PRIMARY KEY,
+            value BLOB NOT NULL,
+            updated INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+    ",
+    files: Some("archives"),
+};
+
+const RECORDS: Kind = Kind {
+    name: "worktree records",
+    file: "worktrees.db",
+    schema: "
+        CREATE TABLE IF NOT EXISTS config_outputs (
+            worktree TEXT NOT NULL,
+            config BLOB NOT NULL,
+            files BLOB NOT NULL,
+            updated INTEGER NOT NULL,
+            PRIMARY KEY (worktree, config)
+        );
+        CREATE TABLE IF NOT EXISTS task_configs (
+            worktree TEXT NOT NULL,
+            task BLOB NOT NULL,
+            config BLOB NOT NULL,
+            updated INTEGER NOT NULL,
+            PRIMARY KEY (worktree, task, config)
+        );
+        CREATE TABLE IF NOT EXISTS worktrees (
+            worktree TEXT PRIMARY KEY,
+            last_used INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+    ",
+    files: None,
+};
+
+/// One of the store's databases, in a folder of its own.
+#[derive(Debug)]
+struct Database {
+    conn: Mutex<Connection>,
+    /// The folder that holds the database.
+    dir: AbsolutePathBuf,
+    kind: &'static Kind,
+}
+
+#[derive(Debug)]
+pub struct LocalStore {
+    /// The results, with the output archives in the database's folder.
+    results: Database,
+    /// What `super::owned` describes.
+    records: Database,
+}
 
 /// Switches `conn` to WAL mode and, if that worked, sets `synchronous=NORMAL`.
 ///
@@ -268,53 +323,75 @@ fn trust_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Trust
     })
 }
 
-impl LocalStore {
-    /// Open the store in `dir`, creating the folder and the database if
-    /// they're missing. A database SQLite reports as damaged is deleted with
-    /// its archives, and the store starts empty.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the folder can't be created or written, or the
-    /// database can't be opened.
-    pub fn open(dir: &AbsolutePath) -> anyhow::Result<Self> {
+/// Whether a trim of the database behind `conn` is due at `now`: none ran
+/// within the trim interval.
+fn trim_is_due(conn: &Connection, now: i64, limits: &Limits) -> rusqlite::Result<bool> {
+    let last: Option<i64> = conn
+        .prepare_cached("SELECT value FROM meta WHERE name = 'last_trim'")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    Ok(last.is_none_or(|last| now - last >= seconds(limits.trim_interval)))
+}
+
+/// Take the turn to trim the database of `tx` at `now`, if a trim is due.
+/// Returns whether the caller got it.
+fn claim_trim(tx: &rusqlite::Transaction<'_>, now: i64, limits: &Limits) -> rusqlite::Result<bool> {
+    if !trim_is_due(tx, now, limits)? {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO meta (name, value) VALUES ('last_trim', ?1)
+         ON CONFLICT (name) DO UPDATE SET value = ?1",
+        [now],
+    )?;
+    Ok(true)
+}
+
+impl Database {
+    /// Open the database of `kind` in `dir`, creating the folder and the
+    /// database if they're missing. A database SQLite reports as damaged is
+    /// deleted with the files its rows name, and starts empty.
+    fn open(dir: &AbsolutePath, kind: &'static Kind) -> anyhow::Result<Self> {
         std::fs::create_dir_all(dir)?;
         // A file lock keeps processes that start together from initializing
         // the database at once. It's released when `lock_file` is dropped.
         let lock_file = File::create(dir.join("db_open.lock").as_path())?;
         lock_file.lock()?;
-        let conn = match Self::connect(dir) {
+        let conn = match Self::connect(dir, kind) {
             Err(err) if is_damaged(&err) => {
-                tracing::warn!(?err, "the task cache database is damaged, starting empty");
-                Self::remove_contents(dir);
-                Self::connect(dir)?
+                let database = kind.name;
+                tracing::warn!(
+                    ?err,
+                    database,
+                    "the task cache database is damaged, starting empty"
+                );
+                Self::remove_contents(dir, kind);
+                Self::connect(dir, kind)?
             }
             connected => connected?,
         };
-        Ok(Self { conn: Mutex::new(conn), dir: dir.to_absolute_path_buf() })
+        Ok(Self { conn: Mutex::new(conn), dir: dir.to_absolute_path_buf(), kind })
     }
 
-    fn connect(dir: &AbsolutePath) -> rusqlite::Result<Connection> {
-        let conn = Connection::open(dir.join("cache.db").as_path())?;
+    fn connect(dir: &AbsolutePath, kind: &Kind) -> rusqlite::Result<Connection> {
+        let conn = Connection::open(dir.join(kind.file).as_path())?;
         enable_wal(&conn)?;
-        // The cache version is in the folder's name, so a database here has
-        // the current tables or none. On an existing database the creates
-        // are schema lookups that write nothing.
-        conn.execute_batch(SCHEMA)?;
+        // The database's version is in the folder's name, so a database here
+        // has the current tables or none. On an existing database the
+        // creates are schema lookups that write nothing.
+        conn.execute_batch(kind.schema)?;
         Ok(conn)
     }
 
-    /// Remove the database and the archives, leaving the folder.
-    fn remove_contents(dir: &AbsolutePath) {
-        for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
-            let _ = std::fs::remove_file(dir.join(name).as_path());
+    /// Remove the database and the files its rows name, leaving the folder.
+    fn remove_contents(dir: &AbsolutePath, kind: &Kind) {
+        for suffix in ["", "-wal", "-shm"] {
+            let name = vt_str::format!("{}{suffix}", kind.file);
+            let _ = std::fs::remove_file(dir.join(name.as_str()).as_path());
         }
-        let _ = std::fs::remove_dir_all(dir.join("archives").as_path());
-    }
-
-    /// The folder that holds the database and the output archives.
-    pub fn dir(&self) -> &AbsolutePath {
-        &self.dir
+        if let Some(files) = kind.files {
+            let _ = std::fs::remove_dir_all(dir.join(files).as_path());
+        }
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -352,7 +429,8 @@ impl LocalStore {
         })();
         match written {
             Err(err) if is_busy(&err) => {
-                tracing::warn!(?err, "dropped a task cache write: the database is busy");
+                let database = self.kind.name;
+                tracing::warn!(?err, database, "dropped a task cache write: the database is busy");
                 Ok(())
             }
             Err(err) if is_damaged(&err) => self.start_empty(&mut conn, &err),
@@ -361,12 +439,37 @@ impl LocalStore {
     }
 
     fn start_empty(&self, conn: &mut Connection, err: &rusqlite::Error) -> anyhow::Result<()> {
-        tracing::warn!(?err, "the task cache database is damaged, starting empty");
+        let database = self.kind.name;
+        tracing::warn!(?err, database, "the task cache database is damaged, starting empty");
         // Close the damaged database before its files go.
         *conn = Connection::open_in_memory()?;
-        Self::remove_contents(&self.dir);
-        *conn = Self::connect(&self.dir)?;
+        Self::remove_contents(&self.dir, self.kind);
+        *conn = Self::connect(&self.dir, self.kind)?;
         Ok(())
+    }
+}
+
+impl LocalStore {
+    /// Open the store: the results in `dir` and the worktree records in
+    /// `records_dir`, creating the folders and the databases that are
+    /// missing. A database SQLite reports as damaged starts empty: the
+    /// results' goes with its archives, and neither takes the other along.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a folder can't be created or written, or a
+    /// database can't be opened.
+    pub fn open(dir: &AbsolutePath, records_dir: &AbsolutePath) -> anyhow::Result<Self> {
+        let results = Database::open(dir, &RESULTS)?;
+        let records = Database::open(records_dir, &RECORDS).with_context(|| {
+            vt_str::format!("the worktree records at {}", records_dir.as_path().display())
+        })?;
+        Ok(Self { results, records })
+    }
+
+    /// The folder that holds the results database and the output archives.
+    pub fn dir(&self) -> &AbsolutePath {
+        &self.results.dir
     }
 
     /// At most `limit` selectors the index lists for `weak`: the one that
@@ -378,7 +481,7 @@ impl LocalStore {
         task: &[u8],
         limit: usize,
     ) -> anyhow::Result<Vec<Candidate>> {
-        self.read(|conn| {
+        self.results.read(|conn| {
             let mut select = conn.prepare_cached(
                 "SELECT s.digest, s.value
                  FROM index_entries i JOIN selectors s ON s.digest = i.selector
@@ -399,7 +502,7 @@ impl LocalStore {
 
     /// The compressed selector `digest`, if the store has it.
     pub fn selector(&self, digest: &Digest) -> anyhow::Result<Option<Vec<u8>>> {
-        self.read(|conn| {
+        self.results.read(|conn| {
             conn.prepare_cached("SELECT value FROM selectors WHERE digest = ?1")?
                 .query_row([digest.as_bytes()], |row| row.get(0))
                 .optional()
@@ -415,7 +518,7 @@ impl LocalStore {
         strong: &Digest,
         limit: usize,
     ) -> anyhow::Result<Vec<StoredResult>> {
-        self.read(|conn| {
+        self.results.read(|conn| {
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             conn.prepare_cached(
                 "SELECT envs, value FROM results WHERE strong = ?2 AND trust = ?1
@@ -437,7 +540,7 @@ impl LocalStore {
         strong: &Digest,
         envs: &Digest,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        self.read(|conn| {
+        self.results.read(|conn| {
             conn.prepare_cached(
                 "SELECT value FROM results WHERE strong = ?2 AND trust = ?1 AND envs = ?3",
             )?
@@ -457,7 +560,7 @@ impl LocalStore {
         envs: &Digest,
     ) -> anyhow::Result<()> {
         let mut archive: Option<Str> = None;
-        self.write(|tx| {
+        self.results.write(|tx| {
             archive = tx
                 .prepare_cached(
                     "DELETE FROM results WHERE strong = ?2 AND trust = ?1 AND envs = ?3
@@ -473,14 +576,14 @@ impl LocalStore {
             Ok(())
         })?;
         if let Some(archive) = archive {
-            let _ = std::fs::remove_file(self.dir.join(archive.as_str()).as_path());
+            let _ = std::fs::remove_file(self.results.dir.join(archive.as_str()).as_path());
         }
         Ok(())
     }
 
     /// This worktree's last run of `task`.
     pub fn last_run(&self, worktree: &str, task: &[u8]) -> anyhow::Result<Option<LastRun>> {
-        self.read(|conn| {
+        self.results.read(|conn| {
             conn.prepare_cached(
                 "SELECT key, selector, trust, strong, envs FROM last_runs
                  WHERE worktree = ?1 AND task = ?2",
@@ -503,7 +606,7 @@ impl LocalStore {
     /// run of the task. One transaction holds them all, so another worktree
     /// sees the result with its selector or not at all.
     pub fn record(&self, record: &Record<'_>, now: i64) -> anyhow::Result<()> {
-        self.write(|tx| {
+        self.results.write(|tx| {
             if let Some(selector) = record.selector {
                 tx.prepare_cached(
                     "INSERT OR IGNORE INTO selectors (digest, value) VALUES (?1, ?2)",
@@ -560,7 +663,7 @@ impl LocalStore {
         selector: &[u8],
         now: i64,
     ) -> anyhow::Result<()> {
-        self.write(|tx| {
+        self.results.write(|tx| {
             tx.prepare_cached("INSERT OR IGNORE INTO selectors (digest, value) VALUES (?1, ?2)")?
                 .execute(params![digest.as_bytes(), selector])?;
             tx.prepare_cached(
@@ -611,7 +714,7 @@ impl LocalStore {
         used: &Used,
         now: i64,
     ) -> anyhow::Result<()> {
-        self.write(|tx| Self::upsert_last_run(tx, worktree, task, key, used, now))
+        self.results.write(|tx| Self::upsert_last_run(tx, worktree, task, key, used, now))
     }
 
     /// The encoded files that the configuration `config` owns in `worktree`
@@ -621,7 +724,7 @@ impl LocalStore {
         worktree: &str,
         config: &Digest,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        self.read(|conn| {
+        self.records.read(|conn| {
             conn.prepare_cached(
                 "SELECT files FROM config_outputs WHERE worktree = ?1 AND config = ?2",
             )?
@@ -638,7 +741,7 @@ impl LocalStore {
         worktree: &str,
         task: &[u8],
     ) -> anyhow::Result<Vec<(Digest, Vec<u8>)>> {
-        self.read(|conn| {
+        self.records.read(|conn| {
             conn.prepare_cached(
                 "SELECT c.config, o.files
                  FROM task_configs c
@@ -653,16 +756,16 @@ impl LocalStore {
 
     /// Record what a run or a hit of a configuration left in a worktree:
     /// that the task ran or hit under the configuration, and the files the
-    /// configuration owns now. One transaction holds both. Returns whether
-    /// that changed what the store holds: what is already there isn't
-    /// written again.
+    /// configuration owns now. One transaction holds both, with the row
+    /// that says a run used the worktree. Returns whether that changed what
+    /// the store holds: what is already there isn't written again.
     pub fn record_outputs(&self, outputs: &OutputsRecord<'_>, now: i64) -> anyhow::Result<bool> {
         let OutputsRecord { worktree, task, config, files } = *outputs;
         let config = config.as_bytes();
         // What the store already holds: the files, and the task's link to
         // the configuration. A read that finds a damaged database holds
         // neither.
-        let (same_files, linked): (bool, bool) = self.read(|conn| {
+        let (same_files, linked): (bool, bool) = self.records.read(|conn| {
             let stored: Option<Vec<u8>> = conn
                 .prepare_cached(
                     "SELECT files FROM config_outputs WHERE worktree = ?1 AND config = ?2",
@@ -679,7 +782,14 @@ impl LocalStore {
         if same_files && linked {
             return Ok(false);
         }
-        self.write(|tx| {
+        let stale = now - seconds(LAST_USE_GRANULARITY);
+        self.records.write(|tx| {
+            // A worktree with a record has a row, which the trim reads.
+            tx.prepare_cached(
+                "INSERT INTO worktrees (worktree, last_used) VALUES (?1, ?2)
+                 ON CONFLICT (worktree) DO UPDATE SET last_used = ?2 WHERE last_used < ?3",
+            )?
+            .execute(params![worktree, now, stale])?;
             if !linked {
                 tx.prepare_cached(
                     "INSERT OR IGNORE INTO task_configs (worktree, task, config, updated)
@@ -716,7 +826,7 @@ impl LocalStore {
             return Ok(());
         }
         let stale = now - seconds(LAST_USE_GRANULARITY);
-        self.write(|tx| {
+        self.results.write(|tx| {
             let mut index = tx.prepare_cached(
                 "UPDATE index_entries SET last_used = ?1
                  WHERE weak = ?2 AND selector = ?3 AND last_used < ?4",
@@ -746,7 +856,7 @@ impl LocalStore {
 
     /// Keep `summary` as the last run's summary of `worktree`.
     pub fn save_summary(&self, worktree: &str, summary: &[u8], now: i64) -> anyhow::Result<()> {
-        self.write(|tx| {
+        self.results.write(|tx| {
             tx.execute(
                 "INSERT INTO last_summaries (worktree, value, updated) VALUES (?1, ?2, ?3)
                  ON CONFLICT (worktree) DO UPDATE SET value = ?2, updated = ?3",
@@ -758,16 +868,16 @@ impl LocalStore {
 
     /// The summary of the last run in `worktree`.
     pub fn summary(&self, worktree: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        self.read(|conn| {
+        self.results.read(|conn| {
             conn.prepare_cached("SELECT value FROM last_summaries WHERE worktree = ?1")?
                 .query_row([worktree], |row| row.get(0))
                 .optional()
         })
     }
 
-    /// Remove what passed `limits`, unless a run trimmed within the trim
-    /// interval. `worktree_exists` says whether a worktree's folder is still
-    /// there. Returns whether this call trimmed.
+    /// Remove the results and last runs that passed `limits`, unless a run
+    /// trimmed within the trim interval. `worktree_exists` says whether a
+    /// worktree's folder is still there. Returns whether this call trimmed.
     ///
     /// The turn is claimed in the database first, so two runs that end
     /// together don't both trim. A result's row goes before its archive: a
@@ -779,31 +889,18 @@ impl LocalStore {
         worktree_exists: impl Fn(&str) -> bool,
     ) -> anyhow::Result<bool> {
         let mut claimed = false;
-        self.write(|tx| {
-            let last: Option<i64> = tx
-                .query_row("SELECT value FROM meta WHERE name = 'last_trim'", [], |row| row.get(0))
-                .optional()?;
-            if last.is_some_and(|last| now - last < seconds(limits.trim_interval)) {
-                return Ok(());
-            }
-            tx.execute(
-                "INSERT INTO meta (name, value) VALUES ('last_trim', ?1)
-                 ON CONFLICT (name) DO UPDATE SET value = ?1",
-                [now],
-            )?;
-            claimed = true;
+        self.results.write(|tx| {
+            claimed = claim_trim(tx, now, limits)?;
             Ok(())
         })?;
         if !claimed {
             return Ok(false);
         }
 
-        let worktrees: Vec<(Str, i64)> = self.read(|conn| {
+        let worktrees: Vec<(Str, i64)> = self.results.read(|conn| {
             conn.prepare(
                 "SELECT worktree, MAX(updated) FROM (
                     SELECT worktree, updated FROM last_runs
-                    UNION ALL SELECT worktree, updated FROM config_outputs
-                    UNION ALL SELECT worktree, updated FROM task_configs
                     UNION ALL SELECT worktree, updated FROM last_summaries
                  ) GROUP BY worktree",
             )?
@@ -819,11 +916,9 @@ impl LocalStore {
 
         let mut archives: Vec<Str> = Vec::new();
         let unused_before = now - seconds(limits.record_age);
-        self.write(|tx| {
+        self.results.write(|tx| {
             for worktree in &gone {
                 tx.execute("DELETE FROM last_runs WHERE worktree = ?1", [worktree.as_str()])?;
-                tx.execute("DELETE FROM config_outputs WHERE worktree = ?1", [worktree.as_str()])?;
-                tx.execute("DELETE FROM task_configs WHERE worktree = ?1", [worktree.as_str()])?;
                 tx.execute("DELETE FROM last_summaries WHERE worktree = ?1", [worktree.as_str()])?;
             }
             archives = tx
@@ -856,7 +951,7 @@ impl LocalStore {
             Ok(())
         })?;
         for archive in &archives {
-            let _ = std::fs::remove_file(self.dir.join(archive.as_str()).as_path());
+            let _ = std::fs::remove_file(self.results.dir.join(archive.as_str()).as_path());
         }
         self.remove_orphan_archives(limits.orphan_archive_age)?;
         tracing::debug!(
@@ -867,16 +962,90 @@ impl LocalStore {
         Ok(true)
     }
 
+    /// End a run in `worktree`: say that a run used the worktree, where the
+    /// stored time is over an hour old, and remove the records of the
+    /// worktrees that passed the idle limit or whose folder is gone, unless
+    /// a run did within the trim interval. `worktree_exists` says whether a
+    /// worktree's folder is still there. Returns whether this call trimmed.
+    ///
+    /// The records database keeps the time of its last trim itself, so the
+    /// results' trim doesn't move its turn, and neither does the results
+    /// database of a new cache version.
+    pub fn trim_records(
+        &self,
+        now: i64,
+        limits: &Limits,
+        worktree: &str,
+        worktree_exists: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<bool> {
+        let stale = now - seconds(LAST_USE_GRANULARITY);
+        // Most runs have nothing to write, and take no write lock.
+        let (used_long_ago, due): (bool, bool) = self.records.read(|conn| {
+            let used_long_ago = conn
+                .prepare_cached("SELECT 1 FROM worktrees WHERE worktree = ?1 AND last_used < ?2")?
+                .exists(params![worktree, stale])?;
+            Ok((used_long_ago, trim_is_due(conn, now, limits)?))
+        })?;
+        if !used_long_ago && !due {
+            return Ok(false);
+        }
+        let mut claimed = false;
+        self.records.write(|tx| {
+            tx.prepare_cached(
+                "UPDATE worktrees SET last_used = ?1 WHERE worktree = ?2 AND last_used < ?3",
+            )?
+            .execute(params![now, worktree, stale])?;
+            claimed = due && claim_trim(tx, now, limits)?;
+            Ok(())
+        })?;
+        if !claimed {
+            return Ok(false);
+        }
+
+        let worktrees: Vec<Str> = self.records.read(|conn| {
+            conn.prepare("SELECT worktree FROM worktrees")?
+                .query_map([], |row| Ok(Str::from(&*row.get::<_, Box<str>>(0)?)))?
+                .collect()
+        })?;
+        let gone: Vec<Str> =
+            worktrees.into_iter().filter(|worktree| !worktree_exists(worktree)).collect();
+        let idle_before = now - seconds(limits.idle_worktree);
+        let mut removed = 0;
+        self.records.write(|tx| {
+            // The transaction reads which worktrees are idle, so one that a
+            // run marked as used a moment ago keeps its records.
+            for table in ["config_outputs", "task_configs"] {
+                let idle = vt_str::format!(
+                    "DELETE FROM {table} WHERE worktree IN
+                        (SELECT worktree FROM worktrees WHERE last_used < ?1)"
+                );
+                tx.execute(&idle, [idle_before])?;
+            }
+            removed = tx.execute("DELETE FROM worktrees WHERE last_used < ?1", [idle_before])?;
+            for worktree in &gone {
+                for table in ["config_outputs", "task_configs"] {
+                    let folder_gone = vt_str::format!("DELETE FROM {table} WHERE worktree = ?1");
+                    tx.execute(&folder_gone, [worktree.as_str()])?;
+                }
+                removed +=
+                    tx.execute("DELETE FROM worktrees WHERE worktree = ?1", [worktree.as_str()])?;
+            }
+            Ok(())
+        })?;
+        tracing::debug!(worktrees = removed, "trimmed the worktree records");
+        Ok(true)
+    }
+
     /// Remove the files under `archives` that no result names and that are
     /// older than `age`: archives whose run stopped before it recorded them,
     /// and downloads that never finished.
     fn remove_orphan_archives(&self, age: Duration) -> anyhow::Result<()> {
-        let named: FxHashSet<Str> = self.read(|conn| {
+        let named: FxHashSet<Str> = self.results.read(|conn| {
             conn.prepare("SELECT archive FROM results WHERE archive IS NOT NULL")?
                 .query_map([], |row| Ok(Str::from(&*row.get::<_, Box<str>>(0)?)))?
                 .collect()
         })?;
-        let archives = self.dir.join("archives");
+        let archives = self.results.dir.join("archives");
         let Ok(folders) = std::fs::read_dir(archives.as_path()) else {
             return Ok(());
         };
@@ -919,9 +1088,18 @@ mod tests {
 
     fn temp_store() -> (TempDir, LocalStore) {
         let tmp = TempDir::new().unwrap();
-        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
-        let store = LocalStore::open(&dir).unwrap();
+        let store = open(&tmp, "v1");
         (tmp, store)
+    }
+
+    fn folder(tmp: &TempDir, name: &str) -> AbsolutePathBuf {
+        AbsolutePathBuf::new(tmp.path().join(name)).unwrap()
+    }
+
+    /// The store under `tmp` whose results are in the folder `results`. The
+    /// worktree records are in `worktrees`, whatever the results' folder.
+    fn open(tmp: &TempDir, results: &str) -> LocalStore {
+        LocalStore::open(&folder(tmp, results), &folder(tmp, "worktrees")).unwrap()
     }
 
     fn digest(byte: u8) -> Digest {
@@ -971,10 +1149,33 @@ mod tests {
         store.record(&record("/w", &weak, &selector, &strong, None), 100).unwrap();
         drop(store);
 
-        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
-        let store = LocalStore::open(&dir).unwrap();
+        let store = open(&tmp, "v1");
         assert_eq!(result(&store, &TrustClass::Local, &strong).as_deref(), Some(&b"value"[..]));
         assert_eq!(result(&store, &TrustClass::Protected, &strong), None);
+    }
+
+    /// The worktree records are in a folder of their own: a store with the
+    /// results of another cache version, or with none after
+    /// `vp cache clean`, reads what the first one recorded.
+    #[test]
+    fn the_worktree_records_outlive_the_results() {
+        let tmp = TempDir::new().unwrap();
+        let (config, strong) = (digest(1), digest(3));
+        let store = open(&tmp, "v1");
+        store.record(&record("/w", &digest(1), &digest(2), &strong, None), 100).unwrap();
+        assert!(store.record_outputs(&outputs("/w", &config, Some(b"files")), 100).unwrap());
+        drop(store);
+
+        let next = open(&tmp, "v2");
+        assert_eq!(result(&next, &TrustClass::Local, &strong), None);
+        assert_eq!(next.config_outputs("/w", &config).unwrap().as_deref(), Some(&b"files"[..]));
+        assert_eq!(next.task_outputs("/w", b"task").unwrap(), [(config, b"files".to_vec())]);
+        drop(next);
+
+        std::fs::remove_dir_all(folder(&tmp, "v1")).unwrap();
+        let cleaned = open(&tmp, "v1");
+        assert_eq!(result(&cleaned, &TrustClass::Local, &strong), None);
+        assert_eq!(cleaned.task_outputs("/w", b"task").unwrap(), [(config, b"files".to_vec())]);
     }
 
     /// Two input states of one task keep two results, and both selectors
@@ -1133,21 +1334,68 @@ mod tests {
         assert_eq!(store.summary("/c").unwrap(), None);
     }
 
-    /// A file that isn't a database is replaced with an empty store, and its
-    /// archives go with it.
+    /// A results database that isn't one is replaced with an empty one, and
+    /// its archives go with it. The worktree records stay.
     #[test]
     fn a_damaged_database_starts_empty() {
         let tmp = TempDir::new().unwrap();
-        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let config = digest(4);
+        let store = open(&tmp, "v1");
+        store.record_outputs(&outputs("/w", &config, Some(b"files")), 100).unwrap();
+        drop(store);
+        let dir = folder(&tmp, "v1");
+        for name in ["cache.db-wal", "cache.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(name).as_path());
+        }
         std::fs::write(dir.join("cache.db").as_path(), vec![0x5a; 4096]).unwrap();
         std::fs::create_dir_all(dir.join("archives/ab").as_path()).unwrap();
         std::fs::write(dir.join("archives/ab/old.tar.zst").as_path(), b"archive").unwrap();
 
-        let store = LocalStore::open(&dir).unwrap();
+        let store = open(&tmp, "v1");
         assert_eq!(result(&store, &TrustClass::Local, &digest(3)), None);
         assert!(!dir.join("archives").as_path().exists());
         store.record(&record("/w", &digest(1), &digest(2), &digest(3), None), 100).unwrap();
         assert!(result(&store, &TrustClass::Local, &digest(3)).is_some());
+        assert_eq!(store.config_outputs("/w", &config).unwrap().as_deref(), Some(&b"files"[..]));
+    }
+
+    /// A records database that isn't one is replaced with an empty one. The
+    /// results and their archives stay.
+    #[test]
+    fn damaged_worktree_records_start_empty() {
+        let tmp = TempDir::new().unwrap();
+        let (config, strong) = (digest(4), digest(3));
+        let archive = "archives/ab/kept.tar.zst";
+        let store = open(&tmp, "v1");
+        store.record(&record("/w", &digest(1), &digest(2), &strong, Some(archive)), 100).unwrap();
+        write_archive(&store, archive);
+        store.record_outputs(&outputs("/w", &config, Some(b"files")), 100).unwrap();
+        drop(store);
+        let records = folder(&tmp, "worktrees");
+        for name in ["worktrees.db-wal", "worktrees.db-shm"] {
+            let _ = std::fs::remove_file(records.join(name).as_path());
+        }
+        std::fs::write(records.join("worktrees.db").as_path(), vec![0x5a; 4096]).unwrap();
+
+        let store = open(&tmp, "v1");
+        assert_eq!(store.config_outputs("/w", &config).unwrap(), None);
+        assert!(store.task_outputs("/w", b"task").unwrap().is_empty());
+        assert!(result(&store, &TrustClass::Local, &strong).is_some());
+        assert!(store.dir().join(archive).as_path().exists());
+        assert!(store.record_outputs(&outputs("/w", &config, Some(b"again")), 200).unwrap());
+        assert_eq!(store.config_outputs("/w", &config).unwrap().as_deref(), Some(&b"again"[..]));
+    }
+
+    /// A records folder that can't be made fails the open, and the error
+    /// names it: the run then keeps no local cache at all.
+    #[test]
+    fn an_unusable_records_folder_fails_the_open() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(folder(&tmp, "worktrees").as_path(), b"a file").unwrap();
+        let opened = LocalStore::open(&folder(&tmp, "v1"), &folder(&tmp, "worktrees/v1"));
+        let err = vt_str::format!("{:#}", opened.unwrap_err());
+        assert!(err.contains("the worktree records at"), "{err}");
+        assert!(err.contains("worktrees"), "{err}");
     }
 
     fn write_archive(store: &LocalStore, name: &str) {
@@ -1234,7 +1482,17 @@ mod tests {
     /// When the store wrote the one row that `table` holds for `config`.
     fn updated(store: &LocalStore, table: &str, config: &Digest) -> i64 {
         let query = vt_str::format!("SELECT updated FROM {table} WHERE config = ?1");
-        store.conn().query_one(&query, [config.as_bytes()], |row| row.get(0)).unwrap()
+        store.records.conn().query_one(&query, [config.as_bytes()], |row| row.get(0)).unwrap()
+    }
+
+    /// When a run last used `worktree`, as the records database has it.
+    fn last_used(store: &LocalStore, worktree: &str) -> Option<i64> {
+        let conn = store.records.conn();
+        conn.query_one("SELECT last_used FROM worktrees WHERE worktree = ?1", [worktree], |row| {
+            row.get(0)
+        })
+        .optional()
+        .unwrap()
     }
 
     /// A configuration's files are kept for its worktree, and written only
@@ -1291,11 +1549,12 @@ mod tests {
         assert_eq!(store.task_outputs("/w", b"task").unwrap()[0], (client, b"changed".to_vec()));
     }
 
-    /// What a worktree's configurations own goes with its last runs, and so
-    /// do its tasks' links to them. Each keeps a worktree from being idle by
-    /// itself, as when every run of its tasks failed.
+    /// What a worktree's configurations own goes with its tasks' links to
+    /// them when no run used the worktree for the idle limit, or when its
+    /// folder is gone. The worktree of the run that trims stays: the run
+    /// says it used the worktree before it looks for the idle ones.
     #[test]
-    fn trim_forgets_the_outputs_of_gone_and_idle_worktrees() {
+    fn the_records_trim_forgets_gone_and_idle_worktrees() {
         let (_tmp, store) = temp_store();
         let (a, b) = (digest(1), digest(2));
         let run = |worktree, now| {
@@ -1305,22 +1564,85 @@ mod tests {
         run("/gone", 31 * DAY);
         run("/idle", 0);
         run("/live", 31 * DAY);
-        // A worktree whose runs left no files: only the link is recent.
+        // The worktree of the run that trims: its records are as old as the
+        // idle worktree's.
+        run("/this", 0);
+        // A worktree whose runs left no files has a link alone.
         store.record_outputs(&outputs("/linked", &a, None), 31 * DAY).unwrap();
 
-        assert!(store.trim(31 * DAY, &Limits::DEFAULT, |worktree| worktree != "/gone").unwrap());
+        let exists = |worktree: &str| worktree != "/gone";
+        assert!(store.trim_records(31 * DAY, &Limits::DEFAULT, "/this", exists).unwrap());
 
         for worktree in ["/gone", "/idle"] {
             assert_eq!(store.config_outputs(worktree, &a).unwrap(), None);
             assert!(store.task_outputs(worktree, b"task").unwrap().is_empty());
+            assert_eq!(last_used(&store, worktree), None);
         }
-        assert_eq!(store.task_outputs("/live", b"task").unwrap().len(), 2);
+        for worktree in ["/live", "/this"] {
+            assert_eq!(store.task_outputs(worktree, b"task").unwrap().len(), 2);
+            assert_eq!(last_used(&store, worktree), Some(31 * DAY));
+        }
         let rows = |table: &str| -> i64 {
             let query = vt_str::format!("SELECT COUNT(*) FROM {table}");
-            store.conn().query_one(&query, (), |row| row.get(0)).unwrap()
+            store.records.conn().query_one(&query, (), |row| row.get(0)).unwrap()
         };
-        assert_eq!(rows("config_outputs"), 2);
-        assert_eq!(rows("task_configs"), 3);
+        assert_eq!(rows("config_outputs"), 4);
+        assert_eq!(rows("task_configs"), 5);
+        assert_eq!(rows("worktrees"), 3);
+    }
+
+    /// A run says it used its worktree once the stored time is over an hour
+    /// old, whether or not a trim is due, and the records trim runs once per
+    /// interval, apart from the results'.
+    #[test]
+    fn the_records_trim_marks_the_worktree_as_used() {
+        let (_tmp, store) = temp_store();
+        let config = digest(1);
+        let trim = |now| store.trim_records(now, &Limits::DEFAULT, "/w", |_| true).unwrap();
+        // A worktree without a record gets no row.
+        assert!(trim(0));
+        assert_eq!(last_used(&store, "/w"), None);
+
+        store.record_outputs(&outputs("/w", &config, Some(b"files")), 0).unwrap();
+        assert_eq!(last_used(&store, "/w"), Some(0));
+        assert!(!trim(3600));
+        assert_eq!(last_used(&store, "/w"), Some(0));
+        assert!(!trim(3601));
+        assert_eq!(last_used(&store, "/w"), Some(3601));
+        // A run that changes a record says so too.
+        store.record_outputs(&outputs("/w", &config, Some(b"more")), 3 * 3600).unwrap();
+        assert_eq!(last_used(&store, "/w"), Some(3 * 3600));
+        store.record_outputs(&outputs("/w", &config, Some(b"most")), 3 * 3600 + 60).unwrap();
+        assert_eq!(last_used(&store, "/w"), Some(3 * 3600));
+
+        // The results' trim leaves the records' turn.
+        assert!(store.trim(DAY - 1, &Limits::DEFAULT, |_| true).unwrap());
+        assert!(!trim(DAY - 1));
+        assert!(trim(DAY));
+        assert!(!store.trim(DAY, &Limits::DEFAULT, |_| true).unwrap());
+    }
+
+    /// The results' trim reads no record: a worktree whose last runs it
+    /// forgets keeps what its configurations own, and a worktree that has
+    /// records alone is none of its business.
+    #[test]
+    fn the_results_trim_leaves_the_worktree_records() {
+        let (_tmp, store) = temp_store();
+        let config = digest(1);
+        store.record(&record("/gone", &digest(1), &digest(2), &digest(3), None), 0).unwrap();
+        for worktree in ["/gone", "/failed"] {
+            store.record_outputs(&outputs(worktree, &config, Some(b"files")), 0).unwrap();
+        }
+
+        assert!(store.trim(31 * DAY, &Limits::DEFAULT, |worktree| worktree != "/gone").unwrap());
+
+        assert!(store.last_run("/gone", b"task").unwrap().is_none());
+        for worktree in ["/gone", "/failed"] {
+            assert_eq!(
+                store.task_outputs(worktree, b"task").unwrap(),
+                [(config, b"files".to_vec())]
+            );
+        }
     }
 
     /// An archive no result names goes once it's old enough, and a fresh one
@@ -1346,7 +1668,8 @@ mod tests {
         store.record(&record("/w", &weak, &selector, &strong, None), 0).unwrap();
         let used = Used { weak, selector, trust: TrustClass::Local, strong, envs: ENVS };
         let last_used = |store: &LocalStore| -> i64 {
-            store.conn().query_one("SELECT last_used FROM results", (), |row| row.get(0)).unwrap()
+            let conn = store.results.conn();
+            conn.query_one("SELECT last_used FROM results", (), |row| row.get(0)).unwrap()
         };
         store.touch(std::slice::from_ref(&used), 60).unwrap();
         assert_eq!(last_used(&store), 0);
@@ -1358,14 +1681,16 @@ mod tests {
     #[test]
     fn sync_is_relaxed_only_in_wal_mode() {
         let (_tmp, store) = temp_store();
-        let (mode, sync): (Box<str>, _) = {
-            let conn = store.conn();
-            (
-                conn.query_one("PRAGMA journal_mode", (), |r| r.get(0)).unwrap(),
-                conn.query_one("PRAGMA synchronous", (), |r| r.get(0)).unwrap(),
-            )
-        };
-        assert_eq!((&*mode, sync), ("wal", 1)); // 1 = NORMAL
+        for database in [&store.results, &store.records] {
+            let (mode, sync): (Box<str>, _) = {
+                let conn = database.conn();
+                (
+                    conn.query_one("PRAGMA journal_mode", (), |r| r.get(0)).unwrap(),
+                    conn.query_one("PRAGMA synchronous", (), |r| r.get(0)).unwrap(),
+                )
+            };
+            assert_eq!((&*mode, sync), ("wal", 1), "{}", database.kind.name); // 1 = NORMAL
+        }
 
         // An in-memory database can't use WAL: `journal_mode=WAL` leaves it in `memory` mode,
         // and `synchronous` keeps the SQLite default, FULL.

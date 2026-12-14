@@ -537,7 +537,7 @@ steps = [
 [[e2e]]
 name = "incremental_run_after_a_cleaned_store_is_bound_to_its_tree_explicit"
 comment = """
-The task names its inputs, so the compiler's build info isn't one of them. After `vt cache clean` the cache no longer knows which outputs the compiler made earlier, so the result of an incremental run holds only what that run wrote. Such a result is used only where the build info is as its run left it: once another build changed it, the task runs.
+The task names its inputs, so the compiler's build info isn't one of them. After `vt cache clean --all` the cache no longer knows which outputs the compiler made earlier, so the result of an incremental run holds only what that run wrote. Such a result is used only where the build info is as its run left it: once another build changed it, the task runs.
 """
 ignore = true
 steps = [
@@ -550,7 +550,8 @@ steps = [
     "vt",
     "cache",
     "clean",
-  ], comment = "the store is emptied, and the compiler's files stay" },
+    "--all",
+  ], comment = "the store is emptied with the record of the worktree's files, and the compiler's files stay" },
   { argv = [
     "vtt",
     "replace-file-content",
@@ -604,7 +605,7 @@ steps = [
 [[e2e]]
 name = "result_of_a_run_that_wrote_nothing_is_not_restored_over_build_info_explicit"
 comment = """
-The task names its inputs, so the compiler's build info isn't one of them. After `vt cache clean` a build finds everything up to date and writes nothing, so its result holds no file and doesn't name the build info. Once a later build shows that the task keeps build info, that result is no longer used next to it: the task runs.
+The task names its inputs, so the compiler's build info isn't one of them. After `vt cache clean --all` a build finds everything up to date and writes nothing, so its result holds no file and doesn't name the build info. Once a later build shows that the task keeps build info, that result is no longer used next to it: the task runs.
 """
 ignore = true
 steps = [
@@ -617,7 +618,8 @@ steps = [
     "vt",
     "cache",
     "clean",
-  ], comment = "the store is emptied, and the compiler's files stay" },
+    "--all",
+  ], comment = "the store is emptied with the record of the worktree's files, and the compiler's files stay" },
   { argv = [
     "vt",
     "run",
@@ -665,7 +667,7 @@ steps = [
 [[e2e]]
 name = "incremental_run_after_a_cleaned_store_is_bound_to_its_tree_portable"
 comment = """
-The task leaves its outputs and the compiler's build info out of its inputs. After `vt cache clean` the cache no longer knows which outputs the compiler made earlier, so the result of an incremental run holds only what that run wrote. Such a result is used only where the build info is as its run left it: once another build changed it, the task runs.
+The task leaves its outputs and the compiler's build info out of its inputs. After `vt cache clean --all` the cache no longer knows which outputs the compiler made earlier, so the result of an incremental run holds only what that run wrote. Such a result is used only where the build info is as its run left it: once another build changed it, the task runs.
 """
 ignore = true
 steps = [
@@ -678,7 +680,8 @@ steps = [
     "vt",
     "cache",
     "clean",
-  ], comment = "the store is emptied, and the compiler's files stay" },
+    "--all",
+  ], comment = "the store is emptied with the record of the worktree's files, and the compiler's files stay" },
   { argv = [
     "vtt",
     "replace-file-content",
@@ -732,7 +735,7 @@ steps = [
 [[e2e]]
 name = "result_of_a_run_that_wrote_nothing_is_not_restored_over_build_info_portable"
 comment = """
-The task leaves its outputs and the compiler's build info out of its inputs. After `vt cache clean` a build finds everything up to date and writes nothing, so its result holds no file and doesn't name the build info. Once a later build shows that the task keeps build info, that result is no longer used next to it: the task runs.
+The task leaves its outputs and the compiler's build info out of its inputs. After `vt cache clean --all` a build finds everything up to date and writes nothing, so its result holds no file and doesn't name the build info. Once a later build shows that the task keeps build info, that result is no longer used next to it: the task runs.
 """
 ignore = true
 steps = [
@@ -745,7 +748,8 @@ steps = [
     "vt",
     "cache",
     "clean",
-  ], comment = "the store is emptied, and the compiler's files stay" },
+    "--all",
+  ], comment = "the store is emptied with the record of the worktree's files, and the compiler's files stay" },
   { argv = [
     "vt",
     "run",
@@ -894,7 +898,8 @@ steps = [
     "vt",
     "cache",
     "clean",
-  ], comment = "the store is emptied, and the compiler's files stay" },
+    "--all",
+  ], comment = "the store is emptied with the record of the worktree's files, and the compiler's files stay" },
   { argv = [
     "vtt",
     "replace-file-content",
@@ -953,7 +958,7 @@ steps = [
 [[e2e]]
 name = "result_bound_to_its_tree_stays_out_of_the_remote_cache"
 comment = """
-After `vt cache clean` the result of an incremental run holds only what that run wrote, and goes with the build info of this worktree alone. Another machine has neither the build info nor the outputs the run skipped, so the result isn't uploaded.
+After `vt cache clean --all` the result of an incremental run holds only what that run wrote, and goes with the build info of this worktree alone. Another machine has neither the build info nor the outputs the run skipped, so the result isn't uploaded.
 """
 cfg = 'not(target_env = "musl")'
 ignore = true
@@ -983,7 +988,8 @@ steps = [
     "vt",
     "cache",
     "clean",
-  ], comment = "the local store is emptied, and the compiler's files stay" },
+    "--all",
+  ], comment = "the local store is emptied with the record of the worktree's files, and the compiler's files stay" },
   { argv = [
     "vtt",
     "replace-file-content",
@@ -1038,7 +1044,7 @@ steps = [
 [[e2e]]
 name = "summary_names_the_file_a_result_is_bound_to"
 comment = """
-After `vt cache clean` the cache no longer knows which outputs go with the compiler's build info, so the result of an incremental run is cached for this worktree only. The run's summary says so, and the details name the build info and the ways out. Once the build info is deleted, the compiler builds everything, the result is whole again, and the summary has nothing to say.
+After `vt cache clean --all` the cache no longer knows which outputs go with the compiler's build info, so the result of an incremental run is cached for this worktree only. The run's summary says so, and the details name the build info and the ways out. Once the build info is deleted, the compiler builds everything, the result is whole again, and the summary has nothing to say.
 """
 ignore = true
 steps = [
@@ -1051,7 +1057,8 @@ steps = [
     "vt",
     "cache",
     "clean",
-  ], comment = "the store is emptied, and the compiler's files stay" },
+    "--all",
+  ], comment = "the store is emptied with the record of the worktree's files, and the compiler's files stay" },
   { argv = [
     "vtt",
     "replace-file-content",
@@ -1338,4 +1345,49 @@ steps = [
     "node",
     "dist/b.js",
   ], comment = "`dist/a.js` is the one of these sources" },
+]
+
+[[e2e]]
+name = "incremental_run_after_cache_clean_has_a_whole_result"
+comment = """
+`vt cache clean` removes the results and keeps the record of the files each task put into the worktree. So the cache still knows which outputs go with the compiler's build info: the result of the next incremental run holds the output that run skipped, the summary has nothing to say, and a hit restores that output.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build-explicit",
+  ], comment = "the first build writes `dist/a.js` and `dist/b.js`" },
+  { argv = [
+    "vt",
+    "cache",
+    "clean",
+  ], comment = "the results go, the record of the worktree's files stays" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/b.ts",
+    "a + 1",
+    "a + 2",
+  ], comment = "only `src/b.ts` changes" },
+  { argv = [
+    "vt",
+    "run",
+    "build-explicit",
+  ], comment = "the build writes `dist/b.js` and leaves `dist/a.js`: no notice" },
+  { argv = [
+    "vtt",
+    "rm",
+    "dist/a.js",
+  ], comment = "the output that the build skipped goes missing" },
+  { argv = [
+    "vt",
+    "run",
+    "build-explicit",
+  ], comment = "a hit of that build's result" },
+  { argv = [
+    "node",
+    "dist/b.js",
+  ], comment = "`dist/a.js` is back" },
 ]

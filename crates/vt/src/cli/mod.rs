@@ -42,8 +42,17 @@ impl From<RemoteCacheMode> for vt_plan::remote_cache::RemoteCacheMode {
 
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum CacheSubcommand {
-    /// Clean up all the cache
-    Clean,
+    /// Remove the cached results of every task
+    ///
+    /// The record of the files that tasks put into each worktree stays, so
+    /// the next runs still know which outputs are theirs. `--all` removes it
+    /// too.
+    Clean {
+        /// Also remove the record of the files that tasks put into each
+        /// worktree
+        #[clap(long)]
+        all: bool,
+    },
     /// Print the folder that holds the task cache
     Dir,
 }

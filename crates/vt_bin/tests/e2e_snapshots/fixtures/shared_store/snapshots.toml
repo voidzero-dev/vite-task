@@ -129,7 +129,7 @@ steps = [
 
 [[e2e]]
 name = "store_outside_the_workspace_leaves_the_old_folder_to_clean"
-comment = "A store in the cache directory leaves behind the folder that earlier versions kept in the workspace. `vt cache clean` removes both."
+comment = "A store in the cache directory leaves behind the folder that earlier versions kept in the workspace. `vt cache clean` removes that folder and the repository's results, and keeps the repository's record of the files that tasks put into each worktree."
 steps = [
   { argv = [
     "vtt",
@@ -166,7 +166,7 @@ steps = [
       "VT_CACHE_DIR",
       "../cache-home",
     ],
-  ], comment = "Cleaning removes the repository's store and the folder in the workspace." },
+  ], comment = "Cleaning removes the repository's results and the folder in the workspace." },
   { argv = [
     "vtt",
     "list-dir",
@@ -179,7 +179,7 @@ steps = [
     "--recursive",
     "--ext",
     ".db",
-  ], comment = "So is the repository's database." },
+  ], comment = "So is the repository's results database. The worktree records stay." },
 ]
 
 [[e2e]]

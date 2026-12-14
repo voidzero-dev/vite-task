@@ -179,17 +179,9 @@ pub(super) fn observe(
 
     // Tool-reported tracked envs. Env names that the user already declared
     // are skipped because their values are already part of the spawn
-    // fingerprint. A result is stored under their digest, so the same digest
-    // names the configuration that this run's files are recorded under.
+    // fingerprint. A result is stored with them, so they name the
+    // configuration that this run's files are recorded under too.
     let tracked_reports = collect_tracked_reports(reports, metadata);
-    let envs = match &tracked_reports {
-        Ok((envs, queries)) => model::tracked_envs_digest(envs, queries)
-            .inspect_err(|err| tracing::warn!(?err, "failed to digest the tracked envs"))
-            .ok(),
-        // The run's configuration is unknown, so its files aren't recorded.
-        // `update_cache` reports the error if the run succeeded.
-        Err(_) => None,
-    };
 
     let globbed = state
         .outputs_before
@@ -217,10 +209,13 @@ pub(super) fn observe(
         let listed = outcome.reads.iter().filter(|(_, read)| read.read_dir_entries);
         listed.map(|(path, _)| path.clone()).collect()
     });
-    let recorded = envs.and_then(|envs| {
+    // Without the reports the run's configuration is unknown, so its files
+    // aren't recorded. `update_cache` reports the error if the run succeeded.
+    let recorded = tracked_reports.as_ref().ok().and_then(|(envs, queries)| {
         cache.record_owned_outputs(
             metadata,
-            &envs,
+            envs,
+            queries,
             &FinishedRun {
                 globbed: globbed.map(|(before, outputs)| (before, &outputs[..])),
                 tracked: fspy_outcome

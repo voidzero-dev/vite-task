@@ -24,6 +24,45 @@ steps = [
 ]
 
 [[e2e]]
+name = "cache_clean_keeps_the_worktree_records"
+comment = """
+`vt cache clean` removes the results and keeps the folder that records which files each task put into the worktree. `vt cache clean --all` removes the whole task cache folder.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "cached-task",
+  ], comment = "cache miss" },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite/task-cache",
+  ], comment = "only the worktree records are left" },
+  { argv = [
+    "vt",
+    "run",
+    "cached-task",
+  ], comment = "cache miss after clean" },
+  [
+    "vt",
+    "cache",
+    "clean",
+    "--all",
+  ],
+  { argv = [
+    "vtt",
+    "stat-file",
+    "node_modules/.vite/task-cache",
+  ], comment = "the folder is gone" },
+]
+
+[[e2e]]
 name = "cache_dir"
 steps = [
   { argv = [

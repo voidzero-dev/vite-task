@@ -949,12 +949,11 @@ impl ExecutionCache {
     ) -> Result<CacheHit, Missed> {
         let (store, worktree, shared) =
             (Arc::clone(&self.store), self.worktree.clone(), Arc::clone(lookup));
-        let envs = located.used.envs;
         let work = move || {
             let archive = ArchiveFiles::not_downloaded(&value);
-            let refused = shared.refused_in_tree(&store, &worktree, &envs, &value, &archive);
-            let removes_outputs = refused.is_none()
-                && shared.removes_outputs(&store, &worktree, &envs, &value, &archive);
+            let refused = shared.refused_in_tree(&store, &worktree, &value, &archive);
+            let removes_outputs =
+                refused.is_none() && shared.removes_outputs(&store, &worktree, &value, &archive);
             (refused, archive.asked_without_archive(), removes_outputs, value)
         };
         let (refused, needs_archive, removes_outputs, value) = self
@@ -1012,8 +1011,7 @@ impl ExecutionCache {
         // its run tells nothing about. If not the task runs, and its result
         // takes the archive's place in the local store.
         let (refused, archive_files);
-        (refused, value, archive_files) =
-            self.refused_in_tree(lookup, used.envs, value, cancel_token).await?;
+        (refused, value, archive_files) = self.refused_in_tree(lookup, value, cancel_token).await?;
         if let Some(refused) = refused {
             return Err(CacheMiss::Changed(refused.with_baseline(baseline)).into());
         }
@@ -1040,14 +1038,12 @@ impl ExecutionCache {
         })
     }
 
-    /// [`Lookup::refused_in_tree`] for `value`, a result of the
-    /// configuration that `envs` names whose archive is in the store, off
-    /// the scheduler's thread. Returns `value` with the answer, and with
-    /// the files of its archive if the check listed them.
+    /// [`Lookup::refused_in_tree`] for `value`, a result whose archive is in
+    /// the store, off the scheduler's thread. Returns `value` with the
+    /// answer, and with the files of its archive if the check listed them.
     async fn refused_in_tree(
         &self,
         lookup: &Arc<Lookup>,
-        envs: Digest,
         value: CacheEntryValue,
         cancel_token: &CancellationToken,
     ) -> Result<(Option<Comparison>, CacheEntryValue, Option<Vec<RelativePathBuf>>), Missed> {
@@ -1055,7 +1051,7 @@ impl ExecutionCache {
             (Arc::clone(&self.store), self.worktree.clone(), Arc::clone(lookup));
         let work = move || {
             let archive = ArchiveFiles::of(store.dir(), &value);
-            let refused = shared.refused_in_tree(&store, &worktree, &envs, &value, &archive);
+            let refused = shared.refused_in_tree(&store, &worktree, &value, &archive);
             (refused, value, archive.into_listed())
         };
         self.run_off_thread(cancel_token, work)

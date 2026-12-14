@@ -1,6 +1,6 @@
 # incremental_run_after_a_cleaned_store_is_bound_to_its_tree_portable
 
-The task leaves its outputs and the compiler's build info out of its inputs. After `vt cache clean` the cache no longer knows which outputs the compiler made earlier, so the result of an incremental run holds only what that run wrote. Such a result is used only where the build info is as its run left it: once another build changed it, the task runs.
+The task leaves its outputs and the compiler's build info out of its inputs. After `vt cache clean --all` the cache no longer knows which outputs the compiler made earlier, so the result of an incremental run holds only what that run wrote. Such a result is used only where the build info is as its run left it: once another build changed it, the task runs.
 
 ## `vt run build-portable`
 
@@ -10,9 +10,9 @@ the first build writes `dist/a.js` and `dist/b.js`
 $ tsc --incremental
 ```
 
-## `vt cache clean`
+## `vt cache clean --all`
 
-the store is emptied, and the compiler's files stay
+the store is emptied with the record of the worktree's files, and the compiler's files stay
 
 ```
 ```
