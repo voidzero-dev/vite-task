@@ -1,8 +1,11 @@
 use std::{
     ffi::{CString, OsStr},
-    fs::File,
+    fs::{File, OpenOptions},
     io,
-    os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _},
+    os::{
+        fd::AsRawFd as _,
+        unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+    },
     path::{Path, PathBuf},
 };
 
@@ -62,12 +65,35 @@ impl SpyImpl {
         // the launcher does for the execs it traps.
         let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
+        // `Command::spawn` resolved the program in this process's working
+        // directory. Make it absolute so the command's working directory,
+        // when relative, doesn't apply to it a second time.
+        let program = std::path::absolute(Path::new(OsStr::from_bytes(&exec.program)))
+            .map_err(SpawnError::OsSpawn)?;
+        exec.program =
+            SliceExt::to_vec_in(program.as_os_str().as_bytes(), allocator_api2::alloc::Global);
         // The kernel names the process after the path it execs, before
         // resolving `#!`.
         let exec_path = c_string(&exec.program)?;
-        // Relative paths resolve in the directory the program runs in.
-        let cwd =
-            command.get_current_dir().map(File::open).transpose().map_err(SpawnError::OsSpawn)?;
+        // Other relative paths, such as a `#!` interpreter, resolve in the
+        // directory the program runs in. `chdir` needs only search
+        // permission there, and an `O_PATH` open never blocks on a FIFO.
+        let cwd = command
+            .get_current_dir()
+            .map(|dir| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                    .open(dir)
+            })
+            .transpose()
+            .map_err(SpawnError::OsSpawn)?;
+        // Paths are reported absolute, as the launcher reports them.
+        let report_dir = match command.get_current_dir() {
+            Some(dir) => std::path::absolute(dir),
+            None => std::env::current_dir(),
+        }
+        .map_err(SpawnError::OsSpawn)?;
         // SAFETY: `cwd` stays open until resolution returns, and `AT_FDCWD` is
         // a reserved value the resolution's calls accept.
         let cwd_fd = unsafe {
@@ -76,7 +102,10 @@ impl SpyImpl {
         // Fails as `execve` would, since the kernel only execs the launcher:
         // the launcher could no longer report an error to this spawn.
         exec.resolve(
-            |path| sender.send(&PathAccess::Read(Path::new(OsStr::from_bytes(path)).into())),
+            |path| {
+                let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
+                sender.send(&PathAccess::Read(path.as_path().into()));
+            },
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),
         )

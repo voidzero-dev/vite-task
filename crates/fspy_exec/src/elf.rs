@@ -44,9 +44,8 @@ fn is_native_executable(header: &[u8]) -> bool {
             })
 }
 
-/// Fails as the kernel's exec would for `program`, which resolution found
-/// executable and which is not a `#!` script. Relative paths resolve in
-/// `cwd`.
+/// Fails as the kernel's exec would for `program`, the file that runs once
+/// `#!` is handled. Relative paths resolve in `cwd`.
 ///
 /// A file that is not an ELF image the launcher can load fails with
 /// `ENOEXEC`, as the kernel fails a file no binary format accepts.

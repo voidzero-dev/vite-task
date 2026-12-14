@@ -105,3 +105,27 @@ async fn spawn_shebang_with_long_interpreter_path() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// A relative `#!` interpreter resolves in the directory the program runs
+/// in, as under the kernel, and is recorded by its absolute path.
+#[cfg(target_os = "linux")]
+#[test(tokio::test)]
+async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let dir = tmp_dir.path().join("sub");
+    fs::create_dir(&dir).await?;
+    // Named `sh` for BusyBox, which picks its applet by name.
+    fs::copy("/bin/sh", dir.join("sh")).await?;
+    let script_path = dir.join("script.sh");
+    fs::write(&script_path, "#!./sh\nexit 0\n").await?;
+    fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    let mut command = fspy::Command::new(&script_path);
+    command.current_dir(&dir).stdout(Stdio::null());
+    let accesses = track(command).await?;
+
+    assert_contains(&accesses, &script_path, PathAccess::Read);
+    assert_contains(&accesses, &dir.join("sh"), PathAccess::Read);
+
+    Ok(())
+}

@@ -39,8 +39,8 @@ impl<'a> ExecResolveConfig<'a> {
     }
 
     /// Resolves relative paths in `cwd`, the working directory the exec runs
-    /// in, rather than this process's: the program, a relative `#!`
-    /// interpreter, and on Linux a relative ELF interpreter.
+    /// in, rather than this process's: the program and a relative `#!`
+    /// interpreter.
     #[must_use]
     pub const fn with_cwd(self, cwd: BorrowedFd<'a>) -> Self {
         Self { cwd, ..self }
