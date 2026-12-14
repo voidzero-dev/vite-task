@@ -28,7 +28,7 @@ $ vtt print-file src/a.txt
 
 ## `VP_REMOTE_CACHE=read-write ACTIONS_ID_TOKEN_REQUEST_TOKEN=pull-request VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run read`
 
-The pull request changes the input. The index of `main` lists the selector, and no result matches the new content. The run stores a `shared` result.
+The pull request changes the input. The index of `main` lists the selector, and no result matches the new content. The backend keeps the result the run stores in `shared:feature`.
 
 ```
 $ vtt print-file src/a.txt ○ cache miss: 'src/a.txt' modified, executing
@@ -36,8 +36,8 @@ $ vtt print-file src/a.txt ○ cache miss: 'src/a.txt' modified, executing
 [remote-cache] POST /fetch 200 exact [-]
 [remote-cache] POST /fetch miss
 [remote-cache] POST /fetch miss
-[remote-cache] POST /store 200 shared
-[remote-cache] POST /store 200 shared
+[remote-cache] POST /store 200 shared:feature
+[remote-cache] POST /store 200 shared:feature
 ```
 
 ## `vt cache clean`
@@ -49,7 +49,7 @@ As on another machine: the local store is empty.
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run read`
 
-The push to `main` with the same content asks for a `protected` result only, so it runs the task and stores its own.
+The push to `main` with the same content names `protected` and the partition of its own commit's merge queue, so it runs the task and stores its own.
 
 ```
 $ vtt print-file src/a.txt ○ cache miss: 'src/a.txt' modified, executing

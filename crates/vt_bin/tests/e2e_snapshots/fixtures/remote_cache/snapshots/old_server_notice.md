@@ -9,7 +9,7 @@ A server states the protocol version it implements in the `VP-Remote-Cache-Proto
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run build`
 
-The server refuses the first fetch, which names the classes it accepts, with a `400` that states no version. vt sends it again in version 1's shape, and the rest of its requests in that shape. The server holds no record yet, so each fetch gets a `404`, and the run ends with the notice.
+The server refuses the first fetch, which names the partitions it accepts, with a `400` that states no version. vt sends it again in version 1's shape, and the rest of its requests in that shape. The server holds no record yet, so each fetch gets a `404`, and the run ends with the notice.
 
 ```
 $ vtt write-file dist/output.txt built

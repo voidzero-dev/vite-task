@@ -61,7 +61,7 @@ use self::{
         Told,
     },
     remote::{ManifestTask, ReadError, RemoteClients, RemoteUploads, UploadError},
-    remote_lookup::{LateReasons, RemoteView, RunManifests},
+    remote_lookup::{Endorsement, LateReasons, RemoteView, RunManifests},
     scope::{RunScope, Stores},
     state::{Before, Classified, Owner, Run, StateFile},
     store::{Candidate, LastRun, Limits, LocalStore, OutputsRecord, Record, StoredResult, Used},
@@ -623,15 +623,15 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
 /// Bump this whenever any of them changes in an incompatible way.
 ///
 /// The version names the local store's folder (see
-/// [`cache_schema_dir_name`], e.g. `v29`) and is hashed into every record's
+/// [`cache_schema_dir_name`], e.g. `v30`) and is hashed into every record's
 /// key (see [`model`]). Vite+ builds that pin different versions never open
 /// each other's database and share no remote entries: each keeps its own
 /// cache warm across branch switches, and a cache from a different version is
 /// ignored rather than aborting the run. Bumping the version starts a fresh
 /// cache.
-const CACHE_SCHEMA_VERSION: u32 = 29;
+const CACHE_SCHEMA_VERSION: u32 = 30;
 
-/// Name of the per-version subdirectory (e.g. `v29`) under the task-cache
+/// Name of the per-version subdirectory (e.g. `v30`) under the task-cache
 /// directory that holds the database and output archives for the current
 /// [`CACHE_SCHEMA_VERSION`].
 pub fn cache_schema_dir_name() -> Str {
@@ -1177,6 +1177,9 @@ pub struct Located {
     selector: Arc<[u8]>,
     /// What the lookup read of the remote index, for a remote hit.
     view: Option<Arc<RemoteView>>,
+    /// A remote hit's entry as fetched, if the run stores it again in its
+    /// own partition.
+    endorsement: Option<Endorsement>,
 }
 
 /// The files that the archive at `path` holds, each relative to the
@@ -1807,7 +1810,7 @@ impl ExecutionCache {
         let selector_bytes: Arc<[u8]> = remote::compress_record(&selector)?.into();
         let strong = model::recorded_strong_fingerprint(&pre_run, &selector_digest, fingerprint)?;
         let envs = model::envs_digest(fingerprint)?;
-        let trust = scope.produces;
+        let trust = &scope.produces;
         cache_value.origin = scope.origin();
 
         if let Some(written) = cache_value.output_archive.take() {
@@ -1821,7 +1824,7 @@ impl ExecutionCache {
         }
 
         let value_bytes = serialize_cache(&cache_value)?;
-        let used = Used { weak, selector: selector_digest, trust, strong, envs };
+        let used = Used { weak, selector: selector_digest, trust: trust.clone(), strong, envs };
         self.store.record(
             &Record {
                 worktree: self.worktree.as_str(),
@@ -2166,7 +2169,7 @@ impl ExecutionCache {
                     // its result, the next run's task runs.
                     if !archive_path.as_path().exists() {
                         let used = &hit.located.used;
-                        let _ = self.store.remove_result(used.trust, &used.strong, &used.envs);
+                        let _ = self.store.remove_result(&used.trust, &used.strong, &used.envs);
                     }
                 }
             }
@@ -2209,8 +2212,8 @@ impl ExecutionCache {
         }
         self.finish_restore(&task, &config, restoring, workspace_root);
 
-        let Located { used, pre_run, selector, view } = &hit.located;
-        self.used.lock().unwrap_or_else(PoisonError::into_inner).push(*used);
+        let Located { used, pre_run, selector, .. } = &hit.located;
+        self.used.lock().unwrap_or_else(PoisonError::into_inner).push(used.clone());
         let key_bytes = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
         let includes_auto = cache_metadata.input_config.includes_auto;
         if hit.source == CacheHitSource::Remote {
@@ -2224,7 +2227,7 @@ impl ExecutionCache {
                             weak: &used.weak,
                             selector_digest: &used.selector,
                             selector: includes_auto.then_some(&selector[..]),
-                            trust: used.trust,
+                            trust: &used.trust,
                             strong: &used.strong,
                             envs: &used.envs,
                             value: &value_bytes,
@@ -2248,9 +2251,7 @@ impl ExecutionCache {
             self.after_hit(
                 remote_config,
                 &scope,
-                used,
-                selector,
-                view.as_deref(),
+                &hit.located,
                 !includes_auto,
                 ManifestTask {
                     task,
@@ -2363,6 +2364,7 @@ fn lookup_local(
 ) -> anyhow::Result<LocalLookup> {
     let last_run = store.last_run(worktree, &lookup.task)?;
     let candidates = lookup.local_candidates(store, worktree)?;
+    let accepted = lookup.scope.accepted();
     let mut computed = Vec::with_capacity(candidates.len());
     // A result under a strong fingerprint whose checks failed.
     let mut stale = None;
@@ -2380,12 +2382,12 @@ fn lookup_local(
         };
         let selector_bytes: Arc<[u8]> = selector_bytes.into();
         computed.push(Computed { digest, selector: Arc::clone(&selector_bytes), strong });
-        for &trust in lookup.scope.accepted() {
+        for trust in &accepted {
             let mut results = store.results(trust, &strong, MAX_CANDIDATES)?;
             // The result of this worktree's last run first, so a miss is
             // explained against it.
             if let Some(last) = &last_run
-                && last.trust == trust
+                && last.trust == *trust
                 && last.strong == strong
             {
                 results.sort_by_key(|result| result.envs != last.envs);
@@ -2424,6 +2426,7 @@ fn lookup_local(
                     stale.get_or_insert(CacheMiss::Changed(refusal.with_baseline(baseline)));
                     continue;
                 }
+                let trust = trust.clone();
                 let used = Used { weak: lookup.weak, selector: digest, trust, strong, envs };
                 lookup.set_last_run(store, worktree, last_run.as_ref(), &used)?;
                 let removes_outputs =
@@ -2438,6 +2441,7 @@ fn lookup_local(
                             pre_run: lookup.pre_run,
                             selector: selector_bytes,
                             view: None,
+                            endorsement: None,
                         },
                         archive_files: archive.into_listed(),
                         removes_outputs,
@@ -2474,7 +2478,7 @@ fn explain_local(
         let old_key: CacheEntryKey = deserialize_cache(&last_run.key)?;
         return Ok(CacheMiss::Changed(Comparison::of_key(&old_key, &lookup.key)));
     }
-    let Some(value_blob) = store.result(last_run.trust, &last_run.strong, &last_run.envs)? else {
+    let Some(value_blob) = store.result(&last_run.trust, &last_run.strong, &last_run.envs)? else {
         return Ok(CacheMiss::NotFound);
     };
     let value: CacheEntryValue = deserialize_cache(&value_blob)?;

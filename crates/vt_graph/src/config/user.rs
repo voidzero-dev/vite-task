@@ -484,7 +484,7 @@ impl ResolvedGlobalCacheConfig {
 /// Cache sharing settings in the workspace root's `cache` config.
 ///
 /// A run reads the cached results of its own branch, the branch its pull
-/// request targets, and the default branch. `vp` finds the three names from
+/// request targets, and the protected branches. `vp` finds the names from
 /// the CI environment or the checkout, and these settings override them.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 // TS derive macro generates code using std types that clippy disallows; skip derive during linting

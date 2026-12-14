@@ -14,34 +14,81 @@ export const repository = {
   branch: 'refs/heads/main',
 };
 
+/** The commit that the merge queue's run builds, and that `main` then moves to. */
+const queuedCommit = '2'.repeat(40);
+
+/** A workflow run: what started it, the ref and the commit it builds. */
+interface Run {
+  event_name: string;
+  ref: string;
+  /** The commit, which GitHub signs into the run's token as `sha`. */
+  sha: string;
+  /** A pull request's branches, which GitHub signs into its token. */
+  head_ref?: string;
+  base_ref?: string;
+  /** Variables that the job sets itself, over the ones GitHub gives it. */
+  env?: Record<string, string>;
+}
+
 /**
  * The workflow run that each request token stands for. A step chooses one with
  * `ACTIONS_ID_TOKEN_REQUEST_TOKEN`; the default is a push to `main`.
  */
-const runs: Record<string, { event_name: string; ref: string; env?: Record<string, string> }> = {
-  'main-push': { event_name: 'push', ref: repository.branch },
+const runs: Record<string, Run> = {
+  'main-push': { event_name: 'push', ref: repository.branch, sha: '1'.repeat(40) },
   'pull-request': {
     event_name: 'pull_request',
     ref: 'refs/pull/1/merge',
-    env: { GITHUB_HEAD_REF: 'feature', GITHUB_BASE_REF: 'main' },
+    sha: '3'.repeat(40),
+    head_ref: 'feature',
+    base_ref: 'main',
   },
   // A pull request stacked on `feature`.
   'stacked-pull-request': {
     event_name: 'pull_request',
     ref: 'refs/pull/2/merge',
-    env: { GITHUB_HEAD_REF: 'stacked', GITHUB_BASE_REF: 'feature' },
+    sha: '4'.repeat(40),
+    head_ref: 'stacked',
+    base_ref: 'feature',
+  },
+  // A pull request stacked on `stacked`, two deep.
+  'deeper-pull-request': {
+    event_name: 'pull_request',
+    ref: 'refs/pull/5/merge',
+    sha: '5'.repeat(40),
+    head_ref: 'deeper',
+    base_ref: 'stacked',
+  },
+  // A pull request for `main` that has nothing to do with `feature`.
+  'other-pull-request': {
+    event_name: 'pull_request',
+    ref: 'refs/pull/4/merge',
+    sha: '6'.repeat(40),
+    head_ref: 'other',
+    base_ref: 'main',
   },
   'merge-queue': {
     event_name: 'merge_group',
     ref: 'refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef',
+    sha: queuedCommit,
   },
-  'scheduled-main': { event_name: 'schedule', ref: repository.branch },
+  // The push that moves `main` to the commit the merge queue built.
+  'main-push-after-queue': { event_name: 'push', ref: repository.branch, sha: queuedCommit },
+  'scheduled-main': { event_name: 'schedule', ref: repository.branch, sha: '1'.repeat(40) },
   // A pull request whose job sets the variables of a push to `main`, as a
   // workflow can. Its token still says it is a pull request.
   'pull-request-claiming-push': {
     event_name: 'pull_request',
     ref: 'refs/pull/3/merge',
-    env: { GITHUB_EVENT_NAME: 'push', GITHUB_REF: repository.branch },
+    sha: '7'.repeat(40),
+    head_ref: 'claiming',
+    base_ref: 'main',
+    env: {
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: repository.branch,
+      GITHUB_HEAD_REF: '',
+      GITHUB_BASE_REF: '',
+    },
   },
 };
 
@@ -58,6 +105,9 @@ export function runEnvironment(requestToken: string): Record<string, string> {
     GITHUB_ACTIONS: 'true',
     GITHUB_EVENT_NAME: run.event_name,
     GITHUB_REF: run.ref,
+    GITHUB_SHA: run.sha,
+    ...(run.head_ref === undefined ? {} : { GITHUB_HEAD_REF: run.head_ref }),
+    ...(run.base_ref === undefined ? {} : { GITHUB_BASE_REF: run.base_ref }),
     ...run.env,
   };
 }
@@ -107,14 +157,11 @@ export function createSigningKey(): SigningKey {
         repository_visibility: 'public',
         ref: run.ref,
         ref_type: 'branch',
+        sha: run.sha,
         event_name: run.event_name,
         // GitHub signs a pull request's branches into its token.
-        ...(run.env?.['GITHUB_HEAD_REF'] === undefined
-          ? {}
-          : { head_ref: run.env['GITHUB_HEAD_REF'] }),
-        ...(run.env?.['GITHUB_BASE_REF'] === undefined
-          ? {}
-          : { base_ref: run.env['GITHUB_BASE_REF'] }),
+        ...(run.head_ref === undefined ? {} : { head_ref: run.head_ref }),
+        ...(run.base_ref === undefined ? {} : { base_ref: run.base_ref }),
       };
       const unsigned = `${encode({ alg: 'RS256', typ: 'JWT', kid })}.${encode(claims)}`;
       return `${unsigned}.${sign('sha256', Buffer.from(unsigned), privateKey).toString('base64url')}`;
