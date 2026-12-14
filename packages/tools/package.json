@@ -13,6 +13,7 @@
     "@cloudflare/workers-types": "5.20260911.1",
     "@openai/codex": "catalog:",
     "@playwright/browser-chromium": "catalog:",
+    "@playwright/browser-firefox": "catalog:",
     "@vitest/browser-playwright": "catalog:",
     "@voidzero-dev/vite-plus-remote-cache-cloudflare": "github:voidzero-dev/vite-plus-remote-cache-cloudflare#c0f7aae8c1817bf4e83ef0b8057694ca30c63a48",
     "@voidzero-dev/vite-task-client": "workspace:*",
