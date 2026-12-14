@@ -1,0 +1,11 @@
+[[e2e]]
+name = "ps_list_finds_started_process"
+comment = """
+The task starts a process and looks it up with `ps-list`, which names each process after its executable. On Linux, that's the target of `/proc/<pid>/exe`.
+"""
+# Skipped on musl: `ps-list` runs procps `ps`, and Alpine's BusyBox `ps`
+# ignores its options. Skipped on Windows on Arm: `ps-list` runs an x64-only
+# helper there.
+cfg = 'not(any(target_env = "musl", all(windows, target_arch = "aarch64")))'
+ignore = true
+steps = [["vt", "run", "find"]]
