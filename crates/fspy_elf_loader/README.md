@@ -11,8 +11,10 @@ which calls [`exec_elf`](src/lib.rs).
 
 This is a **compatibility contract**, not a complete `execve`. This crate
 only maps and enters an ELF. PATH, shebang, policy, nested exec, and fspy
-wiring belong above it. fspy parses shebang with `fspy_exec`; the kernel
-does not, since it never sees the target.
+wiring belong above it. Whether the exec fails, and with which errno, is
+decided by [`fspy_exec`](../fspy_exec/README.md) before the launcher is
+exec'd: the kernel never sees the target, and a failure found here can only
+panic.
 
 ## Support
 
