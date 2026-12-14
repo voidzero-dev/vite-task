@@ -432,7 +432,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "the first result tells nothing about `dist/b.txt`, so the task runs: it removes `dist` and writes `dist/a.txt`" },
+  ], comment = "the first result tells nothing about `dist/b.txt`, so the task runs without downloading its archive: it removes `dist` and writes `dist/a.txt`" },
   { argv = [
     "vt",
     "cache",

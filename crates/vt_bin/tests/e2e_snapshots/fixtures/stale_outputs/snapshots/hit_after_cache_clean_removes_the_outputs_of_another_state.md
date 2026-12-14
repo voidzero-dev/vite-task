@@ -48,13 +48,12 @@ back to the first state
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run build-globs`
 
-the first result tells nothing about `dist/b.txt`, so the task runs: it removes `dist` and writes `dist/a.txt`
+the first result tells nothing about `dist/b.txt`, so the task runs without downloading its archive: it removes `dist` and writes `dist/a.txt`
 
 ```
 $ vtt fs rm dist copy src dist ○ cache miss: 'dist' holds another run's outputs, executing
 
 [remote-cache] POST /fetch 200 exact [1]
-[remote-cache] GET /blob/1 200
 [remote-cache] POST /store 200
 [remote-cache] POST /store 200
 ```

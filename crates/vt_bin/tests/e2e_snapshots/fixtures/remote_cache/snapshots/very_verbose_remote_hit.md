@@ -1,6 +1,6 @@
 # very_verbose_remote_hit
 
-With `-vv`, a remote hit's outputs are listed once its archive is downloaded. A dry run doesn't download it, so it says they aren't, and a real run lists them. A remote hit without outputs has none to list either way.
+With `-vv`, a remote hit's outputs are listed from its result, which names the files of its archive. A dry run lists them without downloading the archive, as a real run does. A remote hit without outputs has none to list either way.
 
 ## `remote-cache-server start`
 
@@ -39,7 +39,7 @@ as on another machine: no results, and no record of the files in the worktree
 
 ## `remote-cache-server run vt run --dry-run -vv build`
 
-A dry run doesn't download the archive, so the outputs aren't listed.
+A dry run doesn't download the archive, and lists the outputs that the result names.
 
 ```
 $ vtt write-file dist/output.txt built ◉ remote cache hit
@@ -56,24 +56,24 @@ Task Details:
   [1] remote-cache#build: $ vtt write-file dist/output.txt built
       → Remote cache hit
         Unchanged: 'src/a.txt'
-        Outputs:   (not downloaded)
+        Outputs:   'dist/output.txt'
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 [remote-cache] POST /fetch 200 exact [1]
 ```
 
 ## `remote-cache-server run vtt pipe-stdout -- vt run --dry-run --json -vv build`
 
-In the JSON, they're `notDownloaded`. Hashes depend on file contents, so they're redacted.
+In the JSON, they're under `outputs`. Hashes depend on file contents, so they're redacted.
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"build":{"package":".","name":"build","steps":[{"program":"<vtt>","args":["write-file","dist/output.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>,"fingerprint":{"inputs":{"src/a.txt":{"type":"file","hash":"<hash>"}}},"outputs":"notDownloaded"}}}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"build":{"package":".","name":"build","steps":[{"program":"<vtt>","args":["write-file","dist/output.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>,"fingerprint":{"inputs":{"src/a.txt":{"type":"file","hash":"<hash>"}}},"outputs":["dist/output.txt"]}}}]}}}
 [remote-cache] POST /fetch 200 exact [1]
 ```
 
 ## `remote-cache-server run vtt pipe-stdout -- vt run --dry-run --json -vv check`
 
-`check` has no outputs, which the entry says without its archive, so there's no `outputs`.
+`check` has no outputs, so there's no `outputs`.
 
 ```
 --- stdout ---
@@ -83,7 +83,7 @@ In the JSON, they're `notDownloaded`. Hashes depend on file contents, so they're
 
 ## `remote-cache-server run vt run -vv build`
 
-A real run downloads the archive, so it lists the outputs it restores.
+A real run downloads the archive, and lists the same outputs.
 
 ```
 $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying

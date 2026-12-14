@@ -10,7 +10,7 @@ use std::{cell::RefCell, collections::BTreeMap, io::Write, rc::Rc, sync::Arc, ti
 
 use document::{
     Baseline, Cache, Change, Changed, CommandStep, Fingerprint, Hit, HowChanged, NestedStep,
-    Outputs, PathFingerprint, PlanTask, RunPlan, Setting, Step, Unlisted,
+    PathFingerprint, PlanTask, RunPlan, Setting, Step,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use vt_materialized_artifact::{Artifact, artifact};
@@ -26,10 +26,7 @@ use super::{
     LeafPath, PipeWriters, StdioConfig, StdioSuggestion,
 };
 use crate::session::{
-    cache::{
-        self, BaselineDetails, BaselineOutputs, BaselinePath, CacheMiss, Comparison,
-        InputChangeKind,
-    },
+    cache::{self, BaselineDetails, BaselinePath, CacheMiss, Comparison, InputChangeKind},
     event::{CacheDisabledReason, CacheStatus, LeafOutcome},
     json::{self, Version, path_key, task_id},
 };
@@ -377,13 +374,8 @@ fn mark_step_unknown(cache: &mut Cache) {
 }
 
 /// How the plan shows a cache status. `None` for a built-in, which isn't cached.
-///
-/// A hit that a real run may refuse is `unknown`: its result is in the remote
-/// cache, and the check that decides needs the files of its archive, which a
-/// dry run doesn't download. Its `changes` name what the check is about.
 fn cache_of(status: &CacheStatus) -> Option<Cache> {
     Some(match status {
-        CacheStatus::Hit { unchecked: Some(refusal), .. } => Cache::Unknown(differences(refusal)),
         CacheStatus::Hit { replayed_duration, restores_outputs, baseline: details, .. } => {
             Cache::Hit(Hit {
                 baseline: baseline(*replayed_duration, details.as_deref()),
@@ -424,7 +416,7 @@ fn differences(comparison: &Comparison) -> Changed {
 fn baseline(duration: Duration, details: Option<&BaselineDetails>) -> Baseline {
     let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
     let Some(details) = details else {
-        return Baseline { duration_ms, fingerprint: None, outputs: None };
+        return Baseline { duration_ms, fingerprint: None, outputs: Vec::new() };
     };
     let inputs = details
         .inputs
@@ -449,15 +441,7 @@ fn baseline(duration: Duration, details: Option<&BaselineDetails>) -> Baseline {
     Baseline {
         duration_ms,
         fingerprint: has_fingerprint.then_some(fingerprint),
-        outputs: match &details.outputs {
-            Some(BaselineOutputs::Listed(files)) if !files.is_empty() => {
-                Some(Outputs::Files(files.clone()))
-            }
-            Some(BaselineOutputs::NotDownloaded) => {
-                Some(Outputs::Unlisted(Unlisted::NotDownloaded))
-            }
-            Some(BaselineOutputs::Listed(_)) | None => None,
-        },
+        outputs: details.outputs.clone(),
     }
 }
 
@@ -671,87 +655,29 @@ mod tests {
         );
     }
 
-    /// A dry run doesn't download the archive of a remote result. A hit
-    /// that a real run may refuse once it has the archive's files is
-    /// `unknown`, with the cached run as its baseline and with what the
-    /// check is about as its changes. The step may run, so a step that
-    /// waits on it is `unknown` too.
-    #[test]
-    fn a_hit_that_depends_on_its_archive_is_unknown() {
-        let folder = vt_path::RelativePathBuf::new("out").unwrap();
-        let refusal = Comparison {
-            changes: vec![cache::Change::OutputFolder { folder }],
-            baseline_duration: Some(Duration::from_millis(40)),
-            changes_partial: false,
-            baseline: None,
-        };
-        let status = |restores_outputs, unchecked| CacheStatus::Hit {
-            replayed_duration: Duration::from_millis(40),
-            source: cache::CacheHitSource::Remote,
-            restores_outputs,
-            unchecked,
-            baseline: None,
-        };
-        let unchecked = cache_of(&status(true, Some(refusal))).unwrap();
-        assert_eq!(
-            serde_json::to_value(&unchecked).unwrap(),
-            serde_json::json!({
-                "status": "unknown",
-                "baseline": { "durationMs": 40 },
-                "changes": [{ "kind": "outputFolder", "folder": "out" }],
-            })
-        );
-        // A hit that every check passed stays a hit, and keeps whether it
-        // writes files.
-        let checked = cache_of(&status(true, None)).unwrap();
-        assert!(matches!(checked, Cache::Hit(Hit { restores_outputs: true, .. })));
-
-        let mut plan = BTreeMap::from([
-            (Str::from("remote"), task(&[], vec![command(Some(unchecked))])),
-            (Str::from("after-remote"), task(&["remote"], vec![command(Some(hit(false)))])),
-        ]);
-        mark_unknown(&mut plan, false);
-        assert_eq!(
-            statuses(&plan),
-            serde_json::json!({ "after-remote": ["unknown"], "remote": ["unknown"] })
-        );
-        // The step keeps its changes when the plan is marked.
-        let Step::Command(CommandStep { cache: Some(Cache::Unknown(remote)), .. }) =
-            &plan[&Str::from("remote")].steps[0]
-        else {
-            panic!("the step of an unchecked hit must be unknown");
-        };
-        assert_eq!(remote.changes, [Change::OutputFolder { folder: Str::from("out") }]);
-    }
-
     /// A cached run that depends on nothing and has no outputs has neither
     /// in its baseline: the document leaves out empty values.
     #[test]
     fn empty_fingerprint_and_outputs_are_left_out() {
-        let details = BaselineDetails {
-            envs: Vec::new(),
-            inputs: BTreeMap::new(),
-            outputs: Some(BaselineOutputs::Listed(Vec::new())),
-        };
+        let details =
+            BaselineDetails { envs: Vec::new(), inputs: BTreeMap::new(), outputs: Vec::new() };
         assert_eq!(
             serde_json::to_value(baseline(Duration::ZERO, Some(&details))).unwrap(),
             serde_json::json!({ "durationMs": 0 })
         );
     }
 
-    /// A remote cached run's outputs, whose archive a dry run doesn't
-    /// download, are named as such rather than left out, which would read as
-    /// none.
+    /// A cached run's outputs are listed by path.
     #[test]
-    fn outputs_not_downloaded_are_named() {
+    fn outputs_are_listed() {
         let details = BaselineDetails {
             envs: Vec::new(),
             inputs: BTreeMap::new(),
-            outputs: Some(BaselineOutputs::NotDownloaded),
+            outputs: vec![Str::from("dist/a.js"), Str::from("dist/b.js")],
         };
         assert_eq!(
             serde_json::to_value(baseline(Duration::ZERO, Some(&details))).unwrap(),
-            serde_json::json!({ "durationMs": 0, "outputs": "notDownloaded" })
+            serde_json::json!({ "durationMs": 0, "outputs": ["dist/a.js", "dist/b.js"] })
         );
     }
 
@@ -765,7 +691,7 @@ mod tests {
                 vt_path::RelativePathBuf::default(),
                 BaselinePath::Dir { entries: Some(Vec::new()), may_be_missing: true },
             )]),
-            outputs: None,
+            outputs: Vec::new(),
         };
         let json = serde_json::to_value(baseline(Duration::ZERO, Some(&details))).unwrap();
         assert_eq!(

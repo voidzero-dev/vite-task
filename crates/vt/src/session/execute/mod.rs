@@ -526,7 +526,6 @@ async fn run(
                 replayed_duration: hit.value.duration,
                 source: hit.source,
                 restores_outputs: hit.value.output_archive.is_some() || hit.removes_outputs,
-                unchecked: hit.unchecked.clone(),
                 baseline: hit.baseline.clone(),
             });
             if run_kind == RunKind::Dry {

@@ -52,15 +52,14 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use vt_casefold::EnvName;
-use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_plan::remote_cache::ResolvedRemoteCacheConfig;
 use vt_remote_cache::{Entry, Partition};
 use vt_str::Str;
 
 use super::{
-    ArchiveFiles, BaselineDetails, CacheEntryKey, CacheEntryValue, CacheHit, CacheHitSource,
-    CacheMiss, Comparison, Computed, ExecutionCache, FinishOrder, LateMissReason, Located, Lookup,
-    MAX_CANDIDATES, Missed, deserialize_cache, list_outputs,
+    BaselineDetails, CacheEntryKey, CacheEntryValue, CacheHit, CacheHitSource, CacheMiss,
+    Comparison, Computed, ExecutionCache, FinishOrder, LateMissReason, Located, Lookup,
+    MAX_CANDIDATES, Missed, deserialize_cache,
     model::{self, Digest, TrustClass},
     remote::{
         self, IndexEntry, ListedEntry, Manifest, ManifestTask, ReadError, RemoteEndpoint,
@@ -506,7 +505,6 @@ pub(super) struct Endorsement {
 /// `miss` unless an earlier one did.
 fn check_probes(
     lookup: &Lookup,
-    dir: &AbsolutePath,
     probes: Vec<Probe>,
     miss: &mut Option<CacheMiss>,
 ) -> Option<Found> {
@@ -519,7 +517,7 @@ fn check_probes(
             }
         };
         for entry in entries {
-            match check_result(lookup, dir, &candidate, entry) {
+            match check_result(lookup, &candidate, entry) {
                 Ok(found) => return Some(found),
                 Err(reason) => {
                     miss.get_or_insert(reason);
@@ -531,21 +529,22 @@ fn check_probes(
 }
 
 /// Check one result entry found under the strong fingerprint of `candidate`.
-/// It must decode, have a blob exactly when it has an archive, be the value
-/// its key names, and pass its checks: the envs its tools asked for have the
+/// It must decode, have a blob exactly when it has an archive, name no file
+/// without one, be the value its key names, and pass its checks: the envs its tools asked for have the
 /// values they have now, and its self-written paths match the workspace. An
 /// entry that can't be checked is a read failure, so a remote entry never
 /// fails the task. The result keeps the class of the partition the server
 /// states for the entry.
 fn check_result(
     lookup: &Lookup,
-    dir: &AbsolutePath,
     candidate: &Computed,
     Entry { value: bytes, blob_id, class }: Entry,
 ) -> Result<Found, CacheMiss> {
     let trust = TrustClass::of_remote(class.as_ref());
     let value = decode_value(&bytes).map_err(|err| ReadError::CorruptValue(err).into_miss())?;
-    if value.output_archive.is_some() != blob_id.is_some() {
+    if value.output_archive.is_some() != blob_id.is_some()
+        || (blob_id.is_none() && !value.output_files.is_empty())
+    {
         return Err(ReadError::MismatchedBlob.into_miss());
     }
     // A writer can store any value under a key, in the partition of its own
@@ -563,13 +562,7 @@ fn check_result(
     // stored the result matched the ones this workspace holds.
     let value = value.into_value(BTreeMap::clone(&lookup.validation.globbed_inputs));
     let describe = |value: &CacheEntryValue| {
-        ExecutionCache::describe(
-            lookup.validation.file_check,
-            &lookup.key,
-            value,
-            CacheHitSource::Remote,
-            dir,
-        )
+        ExecutionCache::describe(lookup.validation.file_check, &lookup.key, value)
     };
     match lookup.check(&value) {
         Ok(checked) if checked.changes.is_empty() => {
@@ -730,7 +723,6 @@ fn compute_listed(
 /// can go on in the background once its task has started.
 struct Explanation {
     manifests: Arc<RunManifests>,
-    store: Arc<LocalStore>,
     finish_order: Arc<FinishOrder>,
     endpoint: Arc<RemoteEndpoint>,
     lookup: Arc<Lookup>,
@@ -752,7 +744,7 @@ impl Explanation {
     /// workspace, unless the lookup already fetched the results of its
     /// strong fingerprint, one of `tried`, and found none to compare with.
     async fn reason(self) -> Option<CacheMiss> {
-        let Self { manifests, store, finish_order, endpoint, lookup, tried, cancel_token } = self;
+        let Self { manifests, finish_order, endpoint, lookup, tried, cancel_token } = self;
         let accept = lookup.scope.accepted_remote().to_vec();
         for lineage in lookup.scope.read_lineages() {
             let manifests = manifests.of(&endpoint, &lineage, &accept, &cancel_token).await;
@@ -784,13 +776,8 @@ impl Explanation {
                 if checked.changes.is_empty() {
                     return None;
                 }
-                let baseline = ExecutionCache::describe(
-                    lookup.validation.file_check,
-                    &lookup.key,
-                    &value,
-                    CacheHitSource::Remote,
-                    store.dir(),
-                );
+                let baseline =
+                    ExecutionCache::describe(lookup.validation.file_check, &lookup.key, &value);
                 Some(CacheMiss::Changed(
                     Comparison::of_value(&value, checked).with_baseline(baseline),
                 ))
@@ -809,15 +796,16 @@ impl ExecutionCache {
     /// a task without inference the empty one, which is all its lookup
     /// probes.
     ///
-    /// A result that matches is a hit once its output archive is downloaded
-    /// into the local store and it is checked against the workspace. A dry
-    /// run checks it without the archive (see
-    /// [`Self::hit_without_download`]). A failed read, or a
-    /// result that can't be checked, is a miss, so the remote cache never
-    /// fails the task. When nothing matches and this worktree has no run of
-    /// its own to compare with (`explain`), the miss's reason comes from the
-    /// run manifests of the lookup's lineages, which the lookup starts
-    /// fetching with its first requests (see [`Self::explain_remote`]).
+    /// A result that matches is checked against the workspace by the files
+    /// that it names, as a local result is. One that passes is a hit once
+    /// its output archive is downloaded into the local store, and one that
+    /// doesn't is a miss that downloads nothing. A dry run downloads no
+    /// archive. A failed read, or a result that can't be checked, is a miss,
+    /// so the remote cache never fails the task. When nothing matches and
+    /// this worktree has no run of its own to compare with (`explain`), the
+    /// miss's reason comes from the run manifests of the lookup's lineages,
+    /// which the lookup starts fetching with its first requests (see
+    /// [`Self::explain_remote`]).
     pub(super) async fn try_hit_remote(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
@@ -913,146 +901,52 @@ impl ExecutionCache {
             });
         };
         let located = Located { used, pre_run: lookup.pre_run, selector, view, endorsement };
-        // A dry run downloads no archive. A result has an archive exactly
-        // when it has a blob to download, so the dry run knows whether the
-        // result has files to restore, and checks it against the workspace
-        // without the names of those files.
-        if lookup.run_kind == RunKind::Dry {
-            return self.hit_without_download(lookup, value, baseline, located, cancel_token).await;
-        }
-
-        self.hit_in_tree(&endpoint, lookup, value, blob_id, baseline, located, cancel_token).await
-    }
-
-    /// The hit of a dry run on the remote result `value`, whose archive
-    /// stays in the remote cache: check the result against the workspace as
-    /// a real run does once the archive is here (see
-    /// [`Lookup::refused_in_tree`]), with the files that the dry run knows
-    /// the archive to hold. A result without an archive holds none. The
-    /// files of any other archive are unknown, and a check that asks for
-    /// them gets none.
-    ///
-    /// The files of an archive only settle more of what the checks look at.
-    /// So a result that passes without them is a hit in a real run too, and
-    /// a result that is refused though no check asked for them, or that has
-    /// no archive, misses there as it does here. A result that is refused
-    /// by a check that asked for them is a hit that carries the refusal
-    /// (see [`CacheHit::unchecked`]): the real run takes the result or runs
-    /// the task, by the files of the archive.
-    async fn hit_without_download(
-        &self,
-        lookup: &Arc<Lookup>,
-        value: CacheEntryValue,
-        baseline: Option<Arc<BaselineDetails>>,
-        located: Located,
-        cancel_token: &CancellationToken,
-    ) -> Result<CacheHit, Missed> {
-        let (store, worktree, shared) =
-            (Arc::clone(&self.store), self.worktree.clone(), Arc::clone(lookup));
-        let work = move || {
-            let archive = ArchiveFiles::not_downloaded(&value);
-            let refused = shared.refused_in_tree(&store, &worktree, &value, &archive);
-            let removes_outputs =
-                refused.is_none() && shared.removes_outputs(&store, &worktree, &value, &archive);
-            (refused, archive.asked_without_archive(), removes_outputs, value)
-        };
-        let (refused, needs_archive, removes_outputs, value) = self
-            .run_off_thread(cancel_token, work)
-            .await
-            .ok_or_else(|| ReadError::Cancelled.into_miss())?;
-        let unchecked = match refused {
-            Some(refused) if needs_archive => Some(refused.with_baseline(baseline.clone())),
-            Some(refused) => {
-                return Err(CacheMiss::Changed(refused.with_baseline(baseline)).into());
-            }
-            None => None,
-        };
-        Ok(CacheHit {
-            value,
-            source: CacheHitSource::Remote,
-            baseline,
-            located,
-            archive_files: None,
-            removes_outputs,
-            unchecked,
-        })
-    }
-
-    /// The hit of a real run on the remote result `value`, which has outputs
-    /// if it has the blob `blob_id`: download the archive, then check the
-    /// result against the workspace as a local lookup does.
-    #[expect(clippy::too_many_arguments, reason = "what one remote hit is made of")]
-    async fn hit_in_tree(
-        &self,
-        endpoint: &Arc<RemoteEndpoint>,
-        lookup: &Arc<Lookup>,
-        mut value: CacheEntryValue,
-        blob_id: Option<Str>,
-        mut baseline: Option<Arc<BaselineDetails>>,
-        located: Located,
-        cancel_token: &CancellationToken,
-    ) -> Result<CacheHit, Missed> {
-        let used = &located.used;
-        let archive_path = if let Some(blob_id) = blob_id {
-            let name = model::archive_name(&used.trust, &used.strong, &used.envs);
-            let path = self.store.dir().join(name.as_str());
-            endpoint
-                .download_archive(&blob_id, &path, cancel_token)
-                .await
-                .map_err(ReadError::into_miss)?;
-            value.output_archive = Some(name);
-            Some(path)
-        } else {
-            None
-        };
-        // With the archive here, the lookup can tell whether the result
-        // covers the state that the task's tools keep in the workspace, and
-        // whether it writes next to an output of another configuration that
-        // its run tells nothing about. If not the task runs, and its result
-        // takes the archive's place in the local store.
-        let (refused, archive_files);
-        (refused, value, archive_files) = self.refused_in_tree(lookup, value, cancel_token).await?;
+        // The result names the files of its archive. So the lookup can tell
+        // before it downloads anything whether the result covers the state
+        // that the task's tools keep in the workspace, and whether it
+        // accounts for the outputs that the task's configurations have
+        // there. If not the task runs, and no archive is fetched for it.
+        let (refused, removes_outputs, mut value) =
+            self.checked_in_tree(lookup, value, cancel_token).await?;
         if let Some(refused) = refused {
             return Err(CacheMiss::Changed(refused.with_baseline(baseline)).into());
         }
-        // Now that the archive is here, `-vv` lists its files, as for a
-        // local hit. If the run is cancelled meanwhile, it isn't reported.
-        if let Some(archive_path) = archive_path
-            && let Some(details) = baseline.take()
+        // A dry run restores nothing, so it downloads no archive.
+        if lookup.run_kind != RunKind::Dry
+            && let Some(blob_id) = blob_id
         {
-            let outputs = self
-                .run_off_thread(cancel_token, move || list_outputs(&archive_path))
+            let used = &located.used;
+            let name = model::archive_name(&used.trust, &used.strong, &used.envs);
+            let path = self.store.dir().join(name.as_str());
+            // The download takes only an archive that holds the files by
+            // which the result passed the checks above.
+            let files = Arc::from(value.output_files.as_slice());
+            endpoint
+                .download_archive(&blob_id, &files, &path, cancel_token)
                 .await
-                .flatten();
-            baseline =
-                Some(Arc::new(BaselineDetails { outputs, ..BaselineDetails::clone(&details) }));
+                .map_err(ReadError::into_miss)?;
+            value.output_archive = Some(name);
         }
-        Ok(CacheHit {
-            value,
-            source: CacheHitSource::Remote,
-            baseline,
-            located,
-            archive_files,
-            removes_outputs: false,
-            unchecked: None,
-        })
+        Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located, removes_outputs })
     }
 
-    /// [`Lookup::refused_in_tree`] for `value`, a result whose archive is in
-    /// the store, off the scheduler's thread. Returns `value` with the
-    /// answer, and with the files of its archive if the check listed them.
-    async fn refused_in_tree(
+    /// Check the remote result `value` against the workspace as a local
+    /// lookup does (see [`Lookup::refused_in_tree`]), off the scheduler's
+    /// thread. Returns the refusal, if the checks refuse the result,
+    /// [`Lookup::removes_outputs`] for a result they take, and `value`.
+    async fn checked_in_tree(
         &self,
         lookup: &Arc<Lookup>,
         value: CacheEntryValue,
         cancel_token: &CancellationToken,
-    ) -> Result<(Option<Comparison>, CacheEntryValue, Option<Vec<RelativePathBuf>>), Missed> {
+    ) -> Result<(Option<Comparison>, bool, CacheEntryValue), Missed> {
         let (store, worktree, shared) =
             (Arc::clone(&self.store), self.worktree.clone(), Arc::clone(lookup));
         let work = move || {
-            let archive = ArchiveFiles::of(store.dir(), &value);
-            let refused = shared.refused_in_tree(&store, &worktree, &value, &archive);
-            (refused, value, archive.into_listed())
+            let refused = shared.refused_in_tree(&store, &worktree, &value);
+            let removes_outputs =
+                refused.is_none() && shared.removes_outputs(&store, &worktree, &value);
+            (refused, removes_outputs, value)
         };
         self.run_off_thread(cancel_token, work)
             .await
@@ -1070,11 +964,11 @@ impl ExecutionCache {
         if probes.iter().all(|probe| matches!(&probe.entries, Ok(entries) if entries.is_empty())) {
             return Ok(None);
         }
-        let (store, lookup) = (Arc::clone(&self.store), Arc::clone(lookup));
+        let lookup = Arc::clone(lookup);
         let (found, reason) = self
             .run_off_thread(cancel_token, move || {
                 let mut reason = None;
-                let found = check_probes(&lookup, store.dir(), probes, &mut reason);
+                let found = check_probes(&lookup, probes, &mut reason);
                 (found, reason)
             })
             .await
@@ -1157,7 +1051,6 @@ impl ExecutionCache {
     ) -> Missed {
         let explanation = Explanation {
             manifests: Arc::clone(&self.manifests),
-            store: Arc::clone(&self.store),
             finish_order: Arc::clone(&self.finish_order),
             endpoint,
             lookup: Arc::clone(lookup),

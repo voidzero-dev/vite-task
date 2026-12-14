@@ -25,8 +25,8 @@ use vt_str::Str;
 use super::{CACHE_MISS_STYLE, COMMAND_STYLE, ColorizeExt};
 use crate::session::{
     cache::{
-        BaselineDetails, BaselineOutputs, BaselinePath, CacheHitSource, CacheMiss, Change,
-        InputChangeKind, LateMissReason, Missed, format_change, remote::UploadError,
+        BaselineDetails, BaselinePath, CacheHitSource, CacheMiss, Change, InputChangeKind,
+        LateMissReason, Missed, format_change, remote::UploadError,
     },
     event::{
         CacheNotUpdatedReason, CacheUpdateOutcome, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -1040,19 +1040,13 @@ const fn is_false(value: &bool) -> bool {
 
 /// Write what `vp run -vv` shows of a cached run: what it depends on that
 /// didn't change, under `Unchanged:`, and its output files, under `Outputs:`,
-/// each by path, aligned under the first, or `(not downloaded)` for a remote
-/// run's archive that a dry run doesn't download. Without the complete
-/// `changes`, what's unchanged isn't known, and only the outputs are written.
+/// each by path, aligned under the first. Without the complete `changes`,
+/// what's unchanged isn't known, and only the outputs are written.
 fn write_baseline(buf: &mut Vec<u8>, baseline: &BaselineDetails, changes: Option<&[Change]>) {
     let style = Style::new().bright_black();
     let unchanged = changes.map_or_else(Vec::new, |changes| unchanged_lines(baseline, changes));
-    let outputs: Vec<Str> = match &baseline.outputs {
-        Some(BaselineOutputs::Listed(files)) => {
-            files.iter().map(|path| vt_str::format!("'{path}'")).collect()
-        }
-        Some(BaselineOutputs::NotDownloaded) => vec![Str::from("(not downloaded)")],
-        None => Vec::new(),
-    };
+    let outputs: Vec<Str> =
+        baseline.outputs.iter().map(|path| vt_str::format!("'{path}'")).collect();
     for (label, lines) in [("Unchanged:", unchanged), ("Outputs:", outputs)] {
         for (index, line) in lines.iter().enumerate() {
             let label = if index == 0 { label } else { "" };
@@ -1477,7 +1471,7 @@ mod tests {
                 ),
                 (rel("src/a.txt"), BaselinePath::File { hash: 1, may_be_missing: false }),
             ]),
-            outputs: Some(BaselineOutputs::Listed(vec![Str::from("dist/out.txt")])),
+            outputs: vec![Str::from("dist/out.txt")],
         }
     }
 
@@ -1517,7 +1511,7 @@ mod tests {
                     may_be_missing: false,
                 },
             )]),
-            outputs: Some(BaselineOutputs::Listed(Vec::new())),
+            outputs: Vec::new(),
         };
         let mut buf = Vec::new();
         write_baseline(&mut buf, &baseline, Some(&[]));
@@ -1541,17 +1535,6 @@ mod tests {
     #[test]
     fn partial_changes_list_only_the_outputs() {
         assert_eq!(baseline_text(None).as_str(), "        Outputs:   'dist/out.txt'\n");
-    }
-
-    /// A remote run's outputs that a dry run doesn't download say so,
-    /// instead of reading as none.
-    #[test]
-    fn outputs_not_downloaded_say_so() {
-        let baseline =
-            BaselineDetails { outputs: Some(BaselineOutputs::NotDownloaded), ..baseline_details() };
-        let mut buf = Vec::new();
-        write_baseline(&mut buf, &baseline, None);
-        assert_eq!(strip(&buf).as_str(), "        Outputs:   (not downloaded)\n");
     }
 
     /// A dry run whose tasks all have caching disabled still gets its

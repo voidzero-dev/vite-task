@@ -136,7 +136,7 @@ pub enum ReadError {
     #[error("remote cache entry doesn't match its key")]
     MismatchedKey,
     /// The value has an output archive but the entry has no blob, or the
-    /// other way around.
+    /// other way around, or the value names output files without an archive.
     #[error("remote cache entry's blob doesn't match its value")]
     MismatchedBlob,
     #[error("downloaded archive is corrupt")]
@@ -296,6 +296,7 @@ impl RemoteEndpoint {
     async fn download_checked(
         &self,
         blob_id: &str,
+        files: &Arc<[RelativePathBuf]>,
         path: &AbsolutePath,
         cancel_token: &CancellationToken,
     ) -> Result<(), ReadError> {
@@ -308,7 +309,7 @@ impl RemoteEndpoint {
             &self.read_rate_limit,
             &self.read_outage,
             cancel_token,
-            || download_once(&self.client, blob_id, path, cancel_token),
+            || download_once(&self.client, blob_id, files, path, cancel_token),
         )
         .await
     }
@@ -419,20 +420,21 @@ impl RemoteClients {
 
 impl RemoteEndpoint {
     /// Download the blob `blob_id` to `archive_path` in the local store,
-    /// checking that it decodes as an output archive as it arrives. It's
-    /// downloaded to a `.tmp` file next to it, which is renamed once the
-    /// check passes and removed otherwise, such as when `cancel_token` is
-    /// cancelled.
+    /// checking as it arrives that it decodes as an output archive and that
+    /// it holds `files`, the ones that its result names. It's downloaded to
+    /// a `.tmp` file next to it, which is renamed once the check passes and
+    /// removed otherwise, such as when `cancel_token` is cancelled.
     pub(super) async fn download_archive(
         &self,
         blob_id: &str,
+        files: &Arc<[RelativePathBuf]>,
         archive_path: &AbsolutePath,
         cancel_token: &CancellationToken,
     ) -> Result<(), ReadError> {
         let start = Instant::now();
         let temp_path = temp_archive_path(archive_path).map_err(ReadError::WriteArchive)?;
         let result =
-            self.download_checked(blob_id, &temp_path, cancel_token).await.and_then(|()| {
+            self.download_checked(blob_id, files, &temp_path, cancel_token).await.and_then(|()| {
                 super::place_archive(&temp_path, archive_path).map_err(ReadError::WriteArchive)
             });
         if result.is_err() {
@@ -566,11 +568,13 @@ const CHECK_BUFFER_CHUNKS: usize = 16;
 
 /// Single attempt to download the blob `blob_id` to `path` while streaming it
 /// through the archive check on a blocking thread, stopping if `cancel_token`
-/// is cancelled. Always waits for the blocking check task to finish so the
-/// file handle is closed before the caller removes it or retries.
+/// is cancelled. The check takes an archive that decodes and holds `files`.
+/// Always waits for the blocking check task to finish so the file handle is
+/// closed before the caller removes it or retries.
 async fn download_once(
     client: &Client,
     blob_id: &str,
+    files: &Arc<[RelativePathBuf]>,
     path: &AbsolutePath,
     cancel_token: &CancellationToken,
 ) -> Result<(), ReadError> {
@@ -581,9 +585,10 @@ async fn download_once(
         .map_err(ReadError::Download)?;
     let file = File::create(path.as_path()).map_err(ReadError::WriteArchive)?;
     let (sender, receiver) = mpsc::channel(CHECK_BUFFER_CHUNKS);
+    let files = Arc::clone(files);
     let check = tokio::task::spawn_blocking(move || {
         let mut reader = DownloadReader { receiver, chunk: Bytes::new(), file, write_error: None };
-        let checked = archive::read_output_archive(&mut reader, |_| {});
+        let checked = archive::check_output_archive(&mut reader, &files);
         if let Some(err) = reader.write_error {
             return Err(ReadError::WriteArchive(err));
         }
@@ -717,6 +722,9 @@ pub(super) struct RemoteValue {
     /// stored the result. A reader only takes from it whether the result has
     /// an archive.
     pub output_archive: Option<Str>,
+    /// As [`CacheEntryValue::output_files`]: a reader checks the result
+    /// against its worktree by it, before it downloads the archive.
+    pub output_files: Vec<RelativePathBuf>,
     /// As [`CacheEntryValue::left_in_place`]: a reader takes the result only
     /// where each of these files is there with this content.
     pub left_in_place: BTreeMap<RelativePathBuf, u64>,
@@ -746,6 +754,7 @@ impl RemoteValue {
             std_outputs,
             duration,
             output_archive,
+            output_files,
             left_in_place,
             told,
             state,
@@ -758,6 +767,7 @@ impl RemoteValue {
             duration,
             globbed_inputs,
             output_archive,
+            output_files,
             left_in_place,
             told,
             state,
@@ -776,6 +786,7 @@ pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadErro
         duration,
         globbed_inputs: _,
         output_archive,
+        output_files,
         left_in_place,
         told,
         state,
@@ -787,6 +798,7 @@ pub(super) fn encode_value(value: CacheEntryValue) -> Result<Vec<u8>, UploadErro
         std_outputs,
         duration,
         output_archive,
+        output_files,
         left_in_place,
         told,
         state,
@@ -960,12 +972,16 @@ mod tests {
             ]
             .into()
         };
+        let output_files = || -> Vec<RelativePathBuf> {
+            ["dist/a.js", "dist/b.js"].map(|path| RelativePathBuf::new(path).unwrap()).into()
+        };
         let result = |globbed_inputs| CacheEntryValue {
             post_run_fingerprint: PostRunFingerprint::default(),
             std_outputs: Arc::new([]),
             duration: Duration::from_millis(7),
             globbed_inputs,
             output_archive: Some(Str::from("archives/ab/result.tar.zst")),
+            output_files: output_files(),
             left_in_place: files(3),
             told: told(),
             state: state(),
@@ -983,6 +999,7 @@ mod tests {
         assert!(decoded.bound);
         assert_eq!(decoded.duration, Duration::from_millis(7));
         assert_eq!(decoded.output_archive.as_deref(), Some("archives/ab/result.tar.zst"));
+        assert_eq!(decoded.output_files, output_files());
     }
 
     #[test]
@@ -1122,11 +1139,58 @@ mod tests {
         let error = RemoteClients::default()
             .endpoint(&remote_config)
             .unwrap()
-            .download_archive("1", &archive_path(&cache_dir), &CancellationToken::new())
+            .download_archive(
+                "1",
+                &no_files(),
+                &archive_path(&cache_dir),
+                &CancellationToken::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, ReadError::CorruptArchive(_)), "{error:?}");
         assert_eq!(archive_files(&cache_dir), 0);
+    }
+
+    /// A lookup takes a remote result by the files that the result names,
+    /// before it downloads the archive. An archive with other files isn't
+    /// that result's, so it doesn't enter the local store.
+    #[tokio::test]
+    async fn an_archive_with_other_files_than_its_result_names_is_corrupt() {
+        let archive_bytes = build_valid_archive();
+        let named = |paths: &[&str]| -> Arc<[RelativePathBuf]> {
+            paths.iter().map(|path| RelativePathBuf::new(*path).unwrap()).collect()
+        };
+        for (files, taken) in [
+            (named(&["dist/out.txt"]), true),
+            (named(&[]), false),
+            (named(&["dist/other.txt"]), false),
+            (named(&["dist/out.txt", "dist/other.txt"]), false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote_config = anonymous(&vt_str::format!(
+                "http://{}/projects/test",
+                listener.local_addr().unwrap()
+            ));
+            let body = archive_bytes.clone();
+            let server =
+                std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 200 OK", &body));
+            let dir = tempfile::tempdir().unwrap();
+            let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+            let downloaded = RemoteClients::default()
+                .endpoint(&remote_config)
+                .unwrap()
+                .download_archive("1", &files, &archive_path(&cache_dir), &CancellationToken::new())
+                .await;
+            server.join().unwrap();
+            if taken {
+                downloaded.unwrap();
+                assert_eq!(archive_files(&cache_dir), 1);
+            } else {
+                let error = downloaded.unwrap_err();
+                assert!(matches!(error, ReadError::CorruptArchive(_)), "{error:?}");
+                assert_eq!(archive_files(&cache_dir), 0);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1157,7 +1221,8 @@ mod tests {
 
         let endpoint = RemoteClients::default().endpoint(&remote_config).unwrap();
         let archive_path = archive_path(&cache_dir);
-        let download = endpoint.download_archive("1", &archive_path, &cancel_token);
+        let files = no_files();
+        let download = endpoint.download_archive("1", &files, &archive_path, &cancel_token);
         let (downloaded, ()) = tokio::join!(download, async {
             responded.await.unwrap();
             // Cancel once the `.tmp` file exists, so the download has started
@@ -1275,6 +1340,12 @@ mod tests {
         haystack.windows(needle.len()).any(|window| window == needle)
     }
 
+    /// The files of a result that names none.
+    fn no_files() -> Arc<[RelativePathBuf]> {
+        Arc::new([])
+    }
+
+    /// An archive that holds `dist/out.txt`.
     fn build_valid_archive() -> Vec<u8> {
         let payload = vec![b'x'; 4096];
         let mut encoder = zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
@@ -1440,7 +1511,12 @@ mod tests {
         RemoteClients::with_retry(FAST_RETRY)
             .endpoint(&remote_config)
             .unwrap()
-            .download_archive("1", &archive_path(&cache_dir), &CancellationToken::new())
+            .download_archive(
+                "1",
+                &[RelativePathBuf::new("dist/out.txt").unwrap()].into(),
+                &archive_path(&cache_dir),
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert!(archive_path(&cache_dir).as_path().is_file());

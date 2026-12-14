@@ -1164,20 +1164,20 @@ fn judge<'a>(
 ///
 /// `records` are the records of the result's configuration and of its
 /// siblings as a scan left them (see [`OwnedOutputs::scanned`]).
-/// `archive_files` lists the files of the result's archive. It is called
-/// only if a file is left to settle.
+/// `archive_files` lists the files of the result's archive, as the result
+/// names them.
 #[must_use]
-pub fn unsettled_folder<'a>(
+pub fn unsettled_folder(
     records: &[&OwnedOutputs],
     filter: &OutputFilter<'_>,
     result: RestoredResult<'_>,
-    archive_files: impl FnOnce() -> &'a [RelativePathBuf],
+    archive_files: &[RelativePathBuf],
 ) -> Option<RelativePathBuf> {
     let judged = judge(records, filter, &result, |_, _| true);
     if judged.unsettled.is_empty() {
         return None;
     }
-    let in_archive: FxHashSet<&RelativePathBuf> = archive_files().iter().collect();
+    let in_archive: FxHashSet<&RelativePathBuf> = archive_files.iter().collect();
     judged
         .unsettled
         .into_iter()
@@ -1195,20 +1195,20 @@ pub fn unsettled_folder<'a>(
 ///
 /// `records` are the records of the result's configuration and of its
 /// siblings as a scan left them (see [`OwnedOutputs::scanned`]).
-/// `archive_files` lists the files of the result's archive. It is called
-/// only if the result's run removed a recorded file.
+/// `archive_files` lists the files of the result's archive, as the result
+/// names them.
 #[must_use]
-pub fn removes_any<'a>(
+pub fn removes_any(
     records: &[&OwnedOutputs],
     filter: &OutputFilter<'_>,
     result: RestoredResult<'_>,
-    archive_files: impl FnOnce() -> &'a [RelativePathBuf],
+    archive_files: &[RelativePathBuf],
 ) -> bool {
     let judged = judge(records, filter, &result, |_, _| true);
     if judged.removes.is_empty() {
         return false;
     }
-    let in_archive: FxHashSet<&RelativePathBuf> = archive_files().iter().collect();
+    let in_archive: FxHashSet<&RelativePathBuf> = archive_files.iter().collect();
     judged.removes.into_iter().any(|path| !in_archive.contains(path))
 }
 
@@ -1594,7 +1594,7 @@ mod tests {
                 records.iter().map(|outputs| outputs.intact(root)).collect();
             let intact: Vec<&OwnedOutputs> = intact.iter().collect();
             let is_input = self.is_input();
-            unsettled_folder(&intact, &filter, self.says(&is_input), || &self.archive_files)
+            unsettled_folder(&intact, &filter, self.says(&is_input), &self.archive_files)
         }
 
         /// Whether a hit of the result removes a file next to the files of
@@ -1611,7 +1611,7 @@ mod tests {
                 records.iter().map(|outputs| outputs.intact(root)).collect();
             let intact: Vec<&OwnedOutputs> = intact.iter().collect();
             let is_input = self.is_input();
-            removes_any(&intact, &filter, self.says(&is_input), || &self.archive_files)
+            removes_any(&intact, &filter, self.says(&is_input), &self.archive_files)
         }
 
         fn is_input(&self) -> impl Fn(&RelativePathBuf) -> bool + '_ {
@@ -1645,11 +1645,10 @@ mod tests {
     ) -> OwnedOutputs {
         let files: Vec<RelativePathBuf> = files.iter().copied().map(rel).collect();
         let archive_path = from.join("outputs.tar.zst");
-        archive::create_output_archive(from, &files, &[], &archive_path).unwrap();
-        let listed = archive::list_output_files(&archive_path).unwrap();
-        let listed: Vec<&str> = listed.iter().map(Str::as_str).collect();
+        let stored = archive::create_output_archive(from, &files, &[], &archive_path).unwrap();
+        let listed: Vec<&str> = stored.iter().map(|path| path.as_str()).collect();
         let restoring = Result::of(&listed).begin(previous, siblings, config, root);
-        archive::extract_output_archive(root, &archive_path).unwrap();
+        archive::extract_output_archive(root, &archive_path, &stored).unwrap();
         restoring.finish(root)
     }
 
@@ -2109,13 +2108,14 @@ mod tests {
         // the run started from.
         let files = ["dist/entry/index.js", "dist/pages"];
         let archive_path = root.join("outputs.tar.zst");
-        archive::create_output_archive(&root, &files.map(rel), &[], &archive_path).unwrap();
+        let stored =
+            archive::create_output_archive(&root, &files.map(rel), &[], &archive_path).unwrap();
         let (_other, other) = workspace();
         let previous = before(&other);
         let result = Result { told, ..Result::of(&files) };
         let restoring = result.begin(&previous, &[], &config, &other);
         assert_eq!(restoring.removed(), [rel("dist/entry"), rel("dist/pages/index.js")]);
-        archive::extract_output_archive(&other, &archive_path).unwrap();
+        archive::extract_output_archive(&other, &archive_path, &stored).unwrap();
         assert_eq!(names(&restoring.finish(&other)), files);
         assert_eq!(fs::read_to_string(other.join("dist/entry/index.js")).unwrap(), "y");
         assert_eq!(fs::read_to_string(other.join("dist/pages")).unwrap(), "file");
@@ -2359,22 +2359,18 @@ mod tests {
         assert_eq!(refused(&Result::of(&["dist/mine.txt"]).emptied("")), None);
     }
 
-    /// The archive is listed only when a recorded file is left to settle,
-    /// so a lookup next to no such file reads no archive.
+    /// A recorded file is settled by what the result's run told of it, or by
+    /// the archive, whose files the result names.
     #[test]
-    fn a_lookup_lists_the_archive_only_for_a_file_its_result_tells_nothing_of() {
+    fn a_lookup_settles_a_recorded_file_by_a_note_or_by_the_archive() {
         let (_tmp, root) = workspace();
         let config = config(true, &[], &[]);
         let filter = OutputFilter::new(&config).unwrap();
         write(&root, "out/b.txt", "sibling", 50);
         let sibling = owned(&root, &["out/b.txt"]);
-        let listed = std::cell::Cell::new(0);
         let refused = |records: &[&OwnedOutputs], result: &Result| {
             let is_input = result.is_input();
-            unsettled_folder(records, &filter, result.says(&is_input), || {
-                listed.set(listed.get() + 1);
-                &result.archive_files
-            })
+            unsettled_folder(records, &filter, result.says(&is_input), &result.archive_files)
         };
 
         let result = Result::of(&["out/a.txt"]);
@@ -2383,10 +2379,8 @@ mod tests {
             refused(&[&sibling], &Result::of(&["out/a.txt"]).fate("out/b.txt", Fate::Left)),
             None
         );
-        assert_eq!(listed.get(), 0);
         assert_eq!(refused(&[&sibling], &result), Some(rel("out")));
         assert_eq!(refused(&[&sibling], &Result::of(&["out/b.txt"])), None);
-        assert_eq!(listed.get(), 2);
     }
 
     /// A result tells nothing about a file that its own configuration put
