@@ -1,7 +1,6 @@
 [[e2e]]
 name = "preexisting_ld_preload"
-# `vt_preload_test_lib` is built as a cdylib for glibc.
-cfg = 'all(target_os = "linux", target_env = "gnu")'
+cfg = 'target_os = "linux"'
 comment = """
 Reproduces #340 and verifies that fspy preserves a user-supplied `LD_PRELOAD` untouched. Linux tracking traps syscalls at the kernel boundary, so any call short-circuited in userspace by the user's preload never issues a syscall and remains invisible to fspy — what the OS actually executed is what fspy records.
 

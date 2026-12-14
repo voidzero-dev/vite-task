@@ -1539,7 +1539,6 @@ name = "fspy_benchmark"
 version = "0.0.0"
 dependencies = [
  "fspy_benchmark_launcher",
- "fspy_benchmark_static_target",
  "fspy_benchmark_target",
 ]
 
@@ -1551,10 +1550,6 @@ dependencies = [
  "tokio",
  "tokio-util",
 ]
-
-[[package]]
-name = "fspy_benchmark_static_target"
-version = "0.0.0"
 
 [[package]]
 name = "fspy_benchmark_target"

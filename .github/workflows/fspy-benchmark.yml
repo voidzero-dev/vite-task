@@ -34,13 +34,10 @@ jobs:
         include:
           - platform: linux
             os: namespace-profile-linux-x64-default
-            static: true
           - platform: macos
             os: namespace-profile-mac-default
-            static: false
           - platform: windows
             os: namespace-profile-windows-4c-8g
-            static: false
     runs-on: ${{ matrix.os }}
     env:
       BASE_DIR: ${{ github.workspace }}/../fspy-benchmark-base
@@ -57,10 +54,6 @@ jobs:
           # only runs on main seed the cache every other run restores.
           save-cache: ${{ github.ref_name == 'main' }}
           cache-key: fspy-benchmark-${{ matrix.platform }}
-
-      - name: Install static target
-        if: matrix.static
-        run: rustup target add x86_64-unknown-linux-musl
 
       - name: Check out merge base
         if: github.event_name == 'pull_request'
