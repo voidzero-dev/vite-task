@@ -1622,6 +1622,8 @@ dependencies = [
  "elf",
  "fspy_nostd",
  "fspy_nostd_alloc",
+ "linux-raw-sys 0.12.1",
+ "tempfile",
 ]
 
 [[package]]
