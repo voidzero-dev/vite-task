@@ -107,9 +107,9 @@ fn phdr_field(phdr: &[u8; PHDR_SIZE], range: core::ops::Range<usize>) -> u64 {
     u64::from_le_bytes(le)
 }
 
-/// Fails as the kernel's exec would for `program`, which resolution found
-/// executable and which is not a `#!` script. Relative paths, including a
-/// relative `PT_INTERP`, resolve in `cwd`.
+/// Fails as the kernel's exec would for `program`, the file that runs once
+/// `#!` is handled. Relative paths, including a relative `PT_INTERP`,
+/// resolve in `cwd`.
 ///
 /// Mirrors `load_elf_binary` up to its point of no return:
 /// - a file that is not an ELF image the launcher can load fails with
