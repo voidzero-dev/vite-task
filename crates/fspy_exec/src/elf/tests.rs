@@ -1,7 +1,11 @@
 use std::{
     os::{
         fd::AsRawFd as _,
-        unix::fs::{PermissionsExt as _, symlink},
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{PermissionsExt as _, symlink},
+            net::UnixListener,
+        },
     },
     vec::Vec,
 };
@@ -109,7 +113,13 @@ fn fails_like_open_exec_for_an_interpreter_it_cannot_open() {
     dir.write("file", b"", 0o755);
     std::fs::create_dir(dir.dir.path().join("dir")).unwrap();
     symlink("loop", dir.dir.path().join("loop")).unwrap();
-    let cases: [(&[u8], Error); 7] = [
+    let fifo = std::ffi::CString::new(dir.dir.path().join("fifo").as_os_str().as_bytes()).unwrap();
+    // SAFETY: `fifo` is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o755) }, 0);
+    let _socket = UnixListener::bind(dir.dir.path().join("socket")).unwrap();
+    std::fs::set_permissions(dir.dir.path().join("socket"), std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+    let cases: [(&[u8], Error); 9] = [
         (b"missing\0", Error::NOENT),
         (b"/nonexistent/ld.so\0", Error::NOENT),
         (b"\0\0", Error::NOENT),
@@ -117,6 +127,9 @@ fn fails_like_open_exec_for_an_interpreter_it_cannot_open() {
         (b"loop\0", errno(ELOOP)),
         (b"not-executable\0", Error::ACCES),
         (b"dir\0", Error::ACCES),
+        // Opening a FIFO would block until a writer opens it.
+        (b"fifo\0", Error::ACCES),
+        (b"socket\0", Error::ACCES),
     ];
     for (path, expected) in cases {
         assert_eq!(dir.check(&image(Some(path))), Err(expected), "{path:?}");
@@ -135,6 +148,11 @@ fn fails_with_elibbad_for_an_interpreter_that_is_not_a_native_elf() {
     }
     dir.write("short", b"\x7fELF", 0o755);
     assert_eq!(dir.check(&image(Some(b"short\0"))), Err(errno(EIO)));
+    // The kernel reads the interpreter's whole program-header table.
+    let mut truncated_phdrs = image(None);
+    truncated_phdrs[56..58].copy_from_slice(&2_u16.to_le_bytes());
+    dir.write("truncated-phdrs", &truncated_phdrs, 0o755);
+    assert_eq!(dir.check(&image(Some(b"truncated-phdrs\0"))), Err(errno(ELIBBAD)));
 }
 
 #[test]
@@ -149,4 +167,10 @@ fn fails_with_enoexec_for_a_malformed_executable() {
     let mut truncated_phdrs = image(None);
     truncated_phdrs.truncate(EHDR_SIZE + 8);
     assert_eq!(dir.check(&truncated_phdrs), Err(Error::NOEXEC));
+    // The kernel reads the whole table before acting on the first
+    // `PT_INTERP`, so a table that ends past the file fails even when that
+    // entry is readable.
+    let mut truncated_after_interp = image(Some(b"missing\0"));
+    truncated_after_interp[56..58].copy_from_slice(&2_u16.to_le_bytes());
+    assert_eq!(dir.check(&truncated_after_interp), Err(Error::NOEXEC));
 }
