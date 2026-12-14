@@ -6,7 +6,8 @@
 //! each would cost two syscalls and TLB shootdowns in threaded programs.
 //!
 //! A `vfork` child that successfully execs from the handler never returns
-//! its stack, which stays mapped in the parent.
+//! its stack, which stays mapped in the parent until a later trap frees it
+//! (see `reclaim`).
 
 use core::{
     ptr,
