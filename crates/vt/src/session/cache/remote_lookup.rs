@@ -912,6 +912,7 @@ impl ExecutionCache {
             return Err(CacheMiss::Changed(refused.with_baseline(baseline)).into());
         }
         // A dry run restores nothing, so it downloads no archive.
+        let mut archive = None;
         if lookup.run_kind != RunKind::Dry
             && let Some(blob_id) = blob_id
         {
@@ -925,9 +926,12 @@ impl ExecutionCache {
                 .download_archive(&blob_id, &files, &path, cancel_token)
                 .await
                 .map_err(ReadError::into_miss)?;
+            // Open until the restore, as a local hit's archive is.
+            archive = std::fs::File::open(path.as_path()).ok();
             value.output_archive = Some(name);
         }
-        Ok(CacheHit { value, source: CacheHitSource::Remote, baseline, located, removes_outputs })
+        let source = CacheHitSource::Remote;
+        Ok(CacheHit { value, source, baseline, located, archive, removes_outputs })
     }
 
     /// Check the remote result `value` against the workspace as a local
