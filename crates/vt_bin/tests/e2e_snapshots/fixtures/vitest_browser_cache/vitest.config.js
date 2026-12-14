@@ -28,9 +28,26 @@ const chromium = playwright({
 });
 
 const firefoxSandboxLevel = { linux: 6, darwin: 3, win32: 9 }[process.platform];
+// Work around a Windows-only shutdown deadlock in Playwright's bundled Firefox:
+// `StartupOSIntegration.onStartupIdle` -> `CustomIconManager` ->
+// `SelectableProfileService` can re-initialize `ProfilesDatastoreService`
+// during `profile-change-teardown`, leaking an unclosed `<storeID>.sqlite`
+// `AsyncShutdown` blocker when a short test exits soon after launch.
+// An invalid path segment in `toolkit.profiles.storeID` makes `PathUtils.join`
+// fail cleanly before `Sqlite.openConnection` runs; disabling Nimbus's
+// datastore integration keeps Nimbus from touching the uninitialized service.
+const firefoxUserPrefs = {
+  'security.sandbox.content.level': firefoxSandboxLevel,
+  ...(process.platform === 'win32'
+    ? {
+        'nimbus.profilesdatastoreservice.enabled': false,
+        'toolkit.profiles.storeID': 'disabled/store',
+      }
+    : {}),
+};
 const firefox = playwright({
   launchOptions: {
-    firefoxUserPrefs: { 'security.sandbox.content.level': firefoxSandboxLevel },
+    firefoxUserPrefs,
     ...(windowsArm64 ? { channel: 'moz-firefox' } : {}),
   },
 });
