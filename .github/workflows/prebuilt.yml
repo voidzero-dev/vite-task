@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: Commit on main to make usable with stable Rust. Defaults to the tip of main.
+        description: Commit on main to make usable with stable Rust, which must have this workflow's scripts. Defaults to the tip of main.
         required: false
         type: string
   pull_request:
@@ -74,6 +74,11 @@ jobs:
             status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...main" --jq .status)
             if [[ "$status" != ahead && "$status" != identical ]]; then
               echo "::error::$commit is not on main"
+              exit 1
+            fi
+            # The jobs run the commit's own scripts.
+            if ! gh api "repos/$GITHUB_REPOSITORY/contents/packages/tools/src/prebuilt?ref=$commit" --silent 2>/dev/null; then
+              echo "::error::$commit predates this workflow's scripts in packages/tools/src/prebuilt"
               exit 1
             fi
             if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/prebuilt-$commit" --silent 2>/dev/null; then
