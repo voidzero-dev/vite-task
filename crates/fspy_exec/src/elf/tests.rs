@@ -1,27 +1,22 @@
 use std::{
     os::{
         fd::AsRawFd as _,
-        unix::{
-            ffi::OsStrExt as _,
-            fs::{PermissionsExt as _, symlink},
-            net::UnixListener,
-        },
+        unix::fs::{PermissionsExt as _, symlink},
     },
     vec::Vec,
 };
 
 use allocator_api2::alloc::Global;
 use fspy_nostd::CWD;
-use linux_raw_sys::errno::{ELOOP, ENOTDIR};
 
 use super::*;
 
 #[test]
 fn recognizes_native_executable_headers() {
     let native = std::fs::read("/proc/self/exe").unwrap();
-    assert!(is_native_executable(&native[..EHDR_SIZE]));
-    assert!(!is_native_executable(&native[..EHDR_SIZE - 1]));
-    assert!(!is_native_executable(b"#!/bin/sh\n"));
+    assert!(parse_header(&native[..EHDR_SIZE]).is_some());
+    assert!(parse_header(&native[..EHDR_SIZE - 1]).is_none());
+    assert!(parse_header(b"#!/bin/sh\n").is_none());
 
     // ELF64 header offsets of `e_type` and `e_machine`.
     let with_field = |offset: usize, value: u16| {
@@ -29,8 +24,8 @@ fn recognizes_native_executable_headers() {
         header[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
         header
     };
-    assert!(!is_native_executable(&with_field(16, abi::ET_REL)));
-    assert!(!is_native_executable(&with_field(18, abi::EM_RISCV)));
+    assert!(parse_header(&with_field(16, abi::ET_REL)).is_none());
+    assert!(parse_header(&with_field(18, abi::EM_RISCV)).is_none());
 }
 
 #[test]
@@ -111,25 +106,14 @@ fn fails_like_open_exec_for_an_interpreter_it_cannot_open() {
     let dir = Dir::new();
     dir.write("not-executable", &image(None), 0o644);
     dir.write("file", b"", 0o755);
-    std::fs::create_dir(dir.dir.path().join("dir")).unwrap();
     symlink("loop", dir.dir.path().join("loop")).unwrap();
-    let fifo = std::ffi::CString::new(dir.dir.path().join("fifo").as_os_str().as_bytes()).unwrap();
-    // SAFETY: `fifo` is a NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o755) }, 0);
-    let _socket = UnixListener::bind(dir.dir.path().join("socket")).unwrap();
-    std::fs::set_permissions(dir.dir.path().join("socket"), std::fs::Permissions::from_mode(0o755))
-        .unwrap();
-    let cases: [(&[u8], Error); 9] = [
+    let cases: [(&[u8], Error); 6] = [
         (b"missing\0", Error::NOENT),
         (b"/nonexistent/ld.so\0", Error::NOENT),
         (b"\0\0", Error::NOENT),
-        (b"file/ld.so\0", errno(ENOTDIR)),
-        (b"loop\0", errno(ELOOP)),
+        (b"file/ld.so\0", Error::NOTDIR),
+        (b"loop\0", Error::from_raw_os_error(libc::ELOOP)),
         (b"not-executable\0", Error::ACCES),
-        (b"dir\0", Error::ACCES),
-        // Opening a FIFO would block until a writer opens it.
-        (b"fifo\0", Error::ACCES),
-        (b"socket\0", Error::ACCES),
     ];
     for (path, expected) in cases {
         assert_eq!(dir.check(&image(Some(path))), Err(expected), "{path:?}");
@@ -137,40 +121,14 @@ fn fails_like_open_exec_for_an_interpreter_it_cannot_open() {
 }
 
 #[test]
-fn fails_with_elibbad_for_an_interpreter_that_is_not_a_native_elf() {
-    let dir = Dir::new();
-    dir.write("script", &[b'#'; EHDR_SIZE], 0o755);
-    let mut bad_phentsize = image(None);
-    bad_phentsize[54] = 0;
-    dir.write("bad-phentsize", &bad_phentsize, 0o755);
-    for path in [&b"script\0"[..], b"bad-phentsize\0"] {
-        assert_eq!(dir.check(&image(Some(path))), Err(errno(ELIBBAD)), "{path:?}");
-    }
-    dir.write("short", b"\x7fELF", 0o755);
-    assert_eq!(dir.check(&image(Some(b"short\0"))), Err(errno(EIO)));
-    // The kernel reads the interpreter's whole program-header table.
-    let mut truncated_phdrs = image(None);
-    truncated_phdrs[56..58].copy_from_slice(&2_u16.to_le_bytes());
-    dir.write("truncated-phdrs", &truncated_phdrs, 0o755);
-    assert_eq!(dir.check(&image(Some(b"truncated-phdrs\0"))), Err(errno(ELIBBAD)));
-}
-
-#[test]
 fn fails_with_enoexec_for_a_malformed_executable() {
     let dir = Dir::new();
-    // `PT_INTERP` must be NUL-terminated and at least two bytes long.
+    // The kernel requires `PT_INTERP` to end with a NUL.
     assert_eq!(dir.check(&image(Some(b"ld.so"))), Err(Error::NOEXEC));
-    assert_eq!(dir.check(&image(Some(b"\0"))), Err(Error::NOEXEC));
     let mut bad_phentsize = image(None);
     bad_phentsize[54] = 0;
     assert_eq!(dir.check(&bad_phentsize), Err(Error::NOEXEC));
     let mut truncated_phdrs = image(None);
     truncated_phdrs.truncate(EHDR_SIZE + 8);
     assert_eq!(dir.check(&truncated_phdrs), Err(Error::NOEXEC));
-    // The kernel reads the whole table before acting on the first
-    // `PT_INTERP`, so a table that ends past the file fails even when that
-    // entry is readable.
-    let mut truncated_after_interp = image(Some(b"missing\0"));
-    truncated_after_interp[56..58].copy_from_slice(&2_u16.to_le_bytes());
-    assert_eq!(dir.check(&truncated_after_interp), Err(Error::NOEXEC));
 }

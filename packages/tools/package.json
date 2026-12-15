@@ -12,6 +12,8 @@
     "@anthropic-ai/sandbox-runtime": "catalog:",
     "@cloudflare/workers-types": "5.20260911.1",
     "@openai/codex": "catalog:",
+    "@oven/bun-linux-aarch64-musl": "catalog:",
+    "@oven/bun-linux-x64-musl": "catalog:",
     "@playwright/browser-chromium": "catalog:",
     "@playwright/browser-firefox": "catalog:",
     "@vitest/browser-playwright": "catalog:",

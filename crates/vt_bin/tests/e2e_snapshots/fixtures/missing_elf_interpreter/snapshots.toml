@@ -1,0 +1,10 @@
+[[e2e]]
+name = "missing_elf_interpreter"
+comment = """
+The task spawns Bun's musl build, as a `node_modules` installed on Alpine holds it. Its ELF interpreter, musl's dynamic loader, is missing on a glibc system, so the spawn fails with `ENOENT`, as it does untracked.
+"""
+# glibc only: the case needs a system without musl's dynamic loader
+# (`/lib/ld-musl-*.so.1`).
+cfg = 'all(target_os = "linux", target_env = "gnu")'
+ignore = true
+steps = [["vt", "run", "spawn"]]

@@ -21,6 +21,10 @@ minimumReleaseAgeExclude:
 catalog:
   '@anthropic-ai/sandbox-runtime': 0.0.78
   '@openai/codex': 0.160.0
+  # Bun's musl builds, kept at `bun`'s version. The `missing_elf_interpreter`
+  # e2e fixture spawns one on glibc.
+  '@oven/bun-linux-aarch64-musl': 1.4.2
+  '@oven/bun-linux-x64-musl': 1.4.2
   '@tsconfig/strictest': ^2.0.8
   '@types/cross-spawn': 6.0.6
   '@types/node': 25.0.3
