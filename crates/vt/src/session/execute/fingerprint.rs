@@ -823,7 +823,7 @@ mod tests {
 
         let changes = env_changes(&fingerprint, &unfiltered_envs).expect("validation succeeds");
 
-        assert!(changes.is_empty());
+        assert!(changes.is_empty(), "{changes:?}");
     }
 
     #[test]
@@ -841,7 +841,7 @@ mod tests {
 
         let changes = env_changes(&fingerprint, &unfiltered_envs).expect("validation succeeds");
 
-        assert!(changes.is_empty());
+        assert!(changes.is_empty(), "{changes:?}");
     }
 
     #[test]
@@ -1360,7 +1360,7 @@ mod tests {
         };
         assert_eq!(entries_of(""), ["node_modules", "packages"]);
         assert_eq!(entries_of("node_modules"), [".vite", "pkg"]);
-        assert!(entries_of("node_modules/.vite").is_empty());
+        assert_eq!(entries_of("node_modules/.vite"), [] as [&str; 0]);
         assert_eq!(entries_of("packages/app/node_modules"), ["dep"]);
 
         let validate = || {

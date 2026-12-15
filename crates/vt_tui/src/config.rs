@@ -1,7 +1,3 @@
-#[expect(
-    clippy::disallowed_types,
-    reason = "vt_tui is a standalone TUI app, not using vt_path/vt_str"
-)]
 use std::{env, path::PathBuf, sync::LazyLock};
 
 // use derive_deref::{Deref, DerefMut};

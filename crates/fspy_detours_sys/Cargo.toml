@@ -10,7 +10,7 @@ rust-version.workspace = true
 [build-dependencies]
 cc = { workspace = true }
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 winapi = { workspace = true, features = [
   "minwindef",
   "libloaderapi",
