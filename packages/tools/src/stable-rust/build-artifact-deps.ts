@@ -20,13 +20,17 @@ if (toBuild === undefined || outDir === undefined || rest.length > 0) {
 
 // Pin the target directory, which Cargo configuration can move.
 const targetDir = resolve(process.env['CARGO_TARGET_DIR'] ?? 'target');
-const env = { ...process.env, CARGO_TARGET_DIR: targetDir };
 
 mkdirSync(outDir, { recursive: true });
 for (const dep of toBuild) {
+  const env: NodeJS.ProcessEnv = { ...process.env, CARGO_TARGET_DIR: targetDir };
+  if (dep.rustflags !== undefined) {
+    env['RUSTFLAGS'] = dep.rustflags;
+  }
+  const target = dep.glibc === undefined ? dep.target : `${dep.target}.${dep.glibc}`;
   run(
     'cargo',
-    [...dep.build, '--locked', '--release', '--package', dep.package, '--target', dep.target],
+    [...dep.build, '--locked', '--release', '--package', dep.package, '--target', target],
     { env },
   );
   copyFileSync(join(targetDir, dep.target, 'release', dep.file), join(outDir, assetName(dep)));
