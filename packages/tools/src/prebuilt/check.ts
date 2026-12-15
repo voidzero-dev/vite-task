@@ -1,5 +1,5 @@
 /**
- * Builds a crate that depends on fspy and vt at a `stable-rust-*` tag, the
+ * Builds a crate that depends on fspy and vt at a `prebuilt-*` tag, the
  * way a consumer does, and checks that fspy tracks a file the crate reads.
  * Then checks that Node loads the tag's vt addon for the target.
  *
@@ -14,11 +14,11 @@
  * configuration. `<target>` defaults to the host, and the Node running this
  * script must run on it.
  */
-import { copyFileSync, cpSync, mkdtempSync } from 'node:fs';
+import { cpSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { artifactDeps, assetName } from './artifact-deps.ts';
+import { artifactDeps } from './artifact-deps.ts';
 import { fail, output, run } from './exec.ts';
 
 const [repository, tag, prebuiltDir, target, ...rest] = process.argv.slice(2);
@@ -26,7 +26,7 @@ if (repository === undefined || tag === undefined || prebuiltDir === undefined |
   fail('usage: node check.ts <repository> <tag> <prebuilt-dir> [<target>]');
 }
 
-const crate = mkdtempSync(join(tmpdir(), 'stable-rust-check-'));
+const crate = mkdtempSync(join(tmpdir(), 'prebuilt-check-'));
 cpSync(join(import.meta.dirname, 'check'), crate, { recursive: true });
 
 const options = { cwd: crate };
@@ -50,7 +50,5 @@ const napiClientDep = Object.values(artifactDeps)
 if (napiClientDep === undefined) {
   fail(`vt has no prebuilt addon for ${napiClientTarget}`);
 }
-const napiClient = join(crate, 'vt_client_napi.node');
-copyFileSync(join(prebuiltDir, assetName(napiClientDep)), napiClient);
-process.dlopen({ exports: {} }, napiClient);
+process.dlopen({ exports: {} }, resolve(prebuiltDir, napiClientDep.asset));
 console.log(`Node loaded vt's addon for ${napiClientTarget}`);

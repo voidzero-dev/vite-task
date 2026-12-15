@@ -156,7 +156,7 @@ fn fetch_macos_binaries(out_dir: &Path) -> anyhow::Result<()> {
 /// Embeds the prebuilt preload of a commit made usable with stable Rust.
 ///
 /// Stable Cargo can't parse artifact dependencies, so the commits that
-/// `stable-rust-*` tags point at (made by `.github/workflows/stable-rust.yml`)
+/// `prebuilt-*` tags point at (made by `.github/workflows/prebuilt.yml`)
 /// remove them. Their `prebuilt.txt` lists the preloads built from the same
 /// source, as `<key> <sha256> <url>` lines, with each URL an asset of the tag's
 /// GitHub Release. This downloads the target's preload into `OUT_DIR`, or reads
@@ -169,7 +169,7 @@ fn publish_prebuilt_preload(out_dir: &Path) -> anyhow::Result<()> {
     if !manifest.is_file() {
         return Ok(());
     }
-    // Two `stable-rust-*` commits can share a Cargo.toml.
+    // Two `prebuilt-*` commits can share a Cargo.toml.
     println!("cargo:rerun-if-changed=prebuilt.txt");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -229,7 +229,7 @@ fn publish_prebuilt_preload(out_dir: &Path) -> anyhow::Result<()> {
 
 fn main() -> anyhow::Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
-    // Switching to or from a `stable-rust-*` commit, which removes the
+    // Switching to or from a `prebuilt-*` commit, which removes the
     // artifact deps from Cargo.toml and adds `prebuilt.txt`, must rerun this
     // script: its output for the other commit embeds the wrong preload, or none.
     println!("cargo:rerun-if-changed=Cargo.toml");

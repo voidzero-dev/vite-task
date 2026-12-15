@@ -1,5 +1,5 @@
 /**
- * Builds, for one OS, the artifact dependencies that `stable-rust-*` tags
+ * Builds, for one OS, the artifact dependencies that `prebuilt-*` tags
  * replace with prebuilt files, and puts them in `<out-dir>` under their names
  * as assets of the tag's GitHub Release.
  *
@@ -9,7 +9,7 @@
  */
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { artifactDeps, assetName } from './artifact-deps.ts';
+import { artifactDeps } from './artifact-deps.ts';
 import { fail, run } from './exec.ts';
 
 const [os, outDir, ...rest] = process.argv.slice(2);
@@ -33,5 +33,5 @@ for (const dep of toBuild) {
     [...dep.build, '--locked', '--release', '--package', dep.package, '--target', target],
     { env },
   );
-  copyFileSync(join(targetDir, dep.target, 'release', dep.file), join(outDir, assetName(dep)));
+  copyFileSync(join(targetDir, dep.target, 'release', dep.file), join(outDir, dep.asset));
 }

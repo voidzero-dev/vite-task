@@ -42,4 +42,17 @@ for access in tracker.finish()?.iter() {
 
 ## Stable Rust
 
-`fspy` builds its preloads through Cargo artifact dependencies, which need nightly Cargo (`-Z bindeps`). To depend on `fspy` with stable Rust, use a `stable-rust-<commit>` tag, described in the [repository README](../../README.md#stable-rust).
+Building `fspy` from source needs nightly Cargo (`-Z bindeps`). To depend on it with stable Rust, use a `prebuilt-<commit>` tag from [Releases](https://github.com/voidzero-dev/vite-task/releases):
+
+```toml
+fspy = { git = "https://github.com/voidzero-dev/vite-task", tag = "prebuilt-<commit>" }
+```
+
+`fspy`'s build script then downloads prebuilt files for the target from the tag's Release, which cover x86_64 and aarch64 on Linux, macOS, and Windows. To check that a file came from this repository's `Prebuilt tag` workflow, run:
+
+```bash
+gh attestation verify <file> --repo voidzero-dev/vite-task \
+  --signer-workflow voidzero-dev/vite-task/.github/workflows/prebuilt.yml --source-ref refs/heads/main
+```
+
+Maintainers make a tag for a commit on `main` by running the `Prebuilt tag` workflow.

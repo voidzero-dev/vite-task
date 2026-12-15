@@ -1,4 +1,4 @@
-//! Checks a build of fspy at a `stable-rust-*` tag: runs itself under fspy
+//! Checks a build of fspy at a `prebuilt-*` tag: runs itself under fspy
 //! to read a file, then checks that fspy recorded the read.
 
 use std::{env, fs, path::Path};

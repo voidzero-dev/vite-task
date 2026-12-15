@@ -16,7 +16,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, relative } from 'node:path';
-import { artifactDeps, assetName } from './artifact-deps.ts';
+import { artifactDeps } from './artifact-deps.ts';
 import { fail, output, run } from './exec.ts';
 
 /** The part of `cargo metadata --no-deps` output this reads. */
@@ -74,9 +74,9 @@ for (const crateName of new Set(deps.map((dep) => dep.crate))) {
     .filter((dep) => dep.crate === crateName)
     .map((dep) => {
       const sha256 = createHash('sha256')
-        .update(readFileSync(join(prebuiltDir, assetName(dep))))
+        .update(readFileSync(join(prebuiltDir, dep.asset)))
         .digest('hex');
-      return `${dep.key} ${sha256} ${downloadUrl}/${assetName(dep)}\n`;
+      return `${dep.key} ${sha256} ${downloadUrl}/${dep.asset}\n`;
     });
   const manifest = relative('.', join(dirname(cratePackage.manifest_path), 'prebuilt.txt'));
   writeFileSync(
