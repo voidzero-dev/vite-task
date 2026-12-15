@@ -12,6 +12,12 @@ catalogs:
     '@openai/codex':
       specifier: 0.160.0
       version: 0.160.0
+    '@oven/bun-linux-aarch64-musl':
+      specifier: 1.4.2
+      version: 1.4.2
+    '@oven/bun-linux-x64-musl':
+      specifier: 1.4.2
+      version: 1.4.2
     '@playwright/browser-chromium':
       specifier: 1.63.0
       version: 1.63.0
@@ -128,6 +134,12 @@ importers:
       '@openai/codex':
         specifier: 'catalog:'
         version: 0.160.0
+      '@oven/bun-linux-aarch64-musl':
+        specifier: 'catalog:'
+        version: 1.4.2
+      '@oven/bun-linux-x64-musl':
+        specifier: 'catalog:'
+        version: 1.4.2
       '@playwright/browser-chromium':
         specifier: 'catalog:'
         version: 1.63.0
@@ -4359,8 +4371,7 @@ snapshots:
   '@oven/bun-linux-aarch64-android@1.4.2':
     optional: true
 
-  '@oven/bun-linux-aarch64-musl@1.4.2':
-    optional: true
+  '@oven/bun-linux-aarch64-musl@1.4.2': {}
 
   '@oven/bun-linux-aarch64@1.4.2':
     optional: true
@@ -4368,8 +4379,7 @@ snapshots:
   '@oven/bun-linux-x64-android@1.4.2':
     optional: true
 
-  '@oven/bun-linux-x64-musl@1.4.2':
-    optional: true
+  '@oven/bun-linux-x64-musl@1.4.2': {}
 
   '@oven/bun-linux-x64@1.4.2':
     optional: true
