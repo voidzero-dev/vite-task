@@ -1,30 +1,30 @@
-name: Stable Rust tag
+name: Prebuilt tag
 
 # Building fspy and vt from source needs nightly Cargo for their artifact
 # dependencies: fspy's preloads and vt's Node addon. This makes a commit on
 # main usable with stable Rust: it builds those from <commit> and pushes the
-# tag `stable-rust-<commit>`, which points at a commit on top of <commit>, on
-# no branch, that removes the artifact dependencies and lists the prebuilt
-# files in crates/fspy/prebuilt.txt and crates/vt/prebuilt.txt. The files are
-# assets of the tag's GitHub Release, where the build scripts download them
-# from. Before pushing, every supported target builds a crate that depends on
-# fspy and vt at the tag with stable Rust, using this run's files, checks that
-# fspy tracks a file it reads, and loads vt's addon in Node. Then it attests
-# the prebuilt files and pushes the tag. Pull requests with the
-# `ci: stable-rust` label run everything but the attestation and the push. The
-# scripts in packages/tools/src/stable-rust use only Node's built-in modules,
-# so the jobs set up Node without installing packages. See README.md.
+# tag `prebuilt-<commit>`, which points at a commit on top of <commit>, on no
+# branch, that removes the artifact dependencies and lists the prebuilt files
+# in crates/fspy/prebuilt.txt and crates/vt/prebuilt.txt. The files are assets
+# of the tag's GitHub Release, where the build scripts download them from.
+# Before pushing, every supported target builds a crate that depends on fspy
+# and vt at the tag with stable Rust, using this run's files, checks that fspy
+# tracks a file it reads, and loads vt's addon in Node. Then it attests the
+# prebuilt files and pushes the tag. Pull requests with the `ci: prebuilt`
+# label run everything but the attestation and the push. The scripts in
+# packages/tools/src/prebuilt use only Node's built-in modules, so the jobs set
+# up Node without installing packages. See crates/fspy/README.md.
 
 on:
   workflow_dispatch:
     inputs:
       commit:
-        description: Commit on main to make usable with stable Rust. Defaults to the tip of main.
+        description: Commit on main to make usable with stable Rust, which must have this workflow's scripts. Defaults to the tip of main.
         required: false
         type: string
   pull_request:
     # `labeled` runs the workflow when a pull request gets the
-    # `ci: stable-rust` label; later pushes rerun it while the label stays.
+    # `ci: prebuilt` label; later pushes rerun it while the label stays.
     types: [opened, synchronize, labeled]
 
 permissions: {}
@@ -43,7 +43,7 @@ jobs:
     # Every other job needs this one, so skipping it skips the run.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      contains(github.event.pull_request.labels.*.name, 'ci: stable-rust')
+      contains(github.event.pull_request.labels.*.name, 'ci: prebuilt')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -76,13 +76,18 @@ jobs:
               echo "::error::$commit is not on main"
               exit 1
             fi
-            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/stable-rust-$commit" --silent 2>/dev/null; then
-              echo "::error::stable-rust-$commit already exists"
+            # The jobs run the commit's own scripts.
+            if ! gh api "repos/$GITHUB_REPOSITORY/contents/packages/tools/src/prebuilt?ref=$commit" --silent 2>/dev/null; then
+              echo "::error::$commit predates this workflow's scripts in packages/tools/src/prebuilt"
+              exit 1
+            fi
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/prebuilt-$commit" --silent 2>/dev/null; then
+              echo "::error::prebuilt-$commit already exists"
               exit 1
             fi
           fi
           echo "commit=$commit" >>"$GITHUB_OUTPUT"
-          echo "tag=stable-rust-$commit" >>"$GITHUB_OUTPUT"
+          echo "tag=prebuilt-$commit" >>"$GITHUB_OUTPUT"
 
   build:
     name: Build artifact deps (${{ matrix.os }})
@@ -142,7 +147,7 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
 
-      - run: node packages/tools/src/stable-rust/build-artifact-deps.ts "$OS" "$RUNNER_TEMP/prebuilt"
+      - run: node packages/tools/src/prebuilt/build-artifact-deps.ts "$OS" "$RUNNER_TEMP/prebuilt"
         env:
           OS: ${{ matrix.os }}
 
@@ -186,7 +191,7 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          node packages/tools/src/stable-rust/make-commit.ts "$RUNNER_TEMP/prebuilt" "$TAG" \
+          node packages/tools/src/prebuilt/make-commit.ts "$RUNNER_TEMP/prebuilt" "$TAG" \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
           # Only the new commit: every later job checks out its parent.
           git bundle create "$RUNNER_TEMP/commit.bundle" "refs/tags/$TAG" "^$COMMIT"
@@ -195,6 +200,17 @@ jobs:
         with:
           name: commit-bundle
           path: ${{ runner.temp }}/commit.bundle
+          if-no-files-found: error
+
+      # Here rather than in the push job, so pull requests run it too.
+      - run: |
+          node packages/tools/src/prebuilt/release-notes.ts "$GITHUB_REPOSITORY" "$COMMIT" "$TAG" \
+            >"$RUNNER_TEMP/release-notes.md"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
 
   check:
@@ -269,7 +285,7 @@ jobs:
           package-manager-cache: false
 
       - if: ${{ !matrix.alpine }}
-        run: node packages/tools/src/stable-rust/check.ts . "$TAG" "$RUNNER_TEMP/prebuilt" "$TARGET"
+        run: node packages/tools/src/prebuilt/check.ts . "$TAG" "$RUNNER_TEMP/prebuilt" "$TARGET"
 
       # In Docker rather than a job container: JavaScript actions can't run in
       # Alpine containers on arm64 runners. The packages are the ones the musl
@@ -284,7 +300,7 @@ jobs:
                 sh -s -- -y --profile minimal --default-toolchain stable
               git config --global --add safe.directory /repo
               export PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=-crt-static"
-              node packages/tools/src/stable-rust/check.ts . "$TAG" /prebuilt "$TARGET"
+              node packages/tools/src/prebuilt/check.ts . "$TAG" /prebuilt "$TARGET"
             '
 
   push:
@@ -302,6 +318,7 @@ jobs:
       id-token: write # Sign the attestation.
       attestations: write # Store the attestation.
     env:
+      COMMIT: ${{ needs.plan.outputs.commit }}
       TAG: ${{ needs.plan.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -318,6 +335,11 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
+          name: release-notes
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
           pattern: prebuilt-*
           merge-multiple: true
           path: ${{ runner.temp }}/prebuilt
@@ -328,9 +350,9 @@ jobs:
           git switch --detach "refs/tags/$TAG"
 
       # Lets consumers check that a prebuilt file came from this workflow; see
-      # README.md. The attestation names the commit of main that the workflow
-      # ran from, not the `commit` input. It comes before the push so the tag
-      # never exists without it.
+      # crates/fspy/README.md. The attestation names the commit of main that the
+      # workflow ran from, not the `commit` input. It comes before the push so
+      # the tag never exists without it.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/prebuilt/*
@@ -340,20 +362,20 @@ jobs:
       # tag ruleset blocks moving or deleting the tag, so the push is final.
       # A failed run can leave a draft Release for the tag, which publishing by
       # tag name could pick instead, so that stops the run. `--repo` skips gh's
-      # check that refuses a tag that exists only locally. `--latest=false`
-      # keeps these Releases from being the repository's latest.
+      # check that refuses a tag that exists only locally. A pre-release is
+      # never the repository's latest Release.
       - name: Push tag
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::an earlier run left a Release for $TAG; delete it, then rerun"
             exit 1
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --latest=false \
-            --title "$TAG" --notes 'The prebuilt files that the build scripts download at this tag.' \
-            "$RUNNER_TEMP"/prebuilt/*
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease \
+            --title "Stable Rust prebuilts for ${COMMIT:0:8}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" "$RUNNER_TEMP"/prebuilt/*
           gh auth setup-git
           git push origin "refs/tags/$TAG"
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
 
       - name: Check downloads
         run: |

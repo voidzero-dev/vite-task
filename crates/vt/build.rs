@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(fspy)");
     println!("cargo::rerun-if-changed=build.rs");
-    // Switching to or from a `stable-rust-*` commit, which removes the
+    // Switching to or from a `prebuilt-*` commit, which removes the
     // artifact dep from Cargo.toml and adds `prebuilt.txt`, must rerun this
     // script: its output for the other commit embeds the wrong addon, or none.
     println!("cargo::rerun-if-changed=Cargo.toml");
@@ -44,7 +44,7 @@ fn main() {
 /// Embeds the prebuilt `vt_client_napi` of a commit made usable with stable Rust.
 ///
 /// Stable Cargo can't parse artifact dependencies, so the commits that
-/// `stable-rust-*` tags point at (made by `.github/workflows/stable-rust.yml`)
+/// `prebuilt-*` tags point at (made by `.github/workflows/prebuilt.yml`)
 /// remove them. Their `prebuilt.txt` lists the addons built from the same
 /// source, as `<target> <sha256> <url>` lines, with each URL an asset of the
 /// tag's GitHub Release; the addon links against the target's C library, so
@@ -59,7 +59,7 @@ fn publish_prebuilt_napi_client(target_os: &str) {
     if !manifest.is_file() {
         return;
     }
-    // Two `stable-rust-*` commits can share a Cargo.toml.
+    // Two `prebuilt-*` commits can share a Cargo.toml.
     println!("cargo::rerun-if-changed=prebuilt.txt");
     let target = env::var("TARGET").unwrap();
     let file_name = match target_os {
