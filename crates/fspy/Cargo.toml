@@ -36,6 +36,9 @@ nix = { workspace = true, features = ["fs", "process", "socket", "feature"] }
 # targets whose code embeds it. Scoping artifact deps under `[target.cfg…]` is
 # only safe for normal deps: the same shape under
 # `[target.cfg….build-dependencies]` panics cargo's resolver on cross-compile.
+# `stable-rust-*` tags point at commits that remove every artifact dep, which
+# stable Cargo can't parse, and download prebuilt preloads instead; see
+# `build.rs`.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target = "x86_64-unknown-none" }
 

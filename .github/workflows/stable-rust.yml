@@ -1,0 +1,315 @@
+name: Stable Rust tag
+
+# Building fspy from source needs nightly Cargo for its artifact dependencies.
+# This makes a commit on main usable with stable Rust: it builds the preloads
+# from <commit> and pushes the tag `stable-rust-<commit>`, which points at a
+# commit on top of <commit>, on no branch, that removes fspy's artifact
+# dependencies and lists the preloads in crates/fspy/prebuilt.txt. The preloads
+# are assets of the tag's GitHub Release, where fspy's build script downloads
+# them from. Before pushing, every supported target builds a crate that depends
+# on the tag with stable Rust, using this run's preloads, and checks that fspy
+# tracks a file it reads. Pull requests with the `ci: stable-rust` label run
+# everything but the push. The scripts in packages/tools/src/stable-rust use
+# only Node's built-in modules, so the jobs set up Node without installing
+# packages. See crates/fspy/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit on main to make usable with stable Rust. Defaults to the tip of main.
+        required: false
+        type: string
+  pull_request:
+    # `labeled` runs the workflow when a pull request gets the
+    # `ci: stable-rust` label; later pushes rerun it while the label stays.
+    types: [opened, synchronize, labeled]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.commit || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    # Every other job needs this one, so skipping it skips the run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'ci: stable-rust')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+        run: |
+          commit=$GITHUB_SHA
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # Only main's version of this workflow makes tags.
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::run this workflow from main, not $GITHUB_REF"
+              exit 1
+            fi
+            if [[ -n "$INPUT_COMMIT" ]]; then
+              if [[ ! "$INPUT_COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
+                echo "::error::'$INPUT_COMMIT' is not a commit hash"
+                exit 1
+              fi
+              commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$INPUT_COMMIT" --jq .sha)
+            fi
+            # `ahead`: main is ahead of the commit, so the commit is on main.
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...main" --jq .status)
+            if [[ "$status" != ahead && "$status" != identical ]]; then
+              echo "::error::$commit is not on main"
+              exit 1
+            fi
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/stable-rust-$commit" --silent 2>/dev/null; then
+              echo "::error::stable-rust-$commit already exists"
+              exit 1
+            fi
+          fi
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+          echo "tag=stable-rust-$commit" >>"$GITHUB_OUTPUT"
+
+  build:
+    name: Build artifact deps (${{ matrix.os }})
+    needs: plan
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - os: linux
+            runner: namespace-profile-linux-x64-default
+          - os: macos
+            runner: namespace-profile-mac-default
+          # Cross-compiled with cargo-xwin, like `build-windows-tests` in ci.yml.
+          - os: windows
+            runner: namespace-profile-linux-x64-default
+    runs-on: ${{ matrix.runner }}
+    env:
+      XWIN_ACCEPT_LICENSE: '1'
+      CXXFLAGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: ${{ matrix.os == 'windows' }}
+          persist-credentials: false
+
+      # No cache: the preloads that the tag's Release gets build from scratch.
+      - uses: oxc-project/setup-rust@3d6fb132fbe7cdcb66bf8ec193911c2945369d12 # v1.0.17
+        with:
+          restore-cache: false
+          components: ${{ matrix.os == 'windows' && 'llvm-tools' || '' }}
+
+      - if: matrix.os == 'macos'
+        run: rustup target add x86_64-apple-darwin
+
+      - if: matrix.os == 'windows'
+        run: rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+
+      - if: matrix.os == 'windows'
+        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        with:
+          tool: cargo-xwin
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - run: node packages/tools/src/stable-rust/build-artifact-deps.ts "$OS" "$RUNNER_TEMP/prebuilt"
+        env:
+          OS: ${{ matrix.os }}
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: prebuilt-${{ matrix.os }}
+          path: ${{ runner.temp }}/prebuilt
+          if-no-files-found: error
+
+  commit:
+    name: Make commit
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - uses: oxc-project/setup-rust@3d6fb132fbe7cdcb66bf8ec193911c2945369d12 # v1.0.17
+        with:
+          restore-cache: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: prebuilt-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/prebuilt
+
+      - name: Make commit
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          node packages/tools/src/stable-rust/make-commit.ts "$RUNNER_TEMP/prebuilt" "$TAG" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          # Only the new commit: every later job checks out its parent.
+          git bundle create "$RUNNER_TEMP/commit.bundle" "refs/tags/$TAG" "^$COMMIT"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: commit-bundle
+          path: ${{ runner.temp }}/commit.bundle
+          if-no-files-found: error
+
+  check:
+    name: Check (${{ matrix.target }})
+    needs: [plan, commit]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: namespace-profile-linux-x64-default
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: namespace-profile-mac-default
+          # Runs under Rosetta.
+          - target: x86_64-apple-darwin
+            runner: namespace-profile-mac-default
+          - target: x86_64-pc-windows-msvc
+            runner: namespace-profile-windows-4c-8g
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      # Full history: Cargo can't fetch from a shallow clone.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: commit-bundle
+          path: ${{ runner.temp }}
+
+      - run: git fetch "$RUNNER_TEMP/commit.bundle" "refs/tags/$TAG:refs/tags/$TAG"
+
+      # The tag's Release doesn't exist yet, so the check reads these instead.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: prebuilt-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/prebuilt
+
+      # Unlike a plain `rustup` step, also installs rustup on runners without it.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - run: node packages/tools/src/stable-rust/check.ts . "$TAG" "$RUNNER_TEMP/prebuilt" "$TARGET"
+
+  push:
+    name: Push tag
+    if: github.event_name == 'workflow_dispatch'
+    needs: [plan, check]
+    # Runs for one commit can be in different concurrency groups, as with a
+    # short `commit` input, so pushes of its tag wait for each other here.
+    concurrency:
+      group: ${{ github.workflow }}-push-${{ needs.plan.outputs.tag }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Push the tag and publish its Release.
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: commit-bundle
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: prebuilt-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/prebuilt
+
+      - name: Check out the tag
+        run: |
+          git fetch "$RUNNER_TEMP/commit.bundle" "refs/tags/$TAG:refs/tags/$TAG"
+          git switch --detach "refs/tags/$TAG"
+
+      # The files go in a draft Release first, so the tag never exists without
+      # them; publishing the Release makes them downloadable. The repository's
+      # tag ruleset blocks moving or deleting the tag, so the push is final.
+      # A failed run can leave a draft Release for the tag, which publishing by
+      # tag name could pick instead, so that stops the run. `--repo` skips gh's
+      # check that refuses a tag that exists only locally. `--latest=false`
+      # keeps these Releases from being the repository's latest.
+      - name: Push tag
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::an earlier run left a Release for $TAG; delete it, then rerun"
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --latest=false \
+            --title "$TAG" --notes 'The prebuilt files that the build scripts download at this tag.' \
+            "$RUNNER_TEMP"/prebuilt/*
+          gh auth setup-git
+          git push origin "refs/tags/$TAG"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
+
+      - name: Check downloads
+        run: |
+          grep -hv '^#' crates/*/prebuilt.txt | while read -r key sha256 url; do
+            actual=$(curl -fsSL "$url" | sha256sum | cut -d ' ' -f 1)
+            if [[ "$actual" != "$sha256" ]]; then
+              echo "::error::$url ($key) has SHA-256 $actual, but prebuilt.txt lists $sha256"
+              exit 1
+            fi
+          done
