@@ -9,10 +9,11 @@ name: Stable Rust tag
 # assets of the tag's GitHub Release, where the build scripts download them
 # from. Before pushing, every supported target builds a crate that depends on
 # fspy and vt at the tag with stable Rust, using this run's files, checks that
-# fspy tracks a file it reads, and loads vt's addon in Node. Pull requests
-# with the `ci: stable-rust` label run everything but the push. The scripts in
-# packages/tools/src/stable-rust use only Node's built-in modules, so the jobs
-# set up Node without installing packages. See README.md.
+# fspy tracks a file it reads, and loads vt's addon in Node. Then it attests
+# the prebuilt files and pushes the tag. Pull requests with the
+# `ci: stable-rust` label run everything but the attestation and the push. The
+# scripts in packages/tools/src/stable-rust use only Node's built-in modules,
+# so the jobs set up Node without installing packages. See README.md.
 
 on:
   workflow_dispatch:
@@ -298,6 +299,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # Push the tag and publish its Release.
+      id-token: write # Sign the attestation.
+      attestations: write # Store the attestation.
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
@@ -323,6 +326,14 @@ jobs:
         run: |
           git fetch "$RUNNER_TEMP/commit.bundle" "refs/tags/$TAG:refs/tags/$TAG"
           git switch --detach "refs/tags/$TAG"
+
+      # Lets consumers check that a prebuilt file came from this workflow; see
+      # README.md. The attestation names the commit of main that the workflow
+      # ran from, not the `commit` input. It comes before the push so the tag
+      # never exists without it.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/prebuilt/*
 
       # The files go in a draft Release first, so the tag never exists without
       # them; publishing the Release makes them downloadable. The repository's
