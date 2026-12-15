@@ -122,7 +122,7 @@ impl SpyImpl {
                 }
             }
 
-            // Resume using the process handle, without the nightly main-thread handle API.
+            // Resume using the process handle: tokio's `Child` does not expose the main thread handle.
             // SAFETY: raw_process is a valid child process handle with PROCESS_SUSPEND_RESUME access.
             let status = unsafe { NtResumeProcess(raw_process) };
             if !NT_SUCCESS(status) {

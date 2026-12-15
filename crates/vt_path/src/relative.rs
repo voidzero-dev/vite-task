@@ -9,6 +9,7 @@ use std::{
     mem::MaybeUninit,
     ops::Deref,
     path::{Component, Path},
+    str::FromStr,
 };
 
 use diff::Diff;
@@ -261,12 +262,11 @@ impl TryFrom<&Path> for RelativePathBuf {
     }
 }
 
-impl TryFrom<&str> for RelativePathBuf {
-    type Error = FromPathError;
+impl FromStr for RelativePathBuf {
+    type Err = FromPathError;
 
-    fn try_from(path: &str) -> Result<Self, Self::Error> {
-        let path = Path::new(path);
-        Self::try_from(path)
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
+        Self::new(Path::new(path))
     }
 }
 

@@ -285,7 +285,7 @@ mod tests {
     fn empty_graph() {
         let graph = AcyclicGraph::<i32>::default();
         assert_eq!(graph.node_count(), 0);
-        assert!(graph.compute_topological_order().is_empty());
+        assert_eq!(graph.compute_topological_order(), [] as [NodeIndex; 0]);
     }
 
     #[test]

@@ -1,4 +1,3 @@
-#[expect(clippy::disallowed_types, reason = "vt_str defines Str using std types internally")]
 use std::{
     borrow::Borrow,
     ffi::OsStr,

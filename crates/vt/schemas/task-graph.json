@@ -83,6 +83,14 @@
           "description": "The task name, from `vite.config.*` or a `package.json` script.",
           "type": "string"
         },
+        "source": {
+          "description": "Where the task is defined.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Source"
+            }
+          ]
+        },
         "cwd": {
           "description": "The directory the command runs in, when the task's `cwd` setting changes it. It is absolute when it's outside the workspace.",
           "type": "string"
@@ -112,7 +120,23 @@
       "required": [
         "package",
         "name",
+        "source",
         "command"
+      ]
+    },
+    "Source": {
+      "description": "Where a task is defined.",
+      "oneOf": [
+        {
+          "description": "A task in `run.tasks` in the package's `vite.config.*`.",
+          "type": "string",
+          "const": "config"
+        },
+        {
+          "description": "A script in the package's `package.json`.",
+          "type": "string",
+          "const": "script"
+        }
       ]
     }
   }

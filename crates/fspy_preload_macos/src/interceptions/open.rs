@@ -10,10 +10,7 @@ use crate::{
 };
 
 const fn has_mode_arg(o_flags: c_int) -> bool {
-    if o_flags & libc::O_CREAT != 0 {
-        return true;
-    }
-    false
+    o_flags & libc::O_CREAT != 0
 }
 
 // https://github.com/tailhook/openat/issues/21#issuecomment-535914957

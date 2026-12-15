@@ -544,8 +544,7 @@ impl<'a> Session<'a> {
                         .strip_prefix(&*workspace_path)
                         .ok()
                         .flatten()
-                        .map(|p| Str::from(p.as_str()))
-                        .unwrap_or_default();
+                        .map_or_default(|p| Str::from(p.as_str()));
                     let pkg_name = &entry.task_display.package_name;
                     let display_path =
                         if rel_path.is_empty() { Str::from("workspace root") } else { rel_path };
