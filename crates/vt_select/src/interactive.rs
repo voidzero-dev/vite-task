@@ -782,7 +782,7 @@ mod tests {
         let selected = lines.next().unwrap();
         let unselected = lines.next().unwrap();
         assert_eq!(prompt, "Select a task (\u{2191}/\u{2193}, Enter to run, type to search):");
-        assert!(spacer.is_empty());
+        assert_eq!(spacer, "");
         assert_eq!(selected, "  \u{203a} build echo build");
         assert_eq!(unselected, "    lint  echo lint");
     }

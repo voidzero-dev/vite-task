@@ -91,12 +91,10 @@ pub(super) async fn update_cache(
 
     // Tool-reported paths to exclude from auto input tracking. Absolute paths
     // are normalized to workspace-relative; anything outside is dropped.
-    let ignored_input_rels: FxHashSet<RelativePathBuf> = reports
-        .map(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root))
-        .unwrap_or_default();
-    let ignored_output_rels: FxHashSet<RelativePathBuf> = reports
-        .map(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root))
-        .unwrap_or_default();
+    let ignored_input_rels: FxHashSet<RelativePathBuf> =
+        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root));
+    let ignored_output_rels: FxHashSet<RelativePathBuf> =
+        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root));
 
     if stop_token.is_cancelled() {
         // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.

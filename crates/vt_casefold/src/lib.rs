@@ -28,7 +28,7 @@ pub trait CaseRule {
 
 /// Compares strings byte for byte.
 #[derive(Clone, Copy, Debug)]
-pub enum CaseSensitive {}
+pub struct CaseSensitive(pub !);
 
 impl CaseRule for CaseSensitive {
     fn fold(encoded: &[u8]) -> impl Iterator<Item = u8> {
@@ -41,7 +41,7 @@ impl CaseRule for CaseSensitive {
 /// Letters fold to uppercase, which matches the ordering Windows uses when it
 /// compares names without case.
 #[derive(Clone, Copy, Debug)]
-pub enum AsciiCaseInsensitive {}
+pub struct AsciiCaseInsensitive(pub !);
 
 impl CaseRule for AsciiCaseInsensitive {
     fn fold(encoded: &[u8]) -> impl Iterator<Item = u8> {

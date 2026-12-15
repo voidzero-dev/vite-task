@@ -7,7 +7,7 @@ authors = ["Vite+ Authors"]
 edition = "2024"
 license = "MIT"
 publish = false
-rust-version = "1.89.0"
+rust-version = "1.100.0"
 
 [workspace.lints.rust]
 absolute_paths_not_starting_with_crate = "warn"

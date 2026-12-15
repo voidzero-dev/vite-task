@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 vt_path = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
 which = { workspace = true }
 
 [dev-dependencies]

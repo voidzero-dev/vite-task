@@ -97,8 +97,7 @@ impl ResolvedTaskOptions {
                     env_config: EnvConfig {
                         fingerprinted_envs: enabled_cache_config
                             .env
-                            .map(|e| e.into_vec().into_iter().collect())
-                            .unwrap_or_default(),
+                            .map_or_default(|e| e.into_vec().into_iter().collect()),
                         untracked_env,
                     },
                     input_config,

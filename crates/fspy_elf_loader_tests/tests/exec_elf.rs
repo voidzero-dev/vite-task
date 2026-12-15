@@ -235,7 +235,7 @@ fn panic_terminates_with_read_only_stderr() {
     // No target argument: the launcher panics while reading its arguments.
     let output = output(command);
     assert_eq!(output.status.code(), Some(101));
-    assert!(output.stderr.is_empty());
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
 
 fn launcher() -> Command {

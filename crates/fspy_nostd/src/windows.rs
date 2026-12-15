@@ -379,7 +379,7 @@ mod tests {
 
         let mut buf = vec![MaybeUninit::uninit(); 32_768];
         let path = query_process_image_name(current_process(), &mut buf).unwrap();
-        assert!(!path.as_units().is_empty());
+        assert_ne!(path.as_units(), [] as [u16; 0]);
         assert_eq!(path.as_units_with_nul().last(), Some(&0));
 
         let actual = OsString::from_wide(path.as_units());
