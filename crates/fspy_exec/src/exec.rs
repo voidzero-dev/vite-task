@@ -3,7 +3,7 @@ use core::mem::replace;
 use allocator_api2::{alloc::Allocator, vec::Vec};
 use bstr::ByteSlice;
 use fspy_nostd::{
-    CWD, Error, Fat, Result,
+    BorrowedFd, CWD, Error, Fat, Result,
     fs::{AccessFlags, Mode, OFlags, faccessat, openat},
     io::read,
 };
@@ -26,13 +26,24 @@ pub struct ExecResolveConfig<'a> {
     /// `None` runs it relative to the current directory.
     search_path: Option<&'a [u8]>,
     shebang_options: ParseShebangOptions,
+    /// The working directory of the process that execs, which relative
+    /// paths resolve in.
+    cwd: BorrowedFd<'a>,
 }
 
-impl ExecResolveConfig<'_> {
+impl<'a> ExecResolveConfig<'a> {
     /// `execve`: runs the program as given.
     #[must_use]
     pub fn search_path_disabled() -> Self {
-        Self { search_path: None, shebang_options: ParseShebangOptions::default() }
+        Self { search_path: None, shebang_options: ParseShebangOptions::default(), cwd: CWD }
+    }
+
+    /// Resolves relative paths in `cwd`, the working directory the exec runs
+    /// in, rather than this process's: the program and a relative `#!`
+    /// interpreter.
+    #[must_use]
+    pub const fn with_cwd(self, cwd: BorrowedFd<'a>) -> Self {
+        Self { cwd, ..self }
     }
 }
 
@@ -48,6 +59,7 @@ impl<'a> ExecResolveConfig<'a> {
         Self {
             search_path: Some(path_env.unwrap_or(DEFAULT_PATH)),
             shebang_options: ParseShebangOptions::default(),
+            cwd: CWD,
         }
     }
 }
@@ -72,18 +84,23 @@ pub struct Exec<A: Allocator> {
 /// Copies `path` into `allocator` as a C string.
 ///
 /// Fails with `EINVAL` if `path` contains a NUL.
-fn c_path<A: Allocator>(path: &[u8], allocator: A) -> Result<CString<Fat, A>> {
+pub fn c_path<A: Allocator>(path: &[u8], allocator: A) -> Result<CString<Fat, A>> {
     CString::new_in(path, allocator).ok_or(Error::INVAL)
 }
 
-fn access_executable<A: Allocator>(path: &[u8], allocator: A) -> Result<()> {
-    faccessat(CWD, c_path(path, allocator)?.as_c_str(), AccessFlags::X_OK)
+fn access_executable<A: Allocator>(cwd: BorrowedFd<'_>, path: &[u8], allocator: A) -> Result<()> {
+    faccessat(cwd, c_path(path, allocator)?.as_c_str(), AccessFlags::X_OK)
 }
 
-fn peek_executable<A: Allocator>(path: &[u8], buf: &mut [u8], allocator: A) -> Result<usize> {
+fn peek_executable<A: Allocator>(
+    cwd: BorrowedFd<'_>,
+    path: &[u8],
+    buf: &mut [u8],
+    allocator: A,
+) -> Result<usize> {
     let path = c_path(path, allocator)?;
-    faccessat(CWD, path.as_c_str(), AccessFlags::X_OK)?;
-    let fd = openat(CWD, path.as_c_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    faccessat(cwd, path.as_c_str(), AccessFlags::X_OK)?;
+    let fd = openat(cwd, path.as_c_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     let mut total_read_size = 0;
     loop {
         let read_size = read(fd.as_fd(), &mut buf[total_read_size..])?;
@@ -101,22 +118,27 @@ impl<A: Allocator + Clone> Exec<A> {
         self.args.allocator()
     }
 
-    /// Resolve the program path according to exec family semantics
+    /// Resolves the program the way the exec call would, and fails with the
+    /// errno the exec call would return.
     ///
-    /// This method replicates the behavior of execve/execvp/execvP/execvpe for program resolution,
-    /// including PATH searching and shebang handling.
+    /// Replicates `execve` on Linux, up to the kernel's point of no return,
+    /// and libc's exec family and `posix_spawn` on macOS, including their
+    /// `PATH` search and shebang handling. See the crate's README for the
+    /// scope. Afterwards `self` holds the program that runs and its
+    /// arguments.
     ///
-    /// # Returns
-    ///
-    /// * `Ok(())` if resolution succeeds and `self` is updated with resolved paths
-    /// * `Err(Error)` with appropriate errno, like the exec function would return
+    /// `on_path_read` receives every path read, ending with the program that
+    /// runs, including when the exec then fails because of that program's
+    /// contents.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The program is empty, or is not found in PATH (`ENOENT`)
-    /// - The program file cannot be accessed or read (`EACCES`, `EISDIR`, `EIO`)
-    /// - Shebang parsing fails due to I/O errors (`EIO`)
+    /// Returns the errno the exec call would return, for example:
+    /// - the program is empty, or is not found in PATH (`ENOENT`);
+    /// - the program cannot be accessed or read (`EACCES`, `EISDIR`, `EIO`);
+    /// - the shebang line is malformed (`ENOEXEC`);
+    /// - on Linux, the program is not an ELF image the launcher can load
+    ///   (`ENOEXEC`).
     pub fn resolve(
         &mut self,
         mut on_path_read: impl FnMut(&[u8]),
@@ -133,13 +155,19 @@ impl<A: Allocator + Clone> Exec<A> {
                 search_path.as_bstr(),
                 |path| {
                     on_path_read(path);
-                    access_executable(path, self.allocator().clone())
+                    access_executable(config.cwd, path, self.allocator().clone())
                 },
                 self.allocator().clone(),
             )?;
         }
 
-        self.parse_shebang(on_path_read, config.shebang_options)?;
+        self.parse_shebang(&mut on_path_read, config.cwd, config.shebang_options)?;
+        on_path_read(&self.program);
+
+        // fspy's launcher, not the kernel, loads the program, so the kernel
+        // never checks it. Fail here as the kernel's ELF loader would.
+        #[cfg(any(target_os = "linux", target_os = "none"))]
+        crate::elf::check(config.cwd, &self.program, self.allocator().clone())?;
 
         Ok(())
     }
@@ -147,12 +175,13 @@ impl<A: Allocator + Clone> Exec<A> {
     fn parse_shebang(
         &mut self,
         mut on_path_read: impl FnMut(&[u8]),
+        cwd: BorrowedFd<'_>,
         options: ParseShebangOptions,
     ) -> Result<()> {
         if let Some(shebang) = parse_shebang(
             |path, buf| {
                 on_path_read(path);
-                peek_executable(path, buf, self.allocator().clone())
+                peek_executable(cwd, path, buf, self.allocator().clone())
             },
             &self.program,
             options,

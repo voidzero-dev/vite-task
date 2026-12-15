@@ -5,6 +5,7 @@ A monorepo task runner with caching and dependency resolution, distributed as `v
 ## Context by Task
 
 - Task execution flows through `vt_bin` → `vt_graph` → `vt_plan` → `vt`; `vt_workspace` supplies the package graph, and `fspy*` traces file access.
+- When a program tracked by fspy resolves or fails its exec differently from the same exec untracked (wrong errno, `PATH` fallback, `#!`, ELF checks), fix it in `crates/fspy_exec`, not at the launch sites; see its README.
 - For crate-specific behavior, use the relevant `crates/*/README.md` and nearby implementation. For input tracking, concurrency, cancellation, or output behavior, use the corresponding guide in `docs/`.
 - For task configuration and dependency resolution, use `crates/vt_graph` and the plan fixtures below. Internal configs are `vite-task.json`; task references use `package#task`.
 - For build commands, use `justfile`. Toolchain and version requirements live in `rust-toolchain.toml`, `Cargo.toml`, `.node-version`, and `package.json`.

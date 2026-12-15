@@ -4,16 +4,9 @@
 use core::{mem::MaybeUninit, ptr::with_exposed_provenance};
 
 use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
-use fspy_elf_loader::{
-    is_native_executable,
-    sigsys::{self, Scratch, SyscallAction},
-};
+use fspy_elf_loader::sigsys::{self, Scratch, SyscallAction};
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_nostd::{
-    BorrowedFd, CStr, CWD, Error, Fat, Thin,
-    fs::{Mode, OFlags, openat, readlinkat},
-    io::read,
-};
+use fspy_nostd::{BorrowedFd, CStr, CWD, Error, Fat, Thin, fs::readlinkat};
 use fspy_nostd_alloc::{CString, pooled_bump};
 use fspy_shared::ipc::AccessMode;
 use fspy_shared_unix::linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode};
@@ -128,32 +121,17 @@ pub unsafe fn handle(
     // of C strings.
     let mut exec = unsafe { raw.to_exec(&bump) };
     exec.program = program;
+    // Fails as the kernel's exec would, while the program can still handle
+    // the error: after the launcher is exec'd it no longer can.
     if let Err(errno) = exec.resolve(
         |path| report::path_bytes_at(AT_FDCWD, path, AccessMode::Read),
         ExecResolveConfig::search_path_disabled(),
     ) {
         return error(errno);
     }
-    report::path_bytes_at(AT_FDCWD, &exec.program, AccessMode::Read);
-
-    // Fail like the kernel for a file it cannot load. The launcher would
-    // otherwise fail after the exec, when the program can no longer handle
-    // the error.
     let Some(c_program) = CString::<Fat, _>::new_in(&exec.program, &bump) else {
         return error(Error::NOENT);
     };
-    let file =
-        match openat(CWD, c_program.as_c_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
-            Ok(file) => file,
-            Err(errno) => return error(errno),
-        };
-    let mut header = [0; 64];
-    match read(file.as_fd(), &mut header) {
-        Ok(len) if is_native_executable(&header[..len]) => {}
-        Ok(_) => return error(Error::NOEXEC),
-        Err(errno) => return error(errno),
-    }
-    drop(file);
 
     let runtime = runtime();
     let launch = Launch {

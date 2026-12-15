@@ -91,7 +91,6 @@ pub fn handle_exec<A: Allocator + Clone>(
     command
         .resolve(|path| on_path_read(Path::new(OsStr::from_bytes(path))), config)
         .map_err(to_nix)?;
-    on_path_read(Path::new(OsStr::from_bytes(&command.program)));
 
     os_specific::handle_exec(command, encoded_payload)
 }

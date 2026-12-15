@@ -10,6 +10,9 @@ bstr = { workspace = true }
 fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
+elf = { workspace = true }
+
 [lints]
 workspace = true
 
