@@ -325,7 +325,7 @@ fn depends_on_writes(
 ) -> bool {
     let mut seen = FxHashSet::default();
     let mut pending: Vec<&Str> =
-        plan.get(id).map(|task| task.depends_on.iter().collect()).unwrap_or_default();
+        plan.get(id).map_or_default(|task| task.depends_on.iter().collect());
     while let Some(dependency) = pending.pop() {
         if !seen.insert(dependency) {
             continue;
