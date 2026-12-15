@@ -1,0 +1,29 @@
+// run where-root
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "where-root"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Leaf": {
+                "Spawn": {
+                  "spawn_command": {
+                    "spawn_envs": {
+                      "PWD": "<workspace>"
+                    },
+                    "cwd": "<workspace>/"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
