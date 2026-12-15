@@ -43,3 +43,7 @@ The Worker keeps its D1 database and R2 bucket in `remote-cache/state/`. Each `s
 Run `pnpm --filter vite-task-tools check` for type checking. Run `cargo test -p vt_bin --test e2e_snapshots -- remote_cache --ignored` for the snapshots that use the backend.
 
 Those snapshots are skipped on musl because workerd's prebuilt binaries require glibc.
+
+## Stable Rust tags
+
+`src/stable-rust/` has the scripts that `.github/workflows/stable-rust.yml` runs to make a `stable-rust-*` tag and check it with stable Rust. Each script documents its usage. They use only Node's built-in modules, so they run with `node` and no `pnpm install`.

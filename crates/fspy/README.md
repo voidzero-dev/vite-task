@@ -39,3 +39,13 @@ for access in tracker.finish()?.iter() {
 ## Preload Libraries
 
 `DYLD_INSERT_LIBRARIES` and `Detours` require a shared library to be injected. The shared library of macOS is in the `fspy_preload_macos` crate, and the shared library of Windows is in the `fspy_preload_windows` crate. The Linux launcher is in the `fspy_preload_linux` crate.
+
+## Stable Rust
+
+`fspy` builds its preloads through Cargo artifact dependencies, which need nightly Cargo (`-Z bindeps`). To depend on `fspy` with stable Rust, use a `stable-rust-<commit>` tag:
+
+```toml
+fspy = { git = "https://github.com/voidzero-dev/vite-task", tag = "stable-rust-<commit>" }
+```
+
+The tag points at a commit on top of `<commit>`, on no branch, that removes `fspy`'s artifact dependencies. Instead, `fspy`'s build script downloads the target's preload, built from `<commit>`, from the tag's GitHub Release with `curl`, and checks it against the SHA-256 in `crates/fspy/prebuilt.txt`. To read the preload from a folder, put the Release's files in it (`gh release download stable-rust-<commit>`) and set `VITE_TASK_PREBUILT_DIR` to its absolute path; on macOS, the build script still downloads the `oils-for-unix` and `coreutils` binaries that `fspy` embeds. The tag supports x86_64 and aarch64 on Linux, macOS, and Windows. Maintainers make a commit on `main` usable with stable Rust by running the `Stable Rust tag` workflow, which pushes the tag and publishes its Release.

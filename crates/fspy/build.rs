@@ -153,9 +153,88 @@ fn fetch_macos_binaries(out_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Embeds the prebuilt preload of a commit made usable with stable Rust.
+///
+/// Stable Cargo can't parse artifact dependencies, so the commits that
+/// `stable-rust-*` tags point at (made by `.github/workflows/stable-rust.yml`)
+/// remove them. Their `prebuilt.txt` lists the preloads built from the same
+/// source, as `<key> <sha256> <url>` lines, with each URL an asset of the tag's
+/// GitHub Release. This downloads the target's preload into `OUT_DIR`, or reads
+/// it from the folder that `VITE_TASK_PREBUILT_DIR` names, checks its SHA-256,
+/// and publishes it under the env var Cargo would have set for the artifact
+/// dependency, so `artifact!` embeds it unchanged. Source checkouts have no
+/// `prebuilt.txt` and build the preloads through the artifact dependencies.
+fn publish_prebuilt_preload(out_dir: &Path) -> anyhow::Result<()> {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("prebuilt.txt");
+    if !manifest.is_file() {
+        return Ok(());
+    }
+    // Two `stable-rust-*` commits can share a Cargo.toml.
+    println!("cargo:rerun-if-changed=prebuilt.txt");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let (env_var, file_name) = match target_os.as_str() {
+        "linux" => ("CARGO_BIN_FILE_FSPY_PRELOAD_LINUX", "fspy_preload_linux"),
+        "macos" => ("CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS", "libfspy_preload_macos.dylib"),
+        "windows" => ("CARGO_CDYLIB_FILE_FSPY_PRELOAD_WINDOWS", "fspy_preload_windows.dll"),
+        // fspy has no implementation for other platforms.
+        _ => return Ok(()),
+    };
+    let key = format!("{target_arch}-{target_os}");
+    let manifest =
+        fs::read_to_string(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
+    let Some((expected_sha256, url)) =
+        manifest.lines().find_map(|line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+            [line_key, sha256, url] if line_key == key => Some((sha256, url)),
+            _ => None,
+        })
+    else {
+        bail!("this fspy commit has no prebuilt preload for {key}");
+    };
+
+    let preload = out_dir.join(file_name);
+    let preload_str = preload.to_str().expect("OUT_DIR path must be valid UTF-8");
+    println!("cargo:rerun-if-changed={preload_str}");
+    println!("cargo:rerun-if-env-changed=VITE_TASK_PREBUILT_DIR");
+    let cached = matches!(
+        fs::read(&preload),
+        Ok(existing) if sha256_hex(&existing) == expected_sha256,
+    );
+    if !cached {
+        // The folder has the files of the tag's GitHub Release, under their
+        // asset names.
+        let data = if let Some(dir) = env::var_os("VITE_TASK_PREBUILT_DIR") {
+            // Build scripts run in the package's folder, not the caller's.
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                bail!("VITE_TASK_PREBUILT_DIR must be an absolute path, not '{}'", dir.display());
+            }
+            let asset_name = url.rsplit('/').next().unwrap();
+            let path = dir.join(asset_name);
+            fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+        } else {
+            download(url).with_context(|| format!("Failed to download {url}"))?
+        };
+        let actual_sha256 = sha256_hex(&data);
+        if actual_sha256 != expected_sha256 {
+            bail!(
+                "the prebuilt preload for {key} has SHA-256 {actual_sha256}, but prebuilt.txt lists {expected_sha256}"
+            );
+        }
+        fs::write(&preload, &data).with_context(|| format!("writing {}", preload.display()))?;
+    }
+    println!("cargo:rustc-env={env_var}={preload_str}");
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
+    // Switching to or from a `stable-rust-*` commit, which removes the
+    // artifact deps from Cargo.toml and adds `prebuilt.txt`, must rerun this
+    // script: its output for the other commit embeds the wrong preload, or none.
+    println!("cargo:rerun-if-changed=Cargo.toml");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    publish_prebuilt_preload(&out_dir)?;
     fetch_macos_binaries(&out_dir).context("Failed to fetch macOS binaries")?;
     Ok(())
 }

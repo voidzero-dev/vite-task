@@ -1,0 +1,11 @@
+[package]
+name = "stable-rust-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# check.ts adds the fspy dependency, pointing at the tag to check.
+[dependencies]
+tokio = { version = "1", features = ["rt"] }
+
+[workspace]
