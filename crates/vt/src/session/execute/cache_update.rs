@@ -15,6 +15,8 @@ use vt_plan::cache_metadata::{CacheMetadata, EnvValueHash};
 use vt_server::Reports;
 use vt_str::Str;
 
+#[cfg(fspy)]
+use super::spawn::TrackedAccesses;
 use super::{
     CacheState,
     fingerprint::{PathRead, PostRunFingerprint, TrackedEnvQuery},
@@ -58,7 +60,7 @@ type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHas
 /// this function never reports by itself. The guard clauses run in priority
 /// order — each names the reason the run is *not* cached, and only a run that
 /// passes them all is stored. A run cancelled by Ctrl-C or fast-fail
-/// (`cancel_token`) isn't cached.
+/// (`stop_token`) isn't cached.
 #[cfg_attr(
     fspy,
     expect(
@@ -71,10 +73,10 @@ pub(super) async fn update_cache(
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
     state: CacheState<'_>,
-    #[cfg(fspy)] path_accesses: Option<&Result<fspy::PathAccessIterable, fspy::TrackingIncomplete>>,
+    #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
     reports: Option<&Reports>,
     duration: Duration,
-    cancel_token: &CancellationToken,
+    stop_token: &CancellationToken,
 ) -> CacheUpdateOutcome {
     let CacheState { metadata, globbed_inputs, std_outputs, tracking } = state;
     let fspy = tracking.fspy.as_ref();
@@ -89,14 +91,12 @@ pub(super) async fn update_cache(
 
     // Tool-reported paths to exclude from auto input tracking. Absolute paths
     // are normalized to workspace-relative; anything outside is dropped.
-    let ignored_input_rels: FxHashSet<RelativePathBuf> = reports
-        .map(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root))
-        .unwrap_or_default();
-    let ignored_output_rels: FxHashSet<RelativePathBuf> = reports
-        .map(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root))
-        .unwrap_or_default();
+    let ignored_input_rels: FxHashSet<RelativePathBuf> =
+        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root));
+    let ignored_output_rels: FxHashSet<RelativePathBuf> =
+        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root));
 
-    if cancel_token.is_cancelled() {
+    if stop_token.is_cancelled() {
         // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled);
     }
@@ -107,11 +107,14 @@ pub(super) async fn update_cache(
     // built from a subset would replay with inputs and outputs missing.
     #[cfg(fspy)]
     let path_accesses = match path_accesses {
-        Some(Ok(accesses)) => Some(accesses),
-        Some(Err(reason)) => {
+        Some(TrackedAccesses::Recorded(accesses)) => Some(accesses),
+        Some(TrackedAccesses::Incomplete(reason)) => {
             return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
                 reason.clone(),
             ));
+        }
+        Some(TrackedAccesses::NestedTracking) => {
+            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking);
         }
         None => None,
     };

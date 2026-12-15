@@ -12,8 +12,10 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+console = { workspace = true }
 crossterm = { workspace = true }
 nucleo-matcher = { workspace = true }
+unicode-segmentation = { workspace = true }
 vt_str = { workspace = true }
 
 [dev-dependencies]

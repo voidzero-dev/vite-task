@@ -28,6 +28,13 @@ bitflags! {
         const EXCL = imp::O_EXCL;
         /// Close the descriptor across `exec`.
         const CLOEXEC = imp::O_CLOEXEC;
+        /// Fail with `ELOOP` instead of following a symlink at the end of
+        /// the path. With `PATH` on Linux, open the symlink itself.
+        const NOFOLLOW = imp::O_NOFOLLOW;
+        /// Open a location in the file tree without opening the file for
+        /// reading or writing.
+        #[cfg(any(target_os = "linux", target_os = "none"))]
+        const PATH = imp::O_PATH;
     }
 
     /// Permission bits used when creating a file.
@@ -45,6 +52,14 @@ bitflags! {
         /// Remove a directory rather than a non-directory entry.
         const REMOVEDIR = imp::AT_REMOVEDIR;
     }
+
+    /// Permissions checked by [`faccessat`]. The empty set checks that the
+    /// file exists.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct AccessFlags: u32 {
+        /// Execute permission.
+        const X_OK = imp::X_OK;
+    }
 }
 
 /// Metadata used by fspy's shared-memory backing files.
@@ -55,6 +70,15 @@ pub struct Stat {
 
 /// The platform's maximum pathname size, including the terminating NUL.
 pub const PATH_MAX: usize = imp::PATH_MAX;
+
+/// Checks the permissions in `mode` for `path` relative to `dirfd`.
+///
+/// # Errors
+///
+/// Returns the error reported by `faccessat`.
+pub fn faccessat<R>(dirfd: BorrowedFd<'_>, path: CStr<'_, R>, mode: AccessFlags) -> Result<()> {
+    imp::faccessat(dirfd, path, mode)
+}
 
 /// Opens `path` relative to `dirfd` and returns its owned descriptor.
 ///

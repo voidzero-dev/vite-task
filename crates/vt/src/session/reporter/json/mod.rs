@@ -325,7 +325,7 @@ fn depends_on_writes(
 ) -> bool {
     let mut seen = FxHashSet::default();
     let mut pending: Vec<&Str> =
-        plan.get(id).map(|task| task.depends_on.iter().collect()).unwrap_or_default();
+        plan.get(id).map_or_default(|task| task.depends_on.iter().collect());
     while let Some(dependency) = pending.pop() {
         if !seen.insert(dependency) {
             continue;
@@ -505,7 +505,7 @@ mod tests {
     fn a_failed_lookup_prints_no_plan() {
         let mut graph = petgraph::graph::DiGraph::default();
         let node = graph.add_node(spawn_task("build"));
-        let graph = ExecutionGraph::try_from_graph(graph, 1).unwrap();
+        let graph = ExecutionGraph::try_from_graph(graph, 1, true).unwrap();
         let builder = JsonReporterBuilder::new(
             &graph,
             &test_path(),

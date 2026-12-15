@@ -18,14 +18,26 @@ use wincode::{SchemaRead, SchemaWrite};
 #[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
 #[wincode(tag_encoding = "u8")]
 pub enum TrackingLoss<'a> {
-    /// Installing the Linux seccomp-unotify filter failed before executing a
-    /// binary, so the process proceeded untracked.
+    /// Installing the Linux seccomp filter failed before executing a binary,
+    /// so the process proceeded untracked.
     SeccompInstallFailed {
         /// Executable path after exec resolution (may be a script's `#!`
         /// interpreter, or remain relative when `PATH` search is disabled).
         program: &'a IpcStr,
         /// Raw OS `errno` returned by filter installation (e.g. `EPERM`).
         errno: i32,
+    },
+    /// A spawned Windows child process has a different processor architecture
+    /// than the tracker (for example, a 32-bit x86 child launched from a
+    /// 64-bit process), so the preload DLL could not be injected and the
+    /// process proceeded untracked.
+    UnsupportedProcessArchitecture {
+        /// Full executable image path of the untracked process, if it could be
+        /// queried from the process handle.
+        program: Option<&'a IpcStr>,
+        /// PE machine type (`IMAGE_FILE_MACHINE_*`) of the child process
+        /// (for example `0x014c` for 32-bit x86).
+        machine: u16,
     },
 }
 

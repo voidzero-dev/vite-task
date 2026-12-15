@@ -62,10 +62,18 @@ pub struct PlanOptions {
     /// running all tasks as independent. If `concurrency` is also `None`,
     /// this sets the effective concurrency to `usize::MAX`.
     pub parallel: bool,
+    /// This level's `--bail` (`Some(true)`) or `--no-bail` (`Some(false)`)
+    /// flag. When `None`, `VP_RUN_BAIL` from the envs decides, so a nested
+    /// level inherits its parent's setting, then `bail` in the root config.
+    pub bail: Option<bool>,
     /// When `true`, an unmatched `--filter` expression turns the warning into
     /// an [`crate::Error::NoPackagesMatched`] error and the run exits non-zero.
     /// Mirrors pnpm's `--fail-if-no-match`.
     pub fail_if_no_match: bool,
+    /// When `true`, a query whose selected packages have none of the
+    /// requested task plans to an empty graph instead of failing with
+    /// [`crate::Error::NoTasksMatched`]. Mirrors pnpm's `--if-present`.
+    pub if_present: bool,
 }
 
 #[derive(Debug)]

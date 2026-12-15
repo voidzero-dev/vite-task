@@ -7,7 +7,7 @@ authors = ["Vite+ Authors"]
 edition = "2024"
 license = "MIT"
 publish = false
-rust-version = "1.89.0"
+rust-version = "1.100.0"
 
 [workspace.lints.rust]
 absolute_paths_not_starting_with_crate = "warn"
@@ -43,15 +43,14 @@ allocator-api2 = { version = "0.2", default-features = false }
 anstream = "1.0.0"
 anyhow = "1.0.103"
 assert2 = "0.4.0"
-assertables = "10.0.0"
 async-trait = "0.1.89"
-base64 = "0.22.1"
+base64 = { version = "0.23.0", default-features = false }
 bytes = "1.11.1"
 url = "2.5.8"
 wincode = { version = "0.6.0", default-features = false, features = ["alloc"] }
 bindgen = "0.72.1"
 bitflags = "2.10.0"
-brush-parser = "0.4.0"
+brush-parser = "0.5.0"
 bstr = { version = "1.12.0", default-features = false }
 bump-scope = { version = "2", default-features = false }
 bumpalo = "3.17.0"
@@ -61,7 +60,8 @@ cc = "1.2.39"
 ciborium = "0.2.2"
 clap = "4.5.53"
 color-eyre = "0.6.5"
-compact_str = "0.9.0"
+compact_str = "0.10.0"
+console = "0.16.3"
 constcat = "0.6.1"
 copy_dir = "0.1.3"
 cow-utils = "0.1.3"
@@ -82,9 +82,10 @@ fspy_benchmark_launcher = { path = "crates/fspy_benchmark_launcher", artifact = 
 fspy_benchmark_target = { path = "crates/fspy_benchmark_target", artifact = "bin" }
 fspy_client_unix = { path = "crates/fspy_client_unix" }
 fspy_detours_sys = { path = "crates/fspy_detours_sys" }
-fspy_preload_unix = { path = "crates/fspy_preload_unix", artifact = "cdylib" }
+fspy_elf_loader = { path = "crates/fspy_elf_loader" }
+fspy_exec = { path = "crates/fspy_exec" }
+fspy_preload_macos = { path = "crates/fspy_preload_macos", artifact = "cdylib" }
 fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdylib" }
-fspy_seccomp_unotify = { path = "crates/fspy_seccomp_unotify" }
 fspy_shm = { path = "crates/fspy_shm" }
 fspy_shared = { path = "crates/fspy_shared" }
 fspy_shared_unix = { path = "crates/fspy_shared_unix" }
@@ -92,46 +93,42 @@ futures = "0.3.31"
 futures-util = "0.3.31"
 globset = "0.4.18"
 getrandom = "0.4.2"
-hashbrown = { version = "0.16.1", default-features = false, features = ["inline-more"] }
+hashbrown = { version = "0.17.0", default-features = false, features = ["inline-more"] }
 itoa = "1.0.17"
-jsonc-parser = "0.32.0"
+jsonc-parser = "0.34.0"
 libc = "0.2.185"
 linux-raw-sys = { version = "0.12", default-features = false }
 libtest-mimic = "0.8.2"
-memmap2 = "0.9.11"
 monostate = "1.0.2"
 napi = "3"
 napi-build = "2"
 napi-derive = "3"
-nix = "0.31.2"
+nix = "0.32.0"
 ntapi = "0.4.1"
 nucleo-matcher = "0.3.1"
 omnipath = "0.1.6"
 once_cell = "1.19"
 os_str_bytes = "7.1.1"
-ouroboros = "0.18.5"
 owo-colors = "4.1.0"
-passfd = { git = "https://github.com/polachok/passfd", rev = "d55881752c16aced1a49a75f9c428d38d3767213", default-features = false }
 notify = "8.0.0"
 path-clean = "1.0.1"
 pathdiff = "0.2.3"
 petgraph = "0.8.2"
-phf = "0.13.0"
+phf = "0.14.0"
 portable-pty = "0.9.0"
 pretty_assertions = "1.4.1"
 proc-macro2 = "1"
 quote = "1"
 ratatui = "0.30.0"
 rayon = "1.10.0"
+rcgen = { version = "0.14.12", default-features = false }
 ref-cast = "1.0.24"
 regex = "1.11.3"
 reqwest = { version = "0.13.5", default-features = false }
-rusqlite = "0.41.0"
+rusqlite = "0.43.0"
 rustc-hash = "2.1.1"
 rustls = { version = "0.23.44", default-features = false }
 schemars = "1.2.3"
-# SeccompAction::UserNotif (SECCOMP_RET_USER_NOTIF) was added after the latest published release (v0.5.0)
-seccompiler = { git = "https://github.com/rust-vmm/seccompiler", rev = "08587106340b8e3cb361c7561411510039436857" }
 serde = "1.0.219"
 serde-untagged = "0.1.9"
 serde_bytes = "0.11.19"
@@ -142,7 +139,6 @@ shell-escape = "0.1.5"
 fspy_nostd = { path = "crates/fspy_nostd" }
 fspy_nostd_alloc = { path = "crates/fspy_nostd_alloc" }
 similar = "3.0.0"
-smallvec = "2.0.0-alpha.12"
 static_cell = "2"
 supports-color = "3.0.1"
 syn = "2"
@@ -160,6 +156,7 @@ tracing-subscriber = "0.3.19"
 ts-rs = { version = "12.0.0" }
 tui-term = "0.3.1"
 twox-hash = "2.1.1"
+unicode-segmentation = "1.12.0"
 uuid = "1.18.1"
 vec1 = "1.12.1"
 vt_casefold = { path = "crates/vt_casefold" }
@@ -189,22 +186,22 @@ vt_ipc_str = { path = "crates/vt_ipc_str" }
 vt_plan = { path = "crates/vt_plan" }
 vt_server = { path = "crates/vt_server" }
 vt_workspace = { path = "crates/vt_workspace" }
-vt100 = "0.16.2"
+vt100 = "0.18.0"
 wax = "0.7.0"
 which = "8.0.0"
 widestring = "1.2.0"
 winapi = "0.3.9"
-windows-sys = "0.61"
-winsafe = { version = "0.0.27" }
+windows-sys = "0.101"
+winsafe = { version = "0.0.29" }
 xxhash-rust = "0.8.15"
-ntest = "0.9.5"
+ntest = "0.10.0"
 terminal_size = "0.4"
 zstd = "0.14"
 
 [workspace.metadata.cargo-shear]
 ignored = [
   # These are artifact dependencies. They are not directly `use`d in Rust code.
-  "fspy_preload_unix",
+  "fspy_preload_macos",
   "fspy_preload_windows",
   "vt_client_napi",
 ]

@@ -19,6 +19,18 @@ pub type OsCString<R, A> = CString<R, A>;
 pub type OsCString<R, A> = CString<R, A, u16>;
 
 impl<A: Allocator, U: CStrUnit> CString<Fat, A, U> {
+    /// Copies `units` into `allocator` and appends a NUL terminator, like
+    /// std's `CString::new`.
+    ///
+    /// Returns [`None`] when `units` contains a NUL code unit.
+    #[must_use]
+    pub fn new_in(units: &[U], allocator: A) -> Option<Self> {
+        let mut units_with_nul = Vec::with_capacity_in(units.len() + 1, allocator);
+        units_with_nul.extend_from_slice(units);
+        units_with_nul.push(U::NUL);
+        Self::from_vec_with_nul(units_with_nul)
+    }
+
     /// Converts a code-unit vector that ends with the single NUL terminator
     /// to a C string.
     ///
@@ -133,5 +145,20 @@ impl<A: Allocator, U: CStrUnit> CString<Fat, A, U> {
         // SAFETY: the box was allocated for `capacity` units with `allocator`.
         // The first `len` units are initialized.
         unsafe { Vec::from_raw_parts_in(units.cast::<U>(), len, capacity, allocator) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use allocator_api2::alloc::Global;
+    use fspy_nostd::Fat;
+
+    use super::CString;
+
+    #[test]
+    fn new_in_appends_a_nul() {
+        let path = CString::<Fat, _>::new_in(b"/bin/sh", Global).unwrap();
+        assert_eq!(path.as_units_with_nul(), b"/bin/sh\0");
+        assert!(CString::<Fat, _>::new_in(b"a\0b", Global).is_none());
     }
 }

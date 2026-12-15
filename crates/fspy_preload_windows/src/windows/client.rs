@@ -1,9 +1,9 @@
-use std::{cell::SyncUnsafeCell, ffi::CStr, mem::MaybeUninit};
+use std::{cell::UnsafeCell, ffi::CStr, mem::MaybeUninit};
 
 use allocator_api2::alloc::Allocator;
 use fspy_detours_sys::DetourCopyPayloadToProcess;
 use fspy_shared::{
-    ipc::{AccessSender, PathAccess},
+    ipc::{AccessSender, PathAccess, TrackingLoss},
     windows::{PAYLOAD_ID, Payload},
 };
 use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
@@ -36,6 +36,17 @@ impl<'a> Client<'a> {
         sender.send(&access);
     }
 
+    /// Marks the run's trace incomplete with a structured loss reason, so the
+    /// receiver treats it as untracked and the runner does not cache it. Call
+    /// it before performing an operation that tracking cannot record (such as
+    /// resuming an untracked cross-architecture child process). It does nothing
+    /// when this client has no channel sender.
+    pub fn report_loss(&self, loss: TrackingLoss<'_>) {
+        if let Some(sender) = &self.ipc_sender {
+            sender.report_loss(&loss);
+        }
+    }
+
     pub unsafe fn prepare_child_process(&self, child_handle: HANDLE) -> BOOL {
         // The payload propagates to children unchanged, so forward the bytes
         // this process was given instead of re-serializing.
@@ -53,6 +64,24 @@ impl<'a> Client<'a> {
     pub const fn ansi_dll_path(&self) -> &'a CStr {
         // SAFETY: payload.ansi_dll_path_with_nul is guaranteed to be a valid null-terminated byte string
         unsafe { CStr::from_bytes_with_nul_unchecked(self.payload.ansi_dll_path_with_nul) }
+    }
+}
+
+/// An `UnsafeCell` that can be a `static`, like the unstable
+/// `std::cell::SyncUnsafeCell`: whoever accesses it upholds the aliasing rules.
+struct SyncUnsafeCell<T>(UnsafeCell<T>);
+
+// SAFETY: sharing it across threads only hands out the raw pointer from `get`;
+// `T: Sync` keeps the shared `&T` that callers build from it sound.
+unsafe impl<T: Sync> Sync for SyncUnsafeCell<T> {}
+
+impl<T> SyncUnsafeCell<T> {
+    const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    const fn get(&self) -> *mut T {
+        self.0.get()
     }
 }
 

@@ -1,15 +1,19 @@
 use std::fmt::Debug;
 
+use allocator_api2::vec::Vec;
+use fspy_nostd::{BorrowedHandle, Error, Fat, WideCStr};
+use fspy_nostd_alloc::{
+    fs::{combine_paths_in, get_final_path_name_in},
+    pooled_bump,
+};
 use fspy_shared::ipc::AccessMode;
-use widestring::{U16CStr, U16CString, U16Str};
+use widestring::U16Str;
 use winapi::{
     shared::ntdef::{HANDLE, POBJECT_ATTRIBUTES},
     um::winnt::ACCESS_MASK,
 };
 
-use crate::windows::winapi_utils::{
-    access_mask_to_mode, combine_paths, get_path_name, get_u16_str,
-};
+use crate::windows::winapi_utils::{access_mask_to_mode, get_u16_str};
 
 /// The access to record, or `None` for one that isn't recorded.
 pub trait ToAccessMode: Debug {
@@ -40,9 +44,11 @@ impl ToAbsolutePath for HANDLE {
         self,
         f: F,
     ) -> winsafe::SysResult<R> {
-        // SAFETY: get_path_name performs FFI call with this HANDLE to retrieve the file path
-        let resolved = unsafe { get_path_name(self) }.ok();
-        let resolved = resolved.as_ref().map(|p| U16Str::from_slice(p));
+        // SAFETY: caller guarantees `self` stays open for the duration of the
+        // intercepted call (or is a Win32 sentinel rejected by the kernel).
+        let handle = unsafe { BorrowedHandle::borrow_raw(self.cast()) };
+        let resolved = get_final_path_name_in(handle, pooled_bump()).ok();
+        let resolved = resolved.as_ref().map(|p| U16Str::from_slice(p.as_units()));
         f(resolved)
     }
 }
@@ -68,22 +74,35 @@ impl ToAbsolutePath for POBJECT_ATTRIBUTES {
             f(Some(fname_str))
         } else {
             // SAFETY: dereferencing POBJECT_ATTRIBUTES to read RootDirectory handle
-            let Ok(mut root_dir) = (unsafe { get_path_name((*self).RootDirectory) }) else {
+            let root_handle = unsafe { (*self).RootDirectory };
+            // SAFETY: `RootDirectory` stays open for the duration of the
+            // intercepted call (or is null, which Windows rejects cleanly).
+            let root_handle = unsafe { BorrowedHandle::borrow_raw(root_handle.cast()) };
+            let bump = pooled_bump();
+            let Ok(root_dir) = get_final_path_name_in(root_handle, &bump) else {
                 return f(None);
             };
             // If filename is empty, just use root_dir directly
-            if fname_str.is_empty() {
-                let root_dir_str = U16Str::from_slice(&root_dir);
-                return f(Some(root_dir_str));
+            if fname_slice.is_empty() {
+                return f(Some(U16Str::from_slice(root_dir.as_units())));
             }
-            let root_dir_cstr = {
-                root_dir.push(0);
-                // SAFETY: we just pushed a null terminator, so the buffer is null-terminated
-                unsafe { U16CStr::from_ptr_str(root_dir.as_ptr()) }
+            let Some(fname_cap) = fname_slice.len().checked_add(1) else {
+                return Err(to_sys_error(Error::NOMEM));
             };
-            let fname_cstring = U16CString::from_ustr_truncate(fname_str);
-            let abs_path = combine_paths(root_dir_cstr, fname_cstring.as_ucstr()).unwrap();
-            f(Some(abs_path.to_u16_str()))
+            let mut fname_buf = Vec::new_in(&bump);
+            fname_buf.try_reserve_exact(fname_cap).map_err(|_| to_sys_error(Error::NOMEM))?;
+            fname_buf.extend_from_slice(fname_slice);
+            fname_buf.push(0);
+            let fname_cstr = WideCStr::<Fat>::from_units_with_nul(&fname_buf)
+                .expect("get_u16_str strips interior NULs and a trailing NUL was pushed");
+            let abs_path =
+                combine_paths_in(root_dir.as_c_str(), fname_cstr, &bump).map_err(to_sys_error)?;
+            f(Some(U16Str::from_slice(abs_path.as_units())))
         }
     }
+}
+
+const fn to_sys_error(error: Error) -> winsafe::co::ERROR {
+    // SAFETY: every raw Windows error code is a valid `ERROR` value.
+    unsafe { winsafe::co::ERROR::from_raw(error.raw_os_error()) }
 }

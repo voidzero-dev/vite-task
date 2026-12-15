@@ -4,17 +4,17 @@ Linux userland exec for fspy, the file tracker behind `vp run`: map a target
 ELF into the current process and jump to it, so intercept state installed
 before entry (SIGSYS, handlers, mappings) survives.
 
-The **Linux end state** is this path alone. Kernel `execve` of the target
-would reset intercept state, so fspy must not exec the target. Resolve PATH
-and shebang in userland, kernel-exec a freestanding launcher, then
-[`exec_elf`](src/lib.rs). That replaces today's `LD_PRELOAD` vs
-`seccomp_unotify` split (chosen from `PT_INTERP`). SIGSYS stays as the
-intercept; it is not a second spawn backend.
+Kernel `execve` of the target would reset intercept state, so fspy never
+execs the target. It resolves PATH and shebang in userland, kernel-execs a
+freestanding launcher ([`fspy_preload_linux`](../fspy_preload_linux/README.md)),
+which calls [`exec_elf`](src/lib.rs).
 
 This is a **compatibility contract**, not a complete `execve`. This crate
 only maps and enters an ELF. PATH, shebang, policy, nested exec, and fspy
-wiring belong above it. fspy already parses shebang in `fspy_shared_unix`;
-the kernel will not, once it never sees the target.
+wiring belong above it. Whether the exec fails, and with which errno, is
+decided by [`fspy_exec`](../fspy_exec/README.md) before the launcher is
+exec'd: the kernel never sees the target, and a failure found here can only
+panic.
 
 ## Support
 
@@ -48,6 +48,11 @@ reserved ranges.
 - Optional `PT_INTERP`, including padded interpreter paths.
 - Startup stack: contiguous argv/envp strings, rebuilt auxv, copied
   `AT_RANDOM` / platform strings, inherited scalars and resident vDSO.
+- `/proc` records: one unprivileged `PR_SET_MM_MAP` points `cmdline`,
+  `environ`, `auxv`, the `stat` code and stack addresses, and the `[stack]`
+  label in `maps` at the target. Best effort: without
+  `CONFIG_CHECKPOINT_RESTORE`, or under a filter that denies the call, they
+  keep describing the launcher.
 - Naked enter stubs: install SP, clear dirty GPRs, jump (no return address).
 - [`fspy_elf_loader_tests`](../fspy_elf_loader_tests/README.md): dynamic and
   static PIE/`ET_EXEC` runtimes, overlap rejection, malformed images. An
@@ -60,25 +65,40 @@ Do not try to close these in this crate unless a real target requires it:
 - **`brk` / `start_brk`.** The kernel's brk belongs to the high launcher
   mapping. It cannot be moved to a Linux-faithful image end. glibc malloc
   still works via mmap; leave brk alone.
-- **`/proc` identity.** `/proc/self/exe` and parent-visible `/proc/<pid>/exe`
-  still name the launcher. Parent `/proc/<pid>/exe` is not a JS/Chromium
-  identity gate. `/proc/self/exe` is, and needs virtualization later.
+- **`/proc` identity.** The `exe` link still names the launcher to untracked
+  processes, since changing it needs privilege. That is not a JS/Chromium
+  identity gate. The process's own view is, and the SIGSYS runtime
+  virtualizes it, along with other tracked processes' view. The process name
+  is the caller's to set.
 - GNU properties, executable stacks, ELF32, other arches, growable stack
   (fixed 8 MiB + guard), fd/signal/personality cleanup.
 
 Load failures panic and terminate. `exec_elf` is for a fresh single-threaded
 process with no libc or TLS init. Trusted images only; this is not a sandbox.
 
-## Product work (elsewhere)
+## SIGSYS runtime
 
-fspy still spawns with `LD_PRELOAD` or `seccomp_unotify`. The loader is not
-wired in. Remaining work is to make launcher + userland shebang + `exec_elf`
-the only Linux spawn:
+[`sigsys::install`](src/sigsys/mod.rs) traps a caller-chosen syscall set with
+seccomp `SECCOMP_RET_TRAP` and runs a callback for each in a `SIGSYS` handler,
+which replays the syscall or returns a value. Syscalls from the launcher's
+executable segment pass, so the handler can issue them. The handler runs on
+private stacks with other signals blocked, and the runtime keeps itself
+working under the target:
 
-1. Shebang and PATH above `exec_elf`, then load the resulting ELF. Scripts
-   never hit kernel `binfmt_script`. Nested `execve` must re-enter this path
-   instead of kernel-execing the child image.
-2. Virtualize `/proc/self/exe` so the target sees its own path (`process.execPath`
-   / `fs.realpath`). The ignored Node test does not do this.
-3. Drop the Linux preload/seccomp spawn split. One intercept setup in the
-   launcher covers dynamic glibc, musl, and static images.
+- `rt_sigaction(SIGSYS)` reads and writes a virtual disposition, and other
+  signals' handlers are installed with `SIGSYS` left out of their masks.
+- `rt_sigprocmask` is applied to the interrupted context's mask with `SIGSYS`
+  left unblocked, since a trap with `SIGSYS` blocked kills the process.
+- A `SIGSYS` the runtime didn't raise, from the target's own seccomp filter or
+  from `kill`, goes to the virtual disposition: the target's handler runs, or
+  an unhandled trap kills the process. A syscall both filters trap reaches the
+  callback first.
+- The process's own `exe` link, such as `/proc/self/exe` or
+  `/proc/<pid>/exe`, names the target: `readlink` returns the target's path,
+  and trapped syscalls that follow the link get the target's path instead.
+- Another tracked process's `exe` link names that process's target, the file
+  mapped at its `startcode` in `/proc/<pid>/maps`, which `exec_elf` points at
+  the target's code. `readlink` returns its path, and trapped syscalls that
+  follow the link get that path instead.
+- `clone3` and `io_uring_setup` fail with `ENOSYS`, so callers fall back to
+  `clone` (which cannot clear signal handlers) and plain syscalls.

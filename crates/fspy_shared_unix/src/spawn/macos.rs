@@ -1,30 +1,19 @@
-use std::{convert::Infallible, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
-use allocator_api2::alloc::Allocator;
+use allocator_api2::{SliceExt, alloc::Allocator};
+use fspy_exec::Exec;
 use phf::{Set, phf_set};
 
-use super::absolute;
-use crate::{
-    exec::{Exec, append_path_env, ensure_env, to_vec_in},
-    payload::{EncodedPayload, PAYLOAD_ENV_NAME},
+use super::{
+    absolute,
+    env::{append_path_env, ensure_env},
 };
-
-pub struct PreExec(Infallible);
-impl PreExec {
-    /// Runs pre-exec operations
-    ///
-    /// # Errors
-    ///
-    /// This function never returns an error as the type is `Infallible`
-    pub const fn run(&self) -> nix::Result<()> {
-        match self.0 {}
-    }
-}
+use crate::payload::{EncodedPayload, PAYLOAD_ENV_NAME};
 
 pub fn handle_exec<A: Allocator + Clone>(
     command: &mut Exec<A>,
     encoded_payload: &EncodedPayload,
-) -> nix::Result<Option<PreExec>> {
+) -> nix::Result<()> {
     const DYLD_INSERT_LIBRARIES: &[u8] = b"DYLD_INSERT_LIBRARIES";
 
     if command.program.first() != Some(&b'/') {
@@ -41,13 +30,13 @@ pub fn handle_exec<A: Allocator + Clone>(
         if matches!(parent.as_os_str().as_bytes(), b"/bin" | b"/usr/bin") {
             let artifacts = &encoded_payload.payload.artifacts;
             if matches!(file_name.as_bytes(), b"sh" | b"bash") {
-                command.program = to_vec_in(
+                command.program = SliceExt::to_vec_in(
                     artifacts.bash_path.as_os_str().as_bytes(),
                     command.allocator().clone(),
                 );
                 true
             } else if COREUTILS_FUNCTIONS.contains(file_name.as_bytes()) {
-                command.program = to_vec_in(
+                command.program = SliceExt::to_vec_in(
                     artifacts.coreutils_path.as_os_str().as_bytes(),
                     command.allocator().clone(),
                 );
@@ -78,7 +67,7 @@ pub fn handle_exec<A: Allocator + Clone>(
             name != DYLD_INSERT_LIBRARIES && name != PAYLOAD_ENV_NAME.as_bytes()
         });
     }
-    Ok(None)
+    Ok(())
 }
 
 pub static COREUTILS_FUNCTIONS: Set<&'static [u8]> = phf_set! {

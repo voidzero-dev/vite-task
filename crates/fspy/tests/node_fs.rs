@@ -41,25 +41,16 @@ fn track_script(
         command.arg("-e").arg(script).args(args);
     }
 
-    // `ntest::test_case` generates synchronous `#[test]` functions, so drive
-    // fspy's asynchronous process tracking from this shared helper.
-    tokio::runtime::Runtime::new()?.block_on(async {
-        let child = command.spawn(tokio_util::sync::CancellationToken::new()).await?;
-        let termination = child.wait_handle.await?;
-        assert!(termination.status.success());
-        Ok(termination
-            .path_accesses
-            .expect("the tracking region holds every record this run makes"))
-    })
+    // `ntest::test_case` generates synchronous `#[test]` functions, so wait
+    // for the tracked child from this shared helper.
+    tokio::runtime::Runtime::new()?.block_on(test_utils::track(command))
 }
 
-// Bun's Linux runtime uses direct syscalls, which require universal seccomp
-// tracing instead of preload interception. Deno does not distribute a musl
-// runtime. Node remains covered on every target.
+// Deno does not distribute a musl runtime. Node and Bun run on every target.
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn read_sync(runtime: &str) -> anyhow::Result<()> {
@@ -70,8 +61,8 @@ fn read_sync(runtime: &str) -> anyhow::Result<()> {
 
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn exist_sync(runtime: &str) -> anyhow::Result<()> {
@@ -82,8 +73,8 @@ fn exist_sync(runtime: &str) -> anyhow::Result<()> {
 
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn stat_sync(runtime: &str) -> anyhow::Result<()> {
@@ -94,8 +85,8 @@ fn stat_sync(runtime: &str) -> anyhow::Result<()> {
 
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn create_read_stream(runtime: &str) -> anyhow::Result<()> {
@@ -110,8 +101,8 @@ fn create_read_stream(runtime: &str) -> anyhow::Result<()> {
 
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn create_write_stream(runtime: &str) -> anyhow::Result<()> {
@@ -128,8 +119,8 @@ fn create_write_stream(runtime: &str) -> anyhow::Result<()> {
 
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn write_sync(runtime: &str) -> anyhow::Result<()> {
@@ -146,8 +137,8 @@ fn write_sync(runtime: &str) -> anyhow::Result<()> {
 
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn symlink_junction_sync(runtime: &str) -> anyhow::Result<()> {
@@ -174,8 +165,8 @@ fn symlink_junction_sync(runtime: &str) -> anyhow::Result<()> {
 
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn read_dir_sync(runtime: &str) -> anyhow::Result<()> {
@@ -186,8 +177,8 @@ fn read_dir_sync(runtime: &str) -> anyhow::Result<()> {
 
 #[test_case("node")]
 #[ignore = "requires node"]
-#[cfg_attr(not(target_os = "linux"), test_case("bun"))]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires node")]
+#[test_case("bun")]
+#[ignore = "requires node"]
 #[cfg_attr(not(target_env = "musl"), test_case("deno"))]
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn subprocess(runtime: &str) -> anyhow::Result<()> {

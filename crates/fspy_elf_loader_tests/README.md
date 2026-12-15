@@ -4,7 +4,7 @@ Integration tests for [`fspy_elf_loader`](../fspy_elf_loader/README.md), execute
 
 The tests check whether programs start and behave as expected through the custom loader. They help catch compatibility regressions as its scope grows.
 
-The default suite compiles a unified C runtime fixture (`fixtures/runtime.c`) across all four ELF64 cells — dynamic PIE, dynamic fixed-address (`ET_EXEC`), static fixed-address, and static-PIE — and compares each fixture differentially against direct kernel `execve`. It also covers rejection of a target overlapping the launcher, malformed ELF images, and stripped section headers. With Node.js on `PATH`, run `cargo test -p fspy_elf_loader_tests -- --include-ignored` on Linux to also compare a real Node program with normal execution.
+The default suite compiles a unified C runtime fixture (`fixtures/runtime.c`) across all four ELF64 cells — dynamic PIE, dynamic fixed-address (`ET_EXEC`), static fixed-address, and static-PIE — and compares each fixture differentially against direct kernel `execve`. It also covers rejection of a target overlapping the launcher, malformed ELF images, and stripped section headers. A second fixture (`fixtures/sigsys.c`) runs under the launcher's `--test-interceptor` mode and checks that the SIGSYS runtime keeps trapping syscalls as the target uses signal handlers, masks, threads, `fork`, and `vfork`. With Node.js on `PATH`, run `cargo test -p fspy_elf_loader_tests -- --include-ignored` on Linux to also compare a real Node program with normal execution.
 
 The launcher artifact is checked on every host for a static fixed-address
 layout at 85 TiB on x86-64 or 8 GiB on AArch64, with no dynamic relocation

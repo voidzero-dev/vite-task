@@ -35,6 +35,7 @@ use vt_plan::{
     },
     prepend_path_env,
 };
+use vt_remote_cache::TlsConfig;
 use vt_select::SelectItem;
 use vt_str::Str;
 use vt_workspace::{WorkspaceRoot, find_workspace_root, package_graph::PackageQuery};
@@ -110,6 +111,10 @@ pub struct SessionConfig<'a> {
     /// Additional environment variable patterns passed through to cached tasks
     /// without fingerprinting, on top of the built-in defaults.
     pub extra_untracked_env: Vec<Str>,
+    /// Returns how remote cache requests verify certificates. Called once,
+    /// when the first remote cache client is created, so commands without a
+    /// remote cache never call it.
+    pub remote_cache_tls: Arc<dyn Fn() -> TlsConfig + Send + Sync>,
 }
 
 /// The result of a [`CommandHandler::handle_command`] call.
@@ -209,6 +214,8 @@ pub struct Session<'a> {
 
     program_name: Str,
 
+    remote_cache_tls: Arc<dyn Fn() -> TlsConfig + Send + Sync>,
+
     /// Cache is lazily initialized to avoid `SQLite` race conditions when multiple
     /// processes (e.g., parallel `vt lib` commands) start simultaneously.
     cache: OnceCell<ExecutionCache>,
@@ -301,6 +308,7 @@ impl<'a> Session<'a> {
             cwd,
             plan_request_parser: PlanRequestParser { command_handler: config.command_handler },
             program_name: config.program_name,
+            remote_cache_tls: config.remote_cache_tls,
             cache: OnceCell::new(),
             cache_path,
             cache_root,
@@ -366,11 +374,11 @@ impl<'a> Session<'a> {
                 };
                 // Don't let SIGINT/CTRL_C kill the runner. Child tasks receive
                 // the signal directly from the terminal driver and handle it
-                // themselves. Cancelling the cancel token prevents scheduling
-                // new tasks and caching results of in-flight tasks, and stops
-                // remote cache lookups. It's a child of the fast-fail token,
-                // so fast-fail cancels it too. Only Ctrl-C cancels the
-                // interrupt token, which cancels remote cache uploads.
+                // themselves. Ctrl-C cancels the interrupt token, and nothing
+                // else does. That stops the run without killing running
+                // processes (see `CancelScope`): no new tasks or cache
+                // lookups start, and in-flight results aren't cached. It also
+                // cancels remote cache uploads.
                 //
                 // On Windows, an ancestor process (e.g. cargo) may have been
                 // created with CREATE_NEW_PROCESS_GROUP, which sets a per-process
@@ -389,29 +397,15 @@ impl<'a> Session<'a> {
                     }
                     SetConsoleCtrlHandler(None, 0);
                 }
-                let fast_fail_token = tokio_util::sync::CancellationToken::new();
-                let cancel_token = fast_fail_token.child_token();
                 let interrupt_token = tokio_util::sync::CancellationToken::new();
-                let ct = cancel_token.clone();
                 let it = interrupt_token.clone();
-                ctrlc::set_handler(move || {
-                    ct.cancel();
-                    it.cancel();
-                })?;
+                ctrlc::set_handler(move || it.cancel())?;
 
                 // `-v` lists every change, so the file check checks every file.
                 let file_check = FileCheck::from_verbosity(run_command.flags.verbose);
-                self.execute_graph(
-                    graph,
-                    builder,
-                    run_kind,
-                    file_check,
-                    fast_fail_token,
-                    cancel_token,
-                    interrupt_token,
-                )
-                .await
-                .map_err(SessionError::EarlyExit)
+                self.execute_graph(graph, builder, run_kind, file_check, interrupt_token)
+                    .await
+                    .map_err(SessionError::EarlyExit)
             }
         }
     }
@@ -430,7 +424,8 @@ impl<'a> Session<'a> {
     }
 
     /// The graph that `run_command` runs, or `None` when `--filter` selects no
-    /// package, which the planner has already warned about. A run plan
+    /// package, which the planner has already warned about, or when
+    /// `--if-present` finds no package with the task. A run plan
     /// (`--json`) of no tasks is still a document, so it gets the empty graph.
     async fn plan_run(
         &mut self,
@@ -460,18 +455,20 @@ impl<'a> Session<'a> {
         if plan_result.graph.graph.node_count() > 0 {
             return Ok(Some(plan_result.graph));
         }
-        // Three empty-graph outcomes, in order of precedence:
+        // Four empty-graph outcomes, in order of precedence:
         //   1. `--filter` selected zero packages — the planner has
         //      already warned per filter; exit 0 silently. This is the
         //      pnpm-compatible default; `--fail-if-no-match` opts in
         //      to strict behaviour and is raised inside the planner.
-        //   2. Bare `vp run` (cwd-only, no execution flags) — fall
+        //   2. `--if-present` — no selected package has the task; exit 0
+        //      silently, as pnpm does.
+        //   3. Bare `vp run` (cwd-only, no execution flags) — fall
         //      through to the interactive task selector.
-        //   3. Otherwise (e.g. typoed task, `-r` with no matching
+        //   4. Otherwise (e.g. typoed task, `-r` with no matching
         //      package) — surface NoTasksMatched.
         let has_execution_flags =
             run_command.flags.concurrency_limit.is_some() || run_command.flags.parallel;
-        if plan_result.no_packages_matched {
+        if plan_result.no_packages_matched || run_command.flags.if_present {
             Ok((run_command.mode == RunMode::DryJson).then_some(plan_result.graph))
         } else if is_cwd_only && !has_execution_flags && run_command.mode != RunMode::DryJson {
             let qpr = self.handle_no_task(is_interactive, run_command).await?;
@@ -547,8 +544,7 @@ impl<'a> Session<'a> {
                         .strip_prefix(&*workspace_path)
                         .ok()
                         .flatten()
-                        .map(|p| Str::from(p.as_str()))
-                        .unwrap_or_default();
+                        .map_or_default(|p| Str::from(p.as_str()));
                     let pkg_name = &entry.task_display.package_name;
                     let display_path =
                         if rel_path.is_empty() { Str::from("workspace root") } else { rel_path };
@@ -652,9 +648,12 @@ impl<'a> Session<'a> {
                 remote_cache_mode: run_command.flags.remote_cache.map(Into::into),
                 concurrency_limit: None,
                 parallel: false,
+                bail: run_command.flags.bail(),
                 // The selector path runs whatever the user picked interactively;
                 // there is no `--filter` in play, so strict-mode does not apply.
                 fail_if_no_match: false,
+                // The selected task exists by construction.
+                if_present: false,
             },
         })
     }
@@ -670,7 +669,8 @@ impl<'a> Session<'a> {
         let no_backoff =
             self.envs.contains_key(EnvName::from_ref(OsStr::new(REMOTE_CACHE_NO_BACKOFF_ENV)));
         self.cache.get_or_try_init(|| {
-            ExecutionCache::load_from_path_with_no_backoff(&self.cache_path, no_backoff)
+            let tls = Arc::clone(&self.remote_cache_tls);
+            ExecutionCache::load_from_path_with_remote(&self.cache_path, no_backoff, move || tls())
         })
     }
 
@@ -785,8 +785,9 @@ impl<'a> Session<'a> {
         );
 
         // Execute the spawn directly using the free function, bypassing the graph pipeline
-        let fast_fail_token = tokio_util::sync::CancellationToken::new();
-        let cancel_token = fast_fail_token.child_token();
+        // Nothing cancels it: there is no Ctrl-C handler, and no other task.
+        let scope =
+            execute::cancel::CancelScope::root(&tokio_util::sync::CancellationToken::new(), true);
         let outcome = execute::execute_spawn(
             Box::new(plain_reporter),
             &spawn_execution,
@@ -796,8 +797,8 @@ impl<'a> Session<'a> {
             self.program_name.as_str(),
             RunKind::Real,
             FileCheck::First,
-            fast_fail_token,
-            cancel_token,
+            scope.spawn_kill_token(),
+            scope.stop_token(),
         )
         .await;
         // Nothing interrupts the upload, if any. The plain reporter has no
@@ -1116,6 +1117,7 @@ mod tests {
                 user_config_loader: &mut loader,
                 program_name: Str::from("vt"),
                 extra_untracked_env,
+                remote_cache_tls: Arc::new(TlsConfig::default),
             },
         )
         .unwrap();

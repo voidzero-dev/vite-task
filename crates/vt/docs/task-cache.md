@@ -456,8 +456,8 @@ Individual tasks can enable or disable caching, and configure it with a `cache` 
 The `--cache` and `--no-cache` flags override all cache configuration for a single run:
 
 ```bash
-vp run build --no-cache    # force cache off
-vp run build --cache       # force cache on (even for scripts)
+vp run --no-cache build    # force cache off
+vp run --cache build       # force cache on (even for scripts)
 ```
 
 ## Output Capture and Replay

@@ -1,0 +1,8 @@
+{
+  "name": "@test/bail",
+  "scripts": {
+    "build": "echo build",
+    "nested-no-bail": "vt run --no-bail build",
+    "nested-bail": "vt run --bail build"
+  }
+}

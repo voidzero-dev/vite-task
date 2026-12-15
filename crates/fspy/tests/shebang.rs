@@ -9,7 +9,7 @@ use std::{
 
 use fspy::PathAccess;
 use test_log::test;
-use test_utils::assert_contains;
+use test_utils::{assert_contains, assert_includes, track};
 use tokio::fs;
 
 #[test(tokio::test)]
@@ -42,21 +42,39 @@ async fn spawn_sh_shebang() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Skipped on musl: fspy tracks only through seccomp there, which doesn't
-// record the interpreter, because the kernel opens it without a syscall.
-#[cfg(not(target_env = "musl"))]
+/// fspy resolves the program it spawns itself, so it records what that reads,
+/// as it does for the execs it traces.
+#[test(tokio::test)]
+async fn spawn_root_shebang_script() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let script_path = tmp_dir.path().join("root_shebang.sh");
+    fs::write(&script_path, "#!/bin/sh\necho ok\n").await?;
+    fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    let mut command = fspy::Command::new(&script_path);
+    command.stdout(Stdio::null());
+    let accesses = track(command).await?;
+
+    assert_contains(&accesses, &script_path, PathAccess::Read);
+    assert_includes(&accesses, Path::new("/bin/sh"), PathAccess::Read);
+
+    Ok(())
+}
+
 #[test(tokio::test)]
 async fn spawn_shebang_with_long_interpreter_path() -> anyhow::Result<()> {
     let tmp_dir = tempfile::TempDir::new()?;
 
     // Kernels read 256 (Linux) or 512 (macOS) bytes of the shebang line, so a
-    // 200-byte interpreter path must be kept whole.
+    // 200-byte interpreter path must be kept whole. It ends in `sh`: BusyBox,
+    // Alpine's `/bin/sh`, picks the applet to run by that name.
     let mut interpreter = tmp_dir.path().to_path_buf();
     while interpreter.as_os_str().len() < 150 {
         interpreter.push("d".repeat(40));
     }
+    interpreter.push("x".repeat(200 - interpreter.as_os_str().len() - "//sh".len()));
     fs::create_dir_all(&interpreter).await?;
-    interpreter.push("x".repeat(200 - interpreter.as_os_str().len() - 1));
+    interpreter.push("sh");
     assert_eq!(interpreter.as_os_str().len(), 200);
     fs::symlink("/bin/sh", &interpreter).await?;
 
@@ -84,6 +102,35 @@ async fn spawn_shebang_with_long_interpreter_path() -> anyhow::Result<()> {
     .await?;
 
     assert_contains(&accesses, &interpreter, PathAccess::Read);
+
+    Ok(())
+}
+
+/// A relative `#!` interpreter resolves in the directory the program runs
+/// in, as under the kernel, and is recorded by its absolute path.
+#[cfg(target_os = "linux")]
+#[test(tokio::test)]
+async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let dir = tmp_dir.path().join("sub");
+    fs::create_dir(&dir).await?;
+    // Run it through a symlink: paths are reported under the directory's
+    // real path, as `getcwd` names it.
+    let link = tmp_dir.path().join("link");
+    fs::symlink(&dir, &link).await?;
+    let dir = dir.canonicalize()?;
+    // Named `sh` for BusyBox, which picks its applet by name.
+    fs::copy("/bin/sh", dir.join("sh")).await?;
+    let script_path = dir.join("script.sh");
+    fs::write(&script_path, "#!./sh\nexit 0\n").await?;
+    fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    let mut command = fspy::Command::new(&script_path);
+    command.current_dir(&link).stdout(Stdio::null());
+    let accesses = track(command).await?;
+
+    assert_contains(&accesses, &script_path, PathAccess::Read);
+    assert_contains(&accesses, &dir.join("sh"), PathAccess::Read);
 
     Ok(())
 }

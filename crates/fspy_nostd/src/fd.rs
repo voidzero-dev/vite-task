@@ -69,6 +69,12 @@ impl BorrowedFd<'_> {
     }
 }
 
+impl fmt::Debug for BorrowedFd<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BorrowedFd").field(&self.fd).finish()
+    }
+}
+
 /// Writes UTF-8 directly, retrying interrupted and partial writes.
 ///
 /// Zero progress and other write errors return [`fmt::Error`]. Output may

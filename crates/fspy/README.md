@@ -2,27 +2,57 @@
 
 Run a command and capture all the paths it tries to access.
 
-## macOS/Linux (glibc) implementation
+## Linux implementation
 
-It uses `DYLD_INSERT_LIBRARIES` on macOS and `LD_PRELOAD` on Linux to inject a shared library that intercepts file system calls.
-The injection process is almost identical on both platforms other than the environment variable name. The implementation is in `src/unix`.
+`fspy` spawns the freestanding launcher in `fspy_preload_linux` in place of the program. The launcher loads the program in-process with `fspy_elf_loader` and traps its file system syscalls with a seccomp `SIGSYS` filter, recording them into the shared-memory channel (`fspy_shared::ipc::channel`). Dynamic, static, glibc and musl programs are tracked the same way, and a traced `execve` runs the new program through the launcher again. The implementation is in `src/linux`.
 
-## Linux-specific implementation for fully static binaries
+When seccomp is unavailable, such as in a sandbox that blocks it, the program runs untracked and `fspy` reports `TrackingIncomplete::SeccompInstallFailed`.
 
-For fully static binaries (such as `esbuild`), `LD_PRELOAD` does not work. In this case, `seccomp_unotify` is used to intercept direct system calls. The handler is implemented in `src/unix/syscall_handler`. It records accesses into the same shared-memory channel as the preload library (`fspy_shared::ipc::channel`).
+A tracked process's `/proc/<pid>/exe` link names the launcher. The launcher points the process's name and its other `/proc/<pid>` records at the program, and tracked processes see the program in each other's `exe` links, but untracked processes see the launcher there.
 
-## Linux musl implementation
+## macOS implementation
 
-On musl targets, only `seccomp_unotify`-based tracking is used (no preload library).
+It uses `DYLD_INSERT_LIBRARIES` to inject a shared library that intercepts file system calls. The implementation is in `src/macos`.
 
 ## Windows implementation
 
 It uses [Detours](https://github.com/microsoft/Detours) to intercept file system calls. The implementation is in `src/windows`.
 
+Only same-architecture processes can be injected with the preload DLL. When a tracked run launches a cross-architecture process (such as a 32-bit x86 binary on 64-bit Windows, or an emulated x64 binary from a native ARM64 process), `fspy` lets it run untracked and reports `TrackingIncomplete::UnsupportedProcessArchitecture` so the task result is not cached.
+
 ## Unified interface
 
-The unified interface of `Command` is in `src/command.rs`.
+`Command`, in `src/command.rs`, is configured like `std::process::Command`, except that it inherits no environment variables. `Command::spawn` returns a `tokio::process::Child` and a `Tracker`. Wait for the child, or kill it to cancel the run, then call `Tracker::finish` for the accesses the child and its descendants made until then:
+
+```rust
+let mut command = fspy::Command::new(program);
+command.args(args);
+let (mut child, tracker) = command.spawn()?;
+let status = child.wait().await?;
+for access in tracker.finish()?.iter() {
+    // ...
+}
+```
+
+`finish` returns `TrackingIncomplete` instead when a tracked process could not record something it went on to do.
 
 ## Preload Libraries
 
-`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`, `Detours` all require a shared library to be injected. The shared libraries of macOS/Linux are in the `fspy_preload_unix` crate, and the shared library of Windows is in the `fspy_preload_windows` crate.
+`DYLD_INSERT_LIBRARIES` and `Detours` require a shared library to be injected. The shared library of macOS is in the `fspy_preload_macos` crate, and the shared library of Windows is in the `fspy_preload_windows` crate. The Linux launcher is in the `fspy_preload_linux` crate.
+
+## Stable Rust
+
+Building `fspy` from source needs nightly Cargo (`-Z bindeps`). To depend on it with stable Rust, use a `prebuilt-<commit>` tag from [Releases](https://github.com/voidzero-dev/vite-task/releases):
+
+```toml
+fspy = { git = "https://github.com/voidzero-dev/vite-task", tag = "prebuilt-<commit>" }
+```
+
+`fspy`'s build script then downloads prebuilt files for the target from the tag's Release, which cover x86_64 and aarch64 on Linux, macOS, and Windows. To check that a file came from this repository's `Prebuilt tag` workflow, run:
+
+```bash
+gh attestation verify <file> --repo voidzero-dev/vite-task \
+  --signer-workflow voidzero-dev/vite-task/.github/workflows/prebuilt.yml --source-ref refs/heads/main
+```
+
+Maintainers make a tag for a commit on `main` by running the `Prebuilt tag` workflow.

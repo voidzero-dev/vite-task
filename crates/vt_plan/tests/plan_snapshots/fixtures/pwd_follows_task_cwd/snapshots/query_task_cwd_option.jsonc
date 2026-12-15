@@ -1,0 +1,29 @@
+// run where-sub
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/packages/a",
+        "where-sub"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Leaf": {
+                "Spawn": {
+                  "spawn_command": {
+                    "spawn_envs": {
+                      "PWD": "<workspace>/packages/a/sub"
+                    },
+                    "cwd": "<workspace>/packages/a/sub"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

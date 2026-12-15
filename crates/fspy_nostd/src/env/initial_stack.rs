@@ -180,7 +180,7 @@ mod tests {
         let stack = unsafe { InitialStack::from_ptr(ptr::from_ref(&raw).cast()) };
         assert!(stack.args().is_empty());
         assert!(stack.envs().is_empty());
-        assert!(stack.auxv().is_empty());
+        assert_eq!(stack.auxv(), []);
     }
 
     #[test]

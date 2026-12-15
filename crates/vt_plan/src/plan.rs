@@ -256,6 +256,7 @@ async fn plan_task_as_execution_node(
                         // Save task name before consuming the request
                         let task_name = query_plan_request.query.task_name.clone();
                         let QueryPlanRequest { query, plan_options } = query_plan_request;
+                        let if_present = plan_options.if_present;
                         let query = Arc::new(query);
                         let nested_plan =
                             plan_query_request(Arc::clone(&query), plan_options, context)
@@ -270,10 +271,12 @@ async fn plan_task_as_execution_node(
                         //      treat as a no-op so a script's `vp run --filter X build` does
                         //      not break when X happens to match nothing. The planner has
                         //      already printed any per-filter warnings.
-                        //   2. Packages were selected but none have the task: there is no
-                        //      task selector in a nested context, so surface NoTasksMatched.
+                        //   2. Packages were selected but none have the task: a no-op with
+                        //      `--if-present`; otherwise there is no task selector in a
+                        //      nested context, so surface NoTasksMatched.
                         if nested_plan.graph.graph.node_count() == 0
                             && !nested_plan.no_packages_matched
+                            && !if_present
                         {
                             return Err(Error::NestPlan {
                                 task_display: task_node.task_display.clone(),
@@ -628,11 +631,30 @@ fn plan_spawn_execution(
     program_path: Arc<AbsolutePath>,
     args: Arc<[Str]>,
 ) -> Result<SpawnExecution, Error> {
-    // The child env starts from the full context and is filtered in place by
-    // `EnvFingerprints::resolve` below — this clone is the one place the map's
-    // contents are actually copied per spawn.
-    let mut spawn_envs = (**envs).clone();
     let cwd = Arc::clone(&resolved_task_options.cwd);
+
+    // Keep `PWD` in line with the directory the task runs in, as a shell
+    // `cd` would — both in the spawned process and in `unfiltered_envs` (so
+    // runner-aware IPC `getEnv("PWD")` agrees with `process.env.PWD`).
+    // Otherwise a task run from another directory (`-r`, `pkg#task`, the `cwd`
+    // option, or a `cd` in its command) inherits the caller's `PWD`, and tools
+    // that check it against the real working directory complain. Only an
+    // inherited `PWD` that isn't overridden by a prefix assignment
+    // (`PWD=… command`) is replaced, so none is added where the caller had
+    // none. Set before `EnvFingerprints::resolve` so a task that lists `PWD`
+    // in `env` fingerprints the value it sees.
+    let mut envs = Arc::clone(envs);
+    let pwd_key = EnvName::from_ref(OsStr::new("PWD"));
+    if !prefix_envs.contains_key(pwd_key)
+        && envs.get(pwd_key).is_some_and(|existing| existing.as_ref() != cwd.as_path().as_os_str())
+        && let Some(pwd) = Arc::make_mut(&mut envs).get_mut(pwd_key)
+    {
+        *pwd = Arc::from(cwd.as_path().as_os_str());
+    }
+
+    // The child env starts from the full context and is filtered in place by
+    // `EnvFingerprints::resolve` below.
+    let mut spawn_envs = (*envs).clone();
 
     let mut resolved_cache_metadata = None;
     if let Some(cache_config) = &resolved_task_options.cache_config {
@@ -702,7 +724,7 @@ fn plan_spawn_execution(
                 } else {
                     None
                 },
-                unfiltered_envs: Arc::clone(envs),
+                unfiltered_envs: envs,
             });
         }
     }
@@ -781,6 +803,26 @@ pub async fn plan_query_request(
     let resolved_remote_cache =
         remote_cache::resolve(&context.resolved_global_cache().remote, context.envs())?;
     context.set_resolved_remote_cache(resolved_remote_cache);
+
+    // Resolve `--bail` / `--no-bail` for this level the same way: write the
+    // result to `VP_RUN_BAIL`, so nested levels inherit it, whether they're
+    // expanded here or run by a `vp run` that a task spawns. The flag wins
+    // over `VP_RUN_BAIL`, even an invalid one, which wins over `bail` in the
+    // root config. Each level decides for itself: a level that bails may sit
+    // inside one that doesn't, and the other way around.
+    let env_bail = bail_from_env(context.envs());
+    let inherited_bail =
+        if plan_options.bail.is_some() { env_bail.ok().flatten() } else { env_bail? };
+    let config_bail = context.indexed_task_graph().bail();
+    let bail = plan_options.bail.or(inherited_bail).or(config_bail).unwrap_or(true);
+    // Write it when it replaces an inherited value, including an invalid one,
+    // and when it's `false` or overrides `bail: false` in the config, which a
+    // nested level would otherwise fall back to.
+    let replaces_env = inherited_bail != Some(bail)
+        && context.envs().contains_key(EnvName::from_ref(OsStr::new(BAIL_ENV_NAME)));
+    if replaces_env || !bail || config_bail == Some(false) {
+        context.add_envs(std::iter::once((BAIL_ENV_NAME, if bail { "true" } else { "false" })));
+    }
 
     // Resolve effective concurrency for this level.
     //
@@ -918,8 +960,8 @@ pub async fn plan_query_request(
     // Validate the graph is acyclic.
     // `try_from_graph` performs a DFS; if a cycle is found, it returns
     // `CycleError` containing the full cycle path as node indices.
-    let graph =
-        ExecutionGraph::try_from_graph(inner_graph, effective_concurrency).map_err(|cycle| {
+    let graph = ExecutionGraph::try_from_graph(inner_graph, effective_concurrency, bail).map_err(
+        |cycle| {
             // Map each execution node index in the cycle path to its human-readable TaskDisplay.
             // Every node in the cycle was added via `inner_graph.add_node()` above,
             // with a corresponding entry in `execution_node_indices_by_task_id`.
@@ -937,7 +979,8 @@ pub async fn plan_query_request(
                 })
                 .collect();
             Error::CycleDependencyDetected(displays)
-        })?;
+        },
+    )?;
 
     Ok(crate::PlanResult { graph, no_packages_matched })
 }
@@ -955,6 +998,27 @@ fn concurrency_limit_from_env(
     let s = value.to_str().ok_or_else(|| Error::InvalidConcurrencyLimitEnv(Arc::clone(value)))?;
     let n: usize = s.parse().map_err(|_| Error::InvalidConcurrencyLimitEnv(Arc::clone(value)))?;
     Ok(Some(n.max(1)))
+}
+
+/// `true` or `false`: whether a failed task cancels the run. Set by the user
+/// or, for nested levels, by the level above. It reaches a `vp run` that a
+/// task spawns as a separate process only if the task isn't cached: cached
+/// tasks don't get `VP_*` variables by default.
+const BAIL_ENV_NAME: &str = "VP_RUN_BAIL";
+
+/// Parses `VP_RUN_BAIL` from the environment variables.
+///
+/// Returns `Ok(None)` if the variable is not set.
+/// Returns `Err` if the variable is set to anything but `true` or `false`.
+fn bail_from_env(envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>) -> Result<Option<bool>, Error> {
+    let Some(value) = envs.get(EnvName::from_ref(OsStr::new(BAIL_ENV_NAME))) else {
+        return Ok(None);
+    };
+    match value.to_str() {
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        _ => Err(Error::InvalidBailEnv(Arc::clone(value))),
+    }
 }
 
 #[cfg(test)]
@@ -1245,5 +1309,89 @@ mod tests {
         assert!(result.env_config.untracked_env.contains("VP_VERSION"));
         assert!(result.env_config.untracked_env.contains("SYNTHETIC_VAR"));
         assert!(!result.env_config.untracked_env.contains("VP_*"));
+    }
+
+    #[test]
+    fn unfiltered_envs_pwd_follows_cwd_and_respects_prefix() {
+        use std::{collections::BTreeMap, ffi::OsStr, sync::Arc};
+
+        use rustc_hash::FxHashMap;
+        use vt_casefold::EnvName;
+        use vt_graph::config::ResolvedTaskOptions;
+        use vt_path::AbsolutePath;
+
+        use super::plan_spawn_execution;
+        use crate::cache_metadata::ExecutionCacheKey;
+
+        let (pkg, ws) = test_paths();
+        let pkg: Arc<AbsolutePath> = pkg.into();
+        let ws: Arc<AbsolutePath> = ws.into();
+        let program: Arc<AbsolutePath> = ws.join("tool").into();
+        let resolved_options = ResolvedTaskOptions {
+            cwd: Arc::clone(&pkg),
+            cache_config: Some(parent_config(true, &[])),
+        };
+        let pwd_key = EnvName::from_ref(OsStr::new("PWD"));
+
+        // Inherited PWD is replaced with the task's cwd in unfiltered_envs.
+        let inherited = Arc::new(FxHashMap::from_iter([(
+            EnvName::new(Arc::<OsStr>::from(OsStr::new("PWD"))),
+            Arc::<OsStr>::from(OsStr::new("/caller")),
+        )]));
+        let exec = plan_spawn_execution(
+            &ws,
+            Some(ExecutionCacheKey::ExecAPI(Arc::new([Str::from("k")]))),
+            &BTreeMap::new(),
+            &resolved_options,
+            None,
+            &inherited,
+            Arc::clone(&program),
+            Arc::new([]),
+        )
+        .unwrap();
+        let meta = exec.cache_metadata.unwrap();
+        assert_eq!(
+            meta.unfiltered_envs.get(pwd_key).map(AsRef::as_ref),
+            Some(pkg.as_path().as_os_str())
+        );
+
+        // Prefix assignment (`PWD=/custom cmd`) wins in unfiltered_envs too.
+        let with_prefix = Arc::new(FxHashMap::from_iter([(
+            EnvName::new(Arc::<OsStr>::from(OsStr::new("PWD"))),
+            Arc::<OsStr>::from(OsStr::new("/custom")),
+        )]));
+        let prefix_envs = BTreeMap::from([(EnvName::new(Str::from("PWD")), Str::from("/custom"))]);
+        let exec = plan_spawn_execution(
+            &ws,
+            Some(ExecutionCacheKey::ExecAPI(Arc::new([Str::from("k")]))),
+            &prefix_envs,
+            &resolved_options,
+            None,
+            &with_prefix,
+            Arc::clone(&program),
+            Arc::new([]),
+        )
+        .unwrap();
+        let meta = exec.cache_metadata.unwrap();
+        assert_eq!(
+            meta.unfiltered_envs.get(pwd_key).map(AsRef::as_ref),
+            Some(OsStr::new("/custom"))
+        );
+
+        // Absent PWD is not added to unfiltered_envs.
+        let empty = Arc::new(FxHashMap::default());
+        let exec = plan_spawn_execution(
+            &ws,
+            Some(ExecutionCacheKey::ExecAPI(Arc::new([Str::from("k")]))),
+            &BTreeMap::new(),
+            &resolved_options,
+            None,
+            &empty,
+            program,
+            Arc::new([]),
+        )
+        .unwrap();
+        let meta = exec.cache_metadata.unwrap();
+        assert!(!meta.unfiltered_envs.contains_key(pwd_key));
     }
 }

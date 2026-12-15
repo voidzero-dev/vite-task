@@ -1,26 +1,20 @@
 //! Windows shared memory backed by a sparse temporary file and identified by
 //! its path.
 
-use core::{ffi::c_void, mem::size_of, ptr};
 #[cfg(test)]
 use std::{fs::File, io, os::windows::io::AsRawHandle as _};
 
 use fspy_nostd::{
-    BorrowedHandle, OsCStr, Result, Thin, bool_result,
-    fs::{CreationDisposition, FileAccess, FileOptions, FileShare},
+    BorrowedHandle, OsCStr, Result, Thin,
+    fs::{
+        CreationDisposition, FileAccess, FileOptions, FileShare, set_end_of_file, set_posix_delete,
+        set_sparse,
+    },
     mm::{MappingAccess, PageProtection},
 };
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
-};
-use windows_sys::Win32::{
-    Storage::FileSystem::{
-        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_END_OF_FILE_INFO,
-        FileDispositionInfoEx, FileEndOfFileInfo, SetFileInformationByHandle,
-    },
-    System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE},
 };
 
 /// The top of Cygwin's mmap arena (`MMAP_STORAGE_HIGH` in
@@ -139,44 +133,6 @@ fn open_file(
     fspy_nostd::fs::create_file(path, access, SHARE_ALL, None, disposition, options, None)
 }
 
-fn set_sparse(file: BorrowedHandle<'_>) -> Result<()> {
-    let mut bytes_returned = 0;
-    // SAFETY: `file` keeps the handle open, and every caller supplies a file
-    // opened without `FILE_FLAG_OVERLAPPED`. `FSCTL_SET_SPARSE` accepts null
-    // input and output buffers, and `bytes_returned` is writable. Windows
-    // validates that the handle supports this control code.
-    bool_result(unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            FSCTL_SET_SPARSE,
-            ptr::null(),
-            0,
-            ptr::null_mut(),
-            0,
-            &raw mut bytes_returned,
-            ptr::null_mut(),
-        )
-    })
-}
-
-fn set_end_of_file(file: BorrowedHandle<'_>, len: i64) -> Result<()> {
-    const INFO_SIZE: u32 = 8;
-    const _: [(); 8] = [(); size_of::<FILE_END_OF_FILE_INFO>()];
-
-    let info = FILE_END_OF_FILE_INFO { EndOfFile: len };
-    // SAFETY: `file` keeps the opaque handle open. `info` is initialized and
-    // has the type and exact size required by `FileEndOfFileInfo`; Windows
-    // validates the handle type and access rights.
-    bool_result(unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileEndOfFileInfo,
-            (&raw const info).cast::<c_void>(),
-            INFO_SIZE,
-        )
-    })
-}
-
 /// Removes the shared memory at `path`.
 ///
 /// Removal relies on POSIX delete semantics, which requires NTFS on Windows
@@ -201,28 +157,6 @@ pub fn remove(path: OsCStr<'_, Thin>) -> Result<()> {
     // POSIX delete removes the name as soon as `file` closes below, while
     // existing handles and mapped views keep working until they are dropped.
     set_posix_delete(file.as_handle())
-}
-
-fn set_posix_delete(file: BorrowedHandle<'_>) -> Result<()> {
-    const INFO_SIZE: u32 = 4;
-    const _: [(); 4] = [(); size_of::<FILE_DISPOSITION_INFO_EX>()];
-
-    let info = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE
-            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    };
-    // SAFETY: `file` keeps the opaque handle open. `info` is initialized and
-    // has the type and exact size required by `FileDispositionInfoEx`; Windows
-    // validates the handle type, access rights, and supported flags.
-    bool_result(unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfoEx,
-            (&raw const info).cast::<c_void>(),
-            INFO_SIZE,
-        )
-    })
 }
 
 impl ShmHandle {

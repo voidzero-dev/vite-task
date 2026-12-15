@@ -1,5 +1,10 @@
+use std::io;
+
 use allocator_api2::alloc::Global;
-use fspy_shared::ipc::{AccessCloseError, AccessReader, AccessReceiver, PathAccess};
+use fspy_shared::ipc::{
+    AccessChannelConf, AccessCloseError, AccessReader, AccessReceiver, AccessSender, PathAccess,
+    access_channel,
+};
 
 use crate::error::TrackingIncomplete;
 
@@ -30,29 +35,48 @@ pub fn shm_capacity() -> usize {
     })
 }
 
-/// The path accesses a run reported through the IPC channel.
-pub struct ChannelAccesses {
-    reader: AccessReader,
+/// Collects the file accesses of a tracked child and its descendants.
+///
+/// [`Command::spawn`](crate::Command::spawn) returns it next to the child.
+/// Wait for the child to exit, then call [`Self::finish`]. Dropping it
+/// without finishing discards what was collected.
+pub struct Tracker {
+    receiver: AccessReceiver<Global>,
 }
 
-impl TryFrom<AccessReceiver<Global>> for ChannelAccesses {
-    type Error = TrackingIncomplete;
+impl Tracker {
+    /// Creates the shared-memory channel a tracked run reports into.
+    pub(crate) fn new() -> io::Result<Self> {
+        Ok(Self { receiver: access_channel(shm_capacity(), Global)? })
+    }
 
-    /// Closes the channel and takes every record it collected.
+    /// The configuration the tracked processes attach to the channel with.
+    pub(crate) fn conf(&self) -> AccessChannelConf<'_> {
+        self.receiver.conf()
+    }
+
+    /// A sender for recording accesses from this process, such as the reads
+    /// made while resolving the program to spawn.
+    pub(crate) fn sender(&self) -> io::Result<AccessSender> {
+        self.receiver.sender()
+    }
+
+    /// Stops collecting and returns every access the run recorded.
     ///
-    /// Never waits for tracked processes: closing reads one counter and
-    /// shuts the channel's gate (see
-    /// [`fspy_shared::ipc::channel::Receiver::close`]), so it runs inline
-    /// however many records were reported.
+    /// Call it once the child has exited: anything recorded after it, such
+    /// as by descendants that outlive the child, is not collected. It never
+    /// waits for tracked processes: closing reads one counter and shuts the
+    /// channel's gate (see [`fspy_shared::ipc::channel::Receiver::close`]),
+    /// so it runs inline however many records were reported.
     ///
     /// # Errors
     ///
     /// [`TrackingIncomplete`] when a tracked process could not record
     /// something it went on to do. What did arrive is then a subset of
     /// what the run really touched, so none of it is handed back.
-    fn try_from(receiver: AccessReceiver<Global>) -> Result<Self, TrackingIncomplete> {
-        match receiver.close() {
-            Ok(reader) => Ok(Self { reader }),
+    pub fn finish(self) -> Result<PathAccessIterable, TrackingIncomplete> {
+        match self.receiver.close() {
+            Ok(reader) => Ok(PathAccessIterable { reader }),
             Err(AccessCloseError::Capacity) => Err(TrackingIncomplete::ChannelCapacityExceeded),
             Err(AccessCloseError::Reported(report)) => {
                 // Decode into an owned `TrackingIncomplete`; `report` drops
@@ -63,8 +87,18 @@ impl TryFrom<AccessReceiver<Global>> for ChannelAccesses {
     }
 }
 
-impl ChannelAccesses {
-    pub fn iter_path_accesses(&self) -> impl Iterator<Item = PathAccess<'_>> {
+/// The path accesses a tracked run recorded, returned by
+/// [`Tracker::finish`].
+pub struct PathAccessIterable {
+    reader: AccessReader,
+}
+
+impl PathAccessIterable {
+    /// Iterates over the path accesses in the order they were made.
+    ///
+    /// Accesses made at the same time by different threads or processes
+    /// appear in an unspecified order relative to each other.
+    pub fn iter(&self) -> impl Iterator<Item = PathAccess<'_>> {
         self.reader.iter()
     }
 }
@@ -76,11 +110,11 @@ mod tests {
     use allocator_api2::alloc::Global;
     use fspy_shared::ipc::{IpcStr, TrackingLoss, access_channel};
 
-    use super::ChannelAccesses;
+    use super::Tracker;
     use crate::error::TrackingIncomplete;
 
     #[test]
-    fn channel_accesses_decodes_reported_loss() {
+    fn finish_decodes_reported_loss() {
         let receiver = access_channel(1 << 30, Global).unwrap();
         let sender = receiver.sender().unwrap();
 
@@ -96,7 +130,7 @@ mod tests {
         sender.report_loss(&TrackingLoss::SeccompInstallFailed { program, errno: 1 });
         drop(sender);
 
-        let Err(incomplete) = ChannelAccesses::try_from(receiver) else {
+        let Err(incomplete) = Tracker { receiver }.finish() else {
             panic!("expected TrackingIncomplete");
         };
         let expected_path = PathBuf::from(program.to_cow_os_str().into_owned());
@@ -105,5 +139,51 @@ mod tests {
             TrackingIncomplete::SeccompInstallFailed { program: expected_path, errno: 1 }
         );
         assert!(incomplete.to_string().contains("could not install seccomp filter"));
+    }
+
+    #[test]
+    fn finish_decodes_unsupported_process_architecture() {
+        let receiver = access_channel(1 << 30, Global).unwrap();
+        let sender = receiver.sender().unwrap();
+
+        #[cfg(unix)]
+        let raw = b"/windows/syswow64/cmd.exe";
+        #[cfg(unix)]
+        let program = IpcStr::from_bytes(raw);
+        #[cfg(windows)]
+        let raw: Vec<u16> = r"C:\Windows\SysWOW64\cmd.exe".encode_utf16().collect();
+        #[cfg(windows)]
+        let program = IpcStr::from_wide(&raw);
+
+        sender.report_loss(&TrackingLoss::UnsupportedProcessArchitecture {
+            program: Some(program),
+            machine: 0x014c,
+        });
+        drop(sender);
+
+        let Err(incomplete) = Tracker { receiver }.finish() else {
+            panic!("expected TrackingIncomplete");
+        };
+        let expected_path = PathBuf::from(program.to_cow_os_str().into_owned());
+        assert_eq!(
+            incomplete,
+            TrackingIncomplete::UnsupportedProcessArchitecture {
+                program: Some(expected_path),
+                machine: 0x014c,
+            }
+        );
+        assert!(incomplete.to_string().contains("cannot track 32-bit x86 process"));
+
+        let receiver_no_path = access_channel(1 << 30, Global).unwrap();
+        let sender_no_path = receiver_no_path.sender().unwrap();
+        sender_no_path.report_loss(&TrackingLoss::UnsupportedProcessArchitecture {
+            program: None,
+            machine: 0x014c,
+        });
+        drop(sender_no_path);
+        let Err(incomplete_no_path) = Tracker { receiver: receiver_no_path }.finish() else {
+            panic!("expected TrackingIncomplete");
+        };
+        assert_eq!(incomplete_no_path.to_string(), "cannot track 32-bit x86 process");
     }
 }

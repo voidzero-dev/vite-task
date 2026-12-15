@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{Read, Write},
+    num::NonZeroU16,
     sync::{Arc, Mutex, OnceLock},
     thread,
 };
@@ -9,6 +10,18 @@ pub use portable_pty::CommandBuilder;
 use portable_pty::{ChildKiller, ExitStatus, MasterPty};
 
 use crate::geo::ScreenSize;
+
+/// Converts `size` into the `(rows, cols)` that `vt100` accepts.
+///
+/// `vt100` does not support a screen with zero rows or columns.
+fn vt100_size(size: ScreenSize) -> anyhow::Result<(NonZeroU16, NonZeroU16)> {
+    let non_zero = |n| {
+        NonZeroU16::new(n).ok_or_else(|| {
+            anyhow::anyhow!("Terminal size must be non-zero, got {}x{}", size.rows, size.cols)
+        })
+    };
+    Ok((non_zero(size.rows)?, non_zero(size.cols)?))
+}
 
 type ChildWaitResult = Result<ExitStatus, Arc<std::io::Error>>;
 
@@ -153,10 +166,11 @@ impl PtyReader {
         const RESET: &[u8] = b"\x1b[m";
         let guard = self.parser.lock().unwrap();
         let screen = guard.screen();
-        let cols = screen.size().1;
+        let cols = screen.size().1.get();
         let rows: Vec<Vec<u8>> = screen
             .rows_formatted(0, cols)
-            .map(|mut row| {
+            .map(|row| {
+                let mut row = row.into_bytes();
                 while let Some(idx) = row.windows(RESET.len()).position(|w| w == RESET) {
                     row.drain(idx..idx + RESET.len());
                 }
@@ -251,6 +265,7 @@ impl PtyWriter {
     ///
     /// Panics if the PTY master or parser lock is poisoned.
     pub fn resize(&self, size: ScreenSize) -> anyhow::Result<()> {
+        let (rows, cols) = vt100_size(size)?;
         self.master
             .lock()
             .unwrap()
@@ -263,7 +278,7 @@ impl PtyWriter {
                 pixel_height: 0,
             })?;
 
-        self.parser.lock().unwrap().screen_mut().set_size(size.rows, size.cols);
+        self.parser.lock().unwrap().screen_mut().set_size(rows, cols);
 
         Ok(())
     }
@@ -310,6 +325,7 @@ impl Terminal {
         #[cfg(target_env = "musl")]
         let _spawn_guard = PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
+        let (rows, cols) = vt100_size(size)?;
         let pty_pair = portable_pty::native_pty_system().openpty(portable_pty::PtySize {
             rows: size.rows,
             cols: size.cols,
@@ -364,8 +380,8 @@ impl Terminal {
         });
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
-            size.rows,
-            size.cols,
+            rows,
+            cols,
             0,
             Vt100Callbacks { writer: Arc::clone(&writer), window_titles: VecDeque::new() },
         )));

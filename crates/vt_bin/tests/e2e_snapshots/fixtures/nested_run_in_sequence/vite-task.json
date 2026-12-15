@@ -1,0 +1,16 @@
+{
+  "tasks": {
+    "lint": {
+      "command": "vtt print-file lint.txt",
+      "cache": true
+    },
+    "compile": {
+      "command": "vtt print-file compile.txt",
+      "cache": true
+    },
+    "check": {
+      "command": "vt run -v lint && vt run -v compile || vtt exit 1",
+      "cache": true
+    }
+  }
+}

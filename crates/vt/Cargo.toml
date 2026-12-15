@@ -59,7 +59,9 @@ vt_str = { workspace = true }
 # Cargo would compile it with the build-override profile (opt-level 0 in
 # release; see https://github.com/rust-lang/cargo/issues/16719). Cargo
 # provides `CARGO_CDYLIB_FILE_VT_CLIENT_NAPI` while compiling this crate
-# for `artifact!` to embed.
+# for `artifact!` to embed. `prebuilt-*` tags point at commits that remove
+# it, which stable Cargo can't parse, and download a prebuilt addon instead;
+# see `build.rs`.
 vt_client_napi = { workspace = true }
 vt_graph = { workspace = true }
 vt_ipc_shared = { workspace = true }
@@ -75,6 +77,9 @@ schemars = { workspace = true, features = ["preserve_order"] }
 tempfile = { workspace = true }
 vt_snapshot_test = { workspace = true }
 vt_str = { workspace = true, features = ["schemars"] }
+
+[build-dependencies]
+sha2 = { workspace = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 fspy = { workspace = true }

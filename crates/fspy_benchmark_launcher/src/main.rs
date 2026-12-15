@@ -10,9 +10,8 @@
 
 use std::{env, ffi::OsString, process::Stdio, time::Instant};
 
-use fspy::{Command, PathAccessIterable};
+use fspy::Command;
 use tokio::{io::AsyncReadExt as _, process::ChildStdout, runtime::Builder};
-use tokio_util::sync::CancellationToken;
 
 /// The base path the target opens, appended to its arguments so that only this
 /// crate names it: the target derives its per-thread paths from it, and
@@ -88,18 +87,14 @@ async fn run_tracked(target: &OsString, target_args: &[OsString], relative: bool
         command.current_dir(ROOT_DIR);
     }
     let start = Instant::now();
-    let mut child = command
-        .spawn(CancellationToken::new())
-        .await
-        .expect("failed to spawn tracked benchmark target");
+    let (mut child, tracker) = command.spawn().expect("failed to spawn tracked benchmark target");
     let stdout = child.stdout.take().expect("tracked benchmark target has no stdout");
-    let termination = child.wait_handle.await.expect("failed to wait for tracked target");
+    let status = child.wait().await.expect("failed to wait for tracked target");
+    // Closing the channel is part of a tracked launch; releasing what it
+    // collected happens after the clock stops.
+    let _accesses = tracker.finish();
     let wall_nanos = start.elapsed().as_nanos();
-    assert!(
-        termination.status.success(),
-        "tracked benchmark target failed: {}",
-        termination.status
-    );
+    assert!(status.success(), "tracked benchmark target failed: {status}");
     Launch { wall_nanos, stdout }
 }
 
@@ -140,30 +135,6 @@ async fn report(mut launch: Launch) {
 /// In relative mode the captured path must come out identical — the tracker
 /// resolves the root working directory and joins the bare name back into
 /// [`MISSING_PATH`] — so the assertion below covers both modes.
-/// Takes the accesses out of a [`fspy::ChildTermination`], whichever shape
-/// that field has.
-///
-/// The benchmark compiles this one source file against two revisions of
-/// `fspy` — the pull request's and its merge base's — so that identical
-/// launcher code times both arms. A revision that changes the field's type
-/// would otherwise stop the other arm from building. Exactly one of these
-/// impls applies per build; the other is inert.
-trait TrackedAccesses {
-    fn tracked(self) -> PathAccessIterable;
-}
-
-impl TrackedAccesses for PathAccessIterable {
-    fn tracked(self) -> PathAccessIterable {
-        self
-    }
-}
-
-impl<E: std::fmt::Debug> TrackedAccesses for Result<PathAccessIterable, E> {
-    fn tracked(self) -> PathAccessIterable {
-        self.expect("the tracking region holds every record this run makes")
-    }
-}
-
 async fn validate(target: &OsString, target_args: &[OsString], relative: bool) {
     let mut command = Command::new(target);
     command
@@ -175,15 +146,11 @@ async fn validate(target: &OsString, target_args: &[OsString], relative: bool) {
     if relative {
         command.current_dir(ROOT_DIR);
     }
-    let termination = command
-        .spawn(CancellationToken::new())
-        .await
-        .expect("failed to spawn tracked benchmark target")
-        .wait_handle
-        .await
-        .expect("failed to wait for tracked target");
-    assert!(termination.status.success(), "benchmark target failed: {}", termination.status);
-    let captured_missing_access = termination.path_accesses.tracked().iter().any(|access| {
+    let (mut child, tracker) = command.spawn().expect("failed to spawn tracked benchmark target");
+    let status = child.wait().await.expect("failed to wait for tracked target");
+    assert!(status.success(), "benchmark target failed: {status}");
+    let accesses = tracker.finish().expect("the tracking region holds every record this run makes");
+    let captured_missing_access = accesses.iter().any(|access| {
         access.paths().any(|path| {
             path.strip_path_prefix(MISSING_PATH, |result| {
                 result.is_ok_and(|path| path.as_os_str().is_empty())

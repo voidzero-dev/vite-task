@@ -366,7 +366,7 @@ mod tests {
     fn neighbors_of_a_missing_node_are_empty() {
         let graph = FakeLoader::default().with(0, vec![]).graph();
         let neighbors = block_on(async { keys(graph.neighbors(&(0, "missing")).await.unwrap()) });
-        assert!(neighbors.is_empty());
+        assert_eq!(neighbors, [] as [Key; 0]);
     }
 
     #[test]

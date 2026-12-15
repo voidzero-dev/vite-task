@@ -3,7 +3,16 @@
     "test": {
       // "false" silences the browser server's Vite logger, which otherwise prints
       // timing-dependent "[optimizer] ..." messages on slow machines.
-      "command": "VITEST_BROWSER_DEBUG=false vitest run",
+      "command": "VITEST_BROWSER_DEBUG=false vitest run --browser=chromium",
+      "cache": {
+        "input": [{ "auto": true }],
+        // TODO: Add @voidzero-dev/vite-task-client and have Vitest report this path as ignored.
+        "output": [{ "auto": true }, "!node_modules/.vite/vitest/**"],
+        "untrackedEnv": ["PLAYWRIGHT_HOST_PLATFORM_OVERRIDE"]
+      }
+    },
+    "test-firefox": {
+      "command": "VITEST_BROWSER_DEBUG=false vitest run --browser=firefox",
       "cache": {
         "input": [{ "auto": true }],
         // TODO: Add @voidzero-dev/vite-task-client and have Vitest report this path as ignored.

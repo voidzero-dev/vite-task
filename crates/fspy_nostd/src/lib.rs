@@ -33,6 +33,8 @@ pub mod mm;
 pub mod param;
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 pub mod stdio;
+#[cfg(any(target_os = "linux", target_os = "none"))]
+pub mod thread;
 
 pub use c_str::{CStr, CStrUnit, Fat, OsCStr, Thin, Units, WideCStr};
 pub use error::{Error, Result};
@@ -43,7 +45,9 @@ pub use fd::{BorrowedFd, CWD, OwnedFd, RawFd};
 pub use panic::handle as __panic_handler;
 #[cfg(windows)]
 pub use windows::{
-    BorrowedHandle, OwnedHandle, RawHandle, SecurityAttributes, bool_result, get_module_handle,
+    BorrowedHandle, IsWow64Process2, OwnedHandle, RawHandle, SecurityAttributes, bool_result,
+    current_process, get_is_wow64_process2, get_module_handle, get_proc_address,
+    get_process_machine, is_wow64_process, query_process_image_name,
 };
 #[cfg(windows)]
 #[doc(hidden)]

@@ -344,7 +344,7 @@ pub fn load_package_graph(
 
     let mut has_root_package = false;
     for package_json_path in member_globs.get_package_json_paths(&*workspace_root.path)? {
-        let package_json_path: Arc<AbsolutePath> = package_json_path.clone().into();
+        let package_json_path: Arc<AbsolutePath> = package_json_path.into();
         let package_json: PackageJson =
             serde_json::from_slice(strip_bom(&fs::read(&*package_json_path)?)).map_err(|e| {
                 Error::SerdeJson { file_path: Arc::clone(&package_json_path), serde_json_error: e }

@@ -1,0 +1,29 @@
+// run --bail nested-plain
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "nested-plain"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Expanded": {
+                "graph": [
+                  {
+                    "key": [
+                      "<workspace>/",
+                      "build"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

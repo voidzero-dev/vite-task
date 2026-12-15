@@ -60,3 +60,20 @@ fn readlinkat_returns_the_initialized_target() {
 
     assert_eq!(target, std::fs::read_link("/proc/self/exe").unwrap().as_os_str().as_bytes());
 }
+
+#[test]
+fn faccessat_checks_execute_permission() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"").unwrap();
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is NUL-terminated and lives for the calls.
+    let c_path = unsafe { crate::CStr::<crate::Thin>::from_ptr(c_path.as_ptr().cast()) };
+
+    assert_eq!(super::faccessat(crate::CWD, c_path, super::AccessFlags::empty()), Ok(()));
+    assert_eq!(super::faccessat(crate::CWD, c_path, super::AccessFlags::X_OK), Err(Error::ACCES));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(super::faccessat(crate::CWD, c_path, super::AccessFlags::X_OK), Ok(()));
+}
