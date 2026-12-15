@@ -78,6 +78,9 @@ pub struct Task {
     /// The task name, from `vite.config.*` or a `package.json` script.
     pub name: Str,
 
+    /// Where the task is defined.
+    pub source: Source,
+
     /// The directory the command runs in, when the task's `cwd` setting changes it. It is
     /// absolute when it's outside the workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,6 +95,18 @@ pub struct Task {
     /// Absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<Str>,
+}
+
+/// Where a task is defined.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Source {
+    /// A task in `run.tasks` in the package's `vite.config.*`.
+    Config,
+
+    /// A script in the package's `package.json`.
+    Script,
 }
 
 /// A string, or an array of strings that run one after another. A single command is

@@ -6,10 +6,10 @@ mod schema;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub use document::TaskGraph;
-use document::{Command, Package, Task};
+use document::{Command, Package, Source, Task};
 use petgraph::visit::{EdgeRef as _, IntoNodeReferences as _};
 pub use schema::schema_url;
-use vt_graph::{IndexedTaskGraph, TaskGraphLoadError};
+use vt_graph::{IndexedTaskGraph, TaskGraphLoadError, TaskSource};
 use vt_path::AbsolutePath;
 use vt_str::Str;
 use vt_workspace::{DependencyType, PackageNodeIndex};
@@ -71,6 +71,10 @@ pub async fn build(
             Task {
                 package,
                 name: task.id.task_name.clone(),
+                source: match task.source {
+                    TaskSource::TaskConfig => Source::Config,
+                    TaskSource::PackageJsonScript => Source::Script,
+                },
                 cwd,
                 command: Command::new(&task.resolved_config.commands),
                 depends_on,
