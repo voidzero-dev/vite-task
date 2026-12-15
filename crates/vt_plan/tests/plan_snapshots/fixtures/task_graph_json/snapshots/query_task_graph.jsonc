@@ -32,6 +32,7 @@
     "ci": {
       "package": ".",
       "name": "ci",
+      "source": "config",
       "command": [
         "vt run -r lint",
         "vt run -r build"
@@ -40,16 +41,19 @@
     "packages/a%23b%25c#x%23y": {
       "package": "packages/a#b%c",
       "name": "x#y",
+      "source": "script",
       "command": "echo x"
     },
     "packages/ui#build": {
       "package": "packages/ui",
       "name": "build",
+      "source": "script",
       "command": "tsdown"
     },
     "packages/web#build": {
       "package": "packages/web",
       "name": "build",
+      "source": "config",
       "command": "vite build",
       "dependsOn": [
         "packages/ui#build"
@@ -58,6 +62,7 @@
     "packages/web#deploy": {
       "package": "packages/web",
       "name": "deploy",
+      "source": "config",
       "cwd": "packages/web/infra",
       "command": "wrangler deploy",
       "dependsOn": [
@@ -67,6 +72,7 @@
     "packages/web#lint": {
       "package": "packages/web",
       "name": "lint",
+      "source": "config",
       "command": "oxlint"
     }
   }

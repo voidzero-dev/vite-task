@@ -74,15 +74,26 @@ export default defineConfig({
     "packages/ui": { "name": "@acme/ui" }
   },
   "tasks": {
-    "apps/web#build": { "package": "apps/web", "name": "build", "command": "vite build" },
+    "apps/web#build": {
+      "package": "apps/web",
+      "name": "build",
+      "source": "config",
+      "command": "vite build"
+    },
     "apps/web#deploy": {
       "package": "apps/web",
       "name": "deploy",
+      "source": "config",
       "cwd": "apps/web/infra",
       "command": "wrangler deploy",
       "dependsOn": ["apps/web#build"]
     },
-    "packages/ui#build": { "package": "packages/ui", "name": "build", "command": "tsdown" }
+    "packages/ui#build": {
+      "package": "packages/ui",
+      "name": "build",
+      "source": "config",
+      "command": "tsdown"
+    }
   }
 }
 ```
@@ -147,6 +158,12 @@ type TaskGraph = {
 
       /** The task name, from `vite.config.*` or a `package.json` script. */
       name: string;
+
+      /**
+       * Where the task is defined: `"config"` for a task in `run.tasks` in the package's
+       * `vite.config.*`, `"script"` for a script in its `package.json`.
+       */
+      source: 'config' | 'script';
 
       /** The directory the command runs in, when the task's `cwd` setting changes it. */
       cwd?: string;
