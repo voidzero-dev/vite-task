@@ -39,8 +39,8 @@ impl<'a> ExecResolveConfig<'a> {
     }
 
     /// Resolves relative paths in `cwd`, the working directory the exec runs
-    /// in, rather than this process's: the program and a relative `#!`
-    /// interpreter.
+    /// in, rather than this process's: the program, a relative `#!`
+    /// interpreter, and on Linux a relative ELF interpreter.
     #[must_use]
     pub const fn with_cwd(self, cwd: BorrowedFd<'a>) -> Self {
         Self { cwd, ..self }
@@ -137,8 +137,10 @@ impl<A: Allocator + Clone> Exec<A> {
     /// - the program is empty, or is not found in PATH (`ENOENT`);
     /// - the program cannot be accessed or read (`EACCES`, `EISDIR`, `EIO`);
     /// - the shebang line is malformed (`ENOEXEC`);
-    /// - on Linux, the program is not an ELF image the launcher can load
-    ///   (`ENOEXEC`).
+    /// - on Linux, the program is not an ELF image the launcher can load, or
+    ///   its program headers or `PT_INTERP` are malformed (`ENOEXEC`);
+    /// - on Linux, its ELF interpreter cannot be opened for exec (`ENOENT`,
+    ///   `EACCES`, ...) or is not a native ELF file (`ELIBBAD`).
     pub fn resolve(
         &mut self,
         mut on_path_read: impl FnMut(&[u8]),

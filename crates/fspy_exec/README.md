@@ -16,6 +16,7 @@ When an exec under fspy resolves or fails differently from the same exec untrack
 - `binfmt_misc` handlers are not modelled. A file only such a handler could run fails with `ENOEXEC`. Support would belong in this crate.
 - On Linux, a `#!` interpreter is not checked the way the kernel checks it. One that is not executable or not a regular file is still run or fails with another errno, where the kernel fails with `EACCES`, and one that is itself a `#!` script fails with `ENOEXEC`, where the kernel runs it.
 - On Linux, only files the launcher can load succeed: native little-endian ELF64 `ET_EXEC` or `ET_DYN`, or a `#!` script whose interpreter is one. Others, such as 32-bit compat binaries, fail with `ENOEXEC`.
+- On Linux, the launcher reads the program and its ELF interpreter to load them, so either one being executable but not readable fails with `EACCES`, where the kernel, which needs only exec permission, runs it.
 
 ## Constraints
 

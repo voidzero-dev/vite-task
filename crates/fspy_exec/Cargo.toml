@@ -12,6 +12,11 @@ fspy_nostd_alloc = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
 elf = { workspace = true }
+linux-raw-sys = { workspace = true, features = ["errno", "no_std"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
