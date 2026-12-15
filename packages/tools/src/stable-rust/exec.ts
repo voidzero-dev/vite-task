@@ -26,8 +26,13 @@ export function run(
 }
 
 /** Runs `command` and returns its standard output, exiting if it fails. */
-export function output(command: string, args: readonly string[]): string {
+export function output(
+  command: string,
+  args: readonly string[],
+  options: Pick<SpawnSyncOptions, 'cwd'> = {},
+): string {
   const result = spawnSync(command, args, {
+    ...options,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'inherit'],

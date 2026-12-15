@@ -15,6 +15,10 @@ export interface ArtifactDep {
   crate: string;
   /** What the build script picks it by. */
   key: string;
+  /** The glibc version cargo-zigbuild links against, appended to the target. */
+  glibc?: string;
+  /** Replaces the rustflags from Cargo configuration. */
+  rustflags?: string;
 }
 
 /**
@@ -31,14 +35,40 @@ function preload(
   return { build, package: cratePackage, target, file, crate: 'fspy', key: archOs };
 }
 
+/**
+ * vt's Node addon. It links against the target's C library, so vt picks it
+ * by the whole target that vt is built for.
+ */
+function napiClient(
+  build: readonly string[],
+  target: string,
+  file: string,
+  options: Pick<ArtifactDep, 'glibc' | 'rustflags'> = {},
+): ArtifactDep {
+  return { build, package: 'vt_client_napi', target, file, crate: 'vt', key: target, ...options };
+}
+
+// The oldest glibc that this repository's CI builds for.
+const glibc = '2.17';
+// Node addons on musl link musl dynamically, as musl Node does. Replacing the
+// rustflags also drops the musl linker wrapper in .cargo/config.toml, which
+// links with the host `cc` on Linux, so cargo-zigbuild's zig links instead.
+const musl = { rustflags: '-C target-feature=-crt-static' };
+
 export const artifactDeps: Readonly<Record<string, readonly ArtifactDep[]>> = {
   linux: [
     preload(['build'], 'x86_64-unknown-none', 'fspy_preload_linux', 'x86_64-linux'),
     preload(['build'], 'aarch64-unknown-none-softfloat', 'fspy_preload_linux', 'aarch64-linux'),
+    napiClient(['zigbuild'], 'x86_64-unknown-linux-gnu', 'libvt_client_napi.so', { glibc }),
+    napiClient(['zigbuild'], 'aarch64-unknown-linux-gnu', 'libvt_client_napi.so', { glibc }),
+    napiClient(['zigbuild'], 'x86_64-unknown-linux-musl', 'libvt_client_napi.so', musl),
+    napiClient(['zigbuild'], 'aarch64-unknown-linux-musl', 'libvt_client_napi.so', musl),
   ],
   macos: [
     preload(['build'], 'aarch64-apple-darwin', 'libfspy_preload_macos.dylib', 'aarch64-macos'),
     preload(['build'], 'x86_64-apple-darwin', 'libfspy_preload_macos.dylib', 'x86_64-macos'),
+    napiClient(['build'], 'aarch64-apple-darwin', 'libvt_client_napi.dylib'),
+    napiClient(['build'], 'x86_64-apple-darwin', 'libvt_client_napi.dylib'),
   ],
   // Cross-compiled with cargo-xwin.
   windows: [
@@ -54,6 +84,8 @@ export const artifactDeps: Readonly<Record<string, readonly ArtifactDep[]>> = {
       'fspy_preload_windows.dll',
       'aarch64-windows',
     ),
+    napiClient(['xwin', 'build'], 'x86_64-pc-windows-msvc', 'vt_client_napi.dll'),
+    napiClient(['xwin', 'build'], 'aarch64-pc-windows-msvc', 'vt_client_napi.dll'),
   ],
 };
 

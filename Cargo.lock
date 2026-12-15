@@ -5181,6 +5181,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "supports-color 3.0.2",
  "tar",
  "tempfile",

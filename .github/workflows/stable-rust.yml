@@ -1,17 +1,18 @@
 name: Stable Rust tag
 
-# Building fspy from source needs nightly Cargo for its artifact dependencies.
-# This makes a commit on main usable with stable Rust: it builds the preloads
-# from <commit> and pushes the tag `stable-rust-<commit>`, which points at a
-# commit on top of <commit>, on no branch, that removes fspy's artifact
-# dependencies and lists the preloads in crates/fspy/prebuilt.txt. The preloads
-# are assets of the tag's GitHub Release, where fspy's build script downloads
-# them from. Before pushing, every supported target builds a crate that depends
-# on the tag with stable Rust, using this run's preloads, and checks that fspy
-# tracks a file it reads. Pull requests with the `ci: stable-rust` label run
-# everything but the push. The scripts in packages/tools/src/stable-rust use
-# only Node's built-in modules, so the jobs set up Node without installing
-# packages. See crates/fspy/README.md.
+# Building fspy and vt from source needs nightly Cargo for their artifact
+# dependencies: fspy's preloads and vt's Node addon. This makes a commit on
+# main usable with stable Rust: it builds those from <commit> and pushes the
+# tag `stable-rust-<commit>`, which points at a commit on top of <commit>, on
+# no branch, that removes the artifact dependencies and lists the prebuilt
+# files in crates/fspy/prebuilt.txt and crates/vt/prebuilt.txt. The files are
+# assets of the tag's GitHub Release, where the build scripts download them
+# from. Before pushing, every supported target builds a crate that depends on
+# fspy and vt at the tag with stable Rust, using this run's files, checks that
+# fspy tracks a file it reads, and loads vt's addon in Node. Pull requests
+# with the `ci: stable-rust` label run everything but the push. The scripts in
+# packages/tools/src/stable-rust use only Node's built-in modules, so the jobs
+# set up Node without installing packages. See README.md.
 
 on:
   workflow_dispatch:
@@ -90,13 +91,20 @@ jobs:
     strategy:
       matrix:
         include:
+          # vt's addon links against the target's C library: cargo-zigbuild
+          # links it against an old glibc, or musl.
           - os: linux
             runner: namespace-profile-linux-x64-default
+            targets: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+            tool: cargo-zigbuild
           - os: macos
             runner: namespace-profile-mac-default
+            targets: x86_64-apple-darwin
           # Cross-compiled with cargo-xwin, like `build-windows-tests` in ci.yml.
           - os: windows
             runner: namespace-profile-linux-x64-default
+            targets: x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+            tool: cargo-xwin
     runs-on: ${{ matrix.runner }}
     env:
       XWIN_ACCEPT_LICENSE: '1'
@@ -108,22 +116,25 @@ jobs:
           submodules: ${{ matrix.os == 'windows' }}
           persist-credentials: false
 
-      # No cache: the preloads that the tag's Release gets build from scratch.
+      # No cache: the files that the tag's Release gets build from scratch.
       - uses: oxc-project/setup-rust@3d6fb132fbe7cdcb66bf8ec193911c2945369d12 # v1.0.17
         with:
           restore-cache: false
           components: ${{ matrix.os == 'windows' && 'llvm-tools' || '' }}
 
-      - if: matrix.os == 'macos'
-        run: rustup target add x86_64-apple-darwin
+      - run: |
+          read -ra targets <<<"$TARGETS"
+          rustup target add "${targets[@]}"
+        env:
+          TARGETS: ${{ matrix.targets }}
 
-      - if: matrix.os == 'windows'
-        run: rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
-
-      - if: matrix.os == 'windows'
+      - if: matrix.tool
         uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
         with:
-          tool: cargo-xwin
+          tool: ${{ matrix.tool }}
+
+      - if: matrix.os == 'linux'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -203,10 +214,19 @@ jobs:
           # Runs under Rosetta.
           - target: x86_64-apple-darwin
             runner: namespace-profile-mac-default
+            node-architecture: x64
           - target: x86_64-pc-windows-msvc
             runner: namespace-profile-windows-4c-8g
           - target: aarch64-pc-windows-msvc
             runner: windows-11-arm
+          # The check loads vt's addon in Node, so musl targets run it in
+          # Alpine, whose Node uses musl.
+          - target: x86_64-unknown-linux-musl
+            runner: namespace-profile-linux-x64-default
+            alpine: true
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            alpine: true
     runs-on: ${{ matrix.runner }}
     env:
       TAG: ${{ needs.plan.outputs.tag }}
@@ -234,17 +254,37 @@ jobs:
           path: ${{ runner.temp }}/prebuilt
 
       # Unlike a plain `rustup` step, also installs rustup on runners without it.
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - if: ${{ !matrix.alpine }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - if: ${{ !matrix.alpine }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
+          architecture: ${{ matrix.node-architecture }}
           package-manager-cache: false
 
-      - run: node packages/tools/src/stable-rust/check.ts . "$TAG" "$RUNNER_TEMP/prebuilt" "$TARGET"
+      - if: ${{ !matrix.alpine }}
+        run: node packages/tools/src/stable-rust/check.ts . "$TAG" "$RUNNER_TEMP/prebuilt" "$TARGET"
+
+      # In Docker rather than a job container: JavaScript actions can't run in
+      # Alpine containers on arm64 runners. The packages are the ones the musl
+      # job in ci.yml installs to build the workspace, and the rustflags are
+      # the ones vite-plus builds its musl Node addons with.
+      - if: ${{ matrix.alpine }}
+        run: |
+          docker run --rm --volume "$PWD:/repo" --volume "$RUNNER_TEMP/prebuilt:/prebuilt" \
+            --workdir /repo --env TAG --env TARGET node:25-alpine3.21 sh -euc '
+              apk add --no-cache bash curl gcc g++ git musl-dev
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs |
+                sh -s -- -y --profile minimal --default-toolchain stable
+              git config --global --add safe.directory /repo
+              export PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=-crt-static"
+              node packages/tools/src/stable-rust/check.ts . "$TAG" /prebuilt "$TARGET"
+            '
 
   push:
     name: Push tag

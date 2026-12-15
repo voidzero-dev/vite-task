@@ -4,6 +4,8 @@
 use std::{env, fs, path::Path};
 
 use fspy::PathAccess;
+// Building vt embeds the tag's prebuilt addon; check.ts loads it in Node.
+use vt as _;
 
 fn main() {
     if let Some(path) = env::args_os().nth(1) {
