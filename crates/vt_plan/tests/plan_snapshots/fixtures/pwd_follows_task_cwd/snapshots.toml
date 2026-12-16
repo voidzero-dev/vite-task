@@ -16,6 +16,11 @@ args = ["run", "a#where"]
 env = { PWD = "/caller" }
 
 [[plan]]
+name = "workspace_root_package_task"
+args = ["run", "where-root"]
+env = { PWD = "/caller" }
+
+[[plan]]
 name = "task_cwd_option"
 args = ["run", "where-sub"]
 cwd = "packages/a"
