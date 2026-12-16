@@ -1,0 +1,12 @@
+{
+  "tasks": {
+    "tracked": {
+      "command": "node -e \"process.stdout.write(require('child_process').execFileSync('./print-name'))\"",
+      "cache": true
+    },
+    "untracked": {
+      "command": "node -e \"process.stdout.write(require('child_process').execFileSync('./print-name'))\"",
+      "cache": false
+    }
+  }
+}

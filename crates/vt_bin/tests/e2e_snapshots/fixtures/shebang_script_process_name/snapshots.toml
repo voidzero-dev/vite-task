@@ -1,0 +1,10 @@
+[[e2e]]
+name = "shebang_script_process_name"
+comment = """
+The task runs a `#!/bin/sh` script that prints its process name from `/proc/<pid>/stat`. The kernel names the process after the script, not its interpreter, and does so whether or not the task is tracked.
+"""
+# Linux only: macOS names a script's process after its interpreter, and
+# Windows has no `#!` scripts.
+cfg = 'target_os = "linux"'
+ignore = true
+steps = [["vt", "run", "untracked"], ["vt", "run", "tracked"]]
