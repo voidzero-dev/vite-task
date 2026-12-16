@@ -1,0 +1,9 @@
+# <key> <sha256> <url> of each prebuilt file; see build.rs.
+x86_64-unknown-linux-gnu 4c58cb8424dc6df4338b2752a871df68c21a566d7551730ca717145138cedc1d https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/vt-client-napi-x86_64-linux-gnu.node
+aarch64-unknown-linux-gnu 96f5efb6a54c64cffb680b9098af19033eaf180393b1eb7262ab832d90379dd6 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/vt-client-napi-aarch64-linux-gnu.node
+x86_64-unknown-linux-musl eb1373813ff1cb9a5aa0fe56650ddbb58b6b25f9083c83d608d97fee6ce6ff45 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/vt-client-napi-x86_64-linux-musl.node
+aarch64-unknown-linux-musl 857620a87a087a06f04560146e69a645e25608d6785ef56220f8ae18b078b97b https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/vt-client-napi-aarch64-linux-musl.node
+aarch64-apple-darwin f0bf9be39d6ddf0f6d648a40cff30aedbe66f8909bdc9c851e6f16d606665a35 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/vt-client-napi-aarch64-macos.node
+x86_64-apple-darwin 9c198b725383fcad0284f32bbc8a1ac4ac0f29567df020efd1d828450b8afb03 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/vt-client-napi-x86_64-macos.node
+x86_64-pc-windows-msvc a4edb82e40ef04bd4e781c4c9bb5de8d7e2ed480f7759cbfd1004cad4fb264df https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/vt-client-napi-x86_64-windows.node
+aarch64-pc-windows-msvc ecbc5ee217ac228fea069f5f35249a967ba9ddf9050f9d7185d3307197fe228f https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/vt-client-napi-aarch64-windows.node

@@ -1,0 +1,7 @@
+# <key> <sha256> <url> of each prebuilt file; see build.rs.
+x86_64-linux 7bce208b4c1a97fa008070862d3411d40d970f9885eb267aa5fe22e7989ae202 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/fspy-preload-x86_64-linux
+aarch64-linux ec0ece4030e1ae1cb9f4dbc37a70db2d06aca9f80979db856642da6ccdb1153c https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/fspy-preload-aarch64-linux
+aarch64-macos b5ab8bcba4b9283aaeeb2b48721399b2695882236421a0b789fd319b583c6ac0 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/fspy-preload-aarch64-macos.dylib
+x86_64-macos 51a66f984df1b6c6aa97a71b27b68ee5ae64ec87a1085e8a19dd400642047a57 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/fspy-preload-x86_64-macos.dylib
+x86_64-windows 43a909303bcafebfc2403f5be9c17d1d61ad5ae5d00361a115038fd9f476b180 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/fspy-preload-x86_64-windows.dll
+aarch64-windows 8aede02fb229b57c3f633f484d33218d4b263fdab6a82d35287d28b1d7b84931 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-1411dfa45bea832a8b90e1677d76b5d3f90f7aa5/fspy-preload-aarch64-windows.dll
