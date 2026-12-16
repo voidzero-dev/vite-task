@@ -791,7 +791,7 @@ impl<'a> Session<'a> {
         let outcome = execute::execute_spawn(
             Box::new(plain_reporter),
             &spawn_execution,
-            cache,
+            Some(cache),
             &self.workspace_path,
             &self.cache_path,
             self.program_name.as_str(),

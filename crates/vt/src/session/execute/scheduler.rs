@@ -48,7 +48,7 @@ struct ExecutionContext<'a> {
     /// Wrapped in `RefCell` for shared access from concurrent task futures.
     reporter: &'a RefCell<Box<dyn GraphExecutionReporter>>,
     /// The execution cache for looking up and storing cached results.
-    cache: &'a ExecutionCache,
+    cache: Option<&'a ExecutionCache>,
     /// Workspace root that relative paths in cache entries (inputs, outputs,
     /// archives) are resolved against.
     workspace_root: &'a Arc<AbsolutePath>,
@@ -348,7 +348,7 @@ impl Session<'_> {
 
         let execution_context = ExecutionContext {
             reporter: &reporter,
-            cache,
+            cache: Some(cache),
             workspace_root: &self.workspace_path,
             cache_dir: &self.cache_path,
             program_name: self.program_name.as_str(),
