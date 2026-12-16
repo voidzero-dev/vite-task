@@ -47,7 +47,9 @@ struct ExecutionContext<'a> {
     /// The graph-level reporter, used to create leaf reporters via `new_leaf_execution()`.
     /// Wrapped in `RefCell` for shared access from concurrent task futures.
     reporter: &'a RefCell<Box<dyn GraphExecutionReporter>>,
-    /// The execution cache for looking up and storing cached results.
+    /// The execution cache for looking up and storing cached results. `None`
+    /// when no leaf in the graph has cache metadata: the cache isn't opened
+    /// then (see [`graph_uses_cache`]).
     cache: Option<&'a ExecutionCache>,
     /// Workspace root that relative paths in cache entries (inputs, outputs,
     /// archives) are resolved against.
@@ -304,7 +306,8 @@ impl ExecutionContext<'_> {
 impl Session<'_> {
     /// Execute an execution graph, reporting events through the provided reporter builder.
     ///
-    /// Cache is initialized only if any leaf execution needs it. The reporter is built
+    /// Cache is initialized only if any leaf execution needs it (see
+    /// [`graph_uses_cache`]). The reporter is built
     /// after cache initialization, so cache errors are reported directly to stderr
     /// without involving the reporter at all.
     ///
@@ -335,20 +338,24 @@ impl Session<'_> {
         // Initialize cache before building the reporter. Cache errors are reported
         // directly to stderr and cause an early exit, keeping the reporter flow clean
         // (the reporter's `finish()` no longer accepts graph-level error messages).
-        let cache = match self.cache() {
-            Ok(cache) => cache,
-            #[expect(clippy::print_stderr, reason = "cache init errors bypass the reporter")]
-            Err(err) => {
-                eprintln!("Failed to initialize cache: {err}");
-                return Err(ExitStatus::FAILURE);
+        let cache = if graph_uses_cache(&execution_graph) {
+            match self.cache() {
+                Ok(cache) => Some(cache),
+                #[expect(clippy::print_stderr, reason = "cache init errors bypass the reporter")]
+                Err(err) => {
+                    eprintln!("Failed to initialize cache: {err}");
+                    return Err(ExitStatus::FAILURE);
+                }
             }
+        } else {
+            None
         };
 
         let reporter = RefCell::new(builder.build());
 
         let execution_context = ExecutionContext {
             reporter: &reporter,
-            cache: Some(cache),
+            cache,
             workspace_root: &self.workspace_path,
             cache_dir: &self.cache_path,
             program_name: self.program_name.as_str(),
@@ -366,20 +373,36 @@ impl Session<'_> {
         // Nested graphs share the cache, so this waits for their uploads too.
         // After Ctrl-C, the uploads are cancelled without a message.
         let mut reporter = reporter.into_inner();
-        let hide_pending_uploads =
-            self.envs.contains_key(EnvName::from_ref(OsStr::new(HIDE_PENDING_UPLOADS_ENV)));
-        if !interrupt_token.is_cancelled()
-            && let Some(pending) = NonZeroUsize::new(cache.pending_uploads())
-        {
-            if !hide_pending_uploads {
-                reporter.uploads_pending(pending);
+        if let Some(cache) = cache {
+            let hide_pending_uploads =
+                self.envs.contains_key(EnvName::from_ref(OsStr::new(HIDE_PENDING_UPLOADS_ENV)));
+            if !interrupt_token.is_cancelled()
+                && let Some(pending) = NonZeroUsize::new(cache.pending_uploads())
+            {
+                if !hide_pending_uploads {
+                    reporter.uploads_pending(pending);
+                }
+                vt_pty_terminal_test_client::mark_milestone("uploads-pending");
             }
-            vt_pty_terminal_test_client::mark_milestone("uploads-pending");
+            cache.wait_for_uploads(&interrupt_token).await;
         }
-        cache.wait_for_uploads(&interrupt_token).await;
 
         // Leaf-level errors, non-zero exit statuses, and failed uploads are
         // tracked internally by the reporter.
         reporter.finish()
     }
+}
+
+/// Whether a spawn in the graph, or in a graph nested in it, has cache
+/// metadata, so that its execution reads or writes the cache.
+///
+/// Without such a spawn, [`Session::execute_graph`] doesn't open the cache. An
+/// open cache database would stay open while the tasks run, and on Windows a
+/// task then can't delete the folder that holds it, such as `node_modules`.
+fn graph_uses_cache(graph: &ExecutionGraph) -> bool {
+    graph.graph.node_weights().flat_map(|task| &task.items).any(|item| match &item.kind {
+        ExecutionItemKind::Expanded(nested) => graph_uses_cache(nested),
+        ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn)) => spawn.cache_metadata.is_some(),
+        ExecutionItemKind::Leaf(LeafExecutionKind::InProcess(_)) => false,
+    })
 }
