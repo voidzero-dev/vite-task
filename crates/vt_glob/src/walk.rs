@@ -7,8 +7,8 @@
 //! Backed by `globstar-walk`, which starts at each pattern's literal head and
 //! skips folders no include pattern can reach. An exclude pattern leaves out
 //! the paths it matches, not what is below them: `src/.hidden` keeps
-//! `src/.hidden/a.ts`. One that ends in `/**` leaves out a folder whole, so the
-//! walk skips the folder unread.
+//! `src/.hidden/a.ts`. One that matches everything below a folder, as
+//! `dist/**` does, leaves out the folder whole, so the walk skips it unread.
 //!
 //! Symlinks are not followed: a link is yielded as itself and a link to a
 //! folder is not walked into. A path a pattern spells out is the exception:
@@ -64,7 +64,7 @@ pub struct PathGlobWalk {
     /// The root, when the walk spells it otherwise (with a `.` or a `..`): the
     /// paths it yields are rebuilt under it.
     rebase: Option<AbsolutePathBuf>,
-    /// The union of the exclude patterns the walk does not leave out itself,
+    /// The union of the exclude patterns the walker would read otherwise,
     /// matched on each path it yields.
     exclude: Option<Glob>,
 }
@@ -81,15 +81,15 @@ impl PathGlobWalk {
         exclude: impl IntoIterator<Item = &'p str>,
     ) -> Result<Self, PathGlobError> {
         let include = members(include);
-        // A pattern that ends in `/**` excludes the folder it names and all
-        // below, so the walk leaves the folder out unread: each one the walker
-        // reads as written, with no empty or `.` component for it to drop. The
-        // others are matched on each path the walk yields.
-        let (pruned, matched): (Vec<_>, Vec<_>) = exclude.into_iter().partition(|pattern| {
-            pattern.ends_with("/**")
-                && pattern.split('/').all(|component| !matches!(component, "" | "."))
+        // The walker leaves out each entry an ignore entry matches, as an
+        // exclude pattern does, and skips a folder unread when they match
+        // everything below it. It reads an empty, `.` or `..` component
+        // otherwise than `compile` does (`a/` as `a/**`, `./a` as `a`), so a
+        // pattern with one is matched on each path the walk yields instead.
+        let (ignored, matched): (Vec<_>, Vec<_>) = exclude.into_iter().partition(|pattern| {
+            pattern.split('/').all(|component| !matches!(component, "" | "." | ".."))
         });
-        let ignore = members(pruned);
+        let ignore = members(ignored);
         let options = WalkOptions {
             dot: true,
             follow_symlinks: false,
@@ -222,6 +222,9 @@ mod tests {
         let (_dir, root) = workspace(&["dist/a.js", "dist/sub/b.js"]);
         assert_eq!(walk(&root, &["**"], &["dist/**"]), [] as [&str; 0]);
         assert_eq!(walk(&root, &["**"], &["dist/sub"]), ["dist/a.js", "dist/sub/b.js"]);
+        assert_eq!(walk(&root, &["**"], &["dist/s*"]), ["dist/a.js", "dist/sub/b.js"]);
+        assert_eq!(walk(&root, &["**"], &["dist/**/*"]), [] as [&str; 0]);
+        assert_eq!(walk(&root, &["**"], &["./dist/**", "dist/"]), ["dist/a.js", "dist/sub/b.js"]);
         // It names a file as well.
         let (_dir, root) = workspace(&["dist", "keep.js"]);
         assert_eq!(walk(&root, &["**"], &["dist/**"]), ["keep.js"]);

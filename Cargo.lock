@@ -1905,13 +1905,13 @@ dependencies = [
 
 [[package]]
 name = "globstar"
-version = "0.0.8"
-source = "git+https://github.com/shulaoda/globstar?rev=83845ee8da25d71b83be80e4eb9b334f54f7da26#83845ee8da25d71b83be80e4eb9b334f54f7da26"
+version = "0.0.9"
+source = "git+https://github.com/shulaoda/globstar?rev=8625c7d73319c3ccf8cfd694a6a125f90a5f9234#8625c7d73319c3ccf8cfd694a6a125f90a5f9234"
 
 [[package]]
 name = "globstar-walk"
-version = "0.0.8"
-source = "git+https://github.com/shulaoda/globstar?rev=83845ee8da25d71b83be80e4eb9b334f54f7da26#83845ee8da25d71b83be80e4eb9b334f54f7da26"
+version = "0.0.9"
+source = "git+https://github.com/shulaoda/globstar?rev=8625c7d73319c3ccf8cfd694a6a125f90a5f9234#8625c7d73319c3ccf8cfd694a6a125f90a5f9234"
 dependencies = [
  "globstar",
 ]
