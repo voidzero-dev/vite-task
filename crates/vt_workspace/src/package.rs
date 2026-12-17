@@ -1,5 +1,6 @@
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use vt_path::RelativePathBuf;
 use vt_str::Str;
 
 #[derive(Copy, Clone, Debug, Serialize, PartialEq, Eq)]
@@ -8,6 +9,12 @@ pub enum DependencyType {
     Normal,
     Dev,
     Peer,
+}
+
+pub enum DependencyTarget {
+    Name(Str),
+    /// Relative to the package declaring the dependency.
+    Path(RelativePathBuf),
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -46,7 +53,7 @@ impl std::fmt::Debug for PackageJson {
 impl PackageJson {
     pub fn get_workspace_dependencies(
         &self,
-    ) -> impl Iterator<Item = (Str, DependencyType)> + use<'_> {
+    ) -> impl Iterator<Item = (DependencyTarget, DependencyType)> + use<'_> {
         self.dependencies
             .iter()
             .map(|entry| (entry, DependencyType::Normal))
@@ -57,15 +64,17 @@ impl PackageJson {
                     // TODO: support link-workspace-packages: https://pnpm.io/workspaces#workspace-protocol-workspace)
                     return None;
                 };
-                // TODO: support paths: https://github.com/pnpm/pnpm/pull/2972
-                Some((
-                    if let Some((name, _)) = workspace_version.rsplit_once('@') {
-                        name.into()
-                    } else {
-                        key.clone()
-                    },
-                    dep_type,
-                ))
+                // A path can contain `@`, as in `workspace:../@team/lib`.
+                let target = if workspace_version.starts_with("./")
+                    || workspace_version.starts_with("../")
+                {
+                    DependencyTarget::Path(RelativePathBuf::new(workspace_version).ok()?)
+                } else if let Some((name, _)) = workspace_version.rsplit_once('@') {
+                    DependencyTarget::Name(name.into())
+                } else {
+                    DependencyTarget::Name(key.clone())
+                };
+                Some((target, dep_type))
             })
     }
 }

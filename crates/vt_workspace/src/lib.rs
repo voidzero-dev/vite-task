@@ -18,6 +18,7 @@ use wax::{
     walk::{Entry as _, FileIterator as _},
 };
 
+use crate::package::DependencyTarget;
 pub use crate::{
     error::Error,
     package::{DependencyType, PackageJson},
@@ -204,7 +205,8 @@ pub struct PackageInfo {
 
 #[derive(Default)]
 struct PackageGraphBuilder {
-    id_and_deps_by_path: HashMap<RelativePathBuf, (PackageNodeIndex, Vec<(Str, DependencyType)>)>,
+    id_and_deps_by_path:
+        HashMap<RelativePathBuf, (PackageNodeIndex, Vec<(DependencyTarget, DependencyType)>)>,
     name_to_path: HashMap<Str, SmallVec1<[RelativePathBuf; 1]>>,
     graph: DiGraph<PackageInfo, DependencyType, PackageIx>,
 }
@@ -239,32 +241,34 @@ impl PackageGraphBuilder {
     }
 
     fn build(mut self) -> Result<DiGraph<PackageInfo, DependencyType, PackageIx>, Error> {
-        for (id, deps) in self.id_and_deps_by_path.values() {
-            for (dep_name, dep_type) in deps {
-                // Skip dependencies on nameless packages (empty string)
-                // These can't be referenced anyway
-                if dep_name.is_empty() {
-                    continue;
-                }
-
-                // Resolve dependency name to path, then find the node
-                if let Some(dep_paths) = self.name_to_path.get(dep_name)
-                    && let Some((dep_id, _)) = self.id_and_deps_by_path.get(dep_paths.first())
+        for (package_path, (id, deps)) in &self.id_and_deps_by_path {
+            for (target, dep_type) in deps {
+                let dependency = match target {
+                    DependencyTarget::Path(path) => {
+                        let Ok(path) = package_path.join(path).clean() else { continue };
+                        self.id_and_deps_by_path.get(&path)
+                    }
+                    DependencyTarget::Name(name) => {
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let Some(paths) = self.name_to_path.get(name) else { continue };
+                        if let [first, second, ..] = paths.as_slice() {
+                            return Err(Error::DuplicatedPackageName {
+                                name: name.clone(),
+                                path1: first.clone(),
+                                path2: second.clone(),
+                            });
+                        }
+                        self.id_and_deps_by_path.get(paths.first())
+                    }
+                };
+                // Only link workspace members, and never create a self-dependency.
+                if let Some((dep_id, _)) = dependency
+                    && id != dep_id
                 {
-                    if let [dep_path1, dep_path2, ..] = dep_paths.as_slice() {
-                        return Err(Error::DuplicatedPackageName {
-                            name: dep_name.clone(),
-                            path1: dep_path1.clone(),
-                            path2: dep_path2.clone(),
-                        });
-                    }
-                    // Skip self-referential edges: a package listing itself as a dependency
-                    // (e.g. for testing purposes) must not create a cycle in the task graph.
-                    if *id != *dep_id {
-                        self.graph.add_edge(*id, *dep_id, *dep_type);
-                    }
+                    self.graph.add_edge(*id, *dep_id, *dep_type);
                 }
-                // Silently skip if dependency not found - it might be an external package
             }
         }
         Ok(self.graph)
@@ -882,6 +886,60 @@ mod tests {
             }
         }
         assert!(found_edge, "Should have found edge from pkg-b to @scope/pkg-a");
+    }
+
+    #[test]
+    fn workspace_paths_resolve_from_the_dependent_package() {
+        let temp = TempDir::new().unwrap();
+        let root = AbsolutePath::new(temp.path()).unwrap();
+        fs::write(root.join("pnpm-workspace.yaml"), "packages: ['packages/*', 'packages/*/*']")
+            .unwrap();
+        for (dir, manifest) in [
+            (
+                "app",
+                serde_json::json!({
+                    "name": "app",
+                    "dependencies": {
+                        "lib-local": "workspace:../lib",
+                        "core-local": "workspace:../@team/core",
+                        "unrelated": "workspace:../missing",
+                        "self-alias": "workspace:../app"
+                    },
+                    "devDependencies": { "tools": "workspace:./tools" }
+                }),
+            ),
+            ("lib", serde_json::json!({ "name": "lib" })),
+            ("@team/core", serde_json::json!({ "name": "@team/core" })),
+            ("app/tools", serde_json::json!({ "name": "dev-tools" })),
+            // Both names match dependency keys but neither is the requested path.
+            ("decoy", serde_json::json!({ "name": "lib-local" })),
+            ("other", serde_json::json!({ "name": "unrelated" })),
+        ] {
+            let dir = root.join("packages").join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        }
+
+        let graph = discover_package_graph(root).unwrap();
+        let mut edges = graph
+            .edge_references()
+            .map(|edge| {
+                (
+                    graph[edge.source()].path.as_str(),
+                    graph[edge.target()].path.as_str(),
+                    *edge.weight(),
+                )
+            })
+            .collect::<Vec<_>>();
+        edges.sort_unstable_by_key(|edge| edge.1);
+        assert_eq!(
+            edges,
+            [
+                ("packages/app", "packages/@team/core", DependencyType::Normal),
+                ("packages/app", "packages/app/tools", DependencyType::Dev),
+                ("packages/app", "packages/lib", DependencyType::Normal),
+            ]
+        );
     }
 
     #[test]
