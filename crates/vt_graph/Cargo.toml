@@ -24,10 +24,10 @@ tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 url = { workspace = true }
 vec1 = { workspace = true, features = ["serde"] }
+vt_glob = { workspace = true }
 vt_path = { workspace = true }
 vt_str = { workspace = true }
 vt_workspace = { workspace = true }
-wax = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

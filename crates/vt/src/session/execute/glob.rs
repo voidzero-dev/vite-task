@@ -7,12 +7,9 @@
 
 use std::{collections::BTreeMap, fs::File, io, ops::ControlFlow};
 
+use vt_glob::walk::PathGlobWalk;
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
-use wax::{
-    Glob,
-    walk::{Entry as _, FileIterator as _},
-};
 
 /// Walk positive globs (rooted at `root`), filtering with negative globs, and
 /// call `for_each_file` with the absolute path and type of each file or symlink. Stripping
@@ -27,41 +24,23 @@ fn walk_glob_files(
     negative_globs: &std::collections::BTreeSet<Str>,
     mut for_each_file: impl FnMut(AbsolutePathBuf, std::fs::FileType) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
-    if positive_globs.is_empty() {
-        return Ok(());
-    }
-
-    let negatives: Vec<Glob<'static>> = negative_globs
-        .iter()
-        .map(|p| Ok(Glob::new(p.as_str())?.into_owned()))
-        .collect::<anyhow::Result<_>>()?;
-    let negation = wax::any(negatives)?;
-
-    for pattern in positive_globs {
-        let glob = Glob::new(pattern.as_str())?.into_owned();
-        let walk = glob.walk(root.as_path());
-        for entry in walk.not(negation.clone())? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    // WalkError -> io::Error preserves the error kind
-                    let io_err: io::Error = err.into();
-                    if io_err.kind() == io::ErrorKind::NotFound {
-                        continue;
-                    }
-                    return Err(io_err.into());
-                }
-            };
-            let file_type = entry.file_type();
-            if !file_type.is_file() && !file_type.is_symlink() {
-                continue;
-            }
-            let Some(absolute) = AbsolutePathBuf::new(entry.path().to_path_buf()) else {
-                continue; // wax can hand back non-absolute paths in some cases
-            };
-            if for_each_file(absolute, file_type)?.is_break() {
-                return Ok(());
-            }
+    let walk = PathGlobWalk::new(
+        root,
+        positive_globs.iter().map(Str::as_str),
+        negative_globs.iter().map(Str::as_str),
+    )?;
+    for entry in walk {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let file_type = entry.file_type;
+        if !file_type.is_file() && !file_type.is_symlink() {
+            continue;
+        }
+        if for_each_file(entry.path, file_type)?.is_break() {
+            return Ok(());
         }
     }
     Ok(())

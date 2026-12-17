@@ -13,8 +13,15 @@ Two use cases, each with its own module, matcher, and error type:
   Use `EnvGlob` for one literal pattern, or `EnvGlobSet` for a set with
   negation: a `!`-prefixed pattern excludes (e.g. `["VITE_*", "!VITE_SECRET"]`).
 - **`path`** — filesystem **path** matching with gitignore semantics, backed by
-  `wax`. `!`-prefixed patterns negate; first-match-wins, or last-match-wins once
-  any negation is present. Use `PathGlobSet`.
+  `globstar`. `!`-prefixed patterns negate; first-match-wins, or last-match-wins
+  once any negation is present. Use `PathGlobSet` for a set, or `PathGlob` for
+  one pattern. A pattern ending in `/**` also matches the folder it names.
+  `split_prefix` and `escape` split a pattern at its literal head and quote a
+  path for use in one.
+- **`walk`** — walking a folder for the files that path globs select. Use
+  `PathGlobWalk`, backed by `globstar-walk`: it starts at each pattern's literal
+  head, skips folders no pattern can reach or that are excluded whole, and
+  yields symlinks without following them.
 
 Keeping both behind one crate means a change to how, say, env names are matched
 happens in exactly one place and applies everywhere — the runner's cache

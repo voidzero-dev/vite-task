@@ -152,7 +152,7 @@ impl PostRunFingerprint {
     pub fn create(
         inferred_path_reads: &HashMap<RelativePathBuf, PathRead>,
         rebuildable: &Rebuildable,
-        input_negative_globs: &PathGlobSet<'_>,
+        input_negative_globs: &PathGlobSet,
         ignored_inputs: &FxHashSet<RelativePathBuf>,
         base_dir: &AbsolutePath,
         cache_root: Option<&RelativePath>,
@@ -229,7 +229,7 @@ impl PostRunFingerprint {
     pub fn input_changes(
         &self,
         base_dir: &AbsolutePath,
-        input_negative_globs: &PathGlobSet<'_>,
+        input_negative_globs: &PathGlobSet,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
     ) -> Vec<anyhow::Result<Change>> {
@@ -535,7 +535,7 @@ fn ignored_input_names<'a>(
 fn leave_out_excluded_entries(
     listing: &mut DirListing,
     dir: &RelativePath,
-    input_negative_globs: &PathGlobSet<'_>,
+    input_negative_globs: &PathGlobSet,
     cache_root: Option<&RelativePath>,
 ) {
     let DirListing { entries, ignored_entries } = listing;
@@ -551,7 +551,7 @@ fn leave_out_excluded_entries(
             && !ignored_entries.contains(name)
             && (input_negative_globs.is_empty()
                 || !RelativePathBuf::new(name.as_str())
-                    .is_ok_and(|name| input_negative_globs.is_match(dir.join(name))))
+                    .is_ok_and(|name| input_negative_globs.is_match(dir.join(name).as_str())))
     });
 }
 
@@ -1265,7 +1265,7 @@ mod tests {
         // `pkg/out/**` matches `pkg/out` itself, `pkg/gen/*` only what is in
         // `pkg/gen`. The tool reported `pkg/tool.log`, which is there, and
         // `pkg/.cache`, which isn't, as ignored inputs.
-        let input_negative_globs = PathGlobSet::new(&["pkg/out/**", "pkg/gen/*"]).unwrap();
+        let input_negative_globs = PathGlobSet::new(["pkg/out/**", "pkg/gen/*"]).unwrap();
         let ignored_inputs =
             FxHashSet::from_iter([rel("pkg/tool.log"), rel("pkg/.cache"), rel("other/x")]);
         let path_reads = HashMap::from([(rel("pkg"), PathRead { read_dir_entries: true })]);

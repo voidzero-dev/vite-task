@@ -391,7 +391,6 @@ impl IndexedPackageGraph {
             }
 
             PackageNamePattern::Glob(glob) => {
-                use wax::Program as _;
                 for (pkg_name, indices) in &self.indices_by_name {
                     if glob.is_match(pkg_name.as_str()) {
                         out.extend(indices.iter().copied());
@@ -433,11 +432,10 @@ impl IndexedPackageGraph {
                 }
             }
             DirectoryPattern::Glob { base, pattern } => {
-                use wax::Program as _;
                 for idx in self.graph.node_indices() {
                     let pkg_path = &self.graph[idx].absolute_path;
-                    if let Ok(remainder) = pkg_path.as_path().strip_prefix(base.as_path())
-                        && pattern.is_match(remainder)
+                    if let Ok(Some(remainder)) = pkg_path.strip_prefix(base)
+                        && pattern.is_match(remainder.as_str())
                     {
                         out.insert(idx);
                     }

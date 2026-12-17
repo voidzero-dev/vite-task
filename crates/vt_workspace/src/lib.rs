@@ -10,13 +10,9 @@ use petgraph::graph::{DefaultIx, DiGraph, EdgeIndex, IndexType, NodeIndex};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Deserialize;
 use vec1::smallvec_v1::SmallVec1;
-use vt_glob::path::PathGlobSet;
+use vt_glob::{path::PathGlobSet, walk::PathGlobWalk};
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePath, RelativePathBuf};
 use vt_str::Str;
-use wax::{
-    Glob,
-    walk::{Entry as _, FileIterator as _},
-};
 
 pub use crate::{
     error::Error,
@@ -167,27 +163,26 @@ impl WorkspaceMemberGlobs {
         }
         let glob_patterns = if has_negated { Some(PathGlobSet::new(&all)?) } else { None };
 
-        // TODO: parallelize this
-        for inclusion in inclusions {
-            let glob = Glob::new(&inclusion)?;
-            for entry in
-                glob.walk(workspace_root.as_path().to_path_buf()).not("**/node_modules/**")?
-            {
-                let Ok(entry) = entry else {
-                    continue;
-                };
+        let walk = PathGlobWalk::new(
+            workspace_root,
+            inclusions.iter().map(Str::as_str),
+            ["**/node_modules/**"],
+        )?;
+        for entry in walk {
+            let Ok(entry) = entry else {
+                continue;
+            };
 
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-
-                if let Some(glob_patterns) = glob_patterns.as_ref()
-                    && !glob_patterns.is_match(entry.to_candidate_path().as_ref())
-                {
-                    continue;
-                }
-                package_json_paths.insert(AbsolutePathBuf::new(entry.into_path()).unwrap());
+            if !entry.file_type.is_file() {
+                continue;
             }
+
+            if let Some(glob_patterns) = glob_patterns.as_ref()
+                && !glob_patterns.is_match(&entry.relative)
+            {
+                continue;
+            }
+            package_json_paths.insert(entry.path);
         }
         let mut package_json_paths = package_json_paths.into_iter().collect::<Vec<_>>();
         package_json_paths.sort_unstable();

@@ -225,7 +225,7 @@ pub(super) async fn update_cache(
 fn observe_fspy(
     #[cfg(fspy)] path_accesses: Option<&fspy::PathAccessIterable>,
     metadata: &CacheMetadata,
-    fspy: Option<&super::FspyTracking<'_>>,
+    fspy: Option<&super::FspyTracking>,
     ignored_input_rels: &FxHashSet<RelativePathBuf>,
     ignored_output_rels: &FxHashSet<RelativePathBuf>,
     workspace_root: &AbsolutePath,
