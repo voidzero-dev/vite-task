@@ -233,11 +233,15 @@ mod tests {
             let _ = directory;
             std::os::unix::fs::symlink(target, link.as_path()).unwrap();
         }
+        // Windows resolves a link's target with `\` only.
         #[cfg(windows)]
-        if directory {
-            std::os::windows::fs::symlink_dir(target, link.as_path()).unwrap();
-        } else {
-            std::os::windows::fs::symlink_file(target, link.as_path()).unwrap();
+        {
+            let target = target.replace('/', "\\");
+            if directory {
+                std::os::windows::fs::symlink_dir(target, link.as_path()).unwrap();
+            } else {
+                std::os::windows::fs::symlink_file(target, link.as_path()).unwrap();
+            }
         }
     }
 
