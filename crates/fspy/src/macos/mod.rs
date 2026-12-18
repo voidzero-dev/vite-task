@@ -1,6 +1,6 @@
 mod macos_artifacts;
 
-use std::io;
+use std::{io, os::unix::ffi::OsStrExt as _};
 
 use fspy_exec::ExecResolveConfig;
 use fspy_shared::ipc::{IpcStr, PathAccess};
@@ -89,7 +89,11 @@ impl SpyImpl {
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled(),
             &encoded_payload,
-            |path| sender.send(&PathAccess::Read(path.into())),
+            |path| {
+                sender.send(&PathAccess::Read(fspy_shared::ipc::Path::from_bytes(
+                    path.as_os_str().as_bytes(),
+                )));
+            },
         )
         .map_err(|err| SpawnError::Injection(err.into()))?;
         drop(sender);

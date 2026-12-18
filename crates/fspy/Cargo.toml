@@ -70,6 +70,7 @@ syscalls = { workspace = true }
 anyhow = { workspace = true }
 csv-async = { workspace = true, features = ["tokio"] }
 ctor = { workspace = true }
+dunce = { workspace = true }
 ntest = { workspace = true }
 vt_subprocess_test = { workspace = true, features = ["fspy"] }
 test-log = { workspace = true, features = ["trace"] }

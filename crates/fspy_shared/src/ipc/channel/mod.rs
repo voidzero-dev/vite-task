@@ -693,7 +693,7 @@ mod tests {
         let owned = [r"C:\tmp\one", r"C:\tmp\two\three"]
             .map(|path| path.encode_utf16().collect::<Vec<_>>());
         #[cfg(unix)]
-        let paths = owned.map(<&Path>::from);
+        let paths = owned.map(|path| Path::from_bytes(path.as_bytes()));
         #[cfg(windows)]
         let paths = [Path::from_wide(&owned[0]), Path::from_wide(&owned[1])];
 
@@ -705,7 +705,9 @@ mod tests {
         let records = receiver.close().unwrap();
         let mut iter = records.iter();
         for path in paths {
-            assert!(iter.next().unwrap() == PathAccess::Read(path));
+            let record = iter.next().unwrap();
+            assert!(let PathAccess::Read(read) = record);
+            assert!(read.to_path() == path.to_path());
         }
         assert!(iter.next().is_none());
     }

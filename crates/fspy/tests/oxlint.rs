@@ -105,12 +105,15 @@ declare const _foo: Foo;
     let accesses = track_oxlint(&tmpdir_path, &[""]).await?;
     let access_to_types_ts = accesses.iter().find(|access| {
         access.paths().any(|path| {
-            path.strip_path_prefix(&tmpdir_path, |result| {
-                result.is_ok_and(|p| p.ends_with("types.ts"))
-            })
+            path.to_path()
+                .strip_prefix(dunce::simplified(&tmpdir_path))
+                .is_ok_and(|p| p.ends_with("types.ts"))
         })
     });
-    assert_eq!(access_to_types_ts, None, "oxlint should not read types.ts without --type-aware");
+    assert!(
+        access_to_types_ts.is_none(),
+        "oxlint should not read types.ts without --type-aware: {access_to_types_ts:?}"
+    );
 
     // Run oxlint with --type-aware to enable type-aware linting
     let accesses = track_oxlint(&tmpdir_path, &["--type-aware"]).await?;

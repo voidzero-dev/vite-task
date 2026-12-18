@@ -77,7 +77,7 @@ impl<'a> Client<'a> {
         }
         // The interception proceeds whether or not the record could be
         // sent — a preload library can never panic its host process.
-        ipc_sender.send(&mode.with_path(path.into()));
+        ipc_sender.send(&mode.with_path(fspy_shared::ipc::Path::from_bytes(path_bytes)));
     }
 
     /// Resolves and reports an exec, returning the transformed arguments to

@@ -150,12 +150,8 @@ async fn validate(target: &OsString, target_args: &[OsString], relative: bool) {
     let status = child.wait().await.expect("failed to wait for tracked target");
     assert!(status.success(), "benchmark target failed: {status}");
     let accesses = tracker.finish().expect("the tracking region holds every record this run makes");
-    let captured_missing_access = accesses.iter().any(|access| {
-        access.paths().any(|path| {
-            path.strip_path_prefix(MISSING_PATH, |result| {
-                result.is_ok_and(|path| path.as_os_str().is_empty())
-            })
-        })
-    });
+    let captured_missing_access = accesses
+        .iter()
+        .any(|access| access.paths().any(|path| path.to_path().as_os_str() == MISSING_PATH));
     assert!(captured_missing_access, "failed to capture access to {MISSING_PATH}");
 }

@@ -104,7 +104,9 @@ impl SpyImpl {
         exec.resolve(
             |path| {
                 let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
-                sender.send(&PathAccess::Read(path.as_path().into()));
+                sender.send(&PathAccess::Read(fspy_shared::ipc::Path::from_bytes(
+                    path.as_os_str().as_bytes(),
+                )));
             },
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),

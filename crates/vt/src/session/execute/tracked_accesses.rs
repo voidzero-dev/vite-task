@@ -5,6 +5,8 @@
 //! two configs are independent.
 #![cfg(fspy)]
 
+use std::ffi::OsStr;
+
 use fspy::{PathAccess, PathAccessIterable};
 use rustc_hash::FxHashSet;
 use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
@@ -41,8 +43,9 @@ impl TrackedPathAccesses {
         workspace_root: &AbsolutePath,
         cache_root: Option<&RelativePath>,
     ) -> Self {
-        let relative_path =
-            |path: &fspy::Path| tracked_workspace_path(path, workspace_root, cache_root);
+        let relative_path = |path: &fspy::Path| {
+            tracked_workspace_path(path.to_path().as_os_str(), workspace_root, cache_root)
+        };
 
         let mut accesses = Self::default();
         for access in raw.iter() {
@@ -91,7 +94,7 @@ impl TrackedPathAccesses {
 /// The workspace-relative path of the tracked `path`, or `None` if it's
 /// outside the workspace or skipped (see [`normalize_tracked_workspace_path`]).
 fn tracked_workspace_path(
-    path: &fspy::Path,
+    path: &OsStr,
     workspace_root: &AbsolutePath,
     cache_root: Option<&RelativePath>,
 ) -> Option<RelativePathBuf> {
@@ -102,13 +105,14 @@ fn tracked_workspace_path(
     // `<workspace>/../site/index.html`, which is outside the workspace. On
     // Windows, cleaning also turns malformed paths like
     // `c:\workspace\subdir\c:\workspace\subdir` into ones outside it.
-    let stripped_path = path.clean_and_strip_path_prefix(workspace_root).ok()?;
+    let stripped_path =
+        vt_path::clean_and_strip_path_prefix(path, workspace_root.as_path().as_os_str()).ok()?;
     normalize_tracked_workspace_path(&stripped_path, cache_root)
 }
 
 #[expect(
     clippy::disallowed_types,
-    reason = "fspy clean_and_strip_path_prefix returns std::path::PathBuf; convert to RelativePathBuf immediately"
+    reason = "vt_path::clean_and_strip_path_prefix returns std::path::PathBuf; convert to RelativePathBuf immediately"
 )]
 fn normalize_tracked_workspace_path(
     stripped_path: &std::path::Path,
@@ -135,16 +139,7 @@ mod tests {
         let workspace_root =
             AbsolutePath::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let path = workspace_root.join(path);
-        #[cfg(unix)]
-        let ipc_path = <&fspy::Path>::from(path.as_path());
-        #[cfg(windows)]
-        let wide: Vec<u16> = {
-            use std::os::windows::ffi::OsStrExt as _;
-            path.as_path().as_os_str().encode_wide().collect()
-        };
-        #[cfg(windows)]
-        let ipc_path = fspy::Path::from_wide(&wide);
-        tracked_workspace_path(ipc_path, workspace_root, None)
+        tracked_workspace_path(path.as_path().as_os_str(), workspace_root, None)
     }
 
     #[test]
@@ -164,7 +159,7 @@ mod tests {
     fn pnpm_workspace_state_is_ignored() {
         #[expect(
             clippy::disallowed_types,
-            reason = "normalize_tracked_workspace_path requires std::path::Path for fspy strip_path_prefix output"
+            reason = "normalize_tracked_workspace_path requires std::path::Path for vt_path::clean_and_strip_path_prefix output"
         )]
         let normalize =
             |path: &str| normalize_tracked_workspace_path(std::path::Path::new(path), None);
@@ -180,7 +175,7 @@ mod tests {
     fn vite_temp_is_ignored() {
         #[expect(
             clippy::disallowed_types,
-            reason = "normalize_tracked_workspace_path requires std::path::Path for fspy strip_path_prefix output"
+            reason = "normalize_tracked_workspace_path requires std::path::Path for vt_path::clean_and_strip_path_prefix output"
         )]
         let normalize =
             |path: &str| normalize_tracked_workspace_path(std::path::Path::new(path), None);
@@ -197,7 +192,7 @@ mod tests {
         let cache_root = RelativePathBuf::new("node_modules/.vite/task-cache").unwrap();
         #[expect(
             clippy::disallowed_types,
-            reason = "normalize_tracked_workspace_path requires std::path::Path for fspy strip_path_prefix output"
+            reason = "normalize_tracked_workspace_path requires std::path::Path for vt_path::clean_and_strip_path_prefix output"
         )]
         let normalize = |path: &str| {
             normalize_tracked_workspace_path(std::path::Path::new(path), Some(&cache_root))

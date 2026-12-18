@@ -108,7 +108,7 @@ impl AccessMode {
 
 /// A file system access made by a traced process, with the paths it touched.
 // TODO: add follow_symlinks (O_NOFOLLOW)
-#[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy)]
 #[wincode(tag_encoding = "u8")]
 pub enum PathAccess<'a> {
     Read(&'a Path),

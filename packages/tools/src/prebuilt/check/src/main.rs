@@ -29,11 +29,9 @@ fn main() {
         tracker.finish().expect("fspy tracked the whole run")
     });
 
-    let recorded = accesses.iter().any(|access| {
-        matches!(access, PathAccess::Read(path) if path.strip_path_prefix(&file, |rest| {
-            rest.is_ok_and(|rest| rest.as_os_str().is_empty())
-        }))
-    });
+    let recorded = accesses
+        .iter()
+        .any(|access| matches!(access, PathAccess::Read(path) if path.to_path() == file));
     assert!(
         recorded,
         "fspy didn't record the read of {}. It recorded: {:?}",

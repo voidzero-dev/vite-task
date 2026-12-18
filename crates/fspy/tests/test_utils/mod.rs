@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{mem::discriminant, path::Path};
 
 use fspy::{PathAccess, PathAccessIterable, TrackingIncomplete};
 // Used by the track_child! macro; not all test files use this macro
@@ -16,6 +16,14 @@ use fspy::{PathAccess, PathAccessIterable, TrackingIncomplete};
     reason = "used by track_child! macro; not all test files use this macro"
 )]
 pub use vt_subprocess_test::command_for_fn;
+
+/// Whether fspy tracked `path` as `expected`.
+///
+/// On Windows, `expected` may be verbatim, as `canonicalize` returns it,
+/// while fspy reports a plain path where that names the same file.
+fn is_path(path: &fspy::Path, expected: &Path) -> bool {
+    path.to_path() == dunce::simplified(expected)
+}
 
 /// Asserts that `expected_path` was accessed, and only as `expected` (a
 /// variant such as `PathAccess::Read`).
@@ -38,10 +46,7 @@ pub fn assert_contains<'a>(
     let mut path_accesses = Vec::new();
     for access in accesses.iter() {
         for path in access.paths() {
-            let is_expected_path = path.strip_path_prefix(expected_path, |strip_result| {
-                strip_result.is_ok_and(|stripped| stripped.as_os_str().is_empty())
-            });
-            if is_expected_path {
+            if is_path(path, expected_path) {
                 path_accesses.push((access, expected(path)));
             }
         }
@@ -54,7 +59,9 @@ pub fn assert_contains<'a>(
 
     assert!(
         !path_accesses.is_empty()
-            && path_accesses.iter().all(|(access, expected)| access == expected),
+            && path_accesses
+                .iter()
+                .all(|(access, expected)| discriminant(access) == discriminant(expected)),
         "Expected accesses to {} to match, as (actual, expected): {:?}. All accesses: {:?}",
         expected_path.display(),
         path_accesses,
@@ -81,10 +88,7 @@ pub fn assert_includes<'a>(
 ) {
     let found = accesses.iter().any(|access| {
         access.paths().any(|path| {
-            access == expected(path)
-                && path.strip_path_prefix(expected_path, |strip_result| {
-                    strip_result.is_ok_and(|stripped| stripped.as_os_str().is_empty())
-                })
+            discriminant(&access) == discriminant(&expected(path)) && is_path(path, expected_path)
         })
     });
     assert!(
@@ -109,13 +113,7 @@ pub fn assert_includes<'a>(
 pub fn assert_not_contains(accesses: &PathAccessIterable, unexpected_path: &Path) {
     let matching = accesses
         .iter()
-        .filter(|access| {
-            access.paths().any(|path| {
-                path.strip_path_prefix(unexpected_path, |strip_result| {
-                    strip_result.is_ok_and(|stripped| stripped.as_os_str().is_empty())
-                })
-            })
-        })
+        .filter(|access| access.paths().any(|path| is_path(path, unexpected_path)))
         .collect::<Vec<_>>();
     assert!(
         matching.is_empty(),

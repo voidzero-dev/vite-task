@@ -39,9 +39,7 @@ impl AccessCollector {
 
     pub fn add(&mut self, access: PathAccess) {
         let relative = |path: &Path| {
-            path.strip_path_prefix(&self.dir, |result| {
-                result.ok().and_then(|p| p.to_str().map(str::to_owned))
-            })
+            path.to_path().strip_prefix(&self.dir).ok().and_then(|p| p.to_str().map(str::to_owned))
         };
         let line = match access {
             PathAccess::Read(path) => relative(path).map(|path| format!("{path}: Read")),
