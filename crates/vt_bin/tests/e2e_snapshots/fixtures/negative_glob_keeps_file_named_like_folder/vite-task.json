@@ -1,0 +1,16 @@
+{
+  "tasks": {
+    "read-file": {
+      "command": "vtt print-file dist",
+      "cache": { "input": [{ "auto": true }, "!dist/**"] }
+    },
+    "stat-folder": {
+      "command": "vtt stat-file out",
+      "cache": { "input": [{ "auto": true }, "!out/**"] }
+    },
+    "write-file": {
+      "command": "vtt write-file dist built",
+      "cache": { "input": [], "output": [{ "auto": true }, "!dist/**"] }
+    }
+  }
+}
