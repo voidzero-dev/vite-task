@@ -12,9 +12,10 @@ Each use case has its own module and error type:
   case-sensitive on Unix and case-insensitive on Windows (mirroring env lookup).
   Use `EnvGlob` for one literal pattern, or `EnvGlobSet` for a set with
   negation: a `!`-prefixed pattern excludes (e.g. `["VITE_*", "!VITE_SECRET"]`).
-- **`path`** — filesystem **path** matching, backed by `globstar`. `!`-prefixed
-  patterns negate; first-match-wins, or last-match-wins once any negation is
-  present. Use `PathGlobSet` for a set, or `PathGlob` for one pattern.
+- **`path`** — filesystem **path** matching, backed by `globstar`. As in
+  `env`, a path matches a set when it matches some pattern and no `!`-prefixed
+  one, whatever their order. Use `PathGlobSet` for a set, or `PathGlob` for one
+  pattern.
   `is_match` tests a file and `is_match_dir` a folder, which also matches a
   pattern that names it: `dist/**` matches the folder `dist`. `split_prefix` and
   `escape` split a pattern at its literal head and quote a path for use in one.

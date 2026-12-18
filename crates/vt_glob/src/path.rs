@@ -8,9 +8,8 @@
 //! it, while `dist/*` matches only what is in it. A leading `!` is literal
 //! here; [`PathGlobSet`] reads it as negation before a pattern gets here.
 //!
-//! [`PathGlobSet`] matches an ordered list where `!`-prefixed patterns negate:
-//! with no negation present, first-match-wins; with any negation,
-//! last-match-wins (gitignore). [`PathGlob`] matches one pattern.
+//! [`PathGlobSet`] matches a set where a `!`-prefixed pattern excludes what it
+//! matches, whatever the order. [`PathGlob`] matches one pattern.
 
 use std::{borrow::Cow, fmt};
 
@@ -98,16 +97,23 @@ impl fmt::Display for PathGlob {
     }
 }
 
-/// Matches filesystem paths against an ordered set of glob patterns.
+/// Matches filesystem paths against a set of glob patterns, with negation.
 ///
-/// If there are no negated patterns, it will follow the first match wins semantics.
-/// Otherwise, it will follow the last match wins semantics. The default set
-/// has no patterns and matches nothing.
+/// A `!`-prefixed pattern is an **exclude**, any other pattern an
+/// **include**. A path matches when it matches some include and no exclude,
+/// whatever order they come in: a later include doesn't bring back what an
+/// exclude left out. This is how pnpm reads the `packages` of
+/// `pnpm-workspace.yaml`, and how [`crate::env::EnvGlobSet`] reads env
+/// patterns. A set with no include matches nothing, and the default set has
+/// no patterns.
 #[derive(Debug, Default)]
 pub struct PathGlobSet {
-    /// Runs of neighboring patterns that agree on `match_or_not`, each one
-    /// union, in pattern order. Within a run any match is the last match.
-    runs: Vec<(Glob, bool)>,
+    /// The union of the includes, if there are any. Boxed, as is `exclude`, so
+    /// a set stays two pointers wide where it is held inline, as in a running
+    /// task's tracking state.
+    include: Option<Box<Glob>>,
+    /// The union of the excludes, their `!` taken off, if there are any.
+    exclude: Option<Box<Glob>>,
 }
 
 impl PathGlobSet {
@@ -119,48 +125,48 @@ impl PathGlobSet {
         I::Item: AsRef<str>,
     {
         let patterns = match_patterns.into_iter().collect::<Vec<_>>();
-        let rules = patterns
-            .iter()
-            .map(|pattern| {
-                let pattern = pattern.as_ref();
-                // A `!`-prefixed pattern ignores the paths it matches.
-                pattern.strip_prefix('!').map_or((pattern, true), |negated| (negated, false))
-            })
-            .collect::<Vec<_>>();
-        let runs = rules
-            .chunk_by(|a, b| a.1 == b.1)
-            .map(|run| Ok((compile(run.iter().map(|rule| rule.0))?, run[0].1)))
-            .collect::<Result<_, PathGlobError>>()?;
-        Ok(Self { runs })
+        let (mut include, mut exclude) = (Vec::new(), Vec::new());
+        for pattern in &patterns {
+            let pattern = pattern.as_ref();
+            match pattern.strip_prefix('!') {
+                Some(excluded) => exclude.push(excluded),
+                None => include.push(pattern),
+            }
+        }
+        let union = |patterns: Vec<&str>| {
+            if patterns.is_empty() {
+                Ok(None)
+            } else {
+                compile(patterns).map(|glob| Some(Box::new(glob)))
+            }
+        };
+        Ok(Self { include: union(include)?, exclude: union(exclude)? })
     }
 
     /// Whether the set has no patterns, so it matches nothing.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.runs.is_empty()
+        self.include.is_none() && self.exclude.is_none()
     }
 
     /// Whether `path`, `/`-separated, matches the set.
     #[must_use]
     pub fn is_match(&self, path: impl AsRef<[u8]>) -> bool {
         let path = path.as_ref();
-        // Last match wins. Without negation there is one run, so this is also
-        // first match wins.
-        self.runs.iter().rev().find(|(glob, _)| glob.is_match(path)).is_some_and(|run| run.1)
+        self.matches(|glob| glob.is_match(path))
     }
 
     /// Whether the folder at `path`, `/`-separated, matches the set, each
-    /// pattern as in [`PathGlob::is_match_dir`]. A folder matches every
-    /// pattern its path matches and more, so this is also the test for a path
-    /// that may be a folder.
+    /// pattern as in [`PathGlob::is_match_dir`].
     #[must_use]
     pub fn is_match_dir(&self, path: impl AsRef<[u8]>) -> bool {
         let path = path.as_ref();
-        self.runs
-            .iter()
-            .rev()
-            .find(|(glob, _)| glob.match_dir(path).matches())
-            .is_some_and(|run| run.1)
+        self.matches(|glob| glob.match_dir(path).matches())
+    }
+
+    fn matches(&self, matches: impl Fn(&Glob) -> bool) -> bool {
+        self.include.as_deref().is_some_and(&matches)
+            && !self.exclude.as_deref().is_some_and(&matches)
     }
 }
 
@@ -452,20 +458,22 @@ mod tests {
     }
 
     #[test]
-    fn test_match_ignores_last_matching_pattern() -> Result<(), PathGlobError> {
-        // Test that the last matching pattern wins (gitignore semantics)
-        let patterns = vec![
-            "logs/**",             // First: ignore everything in logs/
-            "!logs/important.log", // Second: don't ignore important.log
-            "logs/important.log",  // Third: ignore important.log again (this wins)
-        ];
-        let ignores = PathGlobSet::new(&patterns)?;
+    fn an_exclude_wins_whatever_the_order() -> Result<(), PathGlobError> {
+        // An include after an exclude doesn't bring back what it left out.
+        let set = PathGlobSet::new(["logs/**", "!logs/important.log", "logs/important.log"])?;
+        assert!(set.is_match("logs/error.log"));
+        assert!(set.is_match("logs/src/app.log"));
+        assert!(!set.is_match("logs/important.log"));
 
-        assert!(ignores.is_match("logs/error.log"));
-        assert!(ignores.is_match("logs/src/app.log"));
-        assert!(ignores.is_match("logs/debug.log"));
-        // The last pattern "logs/important.log" (positive) wins over "!logs/important.log" (negative)
-        assert!(ignores.is_match("logs/important.log")); // Should be ignored!
+        let set = PathGlobSet::new(["!logs/important.log", "logs/**"])?;
+        assert!(set.is_match("logs/error.log"));
+        assert!(!set.is_match("logs/important.log"));
+
+        // Excludes alone match nothing.
+        let set = PathGlobSet::new(["!logs/important.log"])?;
+        assert!(!set.is_empty());
+        assert!(!set.is_match("logs/important.log"));
+        assert!(!set.is_match("src/index.ts"));
 
         Ok(())
     }

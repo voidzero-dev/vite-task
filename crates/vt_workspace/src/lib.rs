@@ -637,9 +637,11 @@ mod tests {
     }
 
     #[test]
-    fn test_get_package_graph_workspace_work_with_last_match_wins() {
+    fn test_get_package_graph_workspace_exclusion_wins_whatever_the_order() {
         let temp_dir = TempDir::new().unwrap();
         let temp_dir_path = AbsolutePath::new(temp_dir.path()).unwrap();
+        // As in pnpm, `packages/excluded/a` doesn't bring back the package that
+        // `!packages/excluded/**` left out.
         let workspace_yaml = r#"packages:
   - "packages/**"
   - "!packages/excluded/**"
@@ -666,7 +668,7 @@ mod tests {
         fs::write(temp_dir_path.join("packages/excluded/b/package.json"), excluded.to_string())
             .unwrap();
 
-        // Create included package a
+        // Create excluded package a
         fs::create_dir_all(temp_dir_path.join("packages/excluded/a")).unwrap();
         let excluded = serde_json::json!({
             "name": "excluded-a"
@@ -693,7 +695,7 @@ mod tests {
         }
         assert!(found_included, "Should have found included package");
         assert!(!found_b, "Should not have found excluded package b");
-        assert!(found_a, "Should have found included package a");
+        assert!(!found_a, "Should not have found excluded package a");
     }
 
     #[test]
