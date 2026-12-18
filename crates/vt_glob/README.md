@@ -15,7 +15,8 @@ Two use cases, each with its own module, matcher, and error type:
 - **`path`** — filesystem **path** matching with gitignore semantics, backed by
   `globstar`. `!`-prefixed patterns negate; first-match-wins, or last-match-wins
   once any negation is present. Use `PathGlobSet` for a set, or `PathGlob` for
-  one pattern. A pattern ending in `/**` also matches the folder it names.
+  one pattern. `is_match` tests a file and `is_match_dir` a folder, which also
+  matches a pattern that names it: `dist/**` matches the folder `dist`.
   `split_prefix` and `escape` split a pattern at its literal head and quote a
   path for use in one.
 - **`walk`** — walking a folder for the files that path globs select. Use

@@ -244,6 +244,8 @@ fn observe_fspy(
                 workspace_root,
                 cache_root,
             );
+            // fspy doesn't tell a folder from a file, so each path is matched
+            // as one that may be a folder: `!dist/**` leaves out `dist` too.
             let filtered_path_reads: HashMap<RelativePathBuf, PathRead> =
                 // fspy can be attached for auto-output-only tasks. In that
                 // mode reads must not become inferred inputs.
@@ -254,7 +256,7 @@ fn observe_fspy(
                         .path_reads
                         .iter()
                         .filter(|(path, _)| {
-                            !fspy.input_negative_globs.is_match(path.as_str())
+                            !fspy.input_negative_globs.is_match_dir(path.as_str())
                                 && !is_ignored(path, ignored_input_rels)
                         })
                         .map(|(path, read)| (path.clone(), *read))
@@ -269,7 +271,7 @@ fn observe_fspy(
                 paths
                     .iter()
                     .filter(|path| {
-                        !fspy.output_negative_globs.is_match(path.as_str())
+                        !fspy.output_negative_globs.is_match_dir(path.as_str())
                             && !is_ignored(path, ignored_output_rels)
                     })
                     .cloned()
@@ -438,7 +440,10 @@ fn collect_and_archive_outputs(
         } else if !output_config.positive_globs.is_empty() && !t.empty_folders.is_empty() {
             let positive_globs = PathGlobSet::new(&output_config.positive_globs)?;
             output_folders.extend(
-                t.empty_folders.iter().filter(|dir| positive_globs.is_match(dir.as_str())).cloned(),
+                t.empty_folders
+                    .iter()
+                    .filter(|dir| positive_globs.is_match_dir(dir.as_str()))
+                    .cloned(),
             );
         }
     }

@@ -528,10 +528,11 @@ fn ignored_input_names<'a>(
 /// Leaves out of `listing`, a listing of the folder `dir`, built-in ignored
 /// paths (see [`super::ignored_paths`]), the entries named in its
 /// `ignored_entries`, and those whose path `input_negative_globs` match. A
-/// folder entry is matched by its own path: `build/**` matches the `build`
-/// folder itself, since `**` matches zero or more components, so it leaves out
-/// the entry, while `build/*` or `build/**/*.js` exclude only what is in the
-/// folder and leave the entry in.
+/// folder entry is matched as a folder: `build/**` matches the `build` folder
+/// itself, since `**` matches zero or more components, so it leaves out the
+/// entry, while `build/*` or `build/**/*.js` exclude only what is in the
+/// folder and leave the entry in. A file or a link is matched as a file, so
+/// `build/**` keeps a link named `build` and `build` leaves it out.
 fn leave_out_excluded_entries(
     listing: &mut DirListing,
     dir: &RelativePath,
@@ -546,12 +547,19 @@ fn leave_out_excluded_entries(
     {
         return;
     }
-    entries.retain(|name, _| {
+    entries.retain(|name, kind| {
         !built_in.is_ignored(name.as_str())
             && !ignored_entries.contains(name)
             && (input_negative_globs.is_empty()
-                || !RelativePathBuf::new(name.as_str())
-                    .is_ok_and(|name| input_negative_globs.is_match(dir.join(name).as_str())))
+                || !RelativePathBuf::new(name.as_str()).is_ok_and(|name| {
+                    let path = dir.join(name);
+                    match kind {
+                        DirEntryKind::Dir => input_negative_globs.is_match_dir(path.as_str()),
+                        DirEntryKind::File | DirEntryKind::Symlink => {
+                            input_negative_globs.is_match(path.as_str())
+                        }
+                    }
+                }))
     });
 }
 
@@ -1309,6 +1317,17 @@ mod tests {
                 assert_eq!(path.as_str(), "pkg/notes.txt");
             }
             other => panic!("expected `pkg/notes.txt` added, got {other:?}"),
+        }
+
+        // A file named `out` is not in the folder `out`.
+        std::fs::remove_file(workspace_root.join("pkg/notes.txt").as_path()).unwrap();
+        std::fs::remove_dir(workspace_root.join("pkg/out").as_path()).unwrap();
+        std::fs::write(workspace_root.join("pkg/out").as_path(), "x").unwrap();
+        match validate() {
+            Some(Change::File { kind: InputChangeKind::Added, path }) => {
+                assert_eq!(path.as_str(), "pkg/out");
+            }
+            other => panic!("expected `pkg/out` added, got {other:?}"),
         }
     }
 

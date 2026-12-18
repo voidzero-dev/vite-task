@@ -2,10 +2,11 @@
 //!
 //! Backed by `globstar`. A path is matched as `/`-separated text: `*`, `?`
 //! and classes stay within one component, and `**` matches any number of
-//! whole components, zero included. A pattern that ends in `/**` also
-//! matches the folder it names, so `dist/**` matches `dist` as well as
-//! everything below it. A leading `!` is literal here; [`PathGlobSet`] reads
-//! it as negation before a pattern gets here.
+//! whole components, zero included. A folder also matches a pattern that
+//! names it as a folder, with a trailing `/` or a `**` that takes no
+//! component: `dist/**` matches the folder `dist` as well as everything below
+//! it, while `dist/*` matches only what is in it. A leading `!` is literal
+//! here; [`PathGlobSet`] reads it as negation before a pattern gets here.
 //!
 //! [`PathGlobSet`] matches an ordered list where `!`-prefixed patterns negate:
 //! with no negation present, first-match-wins; with any negation,
@@ -25,46 +26,27 @@ pub struct PathGlobError {
     pub(crate) source: GlobError,
 }
 
-/// The union members for `patterns`, each with the pattern it came from: every
-/// `!` in them literal, and a pattern that ends in `/**` joined by the folder it
-/// names, which globstar alone would leave out: there `dist/**` matches `dist/`
-/// and below.
-pub(crate) fn members<'p>(
-    patterns: impl IntoIterator<Item = &'p str>,
-) -> Vec<(Cow<'p, str>, &'p str)> {
-    let mut members = Vec::new();
-    for pattern in patterns {
-        members.push((literal_bang(pattern), pattern));
-        if let Some(folder) = pattern.strip_suffix("/**")
-            && !folder.is_empty()
-        {
-            members.push((literal_bang(folder), pattern));
-        }
-    }
-    members
-}
-
-/// Compiles the union of the [`members`] of `patterns`.
+/// Compiles the union of `patterns`, every `!` in them literal.
 ///
 /// # Panics
 /// If `patterns` is empty.
 pub(crate) fn compile<'p>(
     patterns: impl IntoIterator<Item = &'p str>,
 ) -> Result<Glob, PathGlobError> {
-    let members = members(patterns);
-    assert!(!members.is_empty(), "compile needs at least one pattern");
-    Glob::union(members.iter().map(|(member, _)| member)).map_err(|error| {
+    let patterns = patterns.into_iter().collect::<Vec<_>>();
+    assert!(!patterns.is_empty(), "compile needs at least one pattern");
+    Glob::union(patterns.iter().map(|pattern| literal_bang(pattern))).map_err(|error| {
         let (index, source) = match error {
             GlobError::InMember { index, error } => (index, *error),
             error => (0, error),
         };
-        PathGlobError { pattern: Str::from(members[index].1), source }
+        PathGlobError { pattern: Str::from(patterns[index]), source }
     })
 }
 
 /// `pattern` with a leading `!` escaped, so globstar reads it as a literal `!`
 /// rather than a negation.
-fn literal_bang(pattern: &str) -> Cow<'_, str> {
+pub(crate) fn literal_bang(pattern: &str) -> Cow<'_, str> {
     if pattern.starts_with('!') { Cow::Owned(["\\", pattern].concat()) } else { pattern.into() }
 }
 
@@ -86,6 +68,14 @@ impl PathGlob {
     #[must_use]
     pub fn is_match(&self, path: impl AsRef<[u8]>) -> bool {
         self.glob.is_match(path.as_ref())
+    }
+
+    /// Whether the folder at `path`, `/`-separated, matches the pattern: as
+    /// [`Self::is_match`] does, or as a folder the pattern names (see the
+    /// [module docs](self)).
+    #[must_use]
+    pub fn is_match_dir(&self, path: impl AsRef<[u8]>) -> bool {
+        self.glob.match_dir(path.as_ref()).matches()
     }
 
     /// The pattern text.
@@ -156,6 +146,20 @@ impl PathGlobSet {
         // Last match wins. Without negation there is one run, so this is also
         // first match wins.
         self.runs.iter().rev().find(|(glob, _)| glob.is_match(path)).is_some_and(|run| run.1)
+    }
+
+    /// Whether the folder at `path`, `/`-separated, matches the set, each
+    /// pattern as in [`PathGlob::is_match_dir`]. A folder matches every
+    /// pattern its path matches and more, so this is also the test for a path
+    /// that may be a folder.
+    #[must_use]
+    pub fn is_match_dir(&self, path: impl AsRef<[u8]>) -> bool {
+        let path = path.as_ref();
+        self.runs
+            .iter()
+            .rev()
+            .find(|(glob, _)| glob.match_dir(path).matches())
+            .is_some_and(|run| run.1)
     }
 }
 
@@ -466,21 +470,28 @@ mod tests {
     }
 
     #[test]
-    fn trailing_globstar_matches_the_folder_itself() -> Result<(), PathGlobError> {
+    fn a_folder_matches_the_patterns_that_name_it() -> Result<(), PathGlobError> {
         let set = PathGlobSet::new(["build/**", "!build/keep/**"])?;
-        assert!(set.is_match("build"));
+        assert!(set.is_match_dir("build"));
         assert!(set.is_match("build/out.js"));
-        assert!(!set.is_match("build/keep"));
+        assert!(set.is_match_dir("build/assets"));
+        assert!(!set.is_match_dir("build/keep"));
         assert!(!set.is_match("build/keep/a.js"));
-        assert!(!set.is_match("builds"));
-
-        // Only a trailing `/**` reaches the folder: these leave it out.
-        let set = PathGlobSet::new(["build/*", "build/**/*.js"])?;
+        assert!(!set.is_match_dir("builds"));
+        // A file named `build` is not in the folder `build`.
         assert!(!set.is_match("build"));
+
+        // These match only what is in the folder.
+        let set = PathGlobSet::new(["build/*", "build/**/*.js"])?;
+        assert!(!set.is_match_dir("build"));
         assert!(set.is_match("build/a"));
+        assert!(set.is_match_dir("build/a"));
 
         assert!(PathGlob::new("**")?.is_match(""));
-        assert!(PathGlob::new("packages/{a,b}/**")?.is_match("packages/b"));
+        assert!(PathGlob::new("**")?.is_match_dir(""));
+        assert!(PathGlob::new("packages/{a,b}/**")?.is_match_dir("packages/b"));
+        assert!(PathGlob::new("packages/{a,b}/")?.is_match_dir("packages/a"));
+        assert!(!PathGlob::new("packages/{a,b}/")?.is_match("packages/a"));
         Ok(())
     }
 

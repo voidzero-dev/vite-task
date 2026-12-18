@@ -114,6 +114,12 @@ compact = true
 name = "filter_by_directory_glob_double_star"
 args = ["run", "--filter", "./packages/**", "build"]
 
+# A trailing `/` names folders, as package directories are
+[[plan]]
+compact = true
+name = "filter_by_directory_glob_trailing_slash"
+args = ["run", "--filter", "./packages/*/", "build"]
+
 # -t flag: current package + transitive deps (NOT equivalent to `--filter ....`
 # because pnpm discards traversal on unbraced paths; -t bypasses parse_filter).
 [[plan]]

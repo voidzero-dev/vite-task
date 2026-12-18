@@ -10,10 +10,12 @@
 //! `src/.hidden/a.ts`. One that matches everything below a folder, as
 //! `dist/**` does, leaves out the folder whole, so the walk skips it unread.
 //!
-//! Symlinks are not followed: a link is yielded as itself and a link to a
-//! folder is not walked into. A path a pattern spells out is the exception:
-//! the walk for `dist/**` reads through a link at `dist`, and a literal path
-//! names whatever it links to.
+//! Symlinks are not followed: a link is yielded as itself, wherever it leads,
+//! and a link to a folder is not walked into. A path a pattern spells out is
+//! the exception: the walk for `dist/**` reads through a link at `dist`, and a
+//! literal path names whatever it links to. A link yielded is matched as a
+//! file, so the exclude pattern `dist/**` keeps a link at `dist`, and `dist`
+//! leaves it out.
 //!
 //! Patterns are read as in [`crate::path`].
 
@@ -24,7 +26,7 @@ use globstar_walk::{Walk, WalkError as WalkerError, WalkOptions};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
-use crate::path::{PathGlobError, compile, members};
+use crate::path::{PathGlobError, compile, literal_bang};
 
 /// An entry a [`PathGlobWalk`] yielded.
 #[derive(Debug)]
@@ -80,7 +82,8 @@ impl PathGlobWalk {
         include: impl IntoIterator<Item = &'p str>,
         exclude: impl IntoIterator<Item = &'p str>,
     ) -> Result<Self, PathGlobError> {
-        let include = members(include);
+        let include =
+            include.into_iter().map(|pattern| (literal_bang(pattern), pattern)).collect::<Vec<_>>();
         // The walker leaves out each entry an ignore entry matches, as an
         // exclude pattern does, and skips a folder unread when they match
         // everything below it. It reads an empty, `.` or `..` component
@@ -89,7 +92,8 @@ impl PathGlobWalk {
         let (ignored, matched): (Vec<_>, Vec<_>) = exclude.into_iter().partition(|pattern| {
             pattern.split('/').all(|component| !matches!(component, "" | "." | ".."))
         });
-        let ignore = members(ignored);
+        let ignore =
+            ignored.into_iter().map(|pattern| (literal_bang(pattern), pattern)).collect::<Vec<_>>();
         let options = WalkOptions {
             dot: true,
             follow_symlinks: false,
@@ -225,9 +229,10 @@ mod tests {
         assert_eq!(walk(&root, &["**"], &["dist/s*"]), ["dist/a.js", "dist/sub/b.js"]);
         assert_eq!(walk(&root, &["**"], &["dist/**/*"]), [] as [&str; 0]);
         assert_eq!(walk(&root, &["**"], &["./dist/**", "dist/"]), ["dist/a.js", "dist/sub/b.js"]);
-        // It names a file as well.
+        // A file named `dist` is not in the folder `dist`.
         let (_dir, root) = workspace(&["dist", "keep.js"]);
-        assert_eq!(walk(&root, &["**"], &["dist/**"]), ["keep.js"]);
+        assert_eq!(walk(&root, &["**"], &["dist/**"]), ["dist", "keep.js"]);
+        assert_eq!(walk(&root, &["dist/**"], &[]), [] as [&str; 0]);
     }
 
     fn symlink(target: &str, link: &AbsolutePath, directory: bool) {
@@ -246,6 +251,19 @@ mod tests {
                 std::os::windows::fs::symlink_file(target, link.as_path()).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_link_is_matched_as_itself() {
+        let (_dir, root) = workspace(&["real/a.js", "keep.js"]);
+        symlink("real", &root.join("dist"), true);
+        symlink("real/a.js", &root.join("out"), false);
+        // Wherever it leads, a link is not a folder here.
+        assert_eq!(
+            walk(&root, &["**"], &["dist/**", "out/**"]),
+            ["dist", "keep.js", "out", "real/a.js"]
+        );
+        assert_eq!(walk(&root, &["**"], &["dist", "out"]), ["keep.js", "real/a.js"]);
     }
 
     #[test]

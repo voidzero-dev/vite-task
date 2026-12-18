@@ -435,7 +435,7 @@ impl IndexedPackageGraph {
                 for idx in self.graph.node_indices() {
                     let pkg_path = &self.graph[idx].absolute_path;
                     if let Ok(Some(remainder)) = pkg_path.strip_prefix(base)
-                        && pattern.is_match(remainder.as_str())
+                        && pattern.is_match_dir(remainder.as_str())
                     {
                         out.insert(idx);
                     }

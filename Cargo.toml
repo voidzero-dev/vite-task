@@ -92,8 +92,8 @@ fspy_shared_unix = { path = "crates/fspy_shared_unix" }
 futures = "0.3.31"
 futures-util = "0.3.31"
 globset = "0.4.18"
-globstar = { git = "https://github.com/shulaoda/globstar", rev = "8625c7d73319c3ccf8cfd694a6a125f90a5f9234" }
-globstar-walk = { git = "https://github.com/shulaoda/globstar", rev = "8625c7d73319c3ccf8cfd694a6a125f90a5f9234" }
+globstar = { git = "https://github.com/shulaoda/globstar", rev = "b79a4c6160cf5543b05b65d7fb0ec9d565147e8a" }
+globstar-walk = { git = "https://github.com/shulaoda/globstar", rev = "b79a4c6160cf5543b05b65d7fb0ec9d565147e8a" }
 getrandom = "0.4.2"
 hashbrown = { version = "0.17.0", default-features = false, features = ["inline-more"] }
 itoa = "1.0.17"
