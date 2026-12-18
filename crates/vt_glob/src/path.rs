@@ -1,4 +1,4 @@
-//! Glob matching for filesystem **paths** with gitignore semantics.
+//! Glob matching for filesystem **paths**.
 //!
 //! Backed by `globstar`. A path is matched as `/`-separated text: `*`, `?`
 //! and classes stay within one component, and `**` matches any number of
@@ -184,7 +184,7 @@ pub fn split_prefix(pattern: &str) -> Result<(Str, Str), PathGlobError> {
     Ok((Str::from(split.prefix.as_ref()), Str::from(split.rest.as_ref())))
 }
 
-/// `literal` with a backslash before every byte a glob would read as syntax,
+/// `text` with a backslash before every byte a glob would read as syntax,
 /// so a pattern matches it as written. On Windows each `\` of a path becomes
 /// `/`.
 pub use globstar::escape;
