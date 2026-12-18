@@ -52,9 +52,9 @@ fn main() {
 /// the target's addon into `OUT_DIR`, or reads it from the folder that
 /// `VITE_TASK_PREBUILT_DIR` names, checks its SHA-256, and publishes it under
 /// the env var Cargo would have set for the artifact dependency, so
-/// `artifact!` embeds it unchanged. The SHA-256 is published too, under that
-/// env var with `_SHA256` appended, so `artifact!` names the materialized
-/// addon without hashing it at runtime. Source checkouts have no
+/// `artifact!` embeds it unchanged. The SHA-256 is published as its hash too,
+/// under that env var with `_HASH` appended, so `artifact!` names the
+/// materialized addon without hashing it at runtime. Source checkouts have no
 /// `prebuilt.txt` and build the addon through the artifact dependency.
 fn publish_prebuilt_napi_client(target_os: &str) {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("prebuilt.txt");
@@ -111,7 +111,7 @@ fn publish_prebuilt_napi_client(target_os: &str) {
         fs::write(&napi_client, &data).unwrap();
     }
     println!("cargo::rustc-env=CARGO_CDYLIB_FILE_VT_CLIENT_NAPI={napi_client_str}");
-    println!("cargo::rustc-env=CARGO_CDYLIB_FILE_VT_CLIENT_NAPI_SHA256={expected_sha256}");
+    println!("cargo::rustc-env=CARGO_CDYLIB_FILE_VT_CLIENT_NAPI_HASH={expected_sha256}");
 }
 
 fn download(url: &str) -> Vec<u8> {

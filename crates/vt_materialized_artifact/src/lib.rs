@@ -11,12 +11,10 @@
 //! Materialized files are named `{name}_{hash}{suffix}` in the caller-chosen
 //! directory, normally the current user's own folder in the system temp dir,
 //! which no other user can write to (see [`Materialize::at_user_temp_dir`]).
-//! The hash is the content's SHA-256 if a build script published it at
-//! compile time, because it checked a downloaded file against it (see
-//! [`artifact!`]). Otherwise it's the content's xxh3-128, computed when the
-//! artifact is materialized, which is much faster than SHA-256 for the
-//! megabytes some artifacts have. It gives three properties without any
-//! coordination between processes:
+//! The hash is the one a build script published for the content at compile
+//! time, if any (see [`artifact!`]). Otherwise it's the content's xxh3-128,
+//! computed when the artifact is materialized. It gives three properties
+//! without any coordination between processes:
 //!
 //! - **No repeated writes.** [`Materialize::at`] returns the existing path if
 //!   the file is already there; repeated calls and re-runs skip I/O.
@@ -91,8 +89,8 @@ fn user_dir_in(temp_dir: &Path, name: &str) -> io::Result<PathBuf> {
 pub struct Artifact {
     name: &'static str,
     content: &'static [u8],
-    /// The SHA-256 hex of `content`, if a build script published it.
-    published_sha256: Option<&'static str>,
+    /// The hash of `content` that a build script published, if any.
+    hash: Option<&'static str>,
 }
 
 /// Construct an [`Artifact`] from an env var holding a file path at compile
@@ -104,11 +102,12 @@ pub struct Artifact {
 /// artifact dependency's `CARGO_<KIND>_FILE_<DEP>`, or a var the consuming
 /// crate's build script published via `cargo:rustc-env`.
 ///
-/// If the env var with `_SHA256` appended is set too, its value is the
-/// file's SHA-256 hex, which names the materialized file. Build scripts
-/// publish it for the files they download, after checking them against it,
-/// so no hash is computed at runtime. Cargo sets no such var for artifact
-/// dependencies, so their xxh3-128 is computed when they're materialized.
+/// If the env var with `_HASH` appended is set too, its value is a hash of
+/// the file's content, which names the materialized file instead of one
+/// computed at runtime. A build script that already knows a hash of a file it
+/// publishes can publish that too; it must differ for different content, and
+/// be valid in a filename. Cargo sets no such var for artifact dependencies,
+/// so their xxh3-128 is computed when they're materialized.
 #[macro_export]
 macro_rules! artifact {
     ($name:literal, $env_var:literal $(,)?) => {
@@ -119,7 +118,7 @@ macro_rules! artifact {
                 "declare the artifact as a Cargo artifact dependency under `[dependencies]`, \
                  or publish its path from a build script via `cargo:rustc-env`"
             )),
-            ::core::option_env!(::core::concat!($env_var, "_SHA256")),
+            ::core::option_env!(::core::concat!($env_var, "_HASH")),
         )
     };
 }
@@ -130,15 +129,15 @@ impl Artifact {
     pub const fn __new(
         name: &'static str,
         content: &'static [u8],
-        published_sha256: Option<&'static str>,
+        hash: Option<&'static str>,
     ) -> Self {
-        Self { name, content, published_sha256 }
+        Self { name, content, hash }
     }
 
-    /// The hash in the materialized filename: the published SHA-256 hex, or
-    /// else the content's xxh3-128 hex.
+    /// The hash in the materialized filename: the published one, or else the
+    /// content's xxh3-128 hex.
     fn hash(&self) -> Cow<'static, str> {
-        self.published_sha256
+        self.hash
             .map_or_else(|| Cow::Owned(format!("{:032x}", xxh3_128(self.content))), Cow::Borrowed)
     }
 
@@ -328,7 +327,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_is_named_by_the_published_sha256_or_computed_xxh3() {
+    fn file_is_named_by_the_published_or_computed_hash() {
         let temp = tempfile::tempdir().unwrap();
         let file_name = |artifact: Artifact| {
             let path = artifact.materialize().suffix(".txt").at(temp.path()).unwrap();
