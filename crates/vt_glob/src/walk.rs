@@ -17,7 +17,10 @@
 //! file, so the exclude pattern `dist/**` keeps a link at `dist`, and `dist`
 //! leaves it out.
 //!
-//! Patterns are read as in [`crate::path`].
+//! Patterns are read as in [`crate::path`], except that the walker reads an
+//! include pattern's empty, `.` and `..` components: `./src/*` is `src/*`,
+//! `a/../b/*` is `b/*` and `src/` is `src/**`. A leading `/`, or a `..` above
+//! the root or after a wildcard, makes the pattern an error.
 
 use std::{fs, io};
 
@@ -102,15 +105,17 @@ impl PathGlobWalk {
         };
         let walk = Walk::from_patterns(include.iter().map(|(member, _)| member), options);
         let walk = walk.map_err(|error| match error {
-            WalkerError::InvalidPattern { pattern, source: Some(source), .. } => {
+            // The reason also covers a pattern the walker refuses, which has no
+            // `GlobError`.
+            WalkerError::InvalidPattern { pattern, reason, .. } => {
                 let written = include
                     .iter()
                     .chain(&ignore)
                     .find(|(member, _)| *member == pattern.as_str())
                     .map_or(pattern.as_str(), |(_, written)| written);
-                PathGlobError { pattern: Str::from(written), source }
+                PathGlobError { pattern: Str::from(written), source: reason.into() }
             }
-            // No ignore entry starts with `!`, and the root is absolute.
+            // The root is absolute, so the walker never has to make it so.
             error => unreachable!("{error}"),
         })?;
         let exclude = if matched.is_empty() { None } else { Some(compile(matched)?) };
@@ -219,6 +224,18 @@ mod tests {
         assert_eq!(walk(&root, &[], &[]), [] as [&str; 0]);
         // A root spelled with a `..` keeps its spelling in the paths.
         assert_eq!(walk(&root.join("src/.."), &["src/index.ts"], &[]), ["src/index.ts"]);
+    }
+
+    #[test]
+    fn a_pattern_the_walker_refuses_is_an_error() {
+        let (_dir, root) = workspace(&["src/a/x.ts"]);
+        for pattern in ["src/*/../x.ts", "../x/*"] {
+            let error = PathGlobWalk::new(&root, [pattern], []).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                vt_str::format!("invalid glob pattern '{pattern}'").as_str()
+            );
+        }
     }
 
     #[test]

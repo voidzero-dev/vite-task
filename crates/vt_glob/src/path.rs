@@ -22,8 +22,9 @@ use vt_str::Str;
 #[error("invalid glob pattern '{pattern}'")]
 pub struct PathGlobError {
     pub(crate) pattern: Str,
+    /// What is wrong with it: a [`GlobError`], or why the walker refuses it.
     #[source]
-    pub(crate) source: GlobError,
+    pub(crate) source: Box<dyn std::error::Error + Send + Sync>,
 }
 
 /// Compiles the union of `patterns`, every `!` in them literal.
@@ -40,7 +41,7 @@ pub(crate) fn compile<'p>(
             GlobError::InMember { index, error } => (index, *error),
             error => (0, error),
         };
-        PathGlobError { pattern: Str::from(patterns[index]), source }
+        PathGlobError { pattern: Str::from(patterns[index]), source: source.into() }
     })
 }
 
@@ -179,7 +180,7 @@ impl PathGlobSet {
 pub fn split_prefix(pattern: &str) -> Result<(Str, Str), PathGlobError> {
     let literal = literal_bang(pattern);
     let split = globstar::split_prefix(&literal)
-        .map_err(|source| PathGlobError { pattern: Str::from(pattern), source })?;
+        .map_err(|source| PathGlobError { pattern: Str::from(pattern), source: source.into() })?;
     Ok((Str::from(split.prefix.as_ref()), Str::from(split.rest.as_ref())))
 }
 
