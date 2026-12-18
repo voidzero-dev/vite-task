@@ -77,10 +77,12 @@ impl Path {
     /// path is joined to the working directory without resolving `..`, so
     /// opening `../site` in `/repo` is tracked as `/repo/../site`.
     ///
-    /// On Windows, the path is converted from the forms fspy sees it in,
-    /// such as NT paths (`\??\C:\…`), to a Win32 path: `C:\…` or
-    /// `\\server\share\…` where that names the same file, and a verbatim
-    /// path (`\\?\…`) otherwise, such as for paths longer than `MAX_PATH`.
+    /// On Windows, an NT path (`\??\C:\…`) is converted to the Win32 path
+    /// that names the same file, and a verbatim drive path (`\\?\C:\…`)
+    /// is simplified to `C:\…` where that names the same file. So a drive
+    /// path stays verbatim only where it needs to, such as when it is longer
+    /// than `MAX_PATH`. Other paths, such as UNC ones, are kept in the form
+    /// the traced process used.
     #[cfg(any(unix, windows))]
     #[must_use]
     pub fn to_path(&self) -> Cow<'_, std::path::Path> {
