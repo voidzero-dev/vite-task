@@ -21,6 +21,7 @@ wincode = { workspace = true, features = ["derive"] }
 clap = { workspace = true, features = ["derive"] }
 ctrlc = { workspace = true }
 derive_more = { workspace = true, features = ["debug", "from"] }
+fspy_artifact = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 once_cell = { workspace = true }
@@ -47,7 +48,6 @@ tokio = { workspace = true, features = [
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 twox-hash = { workspace = true }
-vt_materialized_artifact = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 vt_casefold = { workspace = true }
 vt_glob = { workspace = true }

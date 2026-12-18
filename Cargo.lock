@@ -1491,6 +1491,7 @@ dependencies = [
  "csv-async",
  "ctor",
  "flate2",
+ "fspy_artifact",
  "fspy_detours_sys",
  "fspy_exec",
  "fspy_nostd",
@@ -1513,12 +1514,20 @@ dependencies = [
  "test-log",
  "thiserror 2.0.21",
  "tokio",
- "vt_materialized_artifact",
  "vt_subprocess_test",
  "which",
  "winapi",
  "wincode",
  "winsafe 0.0.29",
+]
+
+[[package]]
+name = "fspy_artifact"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -5178,6 +5187,7 @@ dependencies = [
  "ctrlc",
  "derive_more",
  "fspy",
+ "fspy_artifact",
  "futures-util",
  "getrandom 0.4.2",
  "nix 0.32.0",
@@ -5205,7 +5215,6 @@ dependencies = [
  "vt_glob",
  "vt_graph",
  "vt_ipc_shared",
- "vt_materialized_artifact",
  "vt_path",
  "vt_plan",
  "vt_pty_terminal_test_client",
@@ -5369,15 +5378,6 @@ dependencies = [
  "fspy_ipc_str",
  "rustc-hash",
  "wincode",
-]
-
-[[package]]
-name = "vt_materialized_artifact"
-version = "0.0.0"
-dependencies = [
- "libc",
- "tempfile",
- "xxhash-rust",
 ]
 
 [[package]]

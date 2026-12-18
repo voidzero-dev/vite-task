@@ -36,7 +36,7 @@ impl SpyImpl {
     /// the current user's own `vp_run` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
         let preload_path = {
-            use vt_materialized_artifact::{Artifact, artifact};
+            use fspy_artifact::{Artifact, artifact};
 
             const PRELOAD_CDYLIB: Artifact =
                 artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS");

@@ -78,6 +78,7 @@ elf = { version = "0.8.0", default-features = false }
 elsa = "1.11.2"
 flate2 = "1.0.35"
 fspy = { path = "crates/fspy" }
+fspy_artifact = { path = "crates/fspy_artifact" }
 fspy_benchmark_launcher = { path = "crates/fspy_benchmark_launcher", artifact = "bin" }
 fspy_benchmark_target = { path = "crates/fspy_benchmark_target", artifact = "bin" }
 fspy_client_unix = { path = "crates/fspy_client_unix" }
@@ -160,7 +161,6 @@ vec1 = "1.12.1"
 vt_casefold = { path = "crates/vt_casefold" }
 vt_glob = { path = "crates/vt_glob" }
 vt_graph_ser = { path = "crates/vt_graph_ser" }
-vt_materialized_artifact = { path = "crates/vt_materialized_artifact" }
 vt_path = { path = "crates/vt_path" }
 vt_powershell = { path = "crates/vt_powershell" }
 vt_pty_terminal = { path = "crates/vt_pty_terminal" }
