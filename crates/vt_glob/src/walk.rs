@@ -29,7 +29,7 @@ use globstar_walk::{Walk, WalkError as WalkerError, WalkOptions};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
-use crate::path::{PathGlobError, compile, literal_bang};
+use crate::path::{PathGlobError, compile};
 
 /// An entry a [`PathGlobWalk`] yielded.
 #[derive(Debug)]
@@ -76,7 +76,8 @@ pub struct PathGlobWalk {
 
 impl PathGlobWalk {
     /// A walk of `root` for the entries matching any of `include` and none of
-    /// `exclude`, both relative to `root`.
+    /// `exclude`, both relative to `root`. Neither is negated: a list whose
+    /// patterns may be is sorted with [`crate::path::split_negation`] first.
     ///
     /// # Errors
     /// Returns an error if any glob pattern is invalid.
@@ -85,35 +86,26 @@ impl PathGlobWalk {
         include: impl IntoIterator<Item = &'p str>,
         exclude: impl IntoIterator<Item = &'p str>,
     ) -> Result<Self, PathGlobError> {
-        let include =
-            include.into_iter().map(|pattern| (literal_bang(pattern), pattern)).collect::<Vec<_>>();
         // The walker leaves out each entry an ignore entry matches, as an
         // exclude pattern does, and skips a folder unread when they match
         // everything below it. It reads an empty, `.` or `..` component
         // otherwise than `compile` does (`a/` as `a/**`, `./a` as `a`), so a
         // pattern with one is matched on each path the walk yields instead.
-        let (ignored, matched): (Vec<_>, Vec<_>) = exclude.into_iter().partition(|pattern| {
+        let (ignore, matched): (Vec<_>, Vec<_>) = exclude.into_iter().partition(|pattern| {
             pattern.split('/').all(|component| !matches!(component, "" | "." | ".."))
         });
-        let ignore =
-            ignored.into_iter().map(|pattern| (literal_bang(pattern), pattern)).collect::<Vec<_>>();
         let options = WalkOptions {
             dot: true,
             follow_symlinks: false,
-            ignore: ignore.iter().map(|(entry, _)| entry.as_ref().to_owned()).collect(),
+            ignore: ignore.into_iter().map(str::to_owned).collect(),
             ..WalkOptions::new(root.as_path())
         };
-        let walk = Walk::from_patterns(include.iter().map(|(member, _)| member), options);
+        let walk = Walk::from_patterns(include, options);
         let walk = walk.map_err(|error| match error {
             // The reason also covers a pattern the walker refuses, which has no
             // `GlobError`.
             WalkerError::InvalidPattern { pattern, reason, .. } => {
-                let written = include
-                    .iter()
-                    .chain(&ignore)
-                    .find(|(member, _)| *member == pattern.as_str())
-                    .map_or(pattern.as_str(), |(_, written)| written);
-                PathGlobError { pattern: Str::from(written), source: reason.into() }
+                PathGlobError { pattern: Str::from(pattern.as_str()), source: reason.into() }
             }
             // The root is absolute, so the walker never has to make it so.
             error => unreachable!("{error}"),

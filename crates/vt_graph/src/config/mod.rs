@@ -268,7 +268,9 @@ impl ResolvedGlobConfig {
     }
 
     /// Insert a glob pattern into the appropriate set (positive or negative),
-    /// resolving it relative to the given base directory.
+    /// resolving it relative to the given base directory. Leading `!`s negate
+    /// it when they are odd in number, as [`vt_glob::path::split_prefix`]
+    /// reads them.
     fn insert_glob(
         pattern: &str,
         base_dir: &AbsolutePath,
@@ -277,13 +279,8 @@ impl ResolvedGlobConfig {
         positive_globs: &mut BTreeSet<Str>,
         negative_globs: &mut BTreeSet<Str>,
     ) -> Result<(), ResolveTaskConfigError> {
-        if let Some(negated) = pattern.strip_prefix('!') {
-            let resolved = glob_resolver.resolve(negated, base_dir, workspace_root)?;
-            negative_globs.insert(resolved);
-        } else {
-            let resolved = glob_resolver.resolve(pattern, base_dir, workspace_root)?;
-            positive_globs.insert(resolved);
-        }
+        let (negated, resolved) = glob_resolver.resolve(pattern, base_dir, workspace_root)?;
+        if negated { negative_globs } else { positive_globs }.insert(resolved);
         Ok(())
     }
 }
@@ -303,10 +300,11 @@ pub struct GlobResolver {
 }
 
 impl GlobResolver {
-    /// Resolve a single glob pattern to be workspace-root-relative.
+    /// Resolve a single glob pattern to be workspace-root-relative, and say
+    /// whether it is negated. The resolved pattern has no leading `!`.
     ///
     /// The algorithm:
-    /// 1. Partition the glob into an invariant prefix and a variant part
+    /// 1. Split off the negation; partition the rest into an invariant prefix and a variant part
     /// 2. Join the invariant prefix with `package_dir` and clean the path
     /// 3. Strip the `workspace_root` prefix from the cleaned path
     /// 4. Re-escape the stripped prefix and rejoin with the variant
@@ -315,7 +313,7 @@ impl GlobResolver {
         pattern: &str,
         package_dir: &AbsolutePath,
         workspace_root: &AbsolutePath,
-    ) -> Result<Str, ResolveTaskConfigError> {
+    ) -> Result<(bool, Str), ResolveTaskConfigError> {
         // A trailing `/` is shorthand for all files under that directory
         let expanded: Str;
         let pattern = if pattern.ends_with('/') {
@@ -346,7 +344,7 @@ impl GlobResolver {
             None => Str::from(escaped_prefix.as_ref()),
         };
 
-        Ok(result)
+        Ok((partitioned.negated, result))
     }
 
     /// Parse and partition `pattern`, at most once per distinct pattern.
@@ -356,14 +354,15 @@ impl GlobResolver {
         let partition = match partitioned.entry_ref(pattern) {
             EntryRef::Occupied(entry) => entry.into_mut(),
             EntryRef::Vacant(entry) => {
-                let (prefix, rest) = vt_glob::path::split_prefix(pattern)
+                let split = vt_glob::path::split_prefix(pattern)
                     .map_err(|source| ResolveTaskConfigError::InvalidGlob(Box::new(source)))?;
                 // `str` owns into `String`, not `Str`, so pass the key explicitly.
                 entry.insert_with_key(
                     Str::from(pattern),
                     Rc::new(PartitionedGlob {
-                        invariant_prefix: prefix,
-                        variant: (!rest.is_empty()).then_some(rest),
+                        negated: split.negated,
+                        invariant_prefix: Str::from(split.prefix.as_ref()),
+                        variant: (!split.rest.is_empty()).then(|| Str::from(split.rest.as_ref())),
                     }),
                 )
             }
@@ -372,9 +371,10 @@ impl GlobResolver {
     }
 }
 
-/// A glob pattern split into its literal prefix and the glob that follows it.
+/// A glob pattern split into its negation, its literal prefix and the glob that follows it.
 #[derive(Debug)]
 struct PartitionedGlob {
+    negated: bool,
     invariant_prefix: Str,
     variant: Option<Str>,
 }
@@ -642,6 +642,28 @@ mod tests {
         assert!(config.positive_globs.contains("packages/my-pkg/src/**"));
         assert_eq!(config.negative_globs.len(), 1);
         assert!(config.negative_globs.contains("packages/my-pkg/src/**/*.test.ts"));
+    }
+
+    #[test]
+    fn test_resolved_input_config_leading_bangs_cancel_in_pairs() {
+        let (pkg, ws) = test_paths();
+        let user_inputs = vec![
+            UserInputEntry::Glob("!!src/**".into()),
+            UserInputEntry::Glob("!!!src/gen/**".into()),
+            // `\!` names a leading `!`.
+            UserInputEntry::Glob("!\\!keep".into()),
+        ];
+        let config = resolve_inputs(Some(&user_inputs), &pkg, &ws).unwrap();
+        assert_eq!(config.positive_globs.len(), 1);
+        assert!(config.positive_globs.contains("packages/my-pkg/src/**"));
+        assert_eq!(config.negative_globs.len(), 2);
+        assert!(config.negative_globs.contains("packages/my-pkg/src/gen/**"));
+        assert!(config.negative_globs.contains("packages/my-pkg/!keep"));
+
+        // At the workspace root the `!` leads the resolved glob, so it stays
+        // escaped.
+        let config = resolve_inputs(Some(&user_inputs), &ws, &ws).unwrap();
+        assert!(config.negative_globs.contains("\\!keep"));
     }
 
     #[test]

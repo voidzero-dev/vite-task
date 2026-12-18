@@ -5,13 +5,18 @@
 //! whole components, zero included. A folder also matches a pattern that
 //! names it as a folder, with a trailing `/` or a `**` that takes no
 //! component: `dist/**` matches the folder `dist` as well as everything below
-//! it, while `dist/*` matches only what is in it. A leading `!` is literal
-//! here; [`PathGlobSet`] reads it as negation before a pattern gets here.
+//! it, while `dist/*` matches only what is in it.
 //!
-//! [`PathGlobSet`] matches a set where a `!`-prefixed pattern excludes what it
+//! Leading `!`s negate a pattern when they are odd in number, as globstar
+//! reads them, and `\!` is a literal `!`. [`PathGlobSet`] and the other readers
+//! of a list take them off with [`split_negation`], to sort the patterns into
+//! includes and excludes; [`PathGlob`] and [`split_prefix`] read them as
+//! globstar does.
+//!
+//! [`PathGlobSet`] matches a set where a negated pattern excludes what it
 //! matches, whatever the order. [`PathGlob`] matches one pattern.
 
-use std::{borrow::Cow, fmt};
+use std::fmt;
 
 use globstar::{Glob, GlobError};
 use vt_str::Str;
@@ -26,7 +31,20 @@ pub struct PathGlobError {
     pub(crate) source: Box<dyn std::error::Error + Send + Sync>,
 }
 
-/// Compiles the union of `patterns`, every `!` in them literal.
+/// Splits the `!`s off the start of `pattern`, one of a list.
+///
+/// Returns whether there is an odd number of them, so the pattern excludes
+/// what it matches, and the pattern after them. They cancel in pairs, as in
+/// globstar, picomatch and npm's `workspaces`, so `!!a` includes `a`. A pattern
+/// for a name that starts with `!` escapes it: `\!a` includes the name `!a`,
+/// and `!\!a` excludes it.
+#[must_use]
+pub fn split_negation(pattern: &str) -> (bool, &str) {
+    let rest = pattern.trim_start_matches('!');
+    ((pattern.len() - rest.len()) % 2 == 1, rest)
+}
+
+/// Compiles the union of `patterns`, none of them negated.
 ///
 /// # Panics
 /// If `patterns` is empty.
@@ -35,19 +53,13 @@ pub(crate) fn compile<'p>(
 ) -> Result<Glob, PathGlobError> {
     let patterns = patterns.into_iter().collect::<Vec<_>>();
     assert!(!patterns.is_empty(), "compile needs at least one pattern");
-    Glob::union(patterns.iter().map(|pattern| literal_bang(pattern))).map_err(|error| {
+    Glob::union(&patterns).map_err(|error| {
         let (index, source) = match error {
             GlobError::InMember { index, error } => (index, *error),
             error => (0, error),
         };
         PathGlobError { pattern: Str::from(patterns[index]), source: source.into() }
     })
-}
-
-/// `pattern` with a leading `!` escaped, so globstar reads it as a literal `!`
-/// rather than a negation.
-pub(crate) fn literal_bang(pattern: &str) -> Cow<'_, str> {
-    if pattern.starts_with('!') { Cow::Owned(["\\", pattern].concat()) } else { pattern.into() }
 }
 
 /// One path glob pattern. Two compare equal when their pattern text does.
@@ -58,10 +70,17 @@ pub struct PathGlob {
 }
 
 impl PathGlob {
+    /// A pattern with an odd number of leading `!`s matches what the pattern
+    /// after them doesn't.
+    ///
     /// # Errors
     /// Returns an error if `pattern` is not a valid glob.
     pub fn new(pattern: &str) -> Result<Self, PathGlobError> {
-        Ok(Self { glob: compile([pattern])?, source: Str::from(pattern) })
+        let glob = Glob::new(pattern).map_err(|source| PathGlobError {
+            pattern: Str::from(pattern),
+            source: source.into(),
+        })?;
+        Ok(Self { glob, source: Str::from(pattern) })
     }
 
     /// Whether `path`, `/`-separated, matches the pattern.
@@ -99,20 +118,20 @@ impl fmt::Display for PathGlob {
 
 /// Matches filesystem paths against a set of glob patterns, with negation.
 ///
-/// A `!`-prefixed pattern is an **exclude**, any other pattern an
-/// **include**. A path matches when it matches some include and no exclude,
-/// whatever order they come in: a later include doesn't bring back what an
-/// exclude left out. This is how pnpm reads the `packages` of
-/// `pnpm-workspace.yaml`, and how [`crate::env::EnvGlobSet`] reads env
-/// patterns. A set with no include matches nothing, and the default set has
-/// no patterns.
+/// A pattern with an odd number of leading `!`s is an **exclude**, any other
+/// pattern an **include** (see [`split_negation`]). A path matches when it
+/// matches some include and no exclude, whatever order they come in: a later
+/// include doesn't bring back what an exclude left out. This is how pnpm reads
+/// the `packages` of `pnpm-workspace.yaml`, and how [`crate::env::EnvGlobSet`]
+/// reads env patterns. A set with no include matches nothing, and the default
+/// set has no patterns.
 #[derive(Debug, Default)]
 pub struct PathGlobSet {
     /// The union of the includes, if there are any. Boxed, as is `exclude`, so
     /// a set stays two pointers wide where it is held inline, as in a running
     /// task's tracking state.
     include: Option<Box<Glob>>,
-    /// The union of the excludes, their `!` taken off, if there are any.
+    /// The union of the excludes, their `!`s taken off, if there are any.
     exclude: Option<Box<Glob>>,
 }
 
@@ -127,11 +146,8 @@ impl PathGlobSet {
         let patterns = match_patterns.into_iter().collect::<Vec<_>>();
         let (mut include, mut exclude) = (Vec::new(), Vec::new());
         for pattern in &patterns {
-            let pattern = pattern.as_ref();
-            match pattern.strip_prefix('!') {
-                Some(excluded) => exclude.push(excluded),
-                None => include.push(pattern),
-            }
+            let (negated, pattern) = split_negation(pattern.as_ref());
+            if negated { &mut exclude } else { &mut include }.push(pattern);
         }
         let union = |patterns: Vec<&str>| {
             if patterns.is_empty() {
@@ -176,20 +192,23 @@ impl PathGlobSet {
 /// a brace. The prefix is the literal components before it as a path, escapes
 /// resolved, empty or ending in `/`; the rest is the pattern from that component
 /// on. When every component is literal, the prefix is the whole pattern and the
-/// rest is empty. A leading `!` is literal, as everywhere here.
+/// rest is empty. The leading `!`s are split off first: `negated` says whether
+/// they are odd in number, and the prefix and rest are of the pattern after
+/// them.
 ///
 /// `src/**/*.ts` splits into `src/` and `**/*.ts`, and `src/index.ts` is all
-/// prefix. Braces are not expanded: `{src,lib}/*.ts` has no prefix.
+/// prefix. Braces are not expanded: `{src,lib}/*.ts` has no prefix. `!dist/*`
+/// is negated, with `dist/` and `*`.
 ///
 /// # Errors
 /// Returns an error if `pattern` is not a valid glob.
-pub fn split_prefix(pattern: &str) -> Result<(Str, Str), PathGlobError> {
-    let literal = literal_bang(pattern);
-    let split = globstar::split_prefix(&literal)
-        .map_err(|source| PathGlobError { pattern: Str::from(pattern), source: source.into() })?;
-    Ok((Str::from(split.prefix.as_ref()), Str::from(split.rest.as_ref())))
+pub fn split_prefix(pattern: &str) -> Result<Split<'_>, PathGlobError> {
+    globstar::split_prefix(pattern)
+        .map_err(|source| PathGlobError { pattern: Str::from(pattern), source: source.into() })
 }
 
+/// A pattern split by [`split_prefix`].
+pub use globstar::Split;
 /// `text` with a backslash before every byte a glob would read as syntax,
 /// so a pattern matches it as written. On Windows each `\` of a path becomes
 /// `/`.
@@ -505,13 +524,45 @@ mod tests {
     }
 
     #[test]
-    fn leading_bang_after_negation_is_literal() -> Result<(), PathGlobError> {
-        // The set strips one `!`; the next one is part of the name.
-        let set = PathGlobSet::new(["**", "!!keep"])?;
+    fn leading_bangs_cancel_in_pairs_and_an_escaped_one_is_literal() -> Result<(), PathGlobError> {
+        let set = PathGlobSet::new(["!!keep"])?;
+        assert!(set.is_match("keep"));
+        assert!(!set.is_match("!keep"));
+
+        let set = PathGlobSet::new(["**", "!!!keep"])?;
+        assert!(!set.is_match("keep"));
+        assert!(set.is_match("!keep"));
+
+        // `\!` names a leading `!`.
+        let set = PathGlobSet::new(["**", "!\\!keep"])?;
         assert!(!set.is_match("!keep"));
         assert!(set.is_match("keep"));
-        assert!(PathGlob::new("!keep")?.is_match("!keep"));
+        assert!(PathGlobSet::new(["\\!keep"])?.is_match("!keep"));
+        assert!(PathGlob::new("\\!keep")?.is_match("!keep"));
+
+        // One pattern reads its `!`s as globstar does.
+        let glob = PathGlob::new("!keep")?;
+        assert!(!glob.is_match("keep"));
+        assert!(glob.is_match("other"));
+        assert!(PathGlob::new("!!keep")?.is_match("keep"));
         Ok(())
+    }
+
+    #[test]
+    fn split_negation_counts_leading_bangs() {
+        let cases = [
+            ("a", false, "a"),
+            ("!a", true, "a"),
+            ("!!a", false, "a"),
+            ("!!!a", true, "a"),
+            ("\\!a", false, "\\!a"),
+            ("!\\!a", true, "\\!a"),
+            ("a!", false, "a!"),
+            ("", false, ""),
+        ];
+        for (pattern, negated, rest) in cases {
+            assert_eq!(split_negation(pattern), (negated, rest), "{pattern:?}");
+        }
     }
 
     #[test]
@@ -536,13 +587,34 @@ mod tests {
             ("a]b/c}d/*", "a]b/c}d/", "*"),
             ("/abs/*.ts", "/abs/", "*.ts"),
             ("/*.ts", "/", "*.ts"),
-            ("!keep/*", "!keep/", "*"),
+            ("\\!keep/*", "!keep/", "*"),
         ];
         for &(pattern, prefix, rest) in cases {
-            let (got_prefix, got_rest) = split_prefix(pattern)?;
-            assert_eq!((got_prefix.as_str(), got_rest.as_str()), (prefix, rest), "{pattern:?}");
+            let split = split_prefix(pattern)?;
+            assert_eq!((&*split.prefix, &*split.rest), (prefix, rest), "{pattern:?}");
+            assert!(!split.negated, "{pattern:?}");
         }
         assert!(split_prefix("src/{a,b").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn split_prefix_splits_negation_off_first() -> Result<(), PathGlobError> {
+        let cases = [
+            ("!dist/*", true, "dist/", "*"),
+            ("!!dist/*", false, "dist/", "*"),
+            ("!\\!keep/*", true, "!keep/", "*"),
+            ("!src/index.ts", true, "src/index.ts", ""),
+        ];
+        for (pattern, negated, prefix, rest) in cases {
+            let split = split_prefix(pattern)?;
+            assert_eq!(
+                (split.negated, &*split.prefix, &*split.rest),
+                (negated, prefix, rest),
+                "{pattern:?}"
+            );
+        }
+        assert!(split_prefix("!").is_err());
         Ok(())
     }
 
@@ -550,14 +622,15 @@ mod tests {
     fn escape_round_trips_through_split_prefix() -> Result<(), PathGlobError> {
         for literal in ["packages/[lib]", "a{b,c}", "x*y?z", "!bang", "plain/path"] {
             let escaped = escape(literal);
-            let (prefix, rest) = split_prefix(&escaped)?;
-            assert_eq!((prefix.as_str(), rest.as_str()), (literal, ""));
+            let split = split_prefix(&escaped)?;
+            assert_eq!((split.negated, &*split.prefix, &*split.rest), (false, literal, ""));
             assert!(PathGlob::new(&escaped)?.is_match(literal), "{escaped} matches {literal}");
         }
         assert_eq!(escape("packages/[lib]"), "packages/\\[lib\\]");
         // On Windows a `\` in a path is a separator, and escape writes it `/`.
-        let (prefix, _) = split_prefix(&escape("back\\slash"))?;
-        assert_eq!(prefix, if cfg!(windows) { "back/slash" } else { "back\\slash" });
+        let escaped = escape("back\\slash");
+        let split = split_prefix(&escaped)?;
+        assert_eq!(split.prefix, if cfg!(windows) { "back/slash" } else { "back\\slash" });
         Ok(())
     }
 }
