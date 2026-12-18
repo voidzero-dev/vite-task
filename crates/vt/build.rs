@@ -22,10 +22,6 @@ use sha2::{Digest, Sha256};
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(fspy)");
     println!("cargo::rerun-if-changed=build.rs");
-    // Switching to or from a `prebuilt-*` commit, which removes the
-    // artifact dep from Cargo.toml and adds `prebuilt.txt`, must rerun this
-    // script: its output for the other commit embeds the wrong addon, or none.
-    println!("cargo::rerun-if-changed=Cargo.toml");
 
     // The JSON Schemas that `vp run --json` and `vp run --dry-run --json` output point to,
     // embedded with `artifact!`.
@@ -54,28 +50,30 @@ fn main() {
 /// the env var Cargo would have set for the artifact dependency, so
 /// `artifact!` embeds it unchanged. The SHA-256 is published as its hash too,
 /// under that env var with `_HASH` appended, so `artifact!` names the
-/// materialized addon without hashing it at runtime. Source checkouts have no
-/// `prebuilt.txt` and build the addon through the artifact dependency.
+/// materialized addon without hashing it at runtime. Source checkouts have a
+/// `prebuilt.txt` that lists nothing, and build the addon through the artifact
+/// dependency.
 fn publish_prebuilt_napi_client(target_os: &str) {
+    // The file always exists, so watching it doesn't rerun this script on every
+    // build, as watching a missing file would. Switching to or from a
+    // `prebuilt-*` commit, or between two of them, changes it.
+    println!("cargo::rerun-if-changed=prebuilt.txt");
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("prebuilt.txt");
-    if !manifest.is_file() {
+    let manifest = fs::read_to_string(&manifest)
+        .unwrap_or_else(|err| panic!("reading {}: {err}", manifest.display()));
+    let entries = manifest_entries(&manifest);
+    if entries.is_empty() {
         return;
     }
-    // Two `prebuilt-*` commits can share a Cargo.toml.
-    println!("cargo::rerun-if-changed=prebuilt.txt");
     let target = env::var("TARGET").unwrap();
     let file_name = match target_os {
         "macos" => "libvt_client_napi.dylib",
         "windows" => "vt_client_napi.dll",
         _ => "libvt_client_napi.so",
     };
-    let manifest = fs::read_to_string(&manifest).unwrap();
-    let (expected_sha256, url) = manifest
-        .lines()
-        .find_map(|line| match line.split_whitespace().collect::<Vec<_>>()[..] {
-            [line_target, sha256, url] if line_target == target => Some((sha256, url)),
-            _ => None,
-        })
+    let &[_, expected_sha256, url] = entries
+        .iter()
+        .find(|entry| entry[0] == target)
         .unwrap_or_else(|| panic!("this vt commit has no prebuilt vt_client_napi for {target}"));
 
     let napi_client = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(file_name);
@@ -112,6 +110,18 @@ fn publish_prebuilt_napi_client(target_os: &str) {
     }
     println!("cargo::rustc-env=CARGO_CDYLIB_FILE_VT_CLIENT_NAPI={napi_client_str}");
     println!("cargo::rustc-env=CARGO_CDYLIB_FILE_VT_CLIENT_NAPI_HASH={expected_sha256}");
+}
+
+/// The `<target> <sha256> <url>` lines of `prebuilt.txt`, without its comments.
+fn manifest_entries(manifest: &str) -> Vec<[&str; 3]> {
+    manifest
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.try_into().unwrap_or_else(|_| panic!("malformed prebuilt.txt line: {line}"))
+        })
+        .collect()
 }
 
 fn download(url: &str) -> Vec<u8> {
