@@ -37,7 +37,7 @@ steps = [
 [[e2e]]
 name = "no_cache_last_details"
 comment = """
-With `--no-cache`, `vt run` still saves the summary of its tasks for `vt run --last-details`.
+With `--no-cache`, `vt run` still saves the summary of its tasks for `vt run --last-details`. When a task deletes the cache folder, the run can't save the summary, so it doesn't tell the user to run `vt run --last-details`.
 """
 steps = [
   { argv = [
@@ -51,4 +51,15 @@ steps = [
     "run",
     "--last-details",
   ], comment = "the summary of the run" },
+  { argv = [
+    "vt",
+    "run",
+    "--no-cache",
+    "check-after-remove",
+  ], comment = "two tasks, and the first one deletes the cache folder: no hint" },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "the run saved no summary" },
 ]

@@ -686,12 +686,16 @@ impl<'a> Session<'a> {
     /// Create a callback that persists the summary to `last-summary.json`.
     ///
     /// The returned closure captures the file path and handles errors internally
-    /// (logging failures without propagating).
-    fn make_summary_writer(&self) -> Box<dyn FnOnce(&LastRunSummary)> {
+    /// (logging failures without propagating). It returns whether it saved the
+    /// summary: it doesn't when the cache directory doesn't exist, such as
+    /// after a task deleted it.
+    fn make_summary_writer(&self) -> Box<dyn FnOnce(&LastRunSummary) -> bool> {
         let path = self.summary_file_path();
-        Box::new(move |summary: &LastRunSummary| {
-            if let Err(err) = summary.write_atomic(&path) {
+        Box::new(move |summary: &LastRunSummary| match summary.write_atomic(&path) {
+            Ok(()) => true,
+            Err(err) => {
                 tracing::warn!("Failed to write summary to {}: {err}", path.as_path().display());
+                false
             }
         })
     }

@@ -30,7 +30,8 @@ use crate::session::{
 };
 
 /// Callback type for persisting the summary (e.g., writing `last-summary.json`).
-pub type WriteSummaryFn = Box<dyn FnOnce(&LastRunSummary)>;
+/// Returns whether it saved the summary.
+pub type WriteSummaryFn = Box<dyn FnOnce(&LastRunSummary) -> bool>;
 
 /// Builder that wraps an inner builder and adds summary tracking.
 pub struct SummaryReporterBuilder {
@@ -177,15 +178,15 @@ impl GraphExecutionReporter for SummaryGraphReporter {
 
         let summary = LastRunSummary { tasks, exit_code };
 
+        // Save the summary first: the compact summary offers `--last-details`
+        // only when there is a saved summary for it to show.
+        let summary_saved = self.write_summary.is_some_and(|write_summary| write_summary(&summary));
+
         let summary_buf = if self.show_details {
             format_full_summary(&summary, self.run_kind)
         } else {
-            format_compact_summary(&summary, &self.program_name, self.run_kind)
+            format_compact_summary(&summary, &self.program_name, self.run_kind, summary_saved)
         };
-
-        if let Some(write_summary) = self.write_summary {
-            write_summary(&summary);
-        }
 
         // Always flush — even when summary is empty, a preceding spawned process
         // may have written to the same fd via Stdio::inherit().
@@ -275,7 +276,10 @@ mod tests {
         let write_summary: WriteSummaryFn = Box::new({
             let mut saved = saved.clone();
             move |summary| {
-                saved.write_all(&format_compact_summary(summary, "vp", RunKind::Real)).unwrap();
+                saved
+                    .write_all(&format_compact_summary(summary, "vp", RunKind::Real, true))
+                    .unwrap();
+                true
             }
         });
         let mut reporter = Box::new(SummaryReporterBuilder::new(
