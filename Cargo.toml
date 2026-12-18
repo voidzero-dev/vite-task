@@ -91,6 +91,7 @@ fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdyli
 fspy_shm = { path = "crates/fspy_shm" }
 fspy_shared = { path = "crates/fspy_shared" }
 fspy_shared_unix = { path = "crates/fspy_shared_unix" }
+fspy_subprocess_test = { path = "crates/fspy_subprocess_test" }
 futures = "0.3.31"
 futures-util = "0.3.31"
 globset = "0.4.18"
@@ -172,7 +173,6 @@ vt_shell = { path = "crates/vt_shell" }
 vt_snapshot_test = { path = "crates/vt_snapshot_test" }
 vt_socket_ipc = { path = "crates/vt_socket_ipc" }
 vt_str = { path = "crates/vt_str" }
-vt_subprocess_test = { path = "crates/vt_subprocess_test" }
 vt = { path = "crates/vt" }
 vt_bin = { path = "crates/vt_bin" }
 vt_client = { path = "crates/vt_client" }

@@ -1,5 +1,5 @@
 [package]
-name = "vt_subprocess_test"
+name = "fspy_subprocess_test"
 version = "0.0.0"
 authors.workspace = true
 edition.workspace = true

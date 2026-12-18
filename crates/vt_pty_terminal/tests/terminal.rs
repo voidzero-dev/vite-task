@@ -3,10 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use fspy_subprocess_test::command_for_fn;
 use ntest::timeout;
 use portable_pty::CommandBuilder;
 use vt_pty_terminal::{geo::ScreenSize, terminal::Terminal};
-use vt_subprocess_test::command_for_fn;
 
 #[test]
 #[timeout(5000)]

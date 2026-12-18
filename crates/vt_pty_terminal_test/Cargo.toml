@@ -16,9 +16,9 @@ vt_pty_terminal_test_client = { workspace = true }
 [dev-dependencies]
 crossterm = { workspace = true }
 ctor = { workspace = true }
+fspy_subprocess_test = { workspace = true, features = ["portable-pty"] }
 ntest = { workspace = true }
 vt_pty_terminal_test_client = { workspace = true, features = ["testing"] }
-vt_subprocess_test = { workspace = true, features = ["portable-pty"] }
 
 [lints]
 workspace = true
