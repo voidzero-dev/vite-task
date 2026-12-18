@@ -16,7 +16,6 @@ use std::{borrow::Cow, ffi::OsStr};
 use allocator_api2::alloc::Allocator;
 #[cfg(any(unix, target_os = "none"))]
 use bstr::BStr;
-use bumpalo::Bump;
 use bytemuck::TransparentWrapper;
 #[cfg(any(unix, windows))]
 use bytemuck::TransparentWrapperAlloc;
@@ -100,10 +99,6 @@ impl IpcStr {
         return Cow::Owned(self.to_os_string());
         #[cfg(unix)]
         return Cow::Borrowed(self.as_os_str());
-    }
-
-    pub fn clone_in<'bump>(&self, bump: &'bump Bump) -> &'bump Self {
-        Self::wrap_ref(bump.alloc_slice_copy(&self.data))
     }
 }
 

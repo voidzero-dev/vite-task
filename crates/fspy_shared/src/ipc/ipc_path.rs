@@ -6,8 +6,6 @@ use std::os::unix::ffi::OsStrExt as _;
 #[cfg(not(target_os = "none"))]
 use std::path::{Path, PathBuf, StripPrefixError};
 
-#[cfg(not(target_os = "none"))]
-use bumpalo::Bump;
 use bytemuck::TransparentWrapper;
 use fspy_ipc_str::IpcStr;
 use wincode::{
@@ -66,11 +64,6 @@ impl IpcPath {
     #[must_use]
     pub fn from_wide(wide: &[u16]) -> &Self {
         Self::wrap_ref(IpcStr::from_wide(wide))
-    }
-
-    #[cfg(not(target_os = "none"))]
-    pub fn clone_in<'bump>(&self, bump: &'bump Bump) -> &'bump Self {
-        Self::wrap_ref(self.inner.clone_in(bump))
     }
 
     #[cfg(not(target_os = "none"))]

@@ -4,8 +4,6 @@ use core::iter;
 
 #[cfg(not(target_os = "none"))]
 use allocator_api2::alloc::Allocator;
-#[cfg(not(target_os = "none"))]
-use bumpalo::Bump;
 pub use fspy_ipc_str::IpcStr;
 pub use ipc_path::IpcPath;
 use wincode::{SchemaRead, SchemaWrite};
@@ -135,19 +133,6 @@ impl<'a> PathAccess<'a> {
             | PathAccess::ReadDir(path)
             | PathAccess::RenameTarget(path)
             | PathAccess::Mkdir(path) => iter::once(path),
-        }
-    }
-
-    #[cfg(not(target_os = "none"))]
-    #[must_use]
-    pub fn clone_in<'bump>(&self, bump: &'bump Bump) -> PathAccess<'bump> {
-        match self {
-            PathAccess::Read(path) => PathAccess::Read(path.clone_in(bump)),
-            PathAccess::Write(path) => PathAccess::Write(path.clone_in(bump)),
-            PathAccess::ReadWrite(path) => PathAccess::ReadWrite(path.clone_in(bump)),
-            PathAccess::ReadDir(path) => PathAccess::ReadDir(path.clone_in(bump)),
-            PathAccess::RenameTarget(path) => PathAccess::RenameTarget(path.clone_in(bump)),
-            PathAccess::Mkdir(path) => PathAccess::Mkdir(path.clone_in(bump)),
         }
     }
 }
