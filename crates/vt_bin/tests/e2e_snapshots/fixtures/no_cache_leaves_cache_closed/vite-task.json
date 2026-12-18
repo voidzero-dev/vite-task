@@ -20,6 +20,16 @@
       "command": "vtt print built",
       "dependsOn": ["clean"],
       "cache": true
+    },
+    "check": {
+      "command": "vtt print checked",
+      "dependsOn": ["build"],
+      "cache": true
+    },
+    "check-after-remove": {
+      "command": "vtt print checked",
+      "dependsOn": ["remove-cache"],
+      "cache": true
     }
   }
 }
