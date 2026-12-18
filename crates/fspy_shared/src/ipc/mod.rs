@@ -6,8 +6,8 @@ use core::iter;
 use allocator_api2::alloc::Allocator;
 #[cfg(not(target_os = "none"))]
 use bumpalo::Bump;
+pub use fspy_ipc_str::IpcStr;
 pub use ipc_path::IpcPath;
-pub use vt_ipc_str::IpcStr;
 use wincode::{SchemaRead, SchemaWrite};
 
 /// Structured reason a traced process could not record everything it went on
