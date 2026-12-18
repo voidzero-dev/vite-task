@@ -57,6 +57,7 @@ struct BinaryDownload {
     name: &'static str,
     /// Env var published via `cargo:rustc-env`, through which
     /// `vt_materialized_artifact::artifact!` finds and embeds the binary.
+    /// The SHA-256 is published under the same name with `_SHA256` appended.
     env_var: &'static str,
     /// GitHub release asset URL.
     url: &'static str,
@@ -149,6 +150,7 @@ fn fetch_macos_binaries(out_dir: &Path) -> anyhow::Result<()> {
             fs::write(&dest, &data).with_context(|| format!("writing {}", dest.display()))?;
         }
         println!("cargo:rustc-env={env_var}={dest_str}");
+        println!("cargo:rustc-env={env_var}_SHA256={expected_sha256}");
     }
     Ok(())
 }
@@ -162,8 +164,10 @@ fn fetch_macos_binaries(out_dir: &Path) -> anyhow::Result<()> {
 /// GitHub Release. This downloads the target's preload into `OUT_DIR`, or reads
 /// it from the folder that `VITE_TASK_PREBUILT_DIR` names, checks its SHA-256,
 /// and publishes it under the env var Cargo would have set for the artifact
-/// dependency, so `artifact!` embeds it unchanged. Source checkouts have no
-/// `prebuilt.txt` and build the preloads through the artifact dependencies.
+/// dependency, so `artifact!` embeds it unchanged. The SHA-256 is published
+/// too, under that env var with `_SHA256` appended, so `artifact!` names the
+/// materialized preload without hashing it at runtime. Source checkouts have
+/// no `prebuilt.txt` and build the preloads through the artifact dependencies.
 fn publish_prebuilt_preload(out_dir: &Path) -> anyhow::Result<()> {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("prebuilt.txt");
     if !manifest.is_file() {
@@ -224,6 +228,7 @@ fn publish_prebuilt_preload(out_dir: &Path) -> anyhow::Result<()> {
         fs::write(&preload, &data).with_context(|| format!("writing {}", preload.display()))?;
     }
     println!("cargo:rustc-env={env_var}={preload_str}");
+    println!("cargo:rustc-env={env_var}_SHA256={expected_sha256}");
     Ok(())
 }
 

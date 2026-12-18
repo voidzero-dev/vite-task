@@ -5380,18 +5380,8 @@ name = "vt_materialized_artifact"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "sha2 0.11.0",
  "tempfile",
- "vt_materialized_artifact_macros",
-]
-
-[[package]]
-name = "vt_materialized_artifact_macros"
-version = "0.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -6378,12 +6368,6 @@ dependencies = [
  "libc",
  "rustix",
 ]
-
-[[package]]
-name = "xxhash-rust"
-version = "0.8.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdd20c5420375476fbd4394763288da7eb0cc0b8c11deed431a91562af7335d3"
 
 [[package]]
 name = "yansi"

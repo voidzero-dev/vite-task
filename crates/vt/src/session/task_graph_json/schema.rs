@@ -37,7 +37,7 @@ mod tests {
         let file_name = path.as_path().file_name().unwrap().to_str().unwrap();
         let hash =
             file_name.strip_prefix("task-graph_").and_then(|rest| rest.strip_suffix(".json"));
-        assert!(hash.is_some_and(|hash| hash.len() == 32), "{file_name}");
+        assert!(hash.is_some_and(|hash| hash.len() == 64), "{file_name}");
         assert_eq!(fs::read(&path).unwrap(), include_bytes!("../../../schemas/task-graph.json"));
         assert_eq!(json::materialize(SCHEMA).unwrap(), path);
     }

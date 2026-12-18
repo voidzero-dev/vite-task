@@ -11,8 +11,11 @@
 //! Materialized files are named `{name}_{hash}{suffix}` in the caller-chosen
 //! directory, normally the current user's own folder in the system temp dir,
 //! which no other user can write to (see [`Materialize::at_user_temp_dir`]).
-//! The hash (computed at macro-expansion time by [`artifact!`]) gives three
-//! properties without any coordination between processes:
+//! The hash is the SHA-256 of the content. A build script that already knows
+//! it, because it checked a downloaded file against it, publishes it at
+//! compile time (see [`artifact!`]); otherwise it's computed when the
+//! artifact is materialized. It gives three properties without any
+//! coordination between processes:
 //!
 //! - **No repeated writes.** [`Materialize::at`] returns the existing path if
 //!   the file is already there; repeated calls and re-runs skip I/O.
@@ -24,10 +27,15 @@
 //!   without overwriting each other.
 
 use std::{
-    env, fs,
-    io::{self, Write},
+    borrow::Cow,
+    env,
+    fmt::Write as _,
+    fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
+
+use sha2::{Digest as _, Sha256};
 
 /// The folder named after `prefix` in the system temp dir that only the
 /// current user can write to, created if missing: see
@@ -84,18 +92,53 @@ fn user_dir_in(temp_dir: &Path, name: &str) -> io::Result<PathBuf> {
 pub struct Artifact {
     name: &'static str,
     content: &'static [u8],
-    hash: &'static str,
+    /// The SHA-256 hex of `content`, if a build script published it.
+    sha256: Option<&'static str>,
 }
 
 /// Construct an [`Artifact`] from an env var holding a file path at compile
-/// time — see the macro's own docs for usage and design notes.
-pub use vt_materialized_artifact_macros::artifact;
+/// time.
+///
+/// Usage: `artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS")`
+/// where the first argument is the artifact name (used in the materialized
+/// filename) and the second is the env var holding the file's path: a Cargo
+/// artifact dependency's `CARGO_<KIND>_FILE_<DEP>`, or a var the consuming
+/// crate's build script published via `cargo:rustc-env`.
+///
+/// If the env var with `_SHA256` appended is set too, its value is the
+/// file's SHA-256 hex, which names the materialized file. Build scripts
+/// publish it for the files they download, after checking them against it,
+/// so the hash isn't computed again at runtime. Cargo sets no such var for
+/// artifact dependencies, so their hash is computed when they're materialized.
+#[macro_export]
+macro_rules! artifact {
+    ($name:literal, $env_var:literal $(,)?) => {
+        $crate::Artifact::__new(
+            $name,
+            ::core::include_bytes!(::core::env!(
+                $env_var,
+                "declare the artifact as a Cargo artifact dependency under `[dependencies]`, \
+                 or publish its path from a build script via `cargo:rustc-env`"
+            )),
+            ::core::option_env!(::core::concat!($env_var, "_SHA256")),
+        )
+    };
+}
 
 impl Artifact {
     #[doc(hidden)]
     #[must_use]
-    pub const fn __new(name: &'static str, content: &'static [u8], hash: &'static str) -> Self {
-        Self { name, content, hash }
+    pub const fn __new(
+        name: &'static str,
+        content: &'static [u8],
+        sha256: Option<&'static str>,
+    ) -> Self {
+        Self { name, content, sha256 }
+    }
+
+    /// The SHA-256 hex of the content: the published one, or else computed.
+    fn sha256(&self) -> Cow<'static, str> {
+        self.sha256.map_or_else(|| Cow::Owned(sha256_hex(self.content)), Cow::Borrowed)
     }
 
     /// Start a fluent materialize chain. Supply optional [`Materialize::suffix`]
@@ -192,7 +235,7 @@ impl Materialize<'_> {
     pub fn at(self, dir: impl AsRef<Path>) -> io::Result<PathBuf> {
         let dir = dir.as_ref();
         let path =
-            dir.join(format!("{}_{}{}", self.artifact.name, self.artifact.hash, self.suffix));
+            dir.join(format!("{}_{}{}", self.artifact.name, self.artifact.sha256(), self.suffix));
 
         // Fast path: the content is assumed correct because the hash is in the
         // filename, so existence is all there is to check. Any stat failure
@@ -237,6 +280,14 @@ impl Materialize<'_> {
         persist(tmp, &path)?;
         Ok(path)
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
 }
 
 /// Moves the temp file to `path`, unless another process already put the
@@ -284,6 +335,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_is_named_by_the_published_or_computed_sha256() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_name = |artifact: Artifact| {
+            let path = artifact.materialize().suffix(".txt").at(temp.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"hello");
+            path.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        assert_eq!(
+            file_name(Artifact::__new("greeting", b"hello", None)),
+            "greeting_2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824.txt"
+        );
+        assert_eq!(
+            file_name(Artifact::__new("greeting", b"hello", Some("published"))),
+            "greeting_published.txt"
+        );
+    }
+
+    #[test]
     fn user_dir_is_created_once() {
         let temp = tempfile::tempdir().unwrap();
         let dir = user_dir_in(temp.path(), "artifacts").unwrap();
@@ -329,7 +398,7 @@ mod tests {
     #[test]
     fn executable_runs_while_a_process_forked_during_the_write_lives() {
         let temp = tempfile::tempdir().unwrap();
-        let script = Artifact::__new("script", b"#!/bin/sh\n", "0");
+        let script = Artifact::__new("script", b"#!/bin/sh\n", Some("0"));
 
         let mut fds = [0; 2];
         // SAFETY: `fds` has room for both ends of the pipe.
