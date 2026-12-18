@@ -7,7 +7,7 @@ use std::{
     process::{self, Stdio},
 };
 
-use fspy::{IpcPath, PathAccess};
+use fspy::{Path, PathAccess};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +38,7 @@ impl AccessCollector {
     }
 
     pub fn add(&mut self, access: PathAccess) {
-        let relative = |path: &IpcPath| {
+        let relative = |path: &Path| {
             path.strip_path_prefix(&self.dir, |result| {
                 result.ok().and_then(|p| p.to_str().map(str::to_owned))
             })

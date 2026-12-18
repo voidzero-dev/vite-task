@@ -5,7 +5,7 @@
 //! two configs are independent.
 #![cfg(fspy)]
 
-use fspy::{IpcPath, PathAccess, PathAccessIterable};
+use fspy::{PathAccess, PathAccessIterable};
 use rustc_hash::FxHashSet;
 use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
 
@@ -42,7 +42,7 @@ impl TrackedPathAccesses {
         cache_root: Option<&RelativePath>,
     ) -> Self {
         let relative_path =
-            |path: &IpcPath| tracked_workspace_path(path, workspace_root, cache_root);
+            |path: &fspy::Path| tracked_workspace_path(path, workspace_root, cache_root);
 
         let mut accesses = Self::default();
         for access in raw.iter() {
@@ -91,7 +91,7 @@ impl TrackedPathAccesses {
 /// The workspace-relative path of the tracked `path`, or `None` if it's
 /// outside the workspace or skipped (see [`normalize_tracked_workspace_path`]).
 fn tracked_workspace_path(
-    path: &IpcPath,
+    path: &fspy::Path,
     workspace_root: &AbsolutePath,
     cache_root: Option<&RelativePath>,
 ) -> Option<RelativePathBuf> {
@@ -136,14 +136,14 @@ mod tests {
             AbsolutePath::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let path = workspace_root.join(path);
         #[cfg(unix)]
-        let ipc_path = <&IpcPath>::from(path.as_path());
+        let ipc_path = <&fspy::Path>::from(path.as_path());
         #[cfg(windows)]
         let wide: Vec<u16> = {
             use std::os::windows::ffi::OsStrExt as _;
             path.as_path().as_os_str().encode_wide().collect()
         };
         #[cfg(windows)]
-        let ipc_path = IpcPath::from_wide(&wide);
+        let ipc_path = fspy::Path::from_wide(&wide);
         tracked_workspace_path(ipc_path, workspace_root, None)
     }
 

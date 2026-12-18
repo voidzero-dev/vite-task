@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use fspy::{IpcPath, PathAccess, PathAccessIterable, TrackingIncomplete};
+use fspy::{PathAccess, PathAccessIterable, TrackingIncomplete};
 // Used by the track_child! macro; not all test files use this macro
 #[doc(hidden)]
 #[expect(
@@ -32,7 +32,7 @@ pub use vt_subprocess_test::command_for_fn;
 pub fn assert_contains<'a>(
     accesses: &'a PathAccessIterable,
     expected_path: &Path,
-    expected: fn(&'a IpcPath) -> PathAccess<'a>,
+    expected: fn(&'a fspy::Path) -> PathAccess<'a>,
 ) {
     // Each access to the path, paired with what it was expected to be.
     let mut path_accesses = Vec::new();
@@ -77,7 +77,7 @@ pub fn assert_contains<'a>(
 pub fn assert_includes<'a>(
     accesses: &'a PathAccessIterable,
     expected_path: &Path,
-    expected: fn(&'a IpcPath) -> PathAccess<'a>,
+    expected: fn(&'a fspy::Path) -> PathAccess<'a>,
 ) {
     let found = accesses.iter().any(|access| {
         access.paths().any(|path| {
