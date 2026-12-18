@@ -307,7 +307,8 @@ impl Session<'_> {
     /// Execute an execution graph, reporting events through the provided reporter builder.
     ///
     /// Cache is initialized only if any leaf execution needs it (see
-    /// [`graph_uses_cache`]). The reporter is built
+    /// [`graph_uses_cache`]). Otherwise only the cache directory is created,
+    /// so that the run can save its summary for `--last-details`. The reporter is built
     /// after cache initialization, so cache errors are reported directly to stderr
     /// without involving the reporter at all.
     ///
@@ -348,6 +349,16 @@ impl Session<'_> {
                 }
             }
         } else {
+            // Create the cache directory, as opening the cache does, so that the
+            // run can save its summary for `--last-details`. It holds no open
+            // file, so a task can still delete it. Create it before the tasks
+            // run: after them, it would bring back a folder that a task deleted.
+            if let Err(err) = std::fs::create_dir_all(self.cache_path.as_path()) {
+                tracing::warn!(
+                    "Failed to create the cache directory {}: {err}",
+                    self.cache_path.as_path().display()
+                );
+            }
             None
         };
 

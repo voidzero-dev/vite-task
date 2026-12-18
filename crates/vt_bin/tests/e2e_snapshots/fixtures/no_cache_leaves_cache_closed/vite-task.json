@@ -11,6 +11,11 @@
     "remove-cache": {
       "command": "vtt rm -rf node_modules/.vite/task-cache",
       "cache": true
+    },
+    "check": {
+      "command": "vtt print checked",
+      "dependsOn": ["build"],
+      "cache": true
     }
   }
 }
