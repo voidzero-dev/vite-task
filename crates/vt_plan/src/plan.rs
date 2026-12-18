@@ -371,17 +371,17 @@ async fn plan_task_as_execution_node(
             let extra_args =
                 if is_last_command { Arc::clone(context.extra_args()) } else { Arc::new([]) };
 
-            let execution_item_display = ExecutionItemDisplay {
-                command: command_str.into(),
-                cwd: Arc::clone(&cwd),
-                task_display: task_node.task_display.clone(),
-            };
-
             let mut script = Str::from(command_str);
             for arg in extra_args.iter() {
                 script.push(' ');
                 script.push_str(shell_escape::escape(arg.as_str().into()).as_ref());
             }
+
+            let execution_item_display = ExecutionItemDisplay {
+                command: script.clone(),
+                cwd: Arc::clone(&cwd),
+                task_display: task_node.task_display.clone(),
+            };
 
             let resolved_options = ResolvedTaskOptions {
                 cwd: Arc::clone(&cwd),

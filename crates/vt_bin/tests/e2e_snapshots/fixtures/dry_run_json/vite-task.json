@@ -36,6 +36,10 @@
     "nested-then-print": {
       "command": "vt run emit && vtt print after",
       "cache": true
+    },
+    "modes": {
+      "command": "MODE=a vtt print built && MODE=b vtt print built",
+      "cache": false
     }
   }
 }
