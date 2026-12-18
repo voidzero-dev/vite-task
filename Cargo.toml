@@ -119,8 +119,6 @@ petgraph = "0.8.2"
 phf = "0.14.0"
 portable-pty = "0.9.0"
 pretty_assertions = "1.4.1"
-proc-macro2 = "1"
-quote = "1"
 ratatui = "0.30.0"
 rayon = "1.10.0"
 rcgen = { version = "0.14.12", default-features = false }
@@ -143,7 +141,6 @@ fspy_nostd_alloc = { path = "crates/fspy_nostd_alloc" }
 similar = "3.0.0"
 static_cell = "2"
 supports-color = "3.0.1"
-syn = "2"
 syscalls = { version = "0.8.0", default-features = false }
 tar = "0.4.45"
 tempfile = "3.14.0"
@@ -165,7 +162,6 @@ vt_casefold = { path = "crates/vt_casefold" }
 vt_glob = { path = "crates/vt_glob" }
 vt_graph_ser = { path = "crates/vt_graph_ser" }
 vt_materialized_artifact = { path = "crates/vt_materialized_artifact" }
-vt_materialized_artifact_macros = { path = "crates/vt_materialized_artifact_macros" }
 vt_path = { path = "crates/vt_path" }
 vt_powershell = { path = "crates/vt_powershell" }
 vt_pty_terminal = { path = "crates/vt_pty_terminal" }

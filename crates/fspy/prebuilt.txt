@@ -1,0 +1,3 @@
+# Empty in source checkouts, which build these files through artifact
+# dependencies. The commits that `prebuilt-*` tags point at list each prebuilt
+# file here as `<key> <sha256> <url>`; see build.rs.

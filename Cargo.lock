@@ -5367,16 +5367,6 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "tempfile",
- "vt_materialized_artifact_macros",
-]
-
-[[package]]
-name = "vt_materialized_artifact_macros"
-version = "0.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
  "xxhash-rust",
 ]
 
