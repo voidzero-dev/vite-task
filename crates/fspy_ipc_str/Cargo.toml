@@ -1,5 +1,5 @@
 [package]
-name = "vt_ipc_str"
+name = "fspy_ipc_str"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,6 @@ rust-version.workspace = true
 [dependencies]
 allocator-api2 = { workspace = true, features = ["alloc"], optional = true }
 bstr = { workspace = true }
-bumpalo = { workspace = true }
 bytemuck = { workspace = true, features = ["derive", "extern_crate_alloc", "must_cast"] }
 fspy_nostd = { workspace = true, optional = true }
 fspy_nostd_alloc = { workspace = true, optional = true }

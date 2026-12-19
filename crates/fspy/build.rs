@@ -56,7 +56,7 @@ struct BinaryDownload {
     /// On-disk filename in `OUT_DIR`.
     name: &'static str,
     /// Env var published via `cargo:rustc-env`, through which
-    /// `vt_materialized_artifact::artifact!` finds and embeds the binary.
+    /// `fspy_artifact::artifact!` finds and embeds the binary.
     /// The SHA-256 is published as the binary's hash, under the same name
     /// with `_HASH` appended.
     env_var: &'static str,

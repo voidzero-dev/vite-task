@@ -2,7 +2,7 @@
 
 use std::io;
 
-use vt_materialized_artifact::Artifact;
+use fspy_artifact::Artifact;
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 

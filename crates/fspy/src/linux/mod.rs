@@ -10,6 +10,7 @@ use std::{
 };
 
 use allocator_api2::SliceExt;
+use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
 use fspy_shared::ipc::PathAccess;
 use fspy_shared_unix::{
@@ -17,7 +18,6 @@ use fspy_shared_unix::{
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
 use tokio::process::Child;
-use vt_materialized_artifact::{Artifact, artifact};
 
 use crate::{Command, Tracker, error::SpawnError};
 

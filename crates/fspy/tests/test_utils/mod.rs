@@ -15,7 +15,7 @@ use fspy::{IpcPath, PathAccess, PathAccessIterable, TrackingIncomplete};
     unused_imports,
     reason = "used by track_child! macro; not all test files use this macro"
 )]
-pub use vt_subprocess_test::command_for_fn;
+pub use fspy_subprocess_test::command_for_fn;
 
 /// Asserts that `expected_path` was accessed, and only as `expected` (a
 /// variant such as `PathAccess::Read`).
