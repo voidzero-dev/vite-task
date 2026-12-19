@@ -85,6 +85,11 @@ pub struct NestedStep {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CommandStep {
+    /// The command as written in the task, with any arguments given after the task name:
+    /// `MODE=a node build.js`. It keeps what `program` and `args` leave out, such as
+    /// leading environment variable assignments.
+    pub command: Str,
+
     /// The executable that would be started: a path relative to the workspace root if it is
     /// inside it, such as `apps/web/node_modules/.bin/vite`,
     /// otherwise an absolute path. A command with shell syntax, such as a pipe, runs through

@@ -8,7 +8,7 @@ Only `@acme/web` has `steps`.
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"packages/web#steps":{"package":"packages/web","name":"steps","steps":[{"program":"<vtt>","args":["print","one"],"cache":{"status":"noBaseline"}},{"program":"echo","args":["two"]}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"packages/web#steps":{"package":"packages/web","name":"steps","steps":[{"command":"vtt print one","program":"<vtt>","args":["print","one"],"cache":{"status":"noBaseline"}},{"command":"echo two","program":"echo","args":["two"]}]}}}
 ```
 
 ## `vt run --dry-run --json --filter @acme/ui steps`

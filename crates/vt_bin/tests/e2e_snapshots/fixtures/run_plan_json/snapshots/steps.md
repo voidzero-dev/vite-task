@@ -15,6 +15,7 @@ Args after the task name are part of the step's args.
       "name": "build",
       "steps": [
         {
+          "command": "tool build --watch",
           "program": "packages/web/node_modules/.bin/tool",
           "args": [
             "build",
@@ -36,7 +37,16 @@ A command with shell syntax runs through the shell: `/bin/sh -c`, or `cmd.exe /d
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"packages/web#pipe":{"package":"packages/web","name":"pipe","steps":[{"program":"<shell>","args":["<shell flags>","vtt print a | vtt print b"],"cache":{"status":"noBaseline"}}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"packages/web#pipe":{"package":"packages/web","name":"pipe","steps":[{"command":"vtt print a | vtt print b","program":"<shell>","args":["<shell flags>","vtt print a | vtt print b"],"cache":{"status":"noBaseline"}}]}}}
+```
+
+## `vtt pipe-stdout -- vt run --dry-run --json pipe --watch`
+
+Args after the task name are appended to the shell command, and `command` shows them too.
+
+```
+--- stdout ---
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"packages/web#pipe":{"package":"packages/web","name":"pipe","steps":[{"command":"vtt print a | vtt print b --watch","program":"<shell>","args":["<shell flags>","vtt print a | vtt print b --watch"],"cache":{"status":"noBaseline"}}]}}}
 ```
 
 ## `vt run --dry-run --json cd`
@@ -54,6 +64,7 @@ A `cd` changes the cwd of the steps after it.
       "name": "cd",
       "steps": [
         {
+          "command": "vtt print in-src",
           "program": "<vtt>",
           "args": [
             "print",
@@ -85,6 +96,7 @@ So does the task's `cwd` setting.
       "name": "in-src",
       "steps": [
         {
+          "command": "vtt print in-src",
           "program": "<vtt>",
           "args": [
             "print",
@@ -116,6 +128,7 @@ Each `&&` part is a step, and a built-in such as `echo` has no `cache`.
       "name": "steps",
       "steps": [
         {
+          "command": "vtt print one",
           "program": "<vtt>",
           "args": [
             "print",
@@ -126,6 +139,7 @@ Each `&&` part is a step, and a built-in such as `echo` has no `cache`.
           }
         },
         {
+          "command": "echo two",
           "program": "echo",
           "args": [
             "two"

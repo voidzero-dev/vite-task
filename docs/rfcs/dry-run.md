@@ -133,6 +133,7 @@ vp run --dry-run --json -r build
       "dependsOn": ["packages/ui#build"],
       "steps": [
         {
+          "command": "vite build",
           "program": "apps/web/node_modules/.bin/vite",
           "args": ["build"],
           "cache": {
@@ -148,6 +149,7 @@ vp run --dry-run --json -r build
       "name": "build",
       "steps": [
         {
+          "command": "tsdown",
           "program": "packages/ui/node_modules/.bin/tsdown",
           "cache": {
             "status": "changed",
@@ -235,6 +237,7 @@ Two more combinations:
   "dependsOn": ["apps/web#build"],
   "steps": [
     {
+      "command": "wrangler deploy",
       "program": "apps/web/node_modules/.bin/wrangler",
       "args": ["deploy"],
       "cwd": "apps/web/infra",
@@ -299,6 +302,13 @@ type RunPlan = {
        */
       steps: (
         | {
+            /**
+             * The command as written in the task, with any arguments given after the task
+             * name: `MODE=a node build.js`. It keeps what `program` and `args` leave out, such
+             * as leading environment variable assignments.
+             */
+            command: string;
+
             /**
              * The executable that would be started, as `vp run` finds it: a path relative to
              * the workspace root if it is inside it (`apps/web/node_modules/.bin/vite`),

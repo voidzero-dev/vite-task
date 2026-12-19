@@ -15,6 +15,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
       "name": "build",
       "steps": [
         {
+          "command": "echo built",
           "program": "echo",
           "args": [
             "built"
@@ -27,6 +28,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
       "name": "build",
       "steps": [
         {
+          "command": "vtt print pre",
           "program": "<vtt>",
           "args": [
             "print",
@@ -38,6 +40,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
           }
         },
         {
+          "command": "vtt print build",
           "program": "<vtt>",
           "args": [
             "print",
@@ -48,6 +51,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
           }
         },
         {
+          "command": "vtt print post",
           "program": "<vtt>",
           "args": [
             "print",
@@ -68,6 +72,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
       ],
       "steps": [
         {
+          "command": "tool build",
           "program": "packages/web/node_modules/.bin/tool",
           "args": [
             "build"
@@ -97,6 +102,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
       "name": "build",
       "steps": [
         {
+          "command": "echo built",
           "program": "echo",
           "args": [
             "built"
@@ -109,6 +115,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
       "name": "build",
       "steps": [
         {
+          "command": "vtt print pre",
           "program": "<vtt>",
           "args": [
             "print",
@@ -120,6 +127,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
           }
         },
         {
+          "command": "vtt print build",
           "program": "<vtt>",
           "args": [
             "print",
@@ -130,6 +138,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
           }
         },
         {
+          "command": "vtt print post",
           "program": "<vtt>",
           "args": [
             "print",
@@ -147,6 +156,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
       "name": "build",
       "steps": [
         {
+          "command": "tool build",
           "program": "packages/web/node_modules/.bin/tool",
           "args": [
             "build"
@@ -176,6 +186,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
       "name": "build",
       "steps": [
         {
+          "command": "tool build",
           "program": "packages/web/node_modules/.bin/tool",
           "args": [
             "build"
@@ -196,7 +207,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"packages/ui#build":{"package":"packages/ui","name":"build","steps":[{"program":"<vtt>","args":["print","pre"],"hook":"prebuild","cache":{"status":"noBaseline"}},{"program":"<vtt>","args":["print","build"],"cache":{"status":"noBaseline"}},{"program":"<vtt>","args":["print","post"],"hook":"postbuild","cache":{"status":"noBaseline"}}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"packages/ui#build":{"package":"packages/ui","name":"build","steps":[{"command":"vtt print pre","program":"<vtt>","args":["print","pre"],"hook":"prebuild","cache":{"status":"noBaseline"}},{"command":"vtt print build","program":"<vtt>","args":["print","build"],"cache":{"status":"noBaseline"}},{"command":"vtt print post","program":"<vtt>","args":["print","post"],"hook":"postbuild","cache":{"status":"noBaseline"}}]}}}
 ```
 
 ## `vt run --dry-run --json b%c`
@@ -214,6 +225,7 @@ Package edges from `-r`, `pre` and `post` scripts as hooks, a program inside the
       "name": "b%c",
       "steps": [
         {
+          "command": "echo id",
           "program": "echo",
           "args": [
             "id"

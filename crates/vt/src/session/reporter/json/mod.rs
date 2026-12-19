@@ -166,7 +166,14 @@ impl Layout<'_> {
         // A `pre` or `post` script's steps keep the script's own name.
         let hook = (display.task_display.task_name != task.task_display.task_name)
             .then(|| display.task_display.task_name.clone());
-        Step::Command(CommandStep { program, args, cwd, hook, cache: None })
+        Step::Command(CommandStep {
+            command: display.command.clone(),
+            program,
+            args,
+            cwd,
+            hook,
+            cache: None,
+        })
     }
 }
 
@@ -571,6 +578,7 @@ mod tests {
 
     fn command(cache: Option<Cache>) -> Step {
         Step::Command(CommandStep {
+            command: Str::from("vtt"),
             program: Str::from("vtt"),
             args: Vec::new(),
             cwd: None,
