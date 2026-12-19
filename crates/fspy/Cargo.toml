@@ -57,6 +57,7 @@ wincode = { workspace = true }
 winsafe = { workspace = true, features = ["kernel"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+omnipath = { workspace = true }
 winapi = { workspace = true, features = ["synchapi"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
