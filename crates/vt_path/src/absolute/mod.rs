@@ -208,13 +208,19 @@ impl AbsolutePath {
         self.0.ends_with(path.as_ref())
     }
 
-    /// Whether the path has `.` or `..` components, which [`clean`](Self::clean)
-    /// would resolve.
+    /// Whether [`clean`](Self::clean) would keep the path's components as they
+    /// are.
+    ///
+    /// A path with a `.` or `..` component isn't clean. On Windows, neither is
+    /// one with a component that reads as more than a name on its own, like the
+    /// second `C:` in `C:\a\C:\b`: cleaning starts the path over from there.
     #[must_use]
-    pub fn has_dot_components(&self) -> bool {
-        self.0
-            .components()
-            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    pub fn is_clean(&self) -> bool {
+        self.0.components().all(|component| match component {
+            Component::CurDir | Component::ParentDir => false,
+            Component::Normal(name) => Path::new(name).components().eq([component]),
+            Component::Prefix(_) | Component::RootDir => true,
+        })
     }
 
     /// Lexically normalizes the path by resolving `.` and `..` components
@@ -481,19 +487,20 @@ mod tests {
     }
 
     #[test]
-    fn has_dot_components() {
-        let has_dots =
-            |path: &str| AbsolutePath::new(Path::new(path)).unwrap().has_dot_components();
+    fn is_clean() {
+        let is_clean = |path: &str| AbsolutePath::new(Path::new(path)).unwrap().is_clean();
         #[cfg(not(windows))]
-        let (clean, dotted) = (["/a/b", "/a//b/"], ["/a/../b", "/a/b/.."]);
+        let (clean, unclean) = (["/a/b", "/a//b/", "/a/C:/b"], ["/a/../b", "/a/b/.."]);
         #[cfg(windows)]
-        let (clean, dotted) =
-            ([r"C:\a\b", r"\\?\C:\a\b"], [r"C:\a\..\b", r"\\?\C:\a\..\b", r"\\?\C:\a\.\b"]);
+        let (clean, unclean) = (
+            [r"C:\a\b", r"\\?\C:\a\b"],
+            [r"C:\a\..\b", r"\\?\C:\a\..\b", r"\\?\C:\a\.\b", r"C:\a\C:\b", r"\\?\C:\a\C:\b"],
+        );
         for path in clean {
-            assert!(!has_dots(path), "{path}");
+            assert!(is_clean(path), "{path}");
         }
-        for path in dotted {
-            assert!(has_dots(path), "{path}");
+        for path in unclean {
+            assert!(!is_clean(path), "{path}");
         }
     }
 }

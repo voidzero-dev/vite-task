@@ -111,15 +111,15 @@ fn tracked_workspace_path(
     // `<workspace>/../site/index.html`, which is outside the workspace. On
     // Windows, cleaning also turns malformed paths like
     // `c:\workspace\subdir\c:\workspace\subdir` into ones outside it.
-    // Paths rarely have such components, so they're cleaned only when they
-    // do, saving a copy of every other path.
+    // Paths rarely need either, so they're cleaned only when they do, saving
+    // a copy of every other path.
     let path = AbsolutePath::new(path)?;
     let cleaned;
-    let path = if path.has_dot_components() {
+    let path = if path.is_clean() {
+        path
+    } else {
         cleaned = path.clean();
         &cleaned
-    } else {
-        path
     };
     let stripped_path = path.as_path().strip_prefix(workspace_root.as_path()).ok()?;
     normalize_tracked_workspace_path(stripped_path, cache_root)
