@@ -87,7 +87,7 @@ impl SpyImpl {
                     .filter(|path| !path.as_units().is_empty());
                 let mut program_buf = allocator_api2::vec::Vec::new_in(Global);
                 let program = image_name.as_ref().and_then(|path| {
-                    IpcStr::encode_wide_in(&[path.as_units()], &mut program_buf).ok()
+                    IpcStr::encode_wide_in(path.as_units(), &mut program_buf).ok()
                 });
                 tracker.sender().map_err(SpawnError::ChannelCreation)?.report_loss(
                     &TrackingLoss::UnsupportedProcessArchitecture { program, machine },

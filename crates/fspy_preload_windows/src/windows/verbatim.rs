@@ -1,5 +1,10 @@
 //! Puts the paths the preload tracks in verbatim Win32 form (`\\?\…`).
 
+use allocator_api2::{
+    alloc::{AllocError, Allocator},
+    vec::Vec,
+};
+
 const SEP: u16 = b'\\' as u16;
 const QUERY: u16 = b'?' as u16;
 const DOT: u16 = b'.' as u16;
@@ -38,7 +43,7 @@ const VERBATIM_GLOBALROOT: &[u16] = &wide(br"\\?\GLOBALROOT");
 ///
 /// Only ASCII code units are looked at, so the rest, unpaired surrogates
 /// included, is kept as it is.
-pub fn split_verbatim(path: &[u16]) -> [&[u16]; 2] {
+fn split_verbatim(path: &[u16]) -> [&[u16]; 2] {
     match path {
         [SEP, SEP, QUERY, SEP, ..] => [&[], path],
         [SEP, QUERY, QUERY, SEP, rest @ ..] | [SEP, SEP, DOT, SEP, rest @ ..] => [VERBATIM, rest],
@@ -51,13 +56,45 @@ pub fn split_verbatim(path: &[u16]) -> [&[u16]; 2] {
     }
 }
 
+/// The verbatim form of `path` (see [`split_verbatim`]): `path` itself when
+/// it needs no prefix, or else the prefixed path built in `buf`.
+///
+/// # Errors
+///
+/// Returns [`AllocError`] when `buf` can't grow to hold the prefixed path.
+pub fn to_verbatim_in<'a, A: Allocator>(
+    path: &'a [u16],
+    buf: &'a mut Vec<u16, A>,
+) -> Result<&'a [u16], AllocError> {
+    let [prefix, rest] = split_verbatim(path);
+    if prefix.is_empty() {
+        return Ok(rest);
+    }
+    buf.clear();
+    buf.try_reserve_exact(prefix.len().checked_add(rest.len()).ok_or(AllocError)?)
+        .map_err(|_| AllocError)?;
+    buf.extend_from_slice(prefix);
+    buf.extend_from_slice(rest);
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn verbatim(path: &[u16]) -> Vec<u16> {
+        let mut buf = Vec::new();
+        let verbatim = to_verbatim_in(path, &mut buf).unwrap();
+        let borrowed = verbatim.as_ptr() == path.as_ptr();
+        let verbatim = verbatim.iter().copied().collect();
+        // A path that needs no prefix is borrowed.
+        assert_eq!(borrowed, buf.is_empty());
+        verbatim
+    }
+
     fn assert_verbatim(path: &str, expected: &str) {
         let path: Vec<u16> = path.encode_utf16().collect();
-        assert_eq!(String::from_utf16(&split_verbatim(&path).concat()).unwrap(), expected);
+        assert_eq!(String::from_utf16(&verbatim(&path)).unwrap(), expected);
     }
 
     #[test]
@@ -93,9 +130,6 @@ mod tests {
     #[test]
     fn unpaired_surrogates_are_kept() {
         let path = [SEP, QUERY, QUERY, SEP, u16::from(b'C'), COLON, SEP, 0xD800];
-        assert_eq!(
-            split_verbatim(&path).concat(),
-            [SEP, SEP, QUERY, SEP, u16::from(b'C'), COLON, SEP, 0xD800]
-        );
+        assert_eq!(verbatim(&path), [SEP, SEP, QUERY, SEP, u16::from(b'C'), COLON, SEP, 0xD800]);
     }
 }

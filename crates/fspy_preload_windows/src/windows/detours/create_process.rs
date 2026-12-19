@@ -207,7 +207,7 @@ unsafe fn create_process_with_tracking(
             let mut program_buf = allocator_api2::vec::Vec::new_in(&bump);
             let program = image_name
                 .as_ref()
-                .and_then(|path| IpcStr::encode_wide_in(&[path.as_units()], &mut program_buf).ok());
+                .and_then(|path| IpcStr::encode_wide_in(path.as_units(), &mut program_buf).ok());
             client.report_loss(TrackingLoss::UnsupportedProcessArchitecture { program, machine });
             true
         },
