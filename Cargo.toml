@@ -95,8 +95,8 @@ fspy_subprocess_test = { path = "crates/fspy_subprocess_test" }
 futures = "0.3.31"
 futures-util = "0.3.31"
 globset = "0.4.18"
-globstar = { git = "https://github.com/shulaoda/globstar", rev = "47131d30369d6433f498a8332b454c5116481583" }
-globstar-walk = { git = "https://github.com/shulaoda/globstar", rev = "47131d30369d6433f498a8332b454c5116481583" }
+globstar = "0.1.1"
+globstar-walk = "0.1.1"
 getrandom = "0.4.2"
 hashbrown = { version = "0.17.0", default-features = false, features = ["inline-more"] }
 itoa = "1.0.17"
