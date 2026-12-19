@@ -5,7 +5,9 @@
 //! two configs are independent.
 #![cfg(fspy)]
 
-use fspy::{IpcPath, PathAccess, PathAccessIterable};
+use std::mem::discriminant;
+
+use fspy::{PathAccess, PathAccessIterable};
 use rustc_hash::FxHashSet;
 use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
 
@@ -43,42 +45,44 @@ impl TrackedPathAccesses {
     ) -> Self {
         // fspy reports verbatim paths on Windows.
         let workspace_root = workspace_root.to_verbatim();
-        let relative_path =
-            |path: &IpcPath| tracked_workspace_path(&path.to_path(), &workspace_root, cache_root);
+        // Programs access the same paths over and over. A repeated access
+        // changes nothing, so it's skipped before its path is worked out.
+        let mut seen = FxHashSet::default();
 
         let mut accesses = Self::default();
         for access in raw.iter() {
+            let (PathAccess::Read(path)
+            | PathAccess::Write(path)
+            | PathAccess::ReadWrite(path)
+            | PathAccess::ReadDir(path)
+            | PathAccess::RenameTarget(path)
+            | PathAccess::Mkdir(path)) = access;
+            if !seen.insert((discriminant(&access), path)) {
+                continue;
+            }
+            let Some(path) = tracked_workspace_path(&path.to_path(), &workspace_root, cache_root)
+            else {
+                continue;
+            };
             match access {
-                PathAccess::Read(path) => {
-                    if let Some(path) = relative_path(path) {
-                        accesses.add_read(path);
-                    }
+                PathAccess::Read(_) => {
+                    accesses.add_read(path);
                 }
-                PathAccess::Write(path) => {
-                    if let Some(path) = relative_path(path) {
-                        accesses.path_writes.insert(path);
-                    }
+                PathAccess::Write(_) => {
+                    accesses.path_writes.insert(path);
                 }
-                PathAccess::ReadWrite(path) => {
-                    if let Some(path) = relative_path(path) {
-                        accesses.add_read(path.clone());
-                        accesses.path_writes.insert(path);
-                    }
+                PathAccess::ReadWrite(_) => {
+                    accesses.add_read(path.clone());
+                    accesses.path_writes.insert(path);
                 }
-                PathAccess::ReadDir(path) => {
-                    if let Some(path) = relative_path(path) {
-                        accesses.add_read(path).read_dir_entries = true;
-                    }
+                PathAccess::ReadDir(_) => {
+                    accesses.add_read(path).read_dir_entries = true;
                 }
-                PathAccess::RenameTarget(path) => {
-                    if let Some(path) = relative_path(path) {
-                        accesses.rename_targets.insert(path);
-                    }
+                PathAccess::RenameTarget(_) => {
+                    accesses.rename_targets.insert(path);
                 }
-                PathAccess::Mkdir(path) => {
-                    if let Some(path) = relative_path(path) {
-                        accesses.mkdirs.insert(path);
-                    }
+                PathAccess::Mkdir(_) => {
+                    accesses.mkdirs.insert(path);
                 }
             }
         }
@@ -106,8 +110,17 @@ fn tracked_workspace_path(
     // open of `../site/index.html` from the workspace root as
     // `<workspace>/../site/index.html`, which is outside the workspace. On
     // Windows, malformed paths like `c:\workspace\subdir\c:\workspace\subdir`
-    // don't stay absolute when cleaned, so they're skipped.
-    let path = AbsolutePath::new(path)?.clean()?;
+    // don't stay absolute when cleaned, so they're skipped. Paths rarely need
+    // cleaning, so they're cleaned only when they do, saving a copy of every
+    // other path.
+    let path = AbsolutePath::new(path)?;
+    let cleaned;
+    let path = if path.is_clean() {
+        path
+    } else {
+        cleaned = path.clean()?;
+        &cleaned
+    };
     let stripped_path = path.as_path().strip_prefix(workspace_root.as_path()).ok()?;
     normalize_tracked_workspace_path(stripped_path, cache_root)
 }
