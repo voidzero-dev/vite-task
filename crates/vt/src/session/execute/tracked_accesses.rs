@@ -135,16 +135,8 @@ mod tests {
         let workspace_root =
             AbsolutePath::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let path = workspace_root.join(path);
-        #[cfg(unix)]
-        let ipc_path = <&IpcPath>::from(path.as_path());
-        #[cfg(windows)]
-        let wide: Vec<u16> = {
-            use std::os::windows::ffi::OsStrExt as _;
-            path.as_path().as_os_str().encode_wide().collect()
-        };
-        #[cfg(windows)]
-        let ipc_path = IpcPath::from_wide(&wide);
-        tracked_workspace_path(ipc_path, workspace_root, None)
+        let ipc_str = Box::<fspy::IpcStr>::from(path.as_path());
+        tracked_workspace_path(IpcPath::from_ipc_str(&ipc_str), workspace_root, None)
     }
 
     #[test]

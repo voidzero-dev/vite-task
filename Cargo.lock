@@ -1639,7 +1639,6 @@ version = "0.0.0"
 dependencies = [
  "allocator-api2",
  "bstr",
- "bytemuck",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "wincode",
