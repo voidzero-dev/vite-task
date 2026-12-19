@@ -1,0 +1,1 @@
+Failed to load task config file for package at <workspace>/: Invalid config for task `generate`: unknown field `outputs`, expected one of `env`, `untrackedEnv`, `input`, `output`, `remote`
