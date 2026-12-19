@@ -1630,7 +1630,6 @@ version = "0.0.0"
 dependencies = [
  "allocator-api2",
  "bstr",
- "bumpalo",
  "bytemuck",
  "fspy_nostd",
  "fspy_nostd_alloc",
@@ -1719,7 +1718,6 @@ dependencies = [
  "allocator-api2",
  "assert2",
  "bstr",
- "bumpalo",
  "bytemuck",
  "ctor",
  "fspy_ipc_str",
