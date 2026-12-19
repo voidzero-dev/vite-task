@@ -29,9 +29,18 @@ fn main() {
         tracker.finish().expect("fspy tracked the whole run")
     });
 
+    // fspy reports verbatim paths on Windows.
+    #[cfg(windows)]
+    let tracked_file = {
+        let mut verbatim = std::ffi::OsString::from(r"\\?\");
+        verbatim.push(&file);
+        std::path::PathBuf::from(verbatim)
+    };
+    #[cfg(not(windows))]
+    let tracked_file = file.clone();
     let recorded = accesses
         .iter()
-        .any(|access| matches!(access, PathAccess::Read(path) if path.to_path() == file));
+        .any(|access| matches!(access, PathAccess::Read(path) if path.to_path() == tracked_file));
     assert!(
         recorded,
         "fspy didn't record the read of {}. It recorded: {:?}",

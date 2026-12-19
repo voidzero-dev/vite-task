@@ -20,6 +20,13 @@ use tokio::{io::AsyncReadExt as _, process::ChildStdout, runtime::Builder};
 const MISSING_PATH: &str = "/.fspy-benchmark-missing";
 #[cfg(windows)]
 const MISSING_PATH: &str = r"C:\.fspy-benchmark-missing";
+/// [`MISSING_PATH`] as fspy may report it. On Windows that's verbatim, or
+/// plain when Windows resolved the name against an open directory, as for a
+/// relative path.
+#[cfg(unix)]
+const TRACKED_MISSING_PATHS: [&str; 1] = [MISSING_PATH];
+#[cfg(windows)]
+const TRACKED_MISSING_PATHS: [&str; 2] = [r"\\?\C:\.fspy-benchmark-missing", MISSING_PATH];
 
 /// With `--relative`, the target opens this bare name from the filesystem
 /// root instead, driving the tracker's relative-path lane: it must resolve
@@ -150,8 +157,11 @@ async fn validate(target: &OsString, target_args: &[OsString], relative: bool) {
     let status = child.wait().await.expect("failed to wait for tracked target");
     assert!(status.success(), "benchmark target failed: {status}");
     let accesses = tracker.finish().expect("the tracking region holds every record this run makes");
-    let captured_missing_access = accesses
-        .iter()
-        .any(|access| access.paths().any(|path| path.to_path().as_os_str() == MISSING_PATH));
+    let captured_missing_access = accesses.iter().any(|access| {
+        access.paths().any(|path| {
+            let path = path.to_path();
+            TRACKED_MISSING_PATHS.iter().any(|tracked| path.as_os_str() == *tracked)
+        })
+    });
     assert!(captured_missing_access, "failed to capture access to {MISSING_PATH}");
 }

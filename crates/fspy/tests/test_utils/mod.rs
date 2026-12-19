@@ -19,10 +19,15 @@ pub use vt_subprocess_test::command_for_fn;
 
 /// Whether fspy tracked `path` as `expected`.
 ///
-/// On Windows, `expected` may be verbatim, as `canonicalize` returns it,
-/// while fspy reports a plain path where that names the same file.
+/// On Windows, fspy reports verbatim paths, so `expected` is put in verbatim
+/// form too, unless it already is, as `canonicalize` returns it.
 fn is_path(path: &fspy::Path, expected: &Path) -> bool {
-    path.to_path() == dunce::simplified(expected)
+    #[cfg(windows)]
+    let verbatim = omnipath::windows::WinPathExt::to_verbatim(expected)
+        .expect("expected paths can be made verbatim");
+    #[cfg(windows)]
+    let expected = verbatim.as_path();
+    path.to_path() == expected
 }
 
 /// Asserts that `expected_path` was accessed, and only as `expected` (a

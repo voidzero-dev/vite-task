@@ -77,12 +77,11 @@ impl Path {
     /// path is joined to the working directory without resolving `..`, so
     /// opening `../site` in `/repo` is tracked as `/repo/../site`.
     ///
-    /// On Windows, an NT path (`\??\C:\…`) is converted to the Win32 path
-    /// that names the same file, and a verbatim drive path (`\\?\C:\…`)
-    /// is simplified to `C:\…` where that names the same file. So a drive
-    /// path stays verbatim only where it needs to, such as when it is longer
-    /// than `MAX_PATH`. Other paths, such as UNC ones, are kept in the form
-    /// the traced process used.
+    /// On Windows, this is a verbatim path (`\\?\…`) naming exactly what the
+    /// traced process opened, except for paths it named in plain Win32 form
+    /// (`C:\…`, `\\server\share\…`), which are kept as they are. To compare
+    /// it with a path of your own, put yours in verbatim form too, as
+    /// [`std::fs::canonicalize`] returns it.
     #[cfg(any(unix, windows))]
     #[must_use]
     pub fn to_path(&self) -> Cow<'_, std::path::Path> {

@@ -101,6 +101,9 @@ async fn main() {
 
         let accesses =
             tracker.finish().expect("the tracking region holds every record this run makes");
+        // fspy reports verbatim paths on Windows.
+        #[cfg(windows)]
+        let dir = omnipath::windows::WinPathExt::to_verbatim(dir.as_path()).unwrap();
         let mut collector = AccessCollector::new(dir);
         for access in accesses.iter() {
             collector.add(access);

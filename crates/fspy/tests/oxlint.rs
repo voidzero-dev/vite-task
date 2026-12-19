@@ -105,9 +105,7 @@ declare const _foo: Foo;
     let accesses = track_oxlint(&tmpdir_path, &[""]).await?;
     let access_to_types_ts = accesses.iter().find(|access| {
         access.paths().any(|path| {
-            path.to_path()
-                .strip_prefix(dunce::simplified(&tmpdir_path))
-                .is_ok_and(|p| p.ends_with("types.ts"))
+            path.to_path().strip_prefix(&tmpdir_path).is_ok_and(|p| p.ends_with("types.ts"))
         })
     });
     assert!(

@@ -1490,7 +1490,6 @@ dependencies = [
  "bumpalo",
  "csv-async",
  "ctor",
- "dunce",
  "flate2",
  "fspy_detours_sys",
  "fspy_exec",
@@ -1507,6 +1506,7 @@ dependencies = [
  "nix 0.32.0",
  "ntapi",
  "ntest",
+ "omnipath",
  "sha2 0.11.0",
  "syscalls",
  "tar",
@@ -1573,6 +1573,7 @@ name = "fspy_e2e"
 version = "0.0.0"
 dependencies = [
  "fspy",
+ "omnipath",
  "rustc-hash",
  "serde",
  "tokio",
