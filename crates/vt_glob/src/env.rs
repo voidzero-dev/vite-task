@@ -1,13 +1,12 @@
 //! Glob matching for environment-variable **names** (flat strings, never paths).
 //!
 //! Backed by `globset` with path-separator handling disabled, so `*`, `?`,
-//! `[...]`, and `{a,b}` behave as plain-string wildcards, and `\` escapes the
-//! character after it on every platform. Matching is case-sensitive on Unix
-//! and case-insensitive on Windows, mirroring how environment variables are
-//! looked up on each platform.
+//! `[...]`, and `{a,b}` behave as plain-string wildcards. Matching is
+//! case-sensitive on Unix and case-insensitive on Windows, mirroring how
+//! environment variables are looked up on each platform.
 //!
-//! [`EnvGlobSet`] supports negation: a pattern with an odd number of leading
-//! `!`s *excludes* names, and a name matches the set when it matches an include pattern and no exclude
+//! [`EnvGlobSet`] supports negation: a `!`-prefixed pattern *excludes* names,
+//! and a name matches the set when it matches an include pattern and no exclude
 //! pattern. [`EnvGlob`] matches a single pattern literally — `!` is an ordinary
 //! character there (no negation), since a lone exclude has nothing to subtract
 //! from.
@@ -26,8 +25,6 @@ fn build(pattern: &str) -> Result<Glob, globset::Error> {
         // Env names contain no path separators, so disabling separator handling
         // makes `*`/`?` match any character — a pure string match.
         .literal_separator(false)
-        // A name is no path, so `\` escapes on Windows too, as in `\!FOO`.
-        .backslash_escape(true)
         // Env lookups are case-insensitive on Windows, case-sensitive elsewhere.
         .case_insensitive(cfg!(windows))
         .build()
@@ -58,9 +55,8 @@ impl EnvGlob {
 /// Matches an environment-variable name against a **set** of glob patterns,
 /// with negation.
 ///
-/// Patterns are split into includes and excludes: a pattern with an odd number
-/// of leading `!`s is an **exclude**, any other pattern is an **include** (see
-/// [`crate::path::split_negation`]).
+/// Patterns are split into includes and excludes: a `!`-prefixed pattern is an
+/// **exclude**, any other pattern is an **include**.
 ///
 /// A name matches when it matches some include pattern and no exclude pattern.
 /// A set with no include patterns matches nothing (an exclude has nothing to
@@ -84,10 +80,12 @@ impl EnvGlobSet {
         let mut include = GlobSetBuilder::new();
         let mut exclude = GlobSetBuilder::new();
         for pattern in patterns {
-            match crate::path::split_negation(pattern.as_ref()) {
-                (true, pattern) => exclude.add(build(pattern)?),
-                (false, pattern) => include.add(build(pattern)?),
-            };
+            let pattern = pattern.as_ref();
+            if let Some(rest) = pattern.strip_prefix('!') {
+                exclude.add(build(rest)?);
+            } else {
+                include.add(build(pattern)?);
+            }
         }
         Ok(Self { include: include.build()?, exclude: exclude.build()? })
     }
@@ -189,24 +187,6 @@ mod tests {
         let set = EnvGlobSet::new(["*", "!*_SECRET"]).unwrap();
         assert!(set.is_match("VITE_FOO"));
         assert!(!set.is_match("API_SECRET"));
-    }
-
-    #[test]
-    fn set_leading_bangs_cancel_in_pairs() {
-        let set = EnvGlobSet::new(["!!VITE_*", "!!!VITE_SECRET"]).unwrap();
-        assert!(set.is_match("VITE_FOO"));
-        assert!(!set.is_match("VITE_SECRET"));
-    }
-
-    #[test]
-    fn backslash_escapes_on_every_platform() {
-        assert!(EnvGlob::new("\\!FOO").unwrap().is_match("!FOO"));
-        assert!(EnvGlob::new("A\\*").unwrap().is_match("A*"));
-        assert!(!EnvGlob::new("A\\*").unwrap().is_match("AB"));
-
-        let set = EnvGlobSet::new(["*", "!\\!FOO"]).unwrap();
-        assert!(!set.is_match("!FOO"));
-        assert!(set.is_match("FOO"));
     }
 
     #[test]

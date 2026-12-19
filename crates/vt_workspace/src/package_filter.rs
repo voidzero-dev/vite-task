@@ -547,28 +547,17 @@ fn parse_core_selector(
 /// Uses [`vt_glob::path::split_prefix`] to split into an invariant base path and
 /// the glob pattern after it. If no pattern follows, the result is an exact path
 /// match; otherwise it is a glob match.
-///
-/// The selector is a path under `cwd`, as pnpm joins it to the cwd before
-/// matching, so a `!` that starts it is part of a folder name, not a negation.
 fn resolve_directory_pattern(
     path_str: &str,
     cwd: &AbsolutePath,
 ) -> Result<DirectoryPattern, PackageFilterParseError> {
-    let escaped: Str;
-    let path_str = if path_str.starts_with('!') {
-        escaped = vt_str::format!("\\{path_str}");
-        escaped.as_str()
-    } else {
-        path_str
-    };
-    let split = vt_glob::path::split_prefix(path_str)?;
-    let prefix = if split.prefix.is_empty() { "." } else { split.prefix.as_ref() };
-    let base = resolve_filter_path(prefix, cwd);
+    let (prefix, rest) = vt_glob::path::split_prefix(path_str)?;
+    let base = resolve_filter_path(if prefix.is_empty() { "." } else { prefix.as_str() }, cwd);
 
-    if split.rest.is_empty() {
+    if rest.is_empty() {
         Ok(DirectoryPattern::Exact(base))
     } else {
-        Ok(DirectoryPattern::Glob { base, pattern: Box::new(PathGlob::new(&split.rest)?) })
+        Ok(DirectoryPattern::Glob { base, pattern: Box::new(PathGlob::new(&rest)?) })
     }
 }
 
@@ -586,12 +575,10 @@ fn resolve_filter_path(path_str: &str, cwd: &AbsolutePath) -> Arc<AbsolutePath> 
 /// Build a [`PackageNamePattern`] from a name or glob string.
 ///
 /// Uses [`vt_glob::path::split_prefix`] to determine if the pattern contains
-/// variant (non-literal) components. If it does, or is negated, the pattern is a
-/// glob; otherwise exact. As in pnpm, a name pattern that starts with `!` matches
-/// the names the rest doesn't: `--filter '!!foo'` excludes every package but `foo`.
+/// variant (non-literal) components. If it does, the pattern is a glob; otherwise
+/// exact.
 fn build_name_pattern(name: &str) -> Result<PackageNamePattern, PackageFilterParseError> {
-    let split = vt_glob::path::split_prefix(name)?;
-    if !split.negated && split.rest.is_empty() {
+    if vt_glob::path::split_prefix(name)?.1.is_empty() {
         Ok(PackageNamePattern::Exact { name: name.into(), exactly_one: false })
     } else {
         Ok(PackageNamePattern::Glob(Box::new(PathGlob::new(name)?)))
@@ -817,33 +804,6 @@ mod tests {
         assert!(f.exclude);
         assert_exact_name(&f, "foo");
         assert_no_traversal(&f);
-    }
-
-    #[test]
-    fn negated_name_after_exclusion_is_a_glob() {
-        // As in pnpm, the name pattern after the exclusion `!` reads its own
-        // `!`: `!!foo` excludes every package but `foo`.
-        let cwd = abs("/workspace");
-        let f = parse_filter("!!foo", cwd).unwrap();
-        assert!(f.exclude);
-        assert_glob_name(&f, "!foo");
-        let PackageSelector::Name(PackageNamePattern::Glob(glob)) = &f.selector else {
-            panic!("expected a name glob, got {:?}", f.selector);
-        };
-        assert!(!glob.is_match("foo"));
-        assert!(glob.is_match("bar"));
-    }
-
-    #[test]
-    fn brace_directory_starting_with_bang_is_a_folder_name() {
-        // pnpm joins the directory to the cwd, so a `!` that starts it is part
-        // of a folder name.
-        let cwd = abs("/workspace");
-        let f = parse_filter("{!foo}", cwd).unwrap();
-        assert!(!f.exclude);
-        assert_directory(&f, abs("/workspace/!foo"));
-        let f = parse_filter("{!foo/*}", cwd).unwrap();
-        assert_directory_glob(&f, abs("/workspace/!foo"), "*");
     }
 
     #[test]

@@ -109,21 +109,19 @@ impl WorkspaceMemberGlobs {
         self.workspaces.iter().map(|pattern| {
             // Ported from npm's workspace pattern normalization:
             // https://github.com/npm/map-workspaces/blob/76ea3c852171790e245052e006329de15b09e60e/lib/index.js#L17
-            let (is_negated, path) = vt_glob::path::split_negation(pattern);
+            let exclusion_count = pattern.bytes().take_while(|byte| *byte == b'!').count();
+            let path = &pattern[exclusion_count..];
             let path_without_optional_dot = path.strip_prefix('.').unwrap_or(path);
             let path = if path_without_optional_dot.starts_with('/') {
                 path_without_optional_dot.trim_start_matches('/')
             } else {
                 path
             };
+            let is_negated = exclusion_count % 2 == 1;
 
-            let mut pattern = Str::with_capacity(pattern.len() + "/package.json".len() + 1);
+            let mut pattern = Str::with_capacity(pattern.len() + "/package.json".len());
             if is_negated {
                 pattern.push('!');
-            }
-            // A `!` left after `./` starts a folder name, not a negation.
-            if path.starts_with('!') {
-                pattern.push('\\');
             }
             pattern.push_str(path);
             pattern.push_str(if path.is_empty() || path.ends_with('/') {
@@ -639,11 +637,9 @@ mod tests {
     }
 
     #[test]
-    fn test_get_package_graph_workspace_exclusion_wins_whatever_the_order() {
+    fn test_get_package_graph_workspace_work_with_last_match_wins() {
         let temp_dir = TempDir::new().unwrap();
         let temp_dir_path = AbsolutePath::new(temp_dir.path()).unwrap();
-        // As in pnpm, `packages/excluded/a` doesn't bring back the package that
-        // `!packages/excluded/**` left out.
         let workspace_yaml = r#"packages:
   - "packages/**"
   - "!packages/excluded/**"
@@ -670,7 +666,7 @@ mod tests {
         fs::write(temp_dir_path.join("packages/excluded/b/package.json"), excluded.to_string())
             .unwrap();
 
-        // Create excluded package a
+        // Create included package a
         fs::create_dir_all(temp_dir_path.join("packages/excluded/a")).unwrap();
         let excluded = serde_json::json!({
             "name": "excluded-a"
@@ -697,7 +693,7 @@ mod tests {
         }
         assert!(found_included, "Should have found included package");
         assert!(!found_b, "Should not have found excluded package b");
-        assert!(!found_a, "Should not have found excluded package a");
+        assert!(found_a, "Should have found included package a");
     }
 
     #[test]
@@ -1127,34 +1123,6 @@ mod tests {
         }
         assert!(!packages_found.contains("excluded"));
         assert!(!packages_found.contains("odd-negations"));
-    }
-
-    #[test]
-    fn test_get_package_graph_workspace_folder_starting_with_bang() {
-        let temp_dir = TempDir::new().unwrap();
-        let temp_dir_path = AbsolutePath::new(temp_dir.path()).unwrap();
-        // A `!` after `./` starts a folder name, so `./!kept` is a member and
-        // `!./!dropped` leaves one out.
-        fs::write(
-            temp_dir_path.join("package.json"),
-            r#"{"name":"root","workspaces":["./!kept","./!dropped","!./!dropped"]}"#,
-        )
-        .unwrap();
-        for name in ["kept", "dropped"] {
-            let package_path = temp_dir_path.join(vt_str::format!("!{name}").as_str());
-            fs::create_dir_all(&package_path).unwrap();
-            fs::write(
-                package_path.join("package.json"),
-                serde_json::json!({ "name": name }).to_string(),
-            )
-            .unwrap();
-        }
-
-        let graph = discover_package_graph(temp_dir_path).unwrap();
-        let package_names: HashSet<_> =
-            graph.node_weights().map(|package| package.package_json.name.as_str()).collect();
-
-        assert_eq!(package_names, HashSet::from_iter(["root", "kept"]));
     }
 
     #[test]

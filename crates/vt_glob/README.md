@@ -10,15 +10,11 @@ Each use case has its own module and error type:
   not paths, so this is backed by `globset` with path-separator handling
   disabled: `*`/`?`/`[...]`/`{a,b}` are plain-string wildcards, and matching is
   case-sensitive on Unix and case-insensitive on Windows (mirroring env lookup).
-  `\` escapes on every platform. Use `EnvGlob` for one literal pattern, or
-  `EnvGlobSet` for a set with negation, read as in `path`: a `!`-prefixed
-  pattern excludes (e.g. `["VITE_*", "!VITE_SECRET"]`).
-- **`path`** — filesystem **path** matching, backed by `globstar`. As in
-  `env`, a path matches a set when it matches some pattern and no negated one,
-  whatever their order. Use `PathGlobSet` for a set, or `PathGlob` for one
-  pattern. Leading `!`s negate a pattern when they are odd in number, as
-  globstar reads them, and `\!` is a literal `!`; `split_negation` sorts a
-  list's patterns by them for the callers that keep a list themselves.
+  Use `EnvGlob` for one literal pattern, or `EnvGlobSet` for a set with
+  negation: a `!`-prefixed pattern excludes (e.g. `["VITE_*", "!VITE_SECRET"]`).
+- **`path`** — filesystem **path** matching, backed by `globstar`. `!`-prefixed
+  patterns negate; first-match-wins, or last-match-wins once any negation is
+  present. Use `PathGlobSet` for a set, or `PathGlob` for one pattern.
   `is_match` tests a file and `is_match_dir` a folder, which also matches a
   pattern that names it: `dist/**` matches the folder `dist`. `split_prefix` and
   `escape` split a pattern at its literal head and quote a path for use in one.
