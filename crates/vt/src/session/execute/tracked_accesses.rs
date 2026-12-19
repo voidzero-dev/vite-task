@@ -21,7 +21,8 @@ pub struct TrackedPathAccesses {
     /// Tracked path writes
     pub path_writes: FxHashSet<RelativePathBuf>,
 
-    /// Tracked rename targets: the new paths of renamed files and folders
+    /// Tracked rename targets: the new paths of renamed files and folders,
+    /// and of folders cloned on macOS
     pub rename_targets: FxHashSet<RelativePathBuf>,
 
     /// Tracked mkdirs: the folders the task made, or tried to make
