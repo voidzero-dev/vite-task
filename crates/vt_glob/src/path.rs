@@ -1,15 +1,12 @@
-//! Glob matching for filesystem **paths**.
+//! Glob matching for filesystem **paths**, backed by `globstar`.
 //!
-//! Backed by `globstar`. A path is matched as `/`-separated text: `*`, `?`
-//! and classes stay within one component, and `**` matches any number of
-//! whole components, zero included. A folder also matches a pattern that
-//! names it as a folder, with a trailing `/` or a `**` that takes no
-//! component: `dist/**` matches the folder `dist` as well as everything below
-//! it, while `dist/*` matches only what is in it.
+//! Paths are `/`-separated. Use `is_match` for a file and `is_match_dir` for a
+//! folder. A folder also matches a pattern that names it: `dist/**` and `dist/`
+//! match the folder `dist`, but `dist/*` doesn't.
 //!
-//! [`PathGlob`] matches one pattern. [`PathGlobSet`] matches a list in which a
-//! pattern that starts with `!` excludes, as in gitignore. In [`PathGlob`] and
-//! [`split_prefix`] a leading `!` is a literal character.
+//! [`PathGlob`] matches one pattern, and [`PathGlobSet`] an ordered list. A
+//! leading `!` excludes in a list, and is a literal character anywhere else
+//! in this module.
 
 use std::{borrow::Cow, fmt};
 
@@ -21,12 +18,11 @@ use vt_str::Str;
 #[error("invalid glob pattern '{pattern}'")]
 pub struct PathGlobError {
     pub(crate) pattern: Str,
-    /// What is wrong with it: a [`GlobError`], or why the walker refuses it.
     #[source]
     pub(crate) source: Box<dyn std::error::Error + Send + Sync>,
 }
 
-/// Compiles the union of `patterns`, each leading `!` literal.
+/// Compiles `patterns` into one union, reading each leading `!` literally.
 ///
 /// # Panics
 /// If `patterns` is empty.
@@ -42,8 +38,7 @@ fn compile<'p>(patterns: impl IntoIterator<Item = &'p str>) -> Result<Glob, Path
     })
 }
 
-/// `pattern` with a leading `!` escaped, so globstar reads it as a literal `!`
-/// rather than a negation.
+/// `pattern` with a leading `!` escaped, so globstar reads it literally.
 fn literal_bang(pattern: &str) -> Cow<'_, str> {
     if pattern.starts_with('!') { Cow::Owned(["\\", pattern].concat()) } else { pattern.into() }
 }
@@ -62,15 +57,15 @@ impl PathGlob {
         Ok(Self { glob: compile([pattern])?, source: Str::from(pattern) })
     }
 
-    /// Whether `path`, `/`-separated, matches the pattern.
+    /// Whether `path` matches the pattern.
     #[must_use]
     pub fn is_match(&self, path: impl AsRef<[u8]>) -> bool {
         self.glob.is_match(path.as_ref())
     }
 
-    /// Whether the folder at `path`, `/`-separated, matches the pattern: as
-    /// [`Self::is_match`] does, or as a folder the pattern names (see the
-    /// [module docs](self)).
+    /// Whether the folder at `path` matches the pattern. Unlike
+    /// [`Self::is_match`], it also matches a folder the pattern names, such as
+    /// `dist` for `dist/**`.
     #[must_use]
     pub fn is_match_dir(&self, path: impl AsRef<[u8]>) -> bool {
         self.glob.match_dir(path.as_ref()).matches()
@@ -95,17 +90,18 @@ impl fmt::Display for PathGlob {
     }
 }
 
-/// Matches paths against a list of glob patterns, in order.
+/// Matches paths against an ordered list of glob patterns, as gitignore does:
+/// the last pattern that matches a path decides whether it is included.
 ///
-/// A pattern that starts with `!` excludes what the rest of it matches; only
-/// one `!` is taken off, so `!!a` excludes the path `!a`. The last pattern
-/// that matches a path decides, as in gitignore, so with no `!` pattern any
-/// match is enough. A set with no patterns matches nothing.
+/// A pattern that starts with `!` excludes the paths the rest of it matches.
+/// Only the first `!` has this meaning, so `!!a` excludes the path `!a`. An
+/// empty set matches nothing.
 #[derive(Debug, Default)]
 pub struct PathGlobSet {
-    /// Neighboring patterns that agree on including or excluding, each run
-    /// compiled into one union, in order, with whether it includes. Any match
-    /// in a run is its last match.
+    /// The patterns in order, grouped into runs of neighbors that all include
+    /// or all exclude, with whether each run includes. Each run is compiled
+    /// into one union, which is safe because a match anywhere in a run gives
+    /// the same answer.
     runs: Vec<(Glob, bool)>,
 }
 
@@ -138,15 +134,15 @@ impl PathGlobSet {
         self.runs.is_empty()
     }
 
-    /// Whether `path`, `/`-separated, matches the set.
+    /// Whether `path` matches the set.
     #[must_use]
     pub fn is_match(&self, path: impl AsRef<[u8]>) -> bool {
         let path = path.as_ref();
         self.last_match_includes(|glob| glob.is_match(path))
     }
 
-    /// Whether the folder at `path`, `/`-separated, matches the set, each
-    /// pattern as in [`PathGlob::is_match_dir`].
+    /// Whether the folder at `path` matches the set, as in
+    /// [`PathGlob::is_match_dir`].
     #[must_use]
     pub fn is_match_dir(&self, path: impl AsRef<[u8]>) -> bool {
         let path = path.as_ref();
@@ -158,16 +154,16 @@ impl PathGlobSet {
     }
 }
 
-/// `pattern` split into its literal path prefix and the glob that follows.
+/// Splits `pattern` into its literal path prefix and the glob that follows.
 ///
-/// The cut comes before the first component that holds a wildcard, a class or
-/// a brace. The prefix is the literal components before it as a path, escapes
-/// resolved, empty or ending in `/`; the rest is the pattern from that component
-/// on. When every component is literal, the prefix is the whole pattern and the
-/// rest is empty. A leading `!` is literal.
+/// The cut comes before the first component with a wildcard, class or brace,
+/// and the prefix has its escapes resolved, so it can be used as a path:
 ///
-/// `src/**/*.ts` splits into `src/` and `**/*.ts`, and `src/index.ts` is all
-/// prefix. Braces are not expanded: `{src,lib}/*.ts` has no prefix.
+/// - `src/**/*.ts` splits into `src/` and `**/*.ts`.
+/// - `src/index.ts` is all prefix, and the rest is empty.
+/// - `packages/\[lib\]/*` splits into `packages/[lib]/` and `*`.
+///
+/// A leading `!` is literal.
 ///
 /// # Errors
 /// Returns an error if `pattern` is not a valid glob.
@@ -178,9 +174,7 @@ pub fn split_prefix(pattern: &str) -> Result<(Str, Str), PathGlobError> {
     Ok((Str::from(split.prefix.as_ref()), Str::from(split.rest.as_ref())))
 }
 
-/// `text` with a backslash before every byte a glob would read as syntax,
-/// so a pattern matches it as written. On Windows each `\` of a path becomes
-/// `/`.
+/// `text` with glob syntax escaped, so a pattern matches it literally.
 pub use globstar::escape;
 
 #[cfg(test)]

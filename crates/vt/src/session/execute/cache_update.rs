@@ -262,20 +262,20 @@ fn observe_fspy(
                 } else {
                     HashMap::default()
                 };
-            // Written paths are matched as files and empty folders as folders,
-            // without looking them up.
+            // Unlike reads, outputs need no lookup: written paths are matched as
+            // files, and empty folders as folders. A folder opened for writing
+            // is also a written path, but the archive skips it.
             let filter_outputs = |paths: &FxHashSet<RelativePathBuf>, are_folders: bool| {
                 let Some(fspy) = fspy else {
                     return FxHashSet::default();
                 };
-                let globs = &fspy.output_negative_globs;
                 paths
                     .iter()
                     .filter(|path| {
                         let excluded = if are_folders {
-                            globs.is_match_dir(path.as_str())
+                            fspy.output_negative_globs.is_match_dir(path.as_str())
                         } else {
-                            globs.is_match(path.as_str())
+                            fspy.output_negative_globs.is_match(path.as_str())
                         };
                         !excluded && !is_ignored(path, ignored_output_rels)
                     })
@@ -293,8 +293,7 @@ fn observe_fspy(
             TrackingOutcome {
                 path_reads: filtered_path_reads,
                 // fspy can also be attached for auto-input-only tasks. In that
-                // mode writes must not become auto outputs. A folder opened for
-                // writing is also a written path; the archive skips it.
+                // mode writes must not become auto outputs.
                 path_writes: if metadata.output_config.includes_auto {
                     filter_outputs(rebuildable.written(), false)
                 } else {
@@ -351,9 +350,11 @@ fn is_ignored(path: &RelativePathBuf, ignored: &FxHashSet<RelativePathBuf>) -> b
 }
 
 /// Whether `globs` match `path`, a path the task read, as what it is on disk
-/// after the run, as the glob walk and folder listings do: `dist/**` matches
-/// the folder `dist` but not a file or symlink named `dist`. fspy doesn't
-/// record which it is, so it is looked up, only when that changes the answer.
+/// after the run: `dist/**` matches the folder `dist` but not a file or link
+/// named `dist`, as in the glob walk and folder listings.
+///
+/// fspy doesn't record whether a read path is a folder, so it is looked up,
+/// but only when matching it as a file and as a folder give different answers.
 /// A path that is gone is matched as a folder, so a folder the task deleted,
 /// such as `dist` in a clean step, stays excluded.
 #[cfg(fspy)]

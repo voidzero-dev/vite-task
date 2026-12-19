@@ -290,10 +290,9 @@ impl ResolvedGlobConfig {
 
 /// Resolves cache glob patterns to be workspace-root-relative, parsing each distinct pattern once.
 ///
-/// Partitioning a pattern parses it to check it, and only the partition's text is kept here.
-/// The partition depends on the pattern alone, while workspaces repeat the same patterns across
-/// packages and tasks, so loading a task graph would otherwise parse the same patterns thousands
-/// of times.
+/// Workspaces repeat the same patterns across packages and tasks. A split depends only on its
+/// pattern, so it is cached here; without the cache, loading a task graph would parse the same
+/// patterns thousands of times.
 ///
 /// Pass one by reference to every resolve that should share the cache. It is neither `Send` nor
 /// `Sync`, so its cache needs no lock.

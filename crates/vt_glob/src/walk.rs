@@ -1,26 +1,22 @@
 //! Walking a folder for the files that path globs select.
 //!
-//! [`PathGlobWalk`] yields each file and symlink under a root whose path from
-//! the root matches an include pattern and no exclude pattern. Backed by
-//! `globstar-walk`, which starts at each include pattern's literal head and
-//! skips folders no include pattern can reach.
+//! [`PathGlobWalk`] yields the files and symlinks under a root that match an
+//! include pattern and no exclude pattern. It wraps `globstar-walk`.
 //!
-//! Patterns are read as `globstar-walk` reads them. Unlike in [`crate::path`],
-//! an empty, `.` or `..` component is resolved: `./src/*` is `src/*`,
-//! `a/../b/*` is `b/*` and `src/` is `src/**`. An include pattern's leading
-//! `!`s cancel in pairs, and one left over makes it exclude. A leading `/`, a
-//! `..` above the root or after a wildcard, or an exclude pattern that starts
-//! with `!` makes the pattern an error.
+//! Patterns are read as `globstar-walk` reads them, which differs from
+//! [`crate::path`] in two ways:
 //!
-//! An exclude pattern leaves out the paths it matches, not what is below them:
-//! `src/.hidden` keeps `src/.hidden/a.ts`. A folder whose whole content an
-//! exclude pattern matches, as `dist/**` does for `dist`, is skipped unread.
+//! - `.`, `..` and empty components are resolved: `./src/*` is `src/*`, and
+//!   `src/` is `src/**`.
+//! - An include pattern that starts with an odd number of `!`s excludes.
 //!
-//! Symlinks are not followed: a link is yielded as itself and matched as a
-//! file, so the exclude pattern `dist/**` keeps a link named `dist`, and `dist`
-//! leaves it out. A path a pattern spells out is the exception: the walk for
-//! `dist/**` reads through a link at `dist`, and a literal path names what it
-//! links to.
+//! An exclude pattern leaves out only the paths it matches, not what is below
+//! them: `src/.hidden` keeps `src/.hidden/a.ts`. When it matches everything in
+//! a folder, as `dist/**` does, the folder is skipped unread.
+//!
+//! Symlinks are yielded as themselves and matched as files, so `dist/**` keeps
+//! a link named `dist`. They are not followed, except where a pattern spells
+//! them out, such as `dist` in `dist/**`.
 
 use std::{fs, io};
 
@@ -35,8 +31,7 @@ use crate::path::PathGlobError;
 pub struct WalkEntry {
     /// The entry's absolute path, under the walk's root.
     pub path: AbsolutePathBuf,
-    /// The entry's path from the root, `/`-separated: the text the patterns
-    /// matched.
+    /// The entry's path from the root, `/`-separated.
     pub relative: Str,
     /// A file or a symlink. Symlinks are not followed, except at a pattern's
     /// literal head.
@@ -72,7 +67,8 @@ impl PathGlobWalk {
     /// and none of `exclude`, both relative to `root`.
     ///
     /// # Errors
-    /// Returns an error if any glob pattern is invalid.
+    /// Returns an error if a pattern is invalid or the walker refuses it, such
+    /// as `..` after a wildcard.
     pub fn new<'p>(
         root: &AbsolutePath,
         include: impl IntoIterator<Item = &'p str>,

@@ -525,13 +525,15 @@ fn ignored_input_names<'a>(
     })
 }
 
-/// Leaves out of `listing`, a listing of the folder `dir`, built-in ignored
-/// paths (see [`super::ignored_paths`]), the entries named in its
-/// `ignored_entries`, and those whose path `input_negative_globs` match. Each
-/// entry is matched as what it is. A folder: `build/**` matches the folder
-/// `build` itself and leaves it out, while `build/*` and `build/**/*.js` match
-/// only what is in it and keep it. A file or link: `build/**` keeps a link
-/// named `build`, and `build` leaves it out.
+/// Leaves out of `listing`, a listing of the folder `dir`:
+///
+/// - built-in ignored paths (see [`super::ignored_paths`]),
+/// - the entries named in its `ignored_entries`,
+/// - and those whose path `input_negative_globs` match.
+///
+/// Each entry is matched as what it is. `build/**` leaves out the folder
+/// `build`, but not a file or link named `build`; `build/*` leaves out only
+/// what is in the folder, so the entry `build` stays.
 fn leave_out_excluded_entries(
     listing: &mut DirListing,
     dir: &RelativePath,
