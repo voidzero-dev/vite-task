@@ -178,7 +178,7 @@ impl WorkspaceMemberGlobs {
             }
 
             if let Some(glob_patterns) = glob_patterns.as_ref()
-                && !glob_patterns.is_match(&entry.relative)
+                && !glob_patterns.is_match(entry.relative.as_str())
             {
                 continue;
             }

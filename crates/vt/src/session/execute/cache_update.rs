@@ -262,8 +262,8 @@ fn observe_fspy(
                 } else {
                     HashMap::default()
                 };
-            // Unlike reads, outputs come in sets of a known kind, so each path
-            // is matched as a file or as a folder without looking it up.
+            // Written paths are matched as files and empty folders as folders,
+            // without looking them up.
             let filter_outputs = |paths: &FxHashSet<RelativePathBuf>, are_folders: bool| {
                 let Some(fspy) = fspy else {
                     return FxHashSet::default();
@@ -293,9 +293,8 @@ fn observe_fspy(
             TrackingOutcome {
                 path_reads: filtered_path_reads,
                 // fspy can also be attached for auto-input-only tasks. In that
-                // mode writes must not become auto outputs.
-                // A written path that is a folder, from opening it with write
-                // access, is matched as a file, but the archive skips folders.
+                // mode writes must not become auto outputs. A folder opened for
+                // writing is also a written path; the archive skips it.
                 path_writes: if metadata.output_config.includes_auto {
                     filter_outputs(rebuildable.written(), false)
                 } else {
@@ -351,13 +350,12 @@ fn is_ignored(path: &RelativePathBuf, ignored: &FxHashSet<RelativePathBuf>) -> b
     ignored.contains(path) || ignored.iter().any(|ig| path.strip_prefix(ig).is_some())
 }
 
-/// Whether `globs` match `path`, a path the task read, as what it is under
-/// `workspace_root` after the run: a folder as a folder, and a file or symlink
-/// as a file, wherever the symlink leads, as the glob walk and folder listings
-/// match. So `dist/**` matches a folder `dist` but not a file named `dist`.
-/// fspy doesn't record which a read path is, so it is looked up, and only when
-/// that changes the answer. A path that is gone is matched as a folder, so a
-/// folder the task deleted, as a clean step deletes `dist`, stays excluded.
+/// Whether `globs` match `path`, a path the task read, as what it is on disk
+/// after the run, as the glob walk and folder listings do: `dist/**` matches
+/// the folder `dist` but not a file or symlink named `dist`. fspy doesn't
+/// record which it is, so it is looked up, only when that changes the answer.
+/// A path that is gone is matched as a folder, so a folder the task deleted,
+/// such as `dist` in a clean step, stays excluded.
 #[cfg(fspy)]
 fn matches_on_disk(
     globs: &PathGlobSet,

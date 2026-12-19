@@ -1,21 +1,20 @@
 //! Walking a folder for the files that path globs select.
 //!
-//! [`PathGlobWalk`] yields every entry under a root that is not a folder —
-//! files, symlinks and the rest — whose root-relative path matches an include
-//! pattern and no exclude pattern. Folders are walked, never yielded.
+//! [`PathGlobWalk`] yields each entry under a root that is not a folder, such
+//! as a file or a symlink, whose path from the root matches an include pattern
+//! and no exclude pattern. Backed by `globstar-walk`, which starts at each
+//! include pattern's literal head and skips folders no include pattern can
+//! reach.
 //!
-//! Backed by `globstar-walk`, which starts at each pattern's literal head and
-//! skips folders no include pattern can reach. An exclude pattern leaves out
-//! the paths it matches, not what is below them: `src/.hidden` keeps
-//! `src/.hidden/a.ts`. One that matches everything below a folder, as
-//! `dist/**` does, leaves out the folder whole, so the walk skips it unread.
+//! An exclude pattern leaves out the paths it matches, not what is below them:
+//! `src/.hidden` keeps `src/.hidden/a.ts`. A folder whose whole content an
+//! exclude pattern matches, as `dist/**` does for `dist`, is skipped unread.
 //!
-//! Symlinks are not followed: a link is yielded as itself, wherever it leads,
-//! and a link to a folder is not walked into. A path a pattern spells out is
-//! the exception: the walk for `dist/**` reads through a link at `dist`, and a
-//! literal path names whatever it links to. A link yielded is matched as a
-//! file, so the exclude pattern `dist/**` keeps a link at `dist`, and `dist`
-//! leaves it out.
+//! Symlinks are not followed: a link is yielded as itself and matched as a
+//! file, so the exclude pattern `dist/**` keeps a link named `dist`, and `dist`
+//! leaves it out. A path a pattern spells out is the exception: the walk for
+//! `dist/**` reads through a link at `dist`, and a literal path names what it
+//! links to.
 //!
 //! Patterns are read as in [`crate::path`], except that the walker reads an
 //! include pattern's empty, `.` and `..` components: `./src/*` is `src/*`,
@@ -38,7 +37,7 @@ pub struct WalkEntry {
     pub path: AbsolutePathBuf,
     /// The entry's path from the root, `/`-separated: the text the patterns
     /// matched.
-    pub relative: Vec<u8>,
+    pub relative: Str,
     /// The entry's type, symlinks not followed, except at a pattern's literal
     /// head.
     pub file_type: fs::FileType,
@@ -61,16 +60,16 @@ impl WalkError {
     }
 }
 
-/// The non-folder entries under a root that glob patterns select, each once,
-/// in no particular order.
+/// The entries under a root that glob patterns select, other than folders,
+/// each once, in no particular order.
 #[derive(Debug)]
 pub struct PathGlobWalk {
     walk: Walk,
-    /// The root, when the walk spells it otherwise (with a `.` or a `..`): the
-    /// paths it yields are rebuilt under it.
+    /// The root as given, when the walk spells it without its `.` or `..`
+    /// components: the paths the walk yields are rebuilt under it.
     rebase: Option<AbsolutePathBuf>,
-    /// The union of the exclude patterns the walker would read otherwise,
-    /// matched on each path it yields.
+    /// The exclude patterns the walk doesn't take, matched on each path it
+    /// yields.
     exclude: Option<Glob>,
 }
 
@@ -85,13 +84,13 @@ impl PathGlobWalk {
         include: impl IntoIterator<Item = &'p str>,
         exclude: impl IntoIterator<Item = &'p str>,
     ) -> Result<Self, PathGlobError> {
+        // Each pattern is kept with its text as written, to name it in an error.
         let include =
             include.into_iter().map(|pattern| (literal_bang(pattern), pattern)).collect::<Vec<_>>();
-        // The walker leaves out each entry an ignore entry matches, as an
-        // exclude pattern does, and skips a folder unread when they match
-        // everything below it. It reads an empty, `.` or `..` component
-        // otherwise than `compile` does (`a/` as `a/**`, `./a` as `a`), so a
-        // pattern with one is matched on each path the walk yields instead.
+        // The walk leaves out what its ignore patterns match, as exclude
+        // patterns do. But it reads an empty, `.` or `..` component otherwise
+        // than `compile` does (`a/` as `a/**`, `./a` as `a`), so an exclude
+        // pattern with one is matched on each yielded path instead.
         let (ignored, matched): (Vec<_>, Vec<_>) = exclude.into_iter().partition(|pattern| {
             pattern.split('/').all(|component| !matches!(component, "" | "." | ".."))
         });
@@ -105,8 +104,7 @@ impl PathGlobWalk {
         };
         let walk = Walk::from_patterns(include.iter().map(|(member, _)| member), options);
         let walk = walk.map_err(|error| match error {
-            // The reason also covers a pattern the walker refuses, which has no
-            // `GlobError`.
+            // The reason also says why the walk refuses a valid glob.
             WalkerError::InvalidPattern { pattern, reason, .. } => {
                 let written = include
                     .iter()
@@ -125,6 +123,8 @@ impl PathGlobWalk {
     }
 }
 
+const UNDER_ROOT: &str = "the walk reports paths under its absolute root";
+
 impl Iterator for PathGlobWalk {
     type Item = Result<WalkEntry, WalkError>;
 
@@ -133,21 +133,21 @@ impl Iterator for PathGlobWalk {
             let entry = match self.walk.next()? {
                 Ok(entry) => entry,
                 Err(WalkerError::Io { path, source }) => {
-                    let Some(path) = AbsolutePathBuf::new(path) else { continue };
+                    let path = AbsolutePathBuf::new(path).expect(UNDER_ROOT);
                     return Some(Err(WalkError { path, source }));
                 }
                 Err(error) => unreachable!("{error}"),
             };
-            let file_type = entry.file_type();
-            let relative = entry.relative().into_owned();
+            let relative = Str::from(entry.relative().as_ref());
             if self.exclude.as_ref().is_some_and(|exclude| exclude.is_match(relative.as_bytes())) {
                 continue;
             }
-            let path = match &self.rebase {
-                Some(root) => root.join(&relative),
-                None => AbsolutePathBuf::new(entry.into_path())?,
-            };
-            return Some(Ok(WalkEntry { path, relative: relative.into_bytes(), file_type }));
+            let file_type = entry.file_type();
+            let path = self.rebase.as_ref().map_or_else(
+                || AbsolutePathBuf::new(entry.into_path()).expect(UNDER_ROOT),
+                |root| root.join(relative.as_str()),
+            );
+            return Some(Ok(WalkEntry { path, relative, file_type }));
         }
     }
 }
@@ -174,9 +174,8 @@ mod tests {
             .unwrap()
             .map(|entry| {
                 let entry = entry.unwrap();
-                let relative = Str::from(std::str::from_utf8(&entry.relative).unwrap());
-                assert_eq!(entry.path.as_path(), root.join(relative.as_str()).as_path());
-                relative
+                assert_eq!(entry.path.as_path(), root.join(entry.relative.as_str()).as_path());
+                entry.relative
             })
             .collect::<Vec<_>>();
         found.sort();
@@ -313,7 +312,7 @@ mod tests {
         let entry = PathGlobWalk::new(&root, ["dist/*"], [])
             .unwrap()
             .map(Result::unwrap)
-            .find(|entry| entry.relative == b"dist/linked")
+            .find(|entry| entry.relative == "dist/linked")
             .unwrap();
         assert!(entry.file_type.is_symlink());
     }

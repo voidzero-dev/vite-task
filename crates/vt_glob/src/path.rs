@@ -5,12 +5,11 @@
 //! whole components, zero included. A folder also matches a pattern that
 //! names it as a folder, with a trailing `/` or a `**` that takes no
 //! component: `dist/**` matches the folder `dist` as well as everything below
-//! it, while `dist/*` matches only what is in it. A leading `!` is literal
-//! here; [`PathGlobSet`] reads it as negation before a pattern gets here.
+//! it, while `dist/*` matches only what is in it.
 //!
-//! [`PathGlobSet`] matches an ordered list where `!`-prefixed patterns negate:
-//! with no negation present, first-match-wins; with any negation,
-//! last-match-wins (gitignore). [`PathGlob`] matches one pattern.
+//! [`PathGlob`] matches one pattern. [`PathGlobSet`] matches a list in which a
+//! pattern that starts with `!` excludes, as in gitignore. Anywhere else a
+//! leading `!` is a literal character.
 
 use std::{borrow::Cow, fmt};
 
@@ -27,7 +26,7 @@ pub struct PathGlobError {
     pub(crate) source: Box<dyn std::error::Error + Send + Sync>,
 }
 
-/// Compiles the union of `patterns`, every `!` in them literal.
+/// Compiles the union of `patterns`, each leading `!` literal.
 ///
 /// # Panics
 /// If `patterns` is empty.
@@ -98,15 +97,17 @@ impl fmt::Display for PathGlob {
     }
 }
 
-/// Matches filesystem paths against an ordered set of glob patterns.
+/// Matches paths against a list of glob patterns, in order.
 ///
-/// If there are no negated patterns, it will follow the first match wins semantics.
-/// Otherwise, it will follow the last match wins semantics. The default set
-/// has no patterns and matches nothing.
+/// A pattern that starts with `!` excludes what the rest of it matches; only
+/// one `!` is taken off, so `!!a` excludes the path `!a`. The last pattern
+/// that matches a path decides, as in gitignore, so with no `!` pattern any
+/// match is enough. A set with no patterns matches nothing.
 #[derive(Debug, Default)]
 pub struct PathGlobSet {
-    /// Runs of neighboring patterns that agree on `match_or_not`, each one
-    /// union, in pattern order. Within a run any match is the last match.
+    /// Neighboring patterns that agree on including or excluding, each run
+    /// compiled into one union, in order, with whether it includes. Any match
+    /// in a run is its last match.
     runs: Vec<(Glob, bool)>,
 }
 
@@ -123,13 +124,12 @@ impl PathGlobSet {
             .iter()
             .map(|pattern| {
                 let pattern = pattern.as_ref();
-                // A `!`-prefixed pattern ignores the paths it matches.
-                pattern.strip_prefix('!').map_or((pattern, true), |negated| (negated, false))
+                pattern.strip_prefix('!').map_or((pattern, true), |excluded| (excluded, false))
             })
             .collect::<Vec<_>>();
         let runs = rules
             .chunk_by(|a, b| a.1 == b.1)
-            .map(|run| Ok((compile(run.iter().map(|rule| rule.0))?, run[0].1)))
+            .map(|run| Ok((compile(run.iter().map(|&(pattern, _)| pattern))?, run[0].1)))
             .collect::<Result<_, PathGlobError>>()?;
         Ok(Self { runs })
     }
@@ -144,9 +144,7 @@ impl PathGlobSet {
     #[must_use]
     pub fn is_match(&self, path: impl AsRef<[u8]>) -> bool {
         let path = path.as_ref();
-        // Last match wins. Without negation there is one run, so this is also
-        // first match wins.
-        self.runs.iter().rev().find(|(glob, _)| glob.is_match(path)).is_some_and(|run| run.1)
+        self.last_match_includes(|glob| glob.is_match(path))
     }
 
     /// Whether the folder at `path`, `/`-separated, matches the set, each
@@ -154,11 +152,11 @@ impl PathGlobSet {
     #[must_use]
     pub fn is_match_dir(&self, path: impl AsRef<[u8]>) -> bool {
         let path = path.as_ref();
-        self.runs
-            .iter()
-            .rev()
-            .find(|(glob, _)| glob.match_dir(path).matches())
-            .is_some_and(|run| run.1)
+        self.last_match_includes(|glob| glob.match_dir(path).matches())
+    }
+
+    fn last_match_includes(&self, matches: impl Fn(&Glob) -> bool) -> bool {
+        self.runs.iter().rev().find(|(glob, _)| matches(glob)).is_some_and(|&(_, include)| include)
     }
 }
 
@@ -168,7 +166,7 @@ impl PathGlobSet {
 /// a brace. The prefix is the literal components before it as a path, escapes
 /// resolved, empty or ending in `/`; the rest is the pattern from that component
 /// on. When every component is literal, the prefix is the whole pattern and the
-/// rest is empty. A leading `!` is literal, as everywhere here.
+/// rest is empty. A leading `!` is literal.
 ///
 /// `src/**/*.ts` splits into `src/` and `**/*.ts`, and `src/index.ts` is all
 /// prefix. Braces are not expanded: `{src,lib}/*.ts` has no prefix.

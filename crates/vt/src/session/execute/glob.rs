@@ -8,12 +8,12 @@
 use std::{collections::BTreeMap, fs::File, io, ops::ControlFlow};
 
 use vt_glob::walk::PathGlobWalk;
-use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
+use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
 
 /// Walk positive globs (rooted at `root`), filtering with negative globs, and
-/// call `for_each_file` with the absolute path and type of each file or symlink. Stripping
-/// the root prefix (if needed) is the caller's responsibility.
+/// call `for_each_file` with the path from `root`, the absolute path and the
+/// type of each file or symlink, each once.
 ///
 /// Walk errors for non-existent directories are skipped gracefully. Returning
 /// `Err` from `for_each_file` aborts the walk with that error; returning
@@ -22,7 +22,11 @@ fn walk_glob_files(
     root: &AbsolutePath,
     positive_globs: &std::collections::BTreeSet<Str>,
     negative_globs: &std::collections::BTreeSet<Str>,
-    mut for_each_file: impl FnMut(AbsolutePathBuf, std::fs::FileType) -> anyhow::Result<ControlFlow<()>>,
+    mut for_each_file: impl FnMut(
+        RelativePathBuf,
+        &AbsolutePath,
+        std::fs::FileType,
+    ) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
     let walk = PathGlobWalk::new(
         root,
@@ -39,7 +43,10 @@ fn walk_glob_files(
         if !file_type.is_file() && !file_type.is_symlink() {
             continue;
         }
-        if for_each_file(entry.path, file_type)?.is_break() {
+        let path = entry.relative.as_str();
+        let relative =
+            RelativePathBuf::new(path).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
+        if for_each_file(relative, &entry.path, file_type)?.is_break() {
             return Ok(());
         }
     }
@@ -57,19 +64,13 @@ pub fn compute_globbed_inputs(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<BTreeMap<RelativePathBuf, u64>> {
     let mut result = BTreeMap::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, file_type| {
+    walk_glob_files(root, positive_globs, negative_globs, |relative, absolute, file_type| {
         if !file_type.is_file() {
             return Ok(ControlFlow::Continue(()));
         }
-        let Some(relative) = strip_root(root, &absolute)? else {
-            return Ok(ControlFlow::Continue(())); // outside root
-        };
-        let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(relative) else {
-            return Ok(ControlFlow::Continue(())); // already hashed via earlier pattern
-        };
-        match hash_file_content(&absolute) {
+        match hash_file_content(absolute) {
             Ok(hash) => {
-                vacant.insert(hash);
+                result.insert(relative, hash);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 // File was deleted between walk and hash, skip it
@@ -91,25 +92,12 @@ pub fn collect_glob_paths(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<Vec<RelativePathBuf>> {
     let mut result = Vec::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, _| {
-        if let Some(relative) = strip_root(root, &absolute)? {
-            result.push(relative);
-        }
+    walk_glob_files(root, positive_globs, negative_globs, |relative, _, _| {
+        result.push(relative);
         Ok(ControlFlow::Continue(()))
     })?;
     result.sort();
-    result.dedup();
     Ok(result)
-}
-
-/// Strip `root` from `absolute`, returning `None` when the path is outside it.
-/// Wraps [`AbsolutePath::strip_prefix`] so callers can use `?` without
-/// borrowing `absolute` past the call.
-fn strip_root(
-    root: &AbsolutePath,
-    absolute: &AbsolutePath,
-) -> anyhow::Result<Option<RelativePathBuf>> {
-    absolute.strip_prefix(root).map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 fn hash_file_content(path: &AbsolutePath) -> io::Result<u64> {
@@ -121,6 +109,7 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
+    use vt_path::AbsolutePathBuf;
 
     use super::*;
 
