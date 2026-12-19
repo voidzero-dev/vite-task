@@ -408,4 +408,24 @@ mod tests {
             ["dist/regular.js"]
         );
     }
+
+    #[test]
+    fn trailing_globstar_names_a_folder_not_a_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = AbsolutePathBuf::new(temp_dir.path().to_path_buf()).unwrap();
+        fs::write(workspace.join("dist"), "not a folder").unwrap();
+        let dist = std::collections::BTreeSet::from([Str::from("dist/**")]);
+        let all = std::collections::BTreeSet::from([Str::from("*")]);
+        let none = std::collections::BTreeSet::new();
+
+        // `dist/**` names the folder `dist` and what is in it, not a file named `dist`.
+        assert_eq!(
+            collect_glob_paths(&workspace, &dist, &none).unwrap(),
+            [] as [RelativePathBuf; 0]
+        );
+        assert_eq!(
+            collect_glob_paths(&workspace, &all, &dist).unwrap(),
+            [RelativePathBuf::new("dist").unwrap()]
+        );
+    }
 }
