@@ -9,13 +9,15 @@ rust-version.workspace = true
 [dependencies]
 allocator-api2 = { workspace = true, features = ["alloc"], optional = true }
 bstr = { workspace = true }
-bytemuck = { workspace = true, features = ["derive", "extern_crate_alloc", "must_cast"] }
 fspy_nostd = { workspace = true, optional = true }
 fspy_nostd_alloc = { workspace = true, optional = true }
 wincode = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+allocator-api2 = { workspace = true, features = ["alloc"] }
+
 [features]
-# Conversions between `IpcStr` and fspy's C strings. Off by default because
+# Conversions from `IpcStr` to fspy's C strings. Off by default because
 # fspy_nostd builds only on the platforms fspy supports, while `IpcStr` is
 # used on every platform.
 fspy_nostd = ["dep:allocator-api2", "dep:fspy_nostd", "dep:fspy_nostd_alloc"]

@@ -200,11 +200,14 @@ unsafe fn create_process_with_tracking(
             // Publish-before-act: report the loss before resuming the untracked
             // child so the receiver cannot miss it if the root task exits soon
             // after the child finishes.
-            let image_name =
-                query_process_image_name_in(borrowed_process, fspy_nostd_alloc::pooled_bump())
-                    .ok()
-                    .filter(|path| !path.as_units().is_empty());
-            let program = image_name.as_ref().map(|path| IpcStr::from_os_c_str(path.as_c_str()));
+            let bump = fspy_nostd_alloc::pooled_bump();
+            let image_name = query_process_image_name_in(borrowed_process, &bump)
+                .ok()
+                .filter(|path| !path.as_units().is_empty());
+            let mut program_buf = allocator_api2::vec::Vec::new_in(&bump);
+            let program = image_name
+                .as_ref()
+                .and_then(|path| IpcStr::encode_wide_in(path.as_units(), &mut program_buf).ok());
             client.report_loss(TrackingLoss::UnsupportedProcessArchitecture { program, machine });
             true
         },

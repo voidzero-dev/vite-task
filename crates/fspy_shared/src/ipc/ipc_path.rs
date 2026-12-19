@@ -60,10 +60,9 @@ impl IpcPath {
         Self::wrap_ref(IpcStr::from_bytes(bytes))
     }
 
-    #[cfg(windows)]
     #[must_use]
-    pub fn from_wide(wide: &[u16]) -> &Self {
-        Self::wrap_ref(IpcStr::from_wide(wide))
+    pub fn from_ipc_str(ipc_str: &IpcStr) -> &Self {
+        Self::wrap_ref(ipc_str)
     }
 
     #[cfg(not(target_os = "none"))]
