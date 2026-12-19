@@ -5296,7 +5296,6 @@ dependencies = [
  "globset",
  "globstar",
  "globstar-walk",
- "tempfile",
  "thiserror 2.0.21",
  "vt_path",
  "vt_str",

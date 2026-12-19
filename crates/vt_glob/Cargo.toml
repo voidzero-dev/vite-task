@@ -15,9 +15,6 @@ thiserror = { workspace = true }
 vt_path = { workspace = true }
 vt_str = { workspace = true }
 
-[dev-dependencies]
-tempfile = { workspace = true }
-
 [lints]
 workspace = true
 
