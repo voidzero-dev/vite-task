@@ -225,6 +225,21 @@ impl AbsolutePath {
         // it only removes `.`/`..` components and redundant separators.
         unsafe { AbsolutePathBuf::assume_absolute(cleaned) }
     }
+
+    /// The verbatim form of `self` on Windows (`\\?\C:\…`,
+    /// `\\?\UNC\server\share\…`), as `std::fs::canonicalize` and fspy report
+    /// paths there, without resolving symlinks. Other platforms have no
+    /// verbatim form, so this is `self`.
+    #[must_use]
+    pub fn to_verbatim(&self) -> AbsolutePathBuf {
+        // It fails only for paths with a NUL, which no file can have.
+        #[cfg(windows)]
+        if let Ok(verbatim) = omnipath::windows::WinPathExt::to_verbatim(&self.0) {
+            // SAFETY: A verbatim path is absolute.
+            return unsafe { AbsolutePathBuf::assume_absolute(verbatim) };
+        }
+        self.to_absolute_path_buf()
+    }
 }
 
 /// An Error returned from [`AbsolutePath::strip_prefix`] if the stripped path is not a valid `RelativePath`
