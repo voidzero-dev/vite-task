@@ -18,7 +18,7 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 # features into that build, and `std` features do not build there.
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ctor = { workspace = true }
-vt_subprocess_test = { workspace = true }
+fspy_subprocess_test = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

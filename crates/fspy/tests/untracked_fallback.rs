@@ -14,6 +14,7 @@ use std::{
 };
 
 use fspy::TrackingIncomplete;
+use fspy_subprocess_test::command_for_fn;
 use linux_raw_sys::{
     errno::EPERM,
     prctl::PR_SET_NO_NEW_PRIVS,
@@ -25,7 +26,6 @@ use linux_raw_sys::{
 };
 use syscalls::Sysno;
 use test_log::test;
-use vt_subprocess_test::command_for_fn;
 
 /// An authentic exec error (`ENOEXEC` for a script without a `#!` line) keeps
 /// its errno and leaves the trace complete so `/bin/sh` runs the script itself,

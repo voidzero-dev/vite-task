@@ -2,7 +2,7 @@
 //!
 //! Some APIs need a file on disk — `LoadLibrary` and `LD_PRELOAD` take a
 //! path, and helper binaries have to exist as actual files to be spawned —
-//! but we want to ship a single executable. `vt_materialized_artifact` embeds
+//! but we want to ship a single executable. `fspy_artifact` embeds
 //! the file content as a `&'static [u8]` at compile time via the
 //! [`artifact!`] macro (same as `include_bytes!`), and [`Materialize::at`]
 //! writes it out to disk when first needed — that materialization step is

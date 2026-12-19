@@ -12,8 +12,8 @@ use document::{
     Baseline, Cache, Change, Changed, CommandStep, Fingerprint, Hit, HowChanged, NestedStep,
     Outputs, PathFingerprint, PlanTask, RunPlan, Setting, Step, Unlisted,
 };
+use fspy_artifact::{Artifact, artifact};
 use rustc_hash::{FxHashMap, FxHashSet};
-use vt_materialized_artifact::{Artifact, artifact};
 use vt_path::AbsolutePath;
 use vt_plan::{
     ExecutionGraph, ExecutionItem, ExecutionItemDisplay, ExecutionItemKind, LeafExecutionKind,

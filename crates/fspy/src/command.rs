@@ -8,11 +8,18 @@ use std::{
 use allocator_api2::{SliceExt, alloc::Global};
 #[cfg(unix)]
 use fspy_exec::Exec;
-use rustc_hash::FxHashMap;
 use tokio::process::{Child, Command as TokioCommand};
-use vt_casefold::EnvName;
 
 use crate::{SPY_IMPL, Tracker, error::SpawnError};
+
+/// Whether two environment variable names name the same variable: ASCII
+/// letters ignore case on Windows, and names compare exactly elsewhere.
+///
+/// Windows ignores the case of non-ASCII letters too, but this compares them
+/// exactly.
+fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
 
 /// A program to run with file access tracking, configured like
 /// [`std::process::Command`].
@@ -20,7 +27,7 @@ use crate::{SPY_IMPL, Tracker, error::SpawnError};
 pub struct Command {
     program: OsString,
     args: Vec<OsString>,
-    envs: FxHashMap<EnvName<OsString>, OsString>,
+    envs: Vec<(OsString, OsString)>,
     cwd: Option<PathBuf>,
     #[cfg(unix)]
     arg0: Option<OsString>,
@@ -38,7 +45,7 @@ impl Command {
         Self {
             program: program.as_ref().to_os_string(),
             args: Vec::new(),
-            envs: FxHashMap::default(),
+            envs: Vec::new(),
             cwd: None,
             #[cfg(unix)]
             arg0: None,
@@ -72,7 +79,7 @@ impl Command {
                 .iter()
                 .map(|(name, value)| {
                     (
-                        SliceExt::to_vec_in(name.inner().as_bytes(), Global),
+                        SliceExt::to_vec_in(name.as_bytes(), Global),
                         Some(SliceExt::to_vec_in(value.as_bytes(), Global)),
                     )
                 })
@@ -92,16 +99,13 @@ impl Command {
             .envs
             .iter()
             .map(|(name, value)| {
-                (
-                    EnvName::new(to_os_string(name)),
-                    to_os_string(value.as_deref().unwrap_or_default()),
-                )
+                (to_os_string(name), to_os_string(value.as_deref().unwrap_or_default()))
             })
             .collect();
     }
 
     pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Self {
-        self.envs.remove(EnvName::from_ref(key.as_ref()));
+        self.envs.retain(|(name, _)| !env_name_eq(name, key.as_ref()));
         self
     }
 
@@ -125,7 +129,13 @@ impl Command {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        self.envs.insert(EnvName::new(key.as_ref().to_os_string()), val.as_ref().to_os_string());
+        let (key, val) = (key.as_ref(), val.as_ref());
+        // Like a map insert: an existing name keeps its spelling.
+        if let Some((_, value)) = self.envs.iter_mut().find(|(name, _)| env_name_eq(name, key)) {
+            val.clone_into(value);
+        } else {
+            self.envs.push((key.to_os_string(), val.to_os_string()));
+        }
         self
     }
 
@@ -135,9 +145,9 @@ impl Command {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        self.envs.extend(vars.into_iter().map(|(key, val)| {
-            (EnvName::new(key.as_ref().to_os_string()), val.as_ref().to_os_string())
-        }));
+        for (key, val) in vars {
+            self.env(key, val);
+        }
         self
     }
 
@@ -187,8 +197,11 @@ impl Command {
     /// Resolves the program name to a full path using `PATH` and the
     /// working directory.
     fn resolve_program(&mut self) -> Result<(), SpawnError> {
-        let path_env =
-            self.envs.get(EnvName::from_ref(OsStr::new("PATH"))).map(OsString::as_os_str);
+        let path_env = self
+            .envs
+            .iter()
+            .find(|(name, _)| env_name_eq(name, OsStr::new("PATH")))
+            .map(|(_, value)| value.as_os_str());
 
         let cwd = self
             .cwd
@@ -247,7 +260,7 @@ mod tests {
         command.env("Path", "first").env("PATH", "second");
 
         let mut envs: Vec<_> =
-            command.envs.iter().map(|(name, value)| (&**name.inner(), &**value)).collect();
+            command.envs.iter().map(|(name, value)| (&**name, &**value)).collect();
         envs.sort_unstable();
         if cfg!(windows) {
             assert_eq!(envs, [(OsStr::new("Path"), OsStr::new("second"))]);

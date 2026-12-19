@@ -6,6 +6,7 @@ use std::{
 };
 
 use allocator_api2::alloc::Global;
+use fspy_artifact::{Artifact, artifact};
 use fspy_detours_sys::{
     DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,
 };
@@ -16,7 +17,6 @@ use fspy_shared::{
 };
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};
 use tokio::process::Child;
-use vt_materialized_artifact::{Artifact, artifact};
 use winapi::{
     shared::{minwindef::TRUE, ntdef::NT_SUCCESS},
     um::winbase::CREATE_SUSPENDED,
