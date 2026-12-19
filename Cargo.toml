@@ -84,6 +84,7 @@ fspy_client_unix = { path = "crates/fspy_client_unix" }
 fspy_detours_sys = { path = "crates/fspy_detours_sys" }
 fspy_elf_loader = { path = "crates/fspy_elf_loader" }
 fspy_exec = { path = "crates/fspy_exec" }
+fspy_ipc_str = { path = "crates/fspy_ipc_str" }
 fspy_preload_macos = { path = "crates/fspy_preload_macos", artifact = "cdylib" }
 fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdylib" }
 fspy_shm = { path = "crates/fspy_shm" }
@@ -178,7 +179,6 @@ vt_client = { path = "crates/vt_client" }
 vt_client_napi = { path = "crates/vt_client_napi", artifact = "cdylib" }
 vt_graph = { path = "crates/vt_graph" }
 vt_ipc_shared = { path = "crates/vt_ipc_shared" }
-vt_ipc_str = { path = "crates/vt_ipc_str" }
 vt_plan = { path = "crates/vt_plan" }
 vt_server = { path = "crates/vt_server" }
 vt_workspace = { path = "crates/vt_workspace" }
