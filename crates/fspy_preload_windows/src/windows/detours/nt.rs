@@ -104,7 +104,7 @@ unsafe fn handle_process_image(attribute_list: PPS_ATTRIBUTE_LIST) {
     if let Some(image_path) = unsafe { read_process_image_attribute(attribute_list) } {
         let bump = pooled_bump();
         let mut path_buf = Vec::new_in(&bump);
-        let path = IpcStr::encode_wide_in(&[image_path], &mut path_buf)
+        let path = IpcStr::encode_wide_in(image_path, &mut path_buf)
             .expect("cannot allocate the tracked image path");
         // SAFETY: accessing the global client which was initialized during DLL_PROCESS_ATTACH
         unsafe { global_client() }.send(PathAccess::Read(IpcPath::from_ipc_str(path)));
@@ -531,7 +531,7 @@ unsafe fn handle_open(access_mode: impl ToAccessMode, path: impl ToAbsolutePath)
             });
             let bump = pooled_bump();
             let mut path_buf = Vec::new_in(&bump);
-            let tracked_path = IpcStr::encode_wide_in(&[tracked_path], &mut path_buf)
+            let tracked_path = IpcStr::encode_wide_in(tracked_path, &mut path_buf)
                 .map_err(|_| winsafe::co::ERROR::NOT_ENOUGH_MEMORY)?;
             let tracked_path = IpcPath::from_ipc_str(tracked_path);
             client.send(if wildcard_pos.is_some() {

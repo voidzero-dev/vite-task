@@ -87,34 +87,38 @@ impl IpcStr {
         Self::wrap_ref(bytes)
     }
 
-    /// Encodes the UTF-16 string made of `parts`, one after another, into
-    /// `buf`, replacing its contents, and returns it as an IPC string.
+    /// Encodes the UTF-16 string `wide` into `buf`, replacing its contents,
+    /// and returns it as an IPC string.
     ///
-    /// It reserves what any encoding of the string can take up front and
-    /// encodes in one pass, so it never panics.
+    /// It reserves what any encoding of the string can take up front, so it
+    /// never panics.
     ///
     /// # Errors
     ///
     /// Returns [`AllocError`] when `buf` can't grow to hold the string.
     #[cfg(windows)]
     pub fn encode_wide_in<'buf, A: Allocator>(
-        parts: &[&[u16]],
+        wide: &[u16],
         buf: &'buf mut Vec<u8, A>,
     ) -> Result<&'buf Self, AllocError> {
-        let units = || parts.iter().flat_map(|part| part.iter().copied());
         // UTF-8 takes at most 3 bytes per unit, as a surrogate pair's 2 units
         // take 4, and the UTF-16 form takes 2 bytes per unit after the marker.
-        let max_len = parts
-            .iter()
-            .try_fold(1_usize, |len, part| len.checked_add(part.len().checked_mul(3)?))
-            .ok_or(AllocError)?;
+        let max_len =
+            wide.len().checked_mul(3).and_then(|len| len.checked_add(1)).ok_or(AllocError)?;
         buf.clear();
         buf.try_reserve(max_len).map_err(|_| AllocError)?;
-        for char in char::decode_utf16(units()) {
+        // Paths are almost always ASCII. Checking the whole string without an
+        // early exit and then narrowing it lets both loops be vectorized.
+        if wide.iter().fold(0, |all, &unit| all | unit) < 0x80 {
+            #[expect(clippy::cast_possible_truncation, reason = "every unit is ASCII")]
+            buf.extend(wide.iter().map(|&unit| unit as u8));
+            return Ok(Self::wrap_ref(buf));
+        }
+        for char in char::decode_utf16(wide.iter().copied()) {
             let Ok(char) = char else {
                 buf.clear();
                 buf.push(WIDE_MARKER);
-                for unit in units() {
+                for unit in wide {
                     buf.extend_from_slice(&unit.to_le_bytes());
                 }
                 return Ok(Self::wrap_ref(buf));
@@ -342,9 +346,9 @@ mod tests {
         str.encode_utf16().collect()
     }
 
-    fn encode(parts: &[&[u16]]) -> Box<IpcStr> {
+    fn encode(wide: &[u16]) -> Box<IpcStr> {
         let mut buf = Vec::new_in(Global);
-        let encoded = IpcStr::encode_wide_in(parts, &mut buf).unwrap();
+        let encoded = IpcStr::encode_wide_in(wide, &mut buf).unwrap();
         IpcStr::wrap_box(encoded.data.into())
     }
 
@@ -361,7 +365,7 @@ mod tests {
     #[test]
     fn valid_utf16_is_utf8() {
         for str in ["", r"C:\foo\bar", "ünï\u{10348}code"] {
-            let ipc_str = encode(&[&wide(str)]);
+            let ipc_str = encode(&wide(str));
             assert_eq!(&ipc_str.data, str.as_bytes());
             assert!(matches!(ipc_str.to_cow_os_str(), Cow::Borrowed(_)));
             assert_eq!(round_trip(&ipc_str), wide(str));
@@ -370,16 +374,9 @@ mod tests {
     }
 
     #[test]
-    fn parts_are_joined() {
-        let pair = wide("\u{10348}");
-        let ipc_str = encode(&[&wide(r"\\?\"), &wide(r"C:\a"), &pair[..1], &pair[1..]]);
-        assert_eq!(&ipc_str.data, "\\\\?\\C:\\a\u{10348}".as_bytes());
-    }
-
-    #[test]
     fn unpaired_surrogates_are_utf16() {
         let units = [u16::from(b'a'), 0xD800, u16::from(b'b')];
-        let ipc_str = encode(&[&units]);
+        let ipc_str = encode(&units);
         assert_eq!(&ipc_str.data, &[WIDE_MARKER, b'a', 0, 0x00, 0xD8, b'b', 0]);
         assert_eq!(round_trip(&ipc_str), units);
         assert_eq!(*Box::<IpcStr>::from(OsString::from_wide(&units)), *ipc_str);
@@ -389,7 +386,7 @@ mod tests {
     #[test]
     fn decodes_to_c_strings() {
         for units in [wide(r"C:\foo"), std::vec![0xDC00, u16::from(b'x')]] {
-            let ipc_str = encode(&[&units]);
+            let ipc_str = encode(&units);
             let c_string = ipc_str.to_os_c_string_in(Global).unwrap();
             assert_eq!(c_string.as_units(), units);
         }
