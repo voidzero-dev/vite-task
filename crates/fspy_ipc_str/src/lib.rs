@@ -50,8 +50,8 @@ use wincode::{
 /// # Limitations
 ///
 /// **Not portable across platforms.** The binary representation is platform-specific.
-/// Deserializing an `IpcStr` serialized on a different platform leads to unspecified
-/// behavior (garbage data), but is not unsafe. Designed for same-platform IPC only.
+/// Deserializing an `IpcStr` serialized on a different platform gives garbage data or an
+/// error, but is not unsafe. Designed for same-platform IPC only.
 #[derive(PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct IpcStr {
@@ -220,7 +220,8 @@ impl IpcStr {
     pub fn to_os_c_string_in<A: Allocator>(&self, allocator: A) -> Option<OsCString<Fat, A>> {
         #[cfg(any(unix, target_os = "none"))]
         {
-            let mut units = Vec::with_capacity_in(self.data.len() + 1, allocator);
+            let mut units = Vec::new_in(allocator);
+            units.try_reserve_exact(self.data.len() + 1).ok()?;
             units.extend_from_slice(&self.data);
             units.push(0);
             OsCString::from_vec_with_nul(units)
@@ -364,13 +365,23 @@ mod tests {
 
     #[test]
     fn valid_utf16_is_utf8() {
-        for str in ["", r"C:\foo\bar", "ünï\u{10348}code"] {
+        for str in ["", r"C:\foo\bar", "ünï\u{4E2D}\u{10348}code"] {
             let ipc_str = encode(&wide(str));
             assert_eq!(&ipc_str.data, str.as_bytes());
             assert!(matches!(ipc_str.to_cow_os_str(), Cow::Borrowed(_)));
             assert_eq!(round_trip(&ipc_str), wide(str));
             assert_eq!(*Box::<IpcStr>::from(str), *ipc_str);
         }
+    }
+
+    #[test]
+    fn buffer_contents_are_replaced() {
+        let mut buf = Vec::new_in(Global);
+        buf.extend_from_slice(b"old");
+        let encoded = IpcStr::encode_wide_in(&wide("new"), &mut buf).unwrap();
+        assert_eq!(&encoded.data, b"new");
+        let encoded = IpcStr::encode_wide_in(&[0xD800], &mut buf).unwrap();
+        assert_eq!(&encoded.data, &[WIDE_MARKER, 0x00, 0xD8]);
     }
 
     #[test]
@@ -397,8 +408,13 @@ mod tests {
         for data in [
             &b"\xC0\x80"[..],
             &[WIDE_MARKER, b'a'],
-            // Valid UTF-16 must be UTF-8 instead.
+            // An unpaired surrogate and an odd trailing byte.
+            &[WIDE_MARKER, 0x00, 0xD8, b'a'],
+            // Valid UTF-16, the empty string and a surrogate pair included,
+            // must be UTF-8 instead.
+            &[WIDE_MARKER],
             &[WIDE_MARKER, b'a', 0],
+            &[WIDE_MARKER, 0x00, 0xD8, 0x00, 0xDC],
         ] {
             let encoded = wincode::serialize(data).unwrap();
             assert!(wincode::deserialize::<&IpcStr>(&encoded).is_err(), "{data:?}");
