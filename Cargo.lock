@@ -5387,6 +5387,7 @@ version = "0.1.0"
 dependencies = [
  "assert2",
  "diff-struct",
+ "omnipath",
  "os_str_bytes",
  "path-clean",
  "ref-cast",

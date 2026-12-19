@@ -78,10 +78,8 @@ impl Path {
     /// opening `../site` in `/repo` is tracked as `/repo/../site`.
     ///
     /// On Windows, this is a verbatim path (`\\?\…`) naming exactly what the
-    /// traced process opened, except for paths it named in plain Win32 form
-    /// (`C:\…`, `\\server\share\…`), which are kept as they are. To compare
-    /// it with a path of your own, put yours in verbatim form too, as
-    /// [`std::fs::canonicalize`] returns it.
+    /// traced process opened. To compare it with a path of your own, put
+    /// yours in verbatim form too, as [`std::fs::canonicalize`] returns it.
     #[cfg(any(unix, windows))]
     #[must_use]
     pub fn to_path(&self) -> Cow<'_, std::path::Path> {
