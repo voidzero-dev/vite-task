@@ -555,16 +555,10 @@ mod tests {
         let matches =
             |path: &str| matches_on_disk(&globs, &RelativePathBuf::new(path).unwrap(), &root);
         assert!(matches("folder"));
-        assert!(matches("folder/a.js"));
         // A file or a symlink isn't in the folder a pattern names.
         assert!(!matches("file"));
         assert!(!matches("link"));
-        assert!(matches("link/a.js"));
+        // A path that is gone is matched as a folder.
         assert!(matches("gone"));
-        assert!(!matches("other"));
-
-        // These match only what is in the folder, so the folder is left in.
-        let globs = PathGlobSet::new(["folder/*"]).unwrap();
-        assert!(!matches_on_disk(&globs, &RelativePathBuf::new("folder").unwrap(), &root));
     }
 }

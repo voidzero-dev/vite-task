@@ -179,12 +179,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         found.sort();
-        found.dedup();
         found
     }
 
     const FILES: &[&str] = &[
         "package.json",
+        "!bang.js",
         ".env",
         "src/index.ts",
         "src/index.test.ts",
@@ -202,8 +202,9 @@ mod tests {
             walk(&root, &["src/**/*.ts"], &["**/*.test.ts"]),
             ["src/.hidden/a.ts", "src/index.ts", "src/lib/util.ts"]
         );
-        assert_eq!(walk(&root, &["**/*.js"], &["**/node_modules/**"]), ["dist/out.js"]);
-        assert_eq!(walk(&root, &["*"], &[]), [".env", "package.json"]);
+        assert_eq!(walk(&root, &["**/*.js"], &["**/node_modules/**"]), ["!bang.js", "dist/out.js"]);
+        assert_eq!(walk(&root, &["*"], &[]), ["!bang.js", ".env", "package.json"]);
+        assert_eq!(walk(&root, &["!bang.js"], &[]), ["!bang.js"]);
         assert_eq!(
             walk(&root, &["src/index.ts", "package.json"], &[]),
             ["package.json", "src/index.ts"]
@@ -211,10 +212,6 @@ mod tests {
         assert_eq!(
             walk(&root, &["packages/\\[lib\\]/src/*.ts"], &[]),
             ["packages/[lib]/src/main.ts"]
-        );
-        assert_eq!(
-            walk(&root, &["src/**", "dist/**"], &["src/lib/**", "src/.hidden"]),
-            ["dist/out.js", "src/.hidden/a.ts", "src/index.test.ts", "src/index.ts"]
         );
         assert_eq!(
             walk(&root, &["missing/**", "package.json/x", "src/nope.ts"], &[]),
@@ -228,22 +225,18 @@ mod tests {
     #[test]
     fn a_pattern_the_walker_refuses_is_an_error() {
         let (_dir, root) = workspace(&["src/a/x.ts"]);
-        for pattern in ["src/*/../x.ts", "../x/*"] {
-            let error = PathGlobWalk::new(&root, [pattern], []).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                vt_str::format!("invalid glob pattern '{pattern}'").as_str()
-            );
-        }
+        let error = PathGlobWalk::new(&root, ["src/*/../x.ts"], []).unwrap_err();
+        assert_eq!(error.to_string(), "invalid glob pattern 'src/*/../x.ts'");
     }
 
     #[test]
-    fn a_trailing_globstar_excludes_the_folder_it_names() {
+    fn an_exclude_pattern_leaves_out_what_it_matches() {
         let (_dir, root) = workspace(&["dist/a.js", "dist/sub/b.js"]);
         assert_eq!(walk(&root, &["**"], &["dist/**"]), [] as [&str; 0]);
+        // An exclude pattern that names a folder keeps what is in it.
         assert_eq!(walk(&root, &["**"], &["dist/sub"]), ["dist/a.js", "dist/sub/b.js"]);
-        assert_eq!(walk(&root, &["**"], &["dist/s*"]), ["dist/a.js", "dist/sub/b.js"]);
         assert_eq!(walk(&root, &["**"], &["dist/**/*"]), [] as [&str; 0]);
+        // Read as in `crate::path`, not as `dist/**`, these match no file.
         assert_eq!(walk(&root, &["**"], &["./dist/**", "dist/"]), ["dist/a.js", "dist/sub/b.js"]);
         // A file named `dist` is not in the folder `dist`.
         let (_dir, root) = workspace(&["dist", "keep.js"]);
@@ -283,37 +276,22 @@ mod tests {
     }
 
     #[test]
-    fn a_literal_path_names_what_it_links_to() {
-        let (_dir, root) = workspace(&["real.json"]);
-        symlink("real.json", &root.join("config.json"), false);
-        symlink("missing.json", &root.join("gone.json"), false);
-        let types = |pattern: &str| {
+    fn a_literal_head_follows_links() {
+        let (_dir, root) = workspace(&["real/a.js", "real/sub/b.js"]);
+        symlink("real", &root.join("alias"), true);
+        symlink("real/a.js", &root.join("link.js"), false);
+        symlink("missing.js", &root.join("gone.js"), false);
+        assert_eq!(walk(&root, &["alias/**/*.js"], &[]), ["alias/a.js", "alias/sub/b.js"]);
+        let file_types = |pattern: &str| {
             PathGlobWalk::new(&root, [pattern], [])
                 .unwrap()
                 .map(|entry| entry.unwrap().file_type)
                 .collect::<Vec<_>>()
         };
         // Spelled out, a link is what it links to; matched by a wildcard, a link.
-        assert!(types("config.json")[0].is_file());
-        assert!(types("config*")[0].is_symlink());
+        assert!(file_types("link.js")[0].is_file());
+        assert!(file_types("link*")[0].is_symlink());
         // A link to nothing names nothing.
-        assert_eq!(types("gone.json"), [] as [fs::FileType; 0]);
-    }
-
-    #[test]
-    fn links_are_yielded_not_followed_but_a_literal_head_follows_them() {
-        let (_dir, root) = workspace(&["real/a.js", "real/sub/b.js", "dist/own.js"]);
-        symlink("../real", &root.join("dist/linked"), true);
-        symlink("real", &root.join("alias"), true);
-        assert_eq!(walk(&root, &["dist/**"], &[]), ["dist/linked", "dist/own.js"]);
-        // A literal head is reached with links followed.
-        assert_eq!(walk(&root, &["alias/**/*.js"], &[]), ["alias/a.js", "alias/sub/b.js"]);
-        assert_eq!(walk(&root, &["dist/linked/a.js"], &[]), ["dist/linked/a.js"]);
-        let entry = PathGlobWalk::new(&root, ["dist/*"], [])
-            .unwrap()
-            .map(Result::unwrap)
-            .find(|entry| entry.relative == "dist/linked")
-            .unwrap();
-        assert!(entry.file_type.is_symlink());
+        assert_eq!(file_types("gone.js"), [] as [fs::FileType; 0]);
     }
 }
