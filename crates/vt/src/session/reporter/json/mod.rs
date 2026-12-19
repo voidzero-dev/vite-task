@@ -57,7 +57,12 @@ impl JsonReporterBuilder {
             schema,
             version: Version,
             // `clean` drops a trailing separator, which a workspace root found from such a cwd keeps.
-            workspace_root: Arc::from(workspace_path.clean().as_absolute_path()),
+            workspace_root: Arc::from(
+                workspace_path
+                    .clean()
+                    .unwrap_or_else(|| workspace_path.to_absolute_path_buf())
+                    .as_absolute_path(),
+            ),
             plan,
         };
         Self(JsonGraphReporter {

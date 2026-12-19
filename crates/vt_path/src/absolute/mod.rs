@@ -216,14 +216,15 @@ impl AbsolutePath {
     /// `/a/link` is a symlink to `/x/y`, then cleaning `/a/link/../c`
     /// yields `/a/c` instead of the correct `/x/c`. Use
     /// [`std::fs::canonicalize`] when you need symlink-correct resolution.
+    ///
+    /// Returns [`None`] if the cleaned path is no longer absolute. This can
+    /// happen on Windows when a malformed path such as `C:\a\C:\b` is cleaned:
+    /// cleaning starts over at the second `C:`, which gives `C:b`.
     #[must_use]
-    pub fn clean(&self) -> AbsolutePathBuf {
+    pub fn clean(&self) -> Option<AbsolutePathBuf> {
         use path_clean::PathClean as _;
 
-        let cleaned = self.0.clean();
-        // SAFETY: Lexical cleaning of an absolute path preserves absoluteness —
-        // it only removes `.`/`..` components and redundant separators.
-        unsafe { AbsolutePathBuf::assume_absolute(cleaned) }
+        AbsolutePathBuf::new(self.0.clean())
     }
 
     /// The verbatim form of `self` on Windows (`\\?\C:\…`,
@@ -469,5 +470,20 @@ mod tests {
         assert_eq!(abs_path_with_extension.as_path().as_os_str(), "C:\\home\\foo\\bar.tgz");
         // abs_path is not changed
         assert_eq!(abs_path.as_path().as_os_str(), "C:\\home\\foo\\bar");
+    }
+
+    #[test]
+    fn clean() {
+        let clean = |path: &str| AbsolutePath::new(Path::new(path)).unwrap().clean();
+        #[cfg(not(windows))]
+        assert_eq!(clean("/a/./b/../c").unwrap().as_path(), Path::new("/a/c"));
+        #[cfg(windows)]
+        {
+            assert_eq!(clean(r"C:\a\.\b\..\c").unwrap().as_path(), Path::new(r"C:\a\c"));
+            assert_eq!(clean(r"\\?\C:\a\b\..\c").unwrap().as_path(), Path::new(r"\\?\C:\a\c"));
+            // Cleaning starts over at the second `C:`.
+            assert!(clean(r"C:\a\C:\b").is_none());
+            assert!(clean(r"\\?\C:\a\C:\b").is_none());
+        }
     }
 }

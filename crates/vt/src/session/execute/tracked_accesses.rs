@@ -105,9 +105,9 @@ fn tracked_workspace_path(
     // which is `packages/shared/dist/output.js`, and on Unix reports a relative
     // open of `../site/index.html` from the workspace root as
     // `<workspace>/../site/index.html`, which is outside the workspace. On
-    // Windows, cleaning also turns malformed paths like
-    // `c:\workspace\subdir\c:\workspace\subdir` into ones outside it.
-    let path = AbsolutePath::new(path)?.clean();
+    // Windows, malformed paths like `c:\workspace\subdir\c:\workspace\subdir`
+    // don't stay absolute when cleaned, so they're skipped.
+    let path = AbsolutePath::new(path)?.clean()?;
     let stripped_path = path.as_path().strip_prefix(workspace_root.as_path()).ok()?;
     normalize_tracked_workspace_path(stripped_path, cache_root)
 }
