@@ -198,6 +198,22 @@ mod tests {
         assert_eq!(tracked(".."), None);
     }
 
+    /// `..` is a parent-directory component in verbatim paths too, so it's
+    /// resolved in what fspy reports as it is in plain paths.
+    #[cfg(windows)]
+    #[test]
+    fn dot_dot_is_resolved_in_every_windows_path_form() {
+        let rel = |path: &str| Some(RelativePathBuf::new(path).unwrap());
+        for prefix in [r"\??\", r"\\?\", ""] {
+            for root in [r"C:\repo", r"\\?\C:\repo"] {
+                let raw = |rest: &str| vt_str::format!(r"{prefix}C:\repo\{rest}");
+                assert_eq!(tracked_raw(root, raw(r"..\outside\a.txt").as_str()), None);
+                assert_eq!(tracked_raw(root, raw(r"..").as_str()), None);
+                assert_eq!(tracked_raw(root, raw(r"sub\..\a.txt").as_str()), rel("a.txt"));
+            }
+        }
+    }
+
     #[test]
     fn pnpm_workspace_state_is_ignored() {
         #[expect(
