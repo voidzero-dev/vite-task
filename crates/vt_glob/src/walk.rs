@@ -1,10 +1,16 @@
 //! Walking a folder for the files that path globs select.
 //!
-//! [`PathGlobWalk`] yields each entry under a root that is not a folder, such
-//! as a file or a symlink, whose path from the root matches an include pattern
-//! and no exclude pattern. Backed by `globstar-walk`, which starts at each
-//! include pattern's literal head and skips folders no include pattern can
-//! reach.
+//! [`PathGlobWalk`] yields each file and symlink under a root whose path from
+//! the root matches an include pattern and no exclude pattern. Backed by
+//! `globstar-walk`, which starts at each include pattern's literal head and
+//! skips folders no include pattern can reach.
+//!
+//! Patterns are read as `globstar-walk` reads them. Unlike in [`crate::path`],
+//! an empty, `.` or `..` component is resolved: `./src/*` is `src/*`,
+//! `a/../b/*` is `b/*` and `src/` is `src/**`. An include pattern's leading
+//! `!`s cancel in pairs, and one left over makes it exclude. A leading `/`, a
+//! `..` above the root or after a wildcard, or an exclude pattern that starts
+//! with `!` makes the pattern an error.
 //!
 //! An exclude pattern leaves out the paths it matches, not what is below them:
 //! `src/.hidden` keeps `src/.hidden/a.ts`. A folder whose whole content an
@@ -15,20 +21,14 @@
 //! leaves it out. A path a pattern spells out is the exception: the walk for
 //! `dist/**` reads through a link at `dist`, and a literal path names what it
 //! links to.
-//!
-//! Patterns are read as in [`crate::path`], except that the walker reads an
-//! include pattern's empty, `.` and `..` components: `./src/*` is `src/*`,
-//! `a/../b/*` is `b/*` and `src/` is `src/**`. A leading `/`, or a `..` above
-//! the root or after a wildcard, makes the pattern an error.
 
 use std::{fs, io};
 
-use globstar::Glob;
 use globstar_walk::{Walk, WalkError as WalkerError, WalkOptions};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
-use crate::path::{PathGlobError, compile, literal_bang};
+use crate::path::PathGlobError;
 
 /// An entry a [`PathGlobWalk`] yielded.
 #[derive(Debug)]
@@ -38,8 +38,8 @@ pub struct WalkEntry {
     /// The entry's path from the root, `/`-separated: the text the patterns
     /// matched.
     pub relative: Str,
-    /// The entry's type, symlinks not followed, except at a pattern's literal
-    /// head.
+    /// A file or a symlink. Symlinks are not followed, except at a pattern's
+    /// literal head.
     pub file_type: fs::FileType,
 }
 
@@ -53,29 +53,23 @@ pub struct WalkError {
 }
 
 impl WalkError {
-    /// The kind of the underlying I/O error.
     #[must_use]
     pub fn kind(&self) -> io::ErrorKind {
         self.source.kind()
     }
 }
 
-/// The entries under a root that glob patterns select, other than folders,
-/// each once, in no particular order.
+/// The files and symlinks under a root that glob patterns select, each once,
+/// in no particular order.
 #[derive(Debug)]
 pub struct PathGlobWalk {
     walk: Walk,
-    /// The root as given, when the walk spells it without its `.` or `..`
-    /// components: the paths the walk yields are rebuilt under it.
-    rebase: Option<AbsolutePathBuf>,
-    /// The exclude patterns the walk doesn't take, matched on each path it
-    /// yields.
-    exclude: Option<Glob>,
+    root: Option<AbsolutePathBuf>,
 }
 
 impl PathGlobWalk {
-    /// A walk of `root` for the entries matching any of `include` and none of
-    /// `exclude`, both relative to `root`.
+    /// A walk of `root` for the files and symlinks matching any of `include`
+    /// and none of `exclude`, both relative to `root`.
     ///
     /// # Errors
     /// Returns an error if any glob pattern is invalid.
@@ -84,42 +78,20 @@ impl PathGlobWalk {
         include: impl IntoIterator<Item = &'p str>,
         exclude: impl IntoIterator<Item = &'p str>,
     ) -> Result<Self, PathGlobError> {
-        // Each pattern is kept with its text as written, to name it in an error.
-        let include =
-            include.into_iter().map(|pattern| (literal_bang(pattern), pattern)).collect::<Vec<_>>();
-        // The walk leaves out what its ignore patterns match, as exclude
-        // patterns do. But it reads an empty, `.` or `..` component otherwise
-        // than `compile` does (`a/` as `a/**`, `./a` as `a`), so an exclude
-        // pattern with one is matched on each yielded path instead.
-        let (ignored, matched): (Vec<_>, Vec<_>) = exclude.into_iter().partition(|pattern| {
-            pattern.split('/').all(|component| !matches!(component, "" | "." | ".."))
-        });
-        let ignore =
-            ignored.into_iter().map(|pattern| (literal_bang(pattern), pattern)).collect::<Vec<_>>();
         let options = WalkOptions {
             dot: true,
             follow_symlinks: false,
-            ignore: ignore.iter().map(|(entry, _)| entry.as_ref().to_owned()).collect(),
+            ignore: exclude.into_iter().map(str::to_owned).collect(),
             ..WalkOptions::new(root.as_path())
         };
-        let walk = Walk::from_patterns(include.iter().map(|(member, _)| member), options);
-        let walk = walk.map_err(|error| match error {
-            // The reason also says why the walk refuses a valid glob.
+        let walk = Walk::from_patterns(include, options).map_err(|error| match error {
             WalkerError::InvalidPattern { pattern, reason, .. } => {
-                let written = include
-                    .iter()
-                    .chain(&ignore)
-                    .find(|(member, _)| *member == pattern.as_str())
-                    .map_or(pattern.as_str(), |(_, written)| written);
-                PathGlobError { pattern: Str::from(written), source: reason.into() }
+                PathGlobError { pattern: Str::from(pattern), source: reason.into() }
             }
-            // The root is absolute, so the walker never has to make it so.
             error => unreachable!("{error}"),
         })?;
-        let exclude = if matched.is_empty() { None } else { Some(compile(matched)?) };
-        let rebase = (walk.cwd().as_os_str() != root.as_path().as_os_str())
-            .then(|| root.to_absolute_path_buf());
-        Ok(Self { walk, rebase, exclude })
+        let root = (walk.cwd() != root.as_path()).then(|| root.to_absolute_path_buf());
+        Ok(Self { walk, root })
     }
 }
 
@@ -129,25 +101,20 @@ impl Iterator for PathGlobWalk {
     type Item = Result<WalkEntry, WalkError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let entry = match self.walk.next()? {
-                Ok(entry) => entry,
-                Err(WalkerError::Io { path, source }) => {
-                    let path = AbsolutePathBuf::new(path).expect(UNDER_ROOT);
-                    return Some(Err(WalkError { path, source }));
-                }
-                Err(error) => unreachable!("{error}"),
-            };
-            let relative = Str::from(entry.relative().as_ref());
-            if self.exclude.as_ref().is_some_and(|exclude| exclude.is_match(relative.as_bytes())) {
-                continue;
+        let entry = match self.walk.next()? {
+            Ok(entry) => entry,
+            Err(WalkerError::Io { path, source }) => {
+                let path = AbsolutePathBuf::new(path).expect(UNDER_ROOT);
+                return Some(Err(WalkError { path, source }));
             }
-            let file_type = entry.file_type();
-            let path = self.rebase.as_ref().map_or_else(
-                || AbsolutePathBuf::new(entry.into_path()).expect(UNDER_ROOT),
-                |root| root.join(relative.as_str()),
-            );
-            return Some(Ok(WalkEntry { path, relative, file_type }));
-        }
+            Err(error) => unreachable!("{error}"),
+        };
+        let relative = Str::from(entry.relative().as_ref());
+        let file_type = entry.file_type();
+        let path = self.root.as_ref().map_or_else(
+            || AbsolutePathBuf::new(entry.into_path()).expect(UNDER_ROOT),
+            |root| root.join(relative.as_str()),
+        );
+        Some(Ok(WalkEntry { path, relative, file_type }))
     }
 }

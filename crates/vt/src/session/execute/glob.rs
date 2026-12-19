@@ -39,14 +39,10 @@ fn walk_glob_files(
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        let file_type = entry.file_type;
-        if !file_type.is_file() && !file_type.is_symlink() {
-            continue;
-        }
         let path = entry.relative.as_str();
         let relative =
             RelativePathBuf::new(path).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
-        if for_each_file(relative, &entry.path, file_type)?.is_break() {
+        if for_each_file(relative, &entry.path, entry.file_type)?.is_break() {
             return Ok(());
         }
     }

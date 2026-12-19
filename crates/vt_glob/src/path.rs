@@ -8,8 +8,8 @@
 //! it, while `dist/*` matches only what is in it.
 //!
 //! [`PathGlob`] matches one pattern. [`PathGlobSet`] matches a list in which a
-//! pattern that starts with `!` excludes, as in gitignore. Anywhere else a
-//! leading `!` is a literal character.
+//! pattern that starts with `!` excludes, as in gitignore. In [`PathGlob`] and
+//! [`split_prefix`] a leading `!` is a literal character.
 
 use std::{borrow::Cow, fmt};
 
@@ -30,9 +30,7 @@ pub struct PathGlobError {
 ///
 /// # Panics
 /// If `patterns` is empty.
-pub(crate) fn compile<'p>(
-    patterns: impl IntoIterator<Item = &'p str>,
-) -> Result<Glob, PathGlobError> {
+fn compile<'p>(patterns: impl IntoIterator<Item = &'p str>) -> Result<Glob, PathGlobError> {
     let patterns = patterns.into_iter().collect::<Vec<_>>();
     assert!(!patterns.is_empty(), "compile needs at least one pattern");
     Glob::union(patterns.iter().map(|pattern| literal_bang(pattern))).map_err(|error| {
@@ -46,7 +44,7 @@ pub(crate) fn compile<'p>(
 
 /// `pattern` with a leading `!` escaped, so globstar reads it as a literal `!`
 /// rather than a negation.
-pub(crate) fn literal_bang(pattern: &str) -> Cow<'_, str> {
+fn literal_bang(pattern: &str) -> Cow<'_, str> {
     if pattern.starts_with('!') { Cow::Owned(["\\", pattern].concat()) } else { pattern.into() }
 }
 
