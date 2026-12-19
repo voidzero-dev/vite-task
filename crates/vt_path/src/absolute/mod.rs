@@ -6,7 +6,7 @@ use std::{
     fmt::{Debug, Display},
     hash::Hash,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -206,6 +206,15 @@ impl AbsolutePath {
     /// Returns true if `self` ends with `path`.
     pub fn ends_with<P: AsRef<Path>>(&self, path: P) -> bool {
         self.0.ends_with(path.as_ref())
+    }
+
+    /// Whether the path has `.` or `..` components, which [`clean`](Self::clean)
+    /// would resolve.
+    #[must_use]
+    pub fn has_dot_components(&self) -> bool {
+        self.0
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
     }
 
     /// Lexically normalizes the path by resolving `.` and `..` components
@@ -469,5 +478,22 @@ mod tests {
         assert_eq!(abs_path_with_extension.as_path().as_os_str(), "C:\\home\\foo\\bar.tgz");
         // abs_path is not changed
         assert_eq!(abs_path.as_path().as_os_str(), "C:\\home\\foo\\bar");
+    }
+
+    #[test]
+    fn has_dot_components() {
+        let has_dots =
+            |path: &str| AbsolutePath::new(Path::new(path)).unwrap().has_dot_components();
+        #[cfg(not(windows))]
+        let (clean, dotted) = (["/a/b", "/a//b/"], ["/a/../b", "/a/b/.."]);
+        #[cfg(windows)]
+        let (clean, dotted) =
+            ([r"C:\a\b", r"\\?\C:\a\b"], [r"C:\a\..\b", r"\\?\C:\a\..\b", r"\\?\C:\a\.\b"]);
+        for path in clean {
+            assert!(!has_dots(path), "{path}");
+        }
+        for path in dotted {
+            assert!(has_dots(path), "{path}");
+        }
     }
 }
