@@ -1,0 +1,26 @@
+{
+  "tasks": {
+    "build": {
+      "command": "vtt print built",
+      "cache": true
+    },
+    "list-cache-folder": {
+      "command": "vtt list-dir node_modules/.vite",
+      "cache": true
+    },
+    "remove-cache": {
+      "command": "vtt rm -rf node_modules/.vite/task-cache",
+      "cache": true
+    },
+    "check": {
+      "command": "vtt print checked",
+      "dependsOn": ["build"],
+      "cache": true
+    },
+    "check-after-remove": {
+      "command": "vtt print checked",
+      "dependsOn": ["remove-cache"],
+      "cache": true
+    }
+  }
+}

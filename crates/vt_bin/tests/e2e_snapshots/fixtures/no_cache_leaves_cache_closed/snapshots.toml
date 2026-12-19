@@ -1,0 +1,65 @@
+[[e2e]]
+name = "no_cache_does_not_open_cache"
+comment = """
+With `--no-cache`, no task uses the cache, so `vt run` doesn't hold the cache database open while tasks run. It creates only the empty cache folder, so a task can delete it: on Windows, a folder that holds an open file can't be deleted.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "mkdir",
+    "-p",
+    "node_modules/.vite",
+  ], comment = "the cache would go under this folder" },
+  { argv = [
+    "vt",
+    "run",
+    "--no-cache",
+    "list-cache-folder",
+  ], comment = "the task sees the cache folder, which holds no cache database" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "a cached run creates the cache" },
+  { argv = [
+    "vt",
+    "run",
+    "--no-cache",
+    "remove-cache",
+  ], comment = "the task deletes the cache folder" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite",
+  ], comment = "the run doesn't create the cache folder again" },
+]
+
+[[e2e]]
+name = "no_cache_last_details"
+comment = """
+With `--no-cache`, `vt run` still saves the summary of its tasks for `vt run --last-details`. When a task deletes the cache folder, the run can't save the summary, so it doesn't tell the user to run `vt run --last-details`.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "--no-cache",
+    "check",
+  ], comment = "two tasks, and the hint" },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "the summary of the run" },
+  { argv = [
+    "vt",
+    "run",
+    "--no-cache",
+    "check-after-remove",
+  ], comment = "two tasks, and the first one deletes the cache folder: no hint" },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "the run saved no summary" },
+]

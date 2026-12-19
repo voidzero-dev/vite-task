@@ -410,7 +410,7 @@ impl SpawnReport {
 pub async fn execute_spawn(
     mut leaf_reporter: Box<dyn LeafExecutionReporter>,
     spawn_execution: &SpawnExecution,
-    cache: &ExecutionCache,
+    cache: Option<&ExecutionCache>,
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
     program_name: &str,
@@ -449,7 +449,7 @@ pub async fn execute_spawn(
 async fn run(
     reporter: &mut dyn LeafExecutionReporter,
     spawn_execution: &SpawnExecution,
-    cache: &ExecutionCache,
+    cache: Option<&ExecutionCache>,
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
     program_name: &str,
@@ -458,23 +458,18 @@ async fn run(
     kill_token: CancellationToken,
     stop_token: CancellationToken,
 ) -> Result<SpawnReport, SpawnReport> {
-    let cache_metadata = spawn_execution.cache_metadata.as_ref();
+    // The caller opens the cache whenever a spawn has cache metadata, so both
+    // are present or neither is. Without the cache, the spawn runs uncached.
+    let cached = spawn_execution.cache_metadata.as_ref().zip(cache);
+    let cache_metadata = cached.map(|(metadata, _)| metadata);
 
     // 1. Determine cache status FIRST by trying cache hit, so the reporter can
     //    display cache status immediately when execution begins. On a lookup
     //    error, `start()` is never called — there is no valid status to show.
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
-    let lookup = lookup_cache(
-        cache_metadata,
-        cache,
-        workspace_root,
-        cache_dir,
-        run_kind,
-        file_check,
-        &stop_token,
-    )
-    .await?;
+    let lookup =
+        lookup_cache(cached, workspace_root, cache_dir, run_kind, file_check, &stop_token).await?;
     if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
     }
@@ -483,7 +478,7 @@ async fn run(
     //    runs exactly once on every arm) and either replay the hit — no need
     //    to execute the command — or carry the globbed inputs into the run.
     let (stdio_config, spawn_cache_status, globbed_inputs) = match lookup {
-        CacheLookup::Hit { hit, metadata } => {
+        CacheLookup::Hit { hit, metadata, cache } => {
             let mut stdio_config = reporter.start(&CacheStatus::Hit {
                 replayed_duration: hit.value.duration,
                 source: hit.source,
@@ -565,6 +560,18 @@ async fn run(
         RunOutcome::Cached { state, outcome, ipc_result } => {
             #[cfg(not(fspy))]
             let _ = outcome;
+            // `Cached` mode comes only from cache metadata, which `cached`
+            // pairs with the cache.
+            let Some((_, cache)) = cached else {
+                return Ok(SpawnReport::Spawned {
+                    cache_status: spawn_cache_status,
+                    outcome: SpawnLeafOutcome::Success {
+                        cache_update: CacheUpdateOutcome::NotUpdated(
+                            CacheNotUpdatedReason::CacheDisabled,
+                        ),
+                    },
+                });
+            };
             // Extract reports, or short-circuit when the IPC server failed. An
             // Err here means reports may be incomplete: caching this run would
             // risk stale inputs/outputs, so skip all cache-related computation.
@@ -615,12 +622,12 @@ async fn run(
 /// run), and disabled has neither.
 enum CacheLookup<'a> {
     /// Cache hit — the cached entry to replay, where it came from, and the
-    /// metadata that looked it up.
-    Hit { hit: CacheHit, metadata: &'a CacheMetadata },
+    /// metadata and cache that looked it up.
+    Hit { hit: CacheHit, metadata: &'a CacheMetadata, cache: &'a ExecutionCache },
     /// Cache miss — the detailed reason (`NotFound`, `Changed`, or a failed
     /// remote read).
     Miss { miss: CacheMiss, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
-    /// Caching is disabled for this task (no cache metadata).
+    /// Caching is disabled for this task (no cache metadata, or no cache).
     Disabled,
 }
 
@@ -631,15 +638,14 @@ enum CacheLookup<'a> {
 /// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
 /// reported.
 async fn lookup_cache<'a>(
-    cache_metadata: Option<&'a CacheMetadata>,
-    cache: &ExecutionCache,
+    cached: Option<(&'a CacheMetadata, &'a ExecutionCache)>,
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
     run_kind: RunKind,
     file_check: FileCheck,
     stop_token: &CancellationToken,
 ) -> Result<CacheLookup<'a>, SpawnReport> {
-    let Some(cache_metadata) = cache_metadata else {
+    let Some((cache_metadata, cache)) = cached else {
         return Ok(CacheLookup::Disabled);
     };
 
@@ -682,7 +688,7 @@ async fn lookup_cache<'a>(
         )
         .await
     {
-        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit, metadata: cache_metadata }),
+        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit, metadata: cache_metadata, cache }),
         // Unless the lookup was cancelled, its checks have finished and
         // dropped their references, so the inputs aren't copied.
         Ok(Some(Err(miss))) => {
