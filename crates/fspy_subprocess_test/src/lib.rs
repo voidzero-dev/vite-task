@@ -48,7 +48,7 @@ impl From<Command> for portable_pty::CommandBuilder {
     }
 }
 
-/// Creates a `vt_subprocess_test::Command` that only executes the provided function.
+/// Creates a `fspy_subprocess_test::Command` that only executes the provided function.
 ///
 /// - $arg: The argument to pass to the function, must implement `SchemaWrite` and `SchemaReadOwned`.
 /// - $f: The function to run in the separate process, takes one argument of the type of $arg.

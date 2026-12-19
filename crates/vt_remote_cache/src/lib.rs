@@ -1236,7 +1236,7 @@ mod tests {
     #[test]
     fn only_roots_leave_out_the_system_store() {
         let dir = tempfile::tempdir().unwrap();
-        let mut command = vt_subprocess_test::command_for_fn!((), |()| {
+        let mut command = fspy_subprocess_test::command_for_fn!((), |()| {
             let system = TestCa::new("vp test system root");
             let other = TestCa::new("vp test other root");
             std::fs::write(std::env::var_os("SSL_CERT_FILE").unwrap(), system.pem()).unwrap();

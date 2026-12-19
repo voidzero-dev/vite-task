@@ -767,8 +767,8 @@ mod tests {
     fn real_shm_across_processes() {
         use std::process::{Child, Command};
 
+        use fspy_subprocess_test::command_for_fn;
         use rustc_hash::FxHashSet;
-        use vt_subprocess_test::command_for_fn;
 
         const CHILD_COUNT: usize = 12;
         const FRAME_COUNT_EACH_CHILD: usize = 100;
@@ -844,7 +844,7 @@ mod tests {
             process::{Command, Stdio},
         };
 
-        use vt_subprocess_test::command_for_fn;
+        use fspy_subprocess_test::command_for_fn;
 
         const SHM_SIZE: usize = 1024 * 1024;
 

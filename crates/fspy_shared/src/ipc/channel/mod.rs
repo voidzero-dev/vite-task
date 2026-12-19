@@ -613,7 +613,7 @@ mod tests {
     use allocator_api2::alloc::Global;
     use assert2::assert;
     use bstr::B;
-    use vt_subprocess_test::command_for_fn;
+    use fspy_subprocess_test::command_for_fn;
 
     use super::*;
     use crate::ipc::{AccessProtocol, IpcPath, PathAccess};
