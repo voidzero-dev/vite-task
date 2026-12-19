@@ -225,7 +225,7 @@ pub(super) async fn update_cache(
 fn observe_fspy(
     #[cfg(fspy)] path_accesses: Option<&fspy::PathAccessIterable>,
     metadata: &CacheMetadata,
-    fspy: Option<&super::FspyTracking<'_>>,
+    fspy: Option<&super::FspyTracking>,
     ignored_input_rels: &FxHashSet<RelativePathBuf>,
     ignored_output_rels: &FxHashSet<RelativePathBuf>,
     workspace_root: &AbsolutePath,
@@ -254,7 +254,7 @@ fn observe_fspy(
                         .path_reads
                         .iter()
                         .filter(|(path, _)| {
-                            !fspy.input_negative_globs.is_match(path.as_str())
+                            !matches_on_disk(&fspy.input_negative_globs, path, workspace_root)
                                 && !is_ignored(path, ignored_input_rels)
                         })
                         .map(|(path, read)| (path.clone(), *read))
@@ -262,15 +262,22 @@ fn observe_fspy(
                 } else {
                     HashMap::default()
                 };
-            let filter_outputs = |paths: &FxHashSet<RelativePathBuf>| {
+            // Unlike reads, outputs need no lookup: written paths are matched as
+            // files, and empty folders as folders. A folder opened for writing
+            // is also a written path, but the archive skips it.
+            let filter_outputs = |paths: &FxHashSet<RelativePathBuf>, are_folders: bool| {
                 let Some(fspy) = fspy else {
                     return FxHashSet::default();
                 };
                 paths
                     .iter()
                     .filter(|path| {
-                        !fspy.output_negative_globs.is_match(path.as_str())
-                            && !is_ignored(path, ignored_output_rels)
+                        let excluded = if are_folders {
+                            fspy.output_negative_globs.is_match_dir(path.as_str())
+                        } else {
+                            fspy.output_negative_globs.is_match(path.as_str())
+                        };
+                        !excluded && !is_ignored(path, ignored_output_rels)
                     })
                     .cloned()
                     .collect()
@@ -288,11 +295,11 @@ fn observe_fspy(
                 // fspy can also be attached for auto-input-only tasks. In that
                 // mode writes must not become auto outputs.
                 path_writes: if metadata.output_config.includes_auto {
-                    filter_outputs(rebuildable.written())
+                    filter_outputs(rebuildable.written(), false)
                 } else {
                     FxHashSet::default()
                 },
-                empty_folders: filter_outputs(rebuildable.empty_folders()),
+                empty_folders: filter_outputs(rebuildable.empty_folders(), true),
                 rebuildable,
             }
         })
@@ -340,6 +347,31 @@ fn is_ignored(path: &RelativePathBuf, ignored: &FxHashSet<RelativePathBuf>) -> b
         return false;
     }
     ignored.contains(path) || ignored.iter().any(|ig| path.strip_prefix(ig).is_some())
+}
+
+/// Whether `globs` match `path`, a path the task read, as what it is on disk
+/// after the run: `dist/**` matches the folder `dist` but not a file or link
+/// named `dist`, as in the glob walk and folder listings.
+///
+/// fspy doesn't record whether a read path is a folder, so it is looked up,
+/// but only when matching it as a file and as a folder give different answers.
+/// A path that is gone is matched as a folder, so a folder the task deleted,
+/// such as `dist` in a clean step, stays excluded.
+#[cfg(fspy)]
+fn matches_on_disk(
+    globs: &PathGlobSet,
+    path: &RelativePath,
+    workspace_root: &AbsolutePath,
+) -> bool {
+    let as_file = globs.is_match(path.as_str());
+    let as_folder = globs.is_match_dir(path.as_str());
+    if as_file == as_folder {
+        return as_file;
+    }
+    match std::fs::symlink_metadata(workspace_root.join(path)) {
+        Ok(meta) if !meta.is_dir() => as_file,
+        _ => as_folder,
+    }
 }
 
 /// Select tool-reported env records to embed in the post-run fingerprint.
@@ -438,7 +470,10 @@ fn collect_and_archive_outputs(
         } else if !output_config.positive_globs.is_empty() && !t.empty_folders.is_empty() {
             let positive_globs = PathGlobSet::new(&output_config.positive_globs)?;
             output_folders.extend(
-                t.empty_folders.iter().filter(|dir| positive_globs.is_match(dir.as_str())).cloned(),
+                t.empty_folders
+                    .iter()
+                    .filter(|dir| positive_globs.is_match_dir(dir.as_str()))
+                    .cloned(),
             );
         }
     }
@@ -498,5 +533,33 @@ mod tests {
 
         let expected = RelativePathBuf::new("cache").unwrap();
         assert!(normalized.contains(&expected));
+    }
+
+    #[cfg(fspy)]
+    #[test]
+    fn exclusions_match_a_path_as_what_it_is_on_disk() {
+        use vt_glob::path::PathGlobSet;
+        use vt_path::AbsolutePathBuf;
+
+        use super::matches_on_disk;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir(root.join("folder").as_path()).unwrap();
+        std::fs::write(root.join("file").as_path(), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("folder", root.join("link").as_path()).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir("folder", root.join("link").as_path()).unwrap();
+
+        let globs = PathGlobSet::new(["folder/**", "file/**", "link/**", "gone/**"]).unwrap();
+        let matches =
+            |path: &str| matches_on_disk(&globs, &RelativePathBuf::new(path).unwrap(), &root);
+        assert!(matches("folder"));
+        // A file or a symlink isn't in the folder a pattern names.
+        assert!(!matches("file"));
+        assert!(!matches("link"));
+        // A path that is gone is matched as a folder.
+        assert!(matches("gone"));
     }
 }

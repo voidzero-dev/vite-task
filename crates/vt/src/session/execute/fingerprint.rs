@@ -152,7 +152,7 @@ impl PostRunFingerprint {
     pub fn create(
         inferred_path_reads: &HashMap<RelativePathBuf, PathRead>,
         rebuildable: &Rebuildable,
-        input_negative_globs: &PathGlobSet<'_>,
+        input_negative_globs: &PathGlobSet,
         ignored_inputs: &FxHashSet<RelativePathBuf>,
         base_dir: &AbsolutePath,
         cache_root: Option<&RelativePath>,
@@ -229,7 +229,7 @@ impl PostRunFingerprint {
     pub fn input_changes(
         &self,
         base_dir: &AbsolutePath,
-        input_negative_globs: &PathGlobSet<'_>,
+        input_negative_globs: &PathGlobSet,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
     ) -> Vec<anyhow::Result<Change>> {
@@ -525,17 +525,19 @@ fn ignored_input_names<'a>(
     })
 }
 
-/// Leaves out of `listing`, a listing of the folder `dir`, built-in ignored
-/// paths (see [`super::ignored_paths`]), the entries named in its
-/// `ignored_entries`, and those whose path `input_negative_globs` match. A
-/// folder entry is matched by its own path: `build/**` matches the `build`
-/// folder itself, since `**` matches zero or more components, so it leaves out
-/// the entry, while `build/*` or `build/**/*.js` exclude only what is in the
-/// folder and leave the entry in.
+/// Leaves out of `listing`, a listing of the folder `dir`:
+///
+/// - built-in ignored paths (see [`super::ignored_paths`]),
+/// - the entries named in its `ignored_entries`,
+/// - and those whose path `input_negative_globs` match.
+///
+/// Each entry is matched as what it is. `build/**` leaves out the folder
+/// `build`, but not a file or link named `build`; `build/*` leaves out only
+/// what is in the folder, so the entry `build` stays.
 fn leave_out_excluded_entries(
     listing: &mut DirListing,
     dir: &RelativePath,
-    input_negative_globs: &PathGlobSet<'_>,
+    input_negative_globs: &PathGlobSet,
     cache_root: Option<&RelativePath>,
 ) {
     let DirListing { entries, ignored_entries } = listing;
@@ -546,12 +548,19 @@ fn leave_out_excluded_entries(
     {
         return;
     }
-    entries.retain(|name, _| {
+    entries.retain(|name, kind| {
         !built_in.is_ignored(name.as_str())
             && !ignored_entries.contains(name)
             && (input_negative_globs.is_empty()
-                || !RelativePathBuf::new(name.as_str())
-                    .is_ok_and(|name| input_negative_globs.is_match(dir.join(name))))
+                || !RelativePathBuf::new(name.as_str()).is_ok_and(|name| {
+                    let path = dir.join(name);
+                    match kind {
+                        DirEntryKind::Dir => input_negative_globs.is_match_dir(path.as_str()),
+                        DirEntryKind::File | DirEntryKind::Symlink => {
+                            input_negative_globs.is_match(path.as_str())
+                        }
+                    }
+                }))
     });
 }
 
@@ -1265,7 +1274,7 @@ mod tests {
         // `pkg/out/**` matches `pkg/out` itself, `pkg/gen/*` only what is in
         // `pkg/gen`. The tool reported `pkg/tool.log`, which is there, and
         // `pkg/.cache`, which isn't, as ignored inputs.
-        let input_negative_globs = PathGlobSet::new(&["pkg/out/**", "pkg/gen/*"]).unwrap();
+        let input_negative_globs = PathGlobSet::new(["pkg/out/**", "pkg/gen/*"]).unwrap();
         let ignored_inputs =
             FxHashSet::from_iter([rel("pkg/tool.log"), rel("pkg/.cache"), rel("other/x")]);
         let path_reads = HashMap::from([(rel("pkg"), PathRead { read_dir_entries: true })]);
@@ -1309,6 +1318,17 @@ mod tests {
                 assert_eq!(path.as_str(), "pkg/notes.txt");
             }
             other => panic!("expected `pkg/notes.txt` added, got {other:?}"),
+        }
+
+        // A file named `out` is not in the folder `out`.
+        std::fs::remove_file(workspace_root.join("pkg/notes.txt").as_path()).unwrap();
+        std::fs::remove_dir(workspace_root.join("pkg/out").as_path()).unwrap();
+        std::fs::write(workspace_root.join("pkg/out").as_path(), "x").unwrap();
+        match validate() {
+            Some(Change::File { kind: InputChangeKind::Added, path }) => {
+                assert_eq!(path.as_str(), "pkg/out");
+            }
+            other => panic!("expected `pkg/out` added, got {other:?}"),
         }
     }
 

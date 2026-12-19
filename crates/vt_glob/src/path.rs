@@ -1,89 +1,181 @@
-//! Glob matching for filesystem **paths** with gitignore semantics.
+//! Glob matching for filesystem **paths**, backed by `globstar`.
 //!
-//! Backed by `wax`. `!`-prefixed patterns negate. With no negation present,
-//! first-match-wins; with any negation, last-match-wins (gitignore).
+//! Paths are `/`-separated. Use `is_match` for a file and `is_match_dir` for a
+//! folder. A folder also matches a pattern that names it: `dist/**` and `dist/`
+//! match the folder `dist`, but `dist/*` doesn't.
+//!
+//! [`PathGlob`] matches one pattern, and [`PathGlobSet`] an ordered list. A
+//! leading `!` excludes in a list, and is a literal character anywhere else
+//! in this module.
 
-#[expect(clippy::disallowed_types, reason = "wax::Glob::is_match requires std::path::Path")]
-use std::path::Path;
+use std::{borrow::Cow, fmt};
 
-use wax::{Glob, Program};
+use globstar::{Glob, GlobError};
+use vt_str::Str;
 
 /// Error compiling a path glob pattern.
 #[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-pub struct PathGlobError(#[from] wax::BuildError);
-
-/// Matches filesystem paths against an ordered set of glob patterns.
-///
-/// If there are no negated patterns, it will follow the first match wins semantics.
-/// Otherwise, it will follow the last match wins semantics. The default set
-/// has no patterns and matches nothing.
-#[derive(Debug, Default)]
-pub struct PathGlobSet<'a> {
-    /// (`glob_pattern`, `match_or_not`)
-    patterns: Vec<(Glob<'a>, bool)>,
-    has_negated: bool,
+#[error("invalid glob pattern '{pattern}'")]
+pub struct PathGlobError {
+    pub(crate) pattern: Str,
+    #[source]
+    pub(crate) source: Box<dyn std::error::Error + Send + Sync>,
 }
 
-impl<'a> PathGlobSet<'a> {
+/// Compiles `patterns` into one union, reading each leading `!` literally.
+///
+/// # Panics
+/// If `patterns` is empty.
+fn compile<'p>(patterns: impl IntoIterator<Item = &'p str>) -> Result<Glob, PathGlobError> {
+    let patterns = patterns.into_iter().collect::<Vec<_>>();
+    assert!(!patterns.is_empty(), "compile needs at least one pattern");
+    Glob::union(patterns.iter().map(|pattern| literal_bang(pattern))).map_err(|error| {
+        let (index, source) = match error {
+            GlobError::InMember { index, error } => (index, *error),
+            error => (0, error),
+        };
+        PathGlobError { pattern: Str::from(patterns[index]), source: source.into() }
+    })
+}
+
+/// `pattern` with a leading `!` escaped, so globstar reads it literally.
+fn literal_bang(pattern: &str) -> Cow<'_, str> {
+    if pattern.starts_with('!') { Cow::Owned(["\\", pattern].concat()) } else { pattern.into() }
+}
+
+/// One path glob pattern. Two compare equal when their pattern text does.
+#[derive(Debug, Clone)]
+pub struct PathGlob {
+    glob: Glob,
+    source: Str,
+}
+
+impl PathGlob {
     /// # Errors
-    /// Returns an error if any glob pattern is invalid.
-    pub fn new<I, S>(match_patterns: I) -> Result<Self, PathGlobError>
-    where
-        I: IntoIterator<Item = &'a S>,
-        S: AsRef<str> + 'a + ?Sized,
-    {
-        let mut patterns = Vec::new();
-        let mut has_negated = false;
-        for pattern in match_patterns {
-            let pattern_str = pattern.as_ref();
-            if let Some(negated) = pattern_str.strip_prefix('!') {
-                // negated pattern, ignore the path
-                patterns.push((Glob::new(negated)?, false));
-                // set to true to follow last match wins semantics
-                has_negated = true;
-            } else {
-                // positive pattern, match the path
-                patterns.push((Glob::new(pattern_str)?, true));
-            }
-        }
-        Ok(Self { patterns, has_negated })
+    /// Returns an error if `pattern` is not a valid glob.
+    pub fn new(pattern: &str) -> Result<Self, PathGlobError> {
+        Ok(Self { glob: compile([pattern])?, source: Str::from(pattern) })
     }
 
-    /// The same set with its patterns copied, so it borrows nothing.
+    /// Whether `path` matches the pattern.
     #[must_use]
-    pub fn into_owned(self) -> PathGlobSet<'static> {
-        let Self { patterns, has_negated } = self;
-        PathGlobSet {
-            patterns: patterns
-                .into_iter()
-                .map(|(glob, match_or_not)| (glob.into_owned(), match_or_not))
-                .collect(),
-            has_negated,
-        }
+    pub fn is_match(&self, path: impl AsRef<[u8]>) -> bool {
+        self.glob.is_match(path.as_ref())
+    }
+
+    /// Whether the folder at `path` matches the pattern. Unlike
+    /// [`Self::is_match`], it also matches a folder the pattern names, such as
+    /// `dist` for `dist/**`.
+    #[must_use]
+    pub fn is_match_dir(&self, path: impl AsRef<[u8]>) -> bool {
+        self.glob.match_dir(path.as_ref()).matches()
+    }
+
+    /// The pattern text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.source.as_str()
+    }
+}
+
+impl PartialEq for PathGlob {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl fmt::Display for PathGlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.source)
+    }
+}
+
+/// Matches paths against an ordered list of glob patterns, as gitignore does:
+/// the last pattern that matches a path decides whether it is included.
+///
+/// A pattern that starts with `!` excludes the paths the rest of it matches.
+/// Only the first `!` has this meaning, so `!!a` excludes the path `!a`. An
+/// empty set matches nothing.
+#[derive(Debug, Default)]
+pub struct PathGlobSet {
+    /// The patterns in order, grouped into runs of neighbors that all include
+    /// or all exclude, with whether each run includes. Each run is compiled
+    /// into one union, which is safe because a match anywhere in a run gives
+    /// the same answer.
+    runs: Vec<(Glob, bool)>,
+}
+
+impl PathGlobSet {
+    /// # Errors
+    /// Returns an error if any glob pattern is invalid.
+    pub fn new<I>(match_patterns: I) -> Result<Self, PathGlobError>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let patterns = match_patterns.into_iter().collect::<Vec<_>>();
+        let rules = patterns
+            .iter()
+            .map(|pattern| {
+                let pattern = pattern.as_ref();
+                pattern.strip_prefix('!').map_or((pattern, true), |excluded| (excluded, false))
+            })
+            .collect::<Vec<_>>();
+        let runs = rules
+            .chunk_by(|a, b| a.1 == b.1)
+            .map(|run| Ok((compile(run.iter().map(|&(pattern, _)| pattern))?, run[0].1)))
+            .collect::<Result<_, PathGlobError>>()?;
+        Ok(Self { runs })
     }
 
     /// Whether the set has no patterns, so it matches nothing.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
+        self.runs.is_empty()
     }
 
-    #[expect(clippy::disallowed_types, reason = "wax::Glob::is_match requires std::path::Path")]
-    pub fn is_match(&self, path: impl AsRef<Path>) -> bool {
-        let mut should_match = false; // Default: don't match
-        for (glob, match_or_not) in &self.patterns {
-            if glob.is_match(path.as_ref()) {
-                should_match = *match_or_not;
-                if !self.has_negated {
-                    // first match wins semantics
-                    break;
-                }
-            }
-        }
-        should_match
+    /// Whether `path` matches the set.
+    #[must_use]
+    pub fn is_match(&self, path: impl AsRef<[u8]>) -> bool {
+        let path = path.as_ref();
+        self.last_match_includes(|glob| glob.is_match(path))
+    }
+
+    /// Whether the folder at `path` matches the set, as in
+    /// [`PathGlob::is_match_dir`].
+    #[must_use]
+    pub fn is_match_dir(&self, path: impl AsRef<[u8]>) -> bool {
+        let path = path.as_ref();
+        self.last_match_includes(|glob| glob.match_dir(path).matches())
+    }
+
+    fn last_match_includes(&self, matches: impl Fn(&Glob) -> bool) -> bool {
+        self.runs.iter().rev().find(|(glob, _)| matches(glob)).is_some_and(|&(_, include)| include)
     }
 }
+
+/// Splits `pattern` into its literal path prefix and the glob that follows.
+///
+/// The cut comes before the first component with a wildcard, class or brace,
+/// and the prefix has its escapes resolved, so it can be used as a path:
+///
+/// - `src/**/*.ts` splits into `src/` and `**/*.ts`.
+/// - `src/index.ts` is all prefix, and the rest is empty.
+/// - `packages/\[lib\]/*` splits into `packages/[lib]/` and `*`.
+///
+/// A leading `!` is literal.
+///
+/// # Errors
+/// Returns an error if `pattern` is not a valid glob.
+pub fn split_prefix(pattern: &str) -> Result<(Str, Str), PathGlobError> {
+    let literal = literal_bang(pattern);
+    let split = globstar::split_prefix(&literal)
+        .map_err(|source| PathGlobError { pattern: Str::from(pattern), source: source.into() })?;
+    Ok((Str::from(split.prefix.as_ref()), Str::from(split.rest.as_ref())))
+}
+
+/// `text` with glob syntax escaped, so a pattern matches it literally.
+pub use globstar::escape;
 
 #[cfg(test)]
 mod tests {
@@ -140,11 +232,7 @@ mod tests {
         assert!(ignores.is_match("error.log"));
         assert!(ignores.is_match("temp/file.tmp"));
         assert!(ignores.is_match("deep/nested/path/cache.tmp"));
-        #[expect(clippy::disallowed_types, reason = "wax::Glob::is_match requires std::path::Path")]
-        {
-            assert!(ignores.is_match(String::from("deep/nested/path/cache.tmp")));
-            assert!(ignores.is_match(Path::new("deep/nested/path/cache.tmp")));
-        }
+        assert!(ignores.is_match(b"deep/nested/path/cache.tmp"));
 
         // Should NOT ignore negated patterns
         assert!(!ignores.is_match("important.log"));
@@ -264,8 +352,6 @@ mod tests {
 
     #[test]
     fn test_match_ignores_root_patterns() -> Result<(), PathGlobError> {
-        // Note: wax doesn't support leading / for root patterns like gitignore
-        // Using glob patterns that work with wax
         let patterns = vec![
             "**/dist", // Match dist at any level
             "!dist/public",
@@ -316,14 +402,9 @@ mod tests {
         Ok(())
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "tests that is_match accepts various argument types"
-    )]
+    #[expect(clippy::disallowed_types, reason = "tests that new accepts various argument types")]
     #[test]
     fn test_generic_api_with_different_types() -> Result<(), PathGlobError> {
-        use vt_str::Str;
-
         // Test with Vec<&str>
         let patterns_str = vec!["*.log", "!important.log"];
         let ignores_str = PathGlobSet::new(&patterns_str)?;
@@ -344,7 +425,7 @@ mod tests {
 
         // Test with array
         let patterns_array = ["build/**", "!build/dist/**"];
-        let ignores_array = PathGlobSet::new(&patterns_array)?;
+        let ignores_array = PathGlobSet::new(patterns_array)?;
         assert!(ignores_array.is_match("build/src/main.js"));
         assert!(!ignores_array.is_match("build/dist/bundle.js"));
 
@@ -373,6 +454,78 @@ mod tests {
         // The last pattern "logs/important.log" (positive) wins over "!logs/important.log" (negative)
         assert!(ignores.is_match("logs/important.log")); // Should be ignored!
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_matches_the_patterns_that_name_it() -> Result<(), PathGlobError> {
+        let set = PathGlobSet::new(["build/**", "!build/keep/**"])?;
+        assert!(set.is_match_dir("build"));
+        assert!(!set.is_match_dir("build/keep"));
+        // A file named `build` is not in the folder `build`.
+        assert!(!set.is_match("build"));
+
+        // These match only what is in the folder.
+        let set = PathGlobSet::new(["build/*", "build/**/*.js"])?;
+        assert!(!set.is_match_dir("build"));
+        assert!(set.is_match_dir("build/a"));
+
+        // A trailing `/` names only folders.
+        let glob = PathGlob::new("packages/*/")?;
+        assert!(glob.is_match_dir("packages/a"));
+        assert!(!glob.is_match("packages/a"));
+
+        // The folder a pattern is matched from is the empty path.
+        assert!(PathGlob::new("**")?.is_match_dir(""));
+        Ok(())
+    }
+
+    #[test]
+    fn leading_bang_after_negation_is_literal() -> Result<(), PathGlobError> {
+        // The set strips one `!`; the next one is part of the name.
+        let set = PathGlobSet::new(["**", "!!keep"])?;
+        assert!(!set.is_match("!keep"));
+        assert!(set.is_match("keep"));
+        assert!(PathGlob::new("!keep")?.is_match("!keep"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_pattern_names_the_pattern() {
+        let error = PathGlobSet::new(["src/**", "!dist/**", "!lib/{a,b"]).unwrap_err();
+        assert_eq!(error.to_string(), "invalid glob pattern 'lib/{a,b'");
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn split_prefix_cuts_before_the_first_variant_component() -> Result<(), PathGlobError> {
+        let cases: &[(&str, &str, &str)] = &[
+            ("src/**/*.ts", "src/", "**/*.ts"),
+            ("src/index.ts", "src/index.ts", ""),
+            ("**/*.ts", "", "**/*.ts"),
+            ("../shared/dist/**", "../shared/dist/", "**"),
+            ("./packages/*/src", "./packages/", "*/src"),
+            ("src/a{b,c}/d", "src/", "a{b,c}/d"),
+            ("packages/\\[lib\\]/src/*.ts", "packages/[lib]/src/", "*.ts"),
+            ("/abs/*.ts", "/abs/", "*.ts"),
+            ("!keep/*", "!keep/", "*"),
+        ];
+        for &(pattern, prefix, rest) in cases {
+            let (got_prefix, got_rest) = split_prefix(pattern)?;
+            assert_eq!((got_prefix.as_str(), got_rest.as_str()), (prefix, rest), "{pattern:?}");
+        }
+        assert!(split_prefix("src/{a,b").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn escape_round_trips_through_split_prefix() -> Result<(), PathGlobError> {
+        for literal in ["packages/[lib]", "a{b,c}", "x*y?z", "!bang"] {
+            let escaped = escape(literal);
+            let (prefix, rest) = split_prefix(&escaped)?;
+            assert_eq!((prefix.as_str(), rest.as_str()), (literal, ""));
+            assert!(PathGlob::new(&escaped)?.is_match(literal), "{escaped} matches {literal}");
+        }
         Ok(())
     }
 }

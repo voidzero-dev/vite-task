@@ -667,7 +667,7 @@ struct Validation {
     /// The execution's `CacheMetadata::unfiltered_envs`.
     unfiltered_envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
     globbed_inputs: Arc<BTreeMap<RelativePathBuf, u64>>,
-    input_negative_globs: Arc<PathGlobSet<'static>>,
+    input_negative_globs: Arc<PathGlobSet>,
     workspace_root: Arc<AbsolutePath>,
     /// Workspace-relative task cache root, left out of directory listings.
     cache_root: Option<RelativePathBuf>,
@@ -779,9 +779,9 @@ impl ExecutionCache {
             unfiltered_envs: Arc::clone(&cache_metadata.unfiltered_envs),
             globbed_inputs: Arc::clone(globbed_inputs),
             // Part of the key, so the same as when the entry was created.
-            input_negative_globs: Arc::new(
-                PathGlobSet::new(&cache_metadata.input_config.negative_globs)?.into_owned(),
-            ),
+            input_negative_globs: Arc::new(PathGlobSet::new(
+                &cache_metadata.input_config.negative_globs,
+            )?),
             workspace_root: Arc::clone(workspace_root),
             cache_root: relative_cache_root(cache_dir, workspace_root),
             file_check,

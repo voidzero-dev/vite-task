@@ -33,7 +33,7 @@ impl CacheEntryValue {
         &self,
         unfiltered_envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
         globbed_inputs: &BTreeMap<RelativePathBuf, u64>,
-        input_negative_globs: &PathGlobSet<'_>,
+        input_negative_globs: &PathGlobSet,
         workspace_root: &AbsolutePath,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,

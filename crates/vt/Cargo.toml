@@ -68,7 +68,6 @@ vt_ipc_shared = { workspace = true }
 vt_plan = { workspace = true }
 vt_server = { workspace = true }
 vt_workspace = { workspace = true }
-wax = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]

@@ -54,12 +54,6 @@ pub enum Error {
     },
 
     #[error(transparent)]
-    WaxBuild(#[from] wax::BuildError),
-
-    #[error(transparent)]
-    WaxWalk(#[from] wax::walk::WalkError),
-
-    #[error(transparent)]
     Glob(#[from] vt_glob::path::PathGlobError),
 }
 

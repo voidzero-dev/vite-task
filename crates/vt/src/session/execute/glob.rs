@@ -7,16 +7,13 @@
 
 use std::{collections::BTreeMap, fs::File, io, ops::ControlFlow};
 
-use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
+use vt_glob::walk::PathGlobWalk;
+use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
-use wax::{
-    Glob,
-    walk::{Entry as _, FileIterator as _},
-};
 
 /// Walk positive globs (rooted at `root`), filtering with negative globs, and
-/// call `for_each_file` with the absolute path and type of each file or symlink. Stripping
-/// the root prefix (if needed) is the caller's responsibility.
+/// call `for_each_file` with the path from `root`, the absolute path and the
+/// type of each file or symlink, each once.
 ///
 /// Walk errors for non-existent directories are skipped gracefully. Returning
 /// `Err` from `for_each_file` aborts the walk with that error; returning
@@ -25,43 +22,28 @@ fn walk_glob_files(
     root: &AbsolutePath,
     positive_globs: &std::collections::BTreeSet<Str>,
     negative_globs: &std::collections::BTreeSet<Str>,
-    mut for_each_file: impl FnMut(AbsolutePathBuf, std::fs::FileType) -> anyhow::Result<ControlFlow<()>>,
+    mut for_each_file: impl FnMut(
+        RelativePathBuf,
+        &AbsolutePath,
+        std::fs::FileType,
+    ) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
-    if positive_globs.is_empty() {
-        return Ok(());
-    }
-
-    let negatives: Vec<Glob<'static>> = negative_globs
-        .iter()
-        .map(|p| Ok(Glob::new(p.as_str())?.into_owned()))
-        .collect::<anyhow::Result<_>>()?;
-    let negation = wax::any(negatives)?;
-
-    for pattern in positive_globs {
-        let glob = Glob::new(pattern.as_str())?.into_owned();
-        let walk = glob.walk(root.as_path());
-        for entry in walk.not(negation.clone())? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    // WalkError -> io::Error preserves the error kind
-                    let io_err: io::Error = err.into();
-                    if io_err.kind() == io::ErrorKind::NotFound {
-                        continue;
-                    }
-                    return Err(io_err.into());
-                }
-            };
-            let file_type = entry.file_type();
-            if !file_type.is_file() && !file_type.is_symlink() {
-                continue;
-            }
-            let Some(absolute) = AbsolutePathBuf::new(entry.path().to_path_buf()) else {
-                continue; // wax can hand back non-absolute paths in some cases
-            };
-            if for_each_file(absolute, file_type)?.is_break() {
-                return Ok(());
-            }
+    let walk = PathGlobWalk::new(
+        root,
+        positive_globs.iter().map(Str::as_str),
+        negative_globs.iter().map(Str::as_str),
+    )?;
+    for entry in walk {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let path = entry.relative.as_str();
+        let relative =
+            RelativePathBuf::new(path).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
+        if for_each_file(relative, &entry.path, entry.file_type)?.is_break() {
+            return Ok(());
         }
     }
     Ok(())
@@ -78,19 +60,13 @@ pub fn compute_globbed_inputs(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<BTreeMap<RelativePathBuf, u64>> {
     let mut result = BTreeMap::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, file_type| {
+    walk_glob_files(root, positive_globs, negative_globs, |relative, absolute, file_type| {
         if !file_type.is_file() {
             return Ok(ControlFlow::Continue(()));
         }
-        let Some(relative) = strip_root(root, &absolute)? else {
-            return Ok(ControlFlow::Continue(())); // outside root
-        };
-        let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(relative) else {
-            return Ok(ControlFlow::Continue(())); // already hashed via earlier pattern
-        };
-        match hash_file_content(&absolute) {
+        match hash_file_content(absolute) {
             Ok(hash) => {
-                vacant.insert(hash);
+                result.insert(relative, hash);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 // File was deleted between walk and hash, skip it
@@ -112,25 +88,12 @@ pub fn collect_glob_paths(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<Vec<RelativePathBuf>> {
     let mut result = Vec::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, _| {
-        if let Some(relative) = strip_root(root, &absolute)? {
-            result.push(relative);
-        }
+    walk_glob_files(root, positive_globs, negative_globs, |relative, _, _| {
+        result.push(relative);
         Ok(ControlFlow::Continue(()))
     })?;
     result.sort();
-    result.dedup();
     Ok(result)
-}
-
-/// Strip `root` from `absolute`, returning `None` when the path is outside it.
-/// Wraps [`AbsolutePath::strip_prefix`] so callers can use `?` without
-/// borrowing `absolute` past the call.
-fn strip_root(
-    root: &AbsolutePath,
-    absolute: &AbsolutePath,
-) -> anyhow::Result<Option<RelativePathBuf>> {
-    absolute.strip_prefix(root).map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 fn hash_file_content(path: &AbsolutePath) -> io::Result<u64> {
@@ -142,6 +105,7 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
+    use vt_path::AbsolutePathBuf;
 
     use super::*;
 
@@ -438,6 +402,26 @@ mod tests {
         assert_eq!(
             inputs.keys().map(|path| path.as_str()).collect::<Vec<_>>(),
             ["dist/regular.js"]
+        );
+    }
+
+    #[test]
+    fn trailing_globstar_names_a_folder_not_a_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = AbsolutePathBuf::new(temp_dir.path().to_path_buf()).unwrap();
+        fs::write(workspace.join("dist"), "not a folder").unwrap();
+        let dist = std::collections::BTreeSet::from([Str::from("dist/**")]);
+        let all = std::collections::BTreeSet::from([Str::from("*")]);
+        let none = std::collections::BTreeSet::new();
+
+        // `dist/**` names the folder `dist` and what is in it, not a file named `dist`.
+        assert_eq!(
+            collect_glob_paths(&workspace, &dist, &none).unwrap(),
+            [] as [RelativePathBuf; 0]
+        );
+        assert_eq!(
+            collect_glob_paths(&workspace, &all, &dist).unwrap(),
+            [RelativePathBuf::new("dist").unwrap()]
         );
     }
 }

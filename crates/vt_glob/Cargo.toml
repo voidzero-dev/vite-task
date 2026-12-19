@@ -9,10 +9,10 @@ rust-version.workspace = true
 
 [dependencies]
 globset = { workspace = true }
+globstar = { workspace = true }
+globstar-walk = { workspace = true }
 thiserror = { workspace = true }
-wax = { workspace = true }
-
-[dev-dependencies]
+vt_path = { workspace = true }
 vt_str = { workspace = true }
 
 [lints]

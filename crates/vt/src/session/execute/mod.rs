@@ -110,7 +110,7 @@ struct CacheState<'a> {
     /// available, and fspy path tracing is attached only when auto input or
     /// output inference needs it. Parts are borrowed in place during the
     /// wait/join; the struct is never moved out.
-    tracking: Tracking<'a>,
+    tracking: Tracking,
 }
 
 /// The IPC server's driver future: resolves with the recorded reports after
@@ -120,21 +120,21 @@ type IpcDriver = LocalBoxFuture<'static, Result<Recorder, vt_server::Error>>;
 /// fspy path-tracking state, present only when a cached task needs automatic
 /// input or output inference.
 #[cfg_attr(not(fspy), expect(dead_code, reason = "the globs only filter fspy's accesses"))]
-struct FspyTracking<'a> {
-    input_negative_globs: PathGlobSet<'a>,
-    output_negative_globs: PathGlobSet<'a>,
+struct FspyTracking {
+    input_negative_globs: PathGlobSet,
+    output_negative_globs: PathGlobSet,
 }
 
 /// Per-task runner-aware tracking: IPC server handle plus optional fspy state.
 /// Lifetime-tied to a single `execute_spawn` call.
-struct Tracking<'a> {
-    fspy: Option<FspyTracking<'a>>,
+struct Tracking {
+    fspy: Option<FspyTracking>,
     ipc_envs: Vec<(&'static OsStr, OsString)>,
     ipc_server_fut: IpcDriver,
     stop_accepting: StopAccepting,
 }
 
-impl Tracking<'_> {
+impl Tracking {
     /// The extra envs to inject into the child: IPC connection info + the
     /// napi addon path runner-aware tools `require()`.
     fn injected_envs(&self) -> Vec<(&OsStr, &OsStr)> {
