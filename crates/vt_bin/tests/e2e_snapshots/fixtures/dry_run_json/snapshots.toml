@@ -126,6 +126,24 @@ steps = [
 ]
 
 [[e2e]]
+name = "inline_env"
+comment = """
+Two steps that run the same program with different leading env assignments differ only in `command`.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "pipe-stdout",
+    "--",
+    "vt",
+    "run",
+    "--dry-run",
+    "--json",
+    "modes",
+  ], redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"' } },
+]
+
+[[e2e]]
 name = "errors"
 comment = """
 Errors go to stderr, and nothing is printed to stdout.

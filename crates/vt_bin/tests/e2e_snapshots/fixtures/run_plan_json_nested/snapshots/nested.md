@@ -29,6 +29,7 @@
                       "name": "build",
                       "steps": [
                         {
+                          "command": "vtt print a",
                           "program": "<vtt>",
                           "args": [
                             "print",
@@ -49,6 +50,7 @@
               "name": "build",
               "steps": [
                 {
+                  "command": "vtt print a",
                   "program": "<vtt>",
                   "args": [
                     "print",
@@ -68,6 +70,7 @@
               ],
               "steps": [
                 {
+                  "command": "vtt print b",
                   "program": "<vtt>",
                   "args": [
                     "print",
@@ -89,6 +92,7 @@
               "name": "lint",
               "steps": [
                 {
+                  "command": "vtt print lint",
                   "program": "<vtt>",
                   "args": [
                     "print",
@@ -137,6 +141,7 @@ Args after the task name go to the last command, a nested run here.
                       "name": "build",
                       "steps": [
                         {
+                          "command": "vtt print a",
                           "program": "<vtt>",
                           "args": [
                             "print",
@@ -157,6 +162,7 @@ Args after the task name go to the last command, a nested run here.
               "name": "build",
               "steps": [
                 {
+                  "command": "vtt print a",
                   "program": "<vtt>",
                   "args": [
                     "print",
@@ -176,6 +182,7 @@ Args after the task name go to the last command, a nested run here.
               ],
               "steps": [
                 {
+                  "command": "vtt print b",
                   "program": "<vtt>",
                   "args": [
                     "print",
@@ -197,6 +204,7 @@ Args after the task name go to the last command, a nested run here.
               "name": "lint",
               "steps": [
                 {
+                  "command": "vtt print lint --flag",
                   "program": "<vtt>",
                   "args": [
                     "print",
@@ -232,6 +240,7 @@ A nested `vt run --dry-run` stays a spawned step, which a dry run doesn't start.
       "name": "preview",
       "steps": [
         {
+          "command": "vt run --dry-run lint",
           "program": "<vt>",
           "args": [
             "run",

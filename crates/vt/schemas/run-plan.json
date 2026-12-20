@@ -80,6 +80,10 @@
       "description": "A command the task runs.",
       "type": "object",
       "properties": {
+        "command": {
+          "description": "The command as written in the task, with any arguments given after the task name: `MODE=a node build.js`. It keeps what `program` and `args` leave out, such as leading environment variable assignments.",
+          "type": "string"
+        },
         "program": {
           "description": "The executable that would be started: a path relative to the workspace root if it is inside it, such as `apps/web/node_modules/.bin/vite`, otherwise an absolute path. A command with shell syntax, such as a pipe, runs through the shell: `/bin/sh` with `-c` and the command, or `cmd.exe` with `/d /s /c` on Windows. For a built-in such as `echo`, which runs without a new process, this is just its name.",
           "type": "string"
@@ -109,6 +113,7 @@
         }
       },
       "required": [
+        "command",
         "program"
       ]
     },

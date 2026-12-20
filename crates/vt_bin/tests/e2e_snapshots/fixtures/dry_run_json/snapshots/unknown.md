@@ -20,7 +20,7 @@ vt run: 0/2 cache hit (0%), 2/2 successful. (Run `vt run --last-details` for ful
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"after-emit":{"package":".","name":"after-emit","dependsOn":["emit"],"steps":[{"program":"<vtt>","args":["print","checked"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>}}}]},"emit":{"package":".","name":"emit","steps":[{"program":"<vtt>","args":["write-file","dist/out.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"after-emit":{"package":".","name":"after-emit","dependsOn":["emit"],"steps":[{"command":"vtt print checked","program":"<vtt>","args":["print","checked"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>}}}]},"emit":{"package":".","name":"emit","steps":[{"command":"vtt write-file dist/out.txt built","program":"<vtt>","args":["write-file","dist/out.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]}}}
 ```
 
 ## `vt run after-build`
@@ -43,7 +43,7 @@ vt run: 1/2 cache hit (50%), 2/2 successful. (Run `vt run --last-details` for fu
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"after-build":{"package":".","name":"after-build","dependsOn":["build"],"steps":[{"program":"<vtt>","args":["print","checked"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]},"build":{"package":".","name":"build","steps":[{"program":"<vtt>","args":["print-file","a.txt","b.txt"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"after-build":{"package":".","name":"after-build","dependsOn":["build"],"steps":[{"command":"vtt print checked","program":"<vtt>","args":["print","checked"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]},"build":{"package":".","name":"build","steps":[{"command":"vtt print-file a.txt b.txt","program":"<vtt>","args":["print-file","a.txt","b.txt"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]}}}
 ```
 
 ## `vt run emit-then-print`
@@ -64,7 +64,7 @@ The first step restores outputs, so the step after it is unknown.
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"emit-then-print":{"package":".","name":"emit-then-print","steps":[{"program":"<vtt>","args":["write-file","dist/steps.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}},{"program":"<vtt>","args":["print","after"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>}}}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"emit-then-print":{"package":".","name":"emit-then-print","steps":[{"command":"vtt write-file dist/steps.txt built","program":"<vtt>","args":["write-file","dist/steps.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}},{"command":"vtt print after","program":"<vtt>","args":["print","after"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>}}}]}}}
 ```
 
 ## `vt run nested-then-print`
@@ -85,7 +85,7 @@ The nested plan restores outputs, so the step after it is unknown.
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"nested-then-print":{"package":".","name":"nested-then-print","steps":[{"expandedFrom":"vt run emit","plan":{"emit":{"package":".","name":"emit","steps":[{"program":"<vtt>","args":["write-file","dist/out.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]}}},{"program":"<vtt>","args":["print","after"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>}}}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"nested-then-print":{"package":".","name":"nested-then-print","steps":[{"expandedFrom":"vt run emit","plan":{"emit":{"package":".","name":"emit","steps":[{"command":"vtt write-file dist/out.txt built","program":"<vtt>","args":["write-file","dist/out.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>}}}]}}},{"command":"vtt print after","program":"<vtt>","args":["print","after"],"cache":{"status":"unknown","baseline":{"durationMs":<ms>}}}]}}}
 ```
 
 ## `vt run --dry-run after-emit`
