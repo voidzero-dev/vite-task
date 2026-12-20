@@ -1,5 +1,6 @@
 mod cache_update;
 pub mod cancel;
+pub(super) mod file_hashes;
 pub mod fingerprint;
 pub mod glob;
 mod hash;

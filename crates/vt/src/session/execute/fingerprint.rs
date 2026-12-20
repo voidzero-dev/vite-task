@@ -228,6 +228,7 @@ impl PostRunFingerprint {
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn input_changes(
         &self,
+        file_hashes: &super::file_hashes::FileHashes,
         base_dir: &AbsolutePath,
         input_negative_globs: &PathGlobSet<'_>,
         cache_root: Option<&RelativePath>,
@@ -245,7 +246,12 @@ impl PostRunFingerprint {
             let path_read = PathRead {
                 read_dir_entries: matches!(path_fingerprint, PathFingerprint::Folder(Some(_))),
             };
-            let mut current_path_fingerprint = match fingerprint_path(&input_full_path, path_read) {
+            let mut current_path_fingerprint = match fingerprint_path_with_hashes(
+                &input_full_path,
+                path_read,
+                matches!(path_fingerprint, PathFingerprint::FileContentHash(_))
+                    .then_some(file_hashes),
+            ) {
                 Ok(ok) => ok,
                 Err(err) => return vec![Err(err)],
             };
@@ -565,11 +571,26 @@ pub fn fingerprint_path(
     path: &Arc<AbsolutePath>,
     path_read: PathRead,
 ) -> anyhow::Result<PathFingerprint> {
+    fingerprint_path_with_hashes(path, path_read, None)
+}
+
+fn fingerprint_path_with_hashes(
+    path: &Arc<AbsolutePath>,
+    path_read: PathRead,
+    file_hashes: Option<&super::file_hashes::FileHashes>,
+) -> anyhow::Result<PathFingerprint> {
+    const BUFFER_SIZE: usize = 128 * 1024;
     let std_path = path.as_path();
 
     let file = match File::open(std_path) {
         Ok(file) => file,
         Err(err) => {
+            // A retained descriptor must never turn resource exhaustion
+            // into a successful check for an input recorded as missing.
+            #[cfg(target_os = "macos")]
+            if matches!(err.raw_os_error(), Some(nix::libc::EMFILE | nix::libc::ENFILE)) {
+                return Err(err.into());
+            }
             // On Windows, File::open fails specifically for directories with PermissionDenied
             #[cfg(windows)]
             {
@@ -595,9 +616,17 @@ pub fn fingerprint_path(
         }
     };
 
-    // Large inputs such as native plugins are read in full on every cache hit.
-    // Read them in larger chunks to reduce the number of system calls.
-    let mut reader = io::BufReader::with_capacity(128 * 1024, file);
+    // Reopen every path, even on a hit. A prior task may have replaced the
+    // file or redirected a symlink. Redaction depends on the path, not the ID.
+    if let Some(hashes) = file_hashes
+        && !super::hash::redacted(path)
+        && let Some(hash) = hashes.try_hash(&file, BUFFER_SIZE)
+    {
+        return Ok(PathFingerprint::FileContentHash(hash?));
+    }
+
+    // Use larger reads when a file needs a full hash.
+    let mut reader = io::BufReader::with_capacity(BUFFER_SIZE, file);
     if let Err(io_err) = reader.fill_buf() {
         if io_err.kind() != io::ErrorKind::IsADirectory {
             return Err(io_err.into());
@@ -712,12 +741,68 @@ fn process_directory_unix(file: &File, path_read: PathRead) -> anyhow::Result<Pa
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::{OsStr, OsString};
+    use std::{
+        ffi::{OsStr, OsString},
+        fs,
+    };
 
     use rustc_hash::FxHashSet;
     use vt_path::AbsolutePathBuf;
 
     use super::*;
+    use crate::session::execute::file_hashes::FileHashes;
+
+    fn check(hashes: &FileHashes, path: &AbsolutePath) -> PathFingerprint {
+        fingerprint_path_with_hashes(
+            &Arc::from(path.to_absolute_path_buf()),
+            PathRead { read_dir_entries: false },
+            Some(hashes),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reopen_and_check_contents_after_a_write_or_replacement() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let path = root.join("input");
+        let hashes = FileHashes::default();
+        let write = |byte| fs::write(path.as_path(), vec![byte; 256 * 1024]).unwrap();
+        write(1u8);
+        let file = File::options().write(true).open(path.as_path()).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let first = check(&hashes, &path);
+        assert_eq!(check(&hashes, &path), first);
+        write(2);
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let rewritten = check(&hashes, &path);
+        assert_ne!(rewritten, first);
+        fs::remove_file(path.as_path()).unwrap();
+        assert_eq!(check(&hashes, &path), PathFingerprint::NotFound);
+        write(3);
+        let replaced = check(&hashes, &path);
+        assert_ne!(replaced, first);
+        assert_ne!(replaced, rewritten);
+        assert_eq!(replaced, check(&FileHashes::default(), &path));
+    }
+
+    #[test]
+    fn a_redacted_alias_never_uses_the_content_hash() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let path = root.join("tool");
+        let bin = root.join("node_modules/.bin");
+        let alias = bin.join("tool");
+        fs::create_dir_all(bin.as_path()).unwrap();
+        fs::write(path.as_path(), vec![1u8; 256 * 1024]).unwrap();
+        fs::hard_link(path.as_path(), alias.as_path()).unwrap();
+        let hashes = FileHashes::default();
+        let raw = check(&hashes, &path);
+        assert_ne!(check(&hashes, &alias), raw);
+        assert_eq!(check(&hashes, &alias), check(&FileHashes::default(), &alias));
+        assert_eq!(check(&hashes, &path), raw);
+    }
 
     /// The tracked envs' changes, or the first env that can't be compared.
     fn env_changes(
@@ -916,7 +1001,13 @@ mod tests {
         let read_only = create(FxHashSet::default());
         let validate = |fingerprint: &PostRunFingerprint| {
             fingerprint
-                .input_changes(&workspace_root, &PathGlobSet::default(), None, FileCheck::First)
+                .input_changes(
+                    &FileHashes::default(),
+                    &workspace_root,
+                    &PathGlobSet::default(),
+                    None,
+                    FileCheck::First,
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -1236,7 +1327,13 @@ mod tests {
 
         let validate = || {
             fingerprint
-                .input_changes(&workspace_root, &PathGlobSet::default(), None, FileCheck::First)
+                .input_changes(
+                    &FileHashes::default(),
+                    &workspace_root,
+                    &PathGlobSet::default(),
+                    None,
+                    FileCheck::First,
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -1296,7 +1393,13 @@ mod tests {
 
         let validate = || {
             fingerprint
-                .input_changes(&workspace_root, &input_negative_globs, None, FileCheck::First)
+                .input_changes(
+                    &FileHashes::default(),
+                    &workspace_root,
+                    &input_negative_globs,
+                    None,
+                    FileCheck::First,
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -1368,6 +1471,7 @@ mod tests {
         let validate = || {
             fingerprint
                 .input_changes(
+                    &FileHashes::default(),
                     &workspace_root,
                     &PathGlobSet::default(),
                     Some(&cache_root),

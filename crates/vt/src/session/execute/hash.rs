@@ -20,11 +20,15 @@ pub(super) fn hash_content(mut stream: impl io::BufRead) -> io::Result<u64> {
     Ok(hasher.finish())
 }
 
+pub(super) fn redacted(path: &AbsolutePath) -> bool {
+    pnpm_modules_manifest::matches(path) || node_modules_bin::matches(path)
+}
+
 /// Hash the content of the file at `path`, read from `stream`. Files whose
 /// content is noise hash as empty, so only whether they exist is
 /// fingerprinted; see [`super::redact`].
 pub(super) fn hash_file_content(path: &AbsolutePath, stream: impl io::BufRead) -> io::Result<u64> {
-    if pnpm_modules_manifest::matches(path) || node_modules_bin::matches(path) {
+    if redacted(path) {
         return hash_content(io::empty());
     }
     hash_content(stream)

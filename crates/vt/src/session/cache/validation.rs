@@ -29,8 +29,10 @@ impl CacheEntryValue {
     /// Propagates errors from post-run fingerprint validation. Once a file
     /// changed, the entry misses whatever else changed, so an error checking
     /// the other files or the envs only leaves their changes out.
+    #[expect(clippy::too_many_arguments, reason = "one execution supplies all validation inputs")]
     pub(crate) fn validate(
         &self,
+        file_hashes: &super::FileHashes,
         unfiltered_envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
         globbed_inputs: &BTreeMap<RelativePathBuf, u64>,
         input_negative_globs: &PathGlobSet<'_>,
@@ -44,6 +46,7 @@ impl CacheEntryValue {
         let mut partial = false;
         if changes.is_empty() || file_check != FileCheck::First {
             let input_changes = self.post_run_fingerprint.input_changes(
+                file_hashes,
                 workspace_root,
                 input_negative_globs,
                 cache_root,
@@ -230,6 +233,7 @@ mod tests {
         let workspace_root = vt_path::current_dir().unwrap();
         let validate = |inputs| {
             value.validate(
+                &crate::session::execute::file_hashes::FileHashes::default(),
                 &unfiltered_envs,
                 &inputs,
                 &PathGlobSet::default(),
@@ -275,6 +279,7 @@ mod tests {
         let workspace_root = vt_path::current_dir().unwrap();
         let changes = value
             .validate(
+                &crate::session::execute::file_hashes::FileHashes::default(),
                 &unfiltered_envs,
                 &BTreeMap::new(),
                 &PathGlobSet::default(),
@@ -310,6 +315,7 @@ mod tests {
         let validate = |file_check| {
             value
                 .validate(
+                    &crate::session::execute::file_hashes::FileHashes::default(),
                     &FxHashMap::default(),
                     &current,
                     &PathGlobSet::default(),
@@ -372,6 +378,7 @@ mod tests {
         };
         let validate = |file_check| {
             value.validate(
+                &crate::session::execute::file_hashes::FileHashes::default(),
                 &FxHashMap::default(),
                 &BTreeMap::new(),
                 &PathGlobSet::default(),

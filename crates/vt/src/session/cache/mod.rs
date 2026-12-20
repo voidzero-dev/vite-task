@@ -47,6 +47,7 @@ use self::remote::{ReadError, RemoteClients, RemoteUploads, Restore, UploadError
 use super::{
     event::RunKind,
     execute::{
+        file_hashes::FileHashes,
         fingerprint::{PathFingerprint, PostRunFingerprint},
         ignored_paths::relative_cache_root,
         pipe::StdOutput,
@@ -127,6 +128,7 @@ pub struct CacheEntryValue {
 
 #[derive(Debug)]
 pub struct ExecutionCache {
+    file_hashes: Arc<FileHashes>,
     conn: Mutex<Connection>,
     /// The folder that holds the database and the output archives.
     dir: AbsolutePathBuf,
@@ -686,6 +688,7 @@ impl<T> Drop for Finished<T> {
 /// them, so that entries can be checked off the scheduler's thread.
 #[derive(Clone)]
 struct Validation {
+    file_hashes: Arc<FileHashes>,
     /// The execution's `CacheMetadata::unfiltered_envs`.
     unfiltered_envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
     globbed_inputs: Arc<BTreeMap<RelativePathBuf, u64>>,
@@ -701,6 +704,7 @@ impl Validation {
     /// Validate `cache_value` as [`CacheEntryValue::validate`] does.
     fn validate(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
         cache_value.validate(
+            &self.file_hashes,
             &self.unfiltered_envs,
             &self.globbed_inputs,
             &self.input_negative_globs,
@@ -751,6 +755,7 @@ impl ExecutionCache {
         // Lock is released when lock_file is dropped
         Ok(Self {
             conn: Mutex::new(conn),
+            file_hashes: Arc::default(),
             dir: path.to_absolute_path_buf(),
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
@@ -798,6 +803,7 @@ impl ExecutionCache {
     ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
         let cache_key = CacheEntryKey::from_metadata(cache_metadata);
         let validation = Validation {
+            file_hashes: Arc::clone(&self.file_hashes),
             unfiltered_envs: Arc::clone(&cache_metadata.unfiltered_envs),
             globbed_inputs: Arc::clone(globbed_inputs),
             // Part of the key, so the same as when the entry was created.

@@ -919,6 +919,7 @@ mod tests {
         move |value| {
             let workspace_root = vt_path::current_dir().unwrap();
             value.validate(
+                &crate::session::execute::file_hashes::FileHashes::default(),
                 &FxHashMap::default(),
                 &globbed_inputs,
                 &PathGlobSet::default(),

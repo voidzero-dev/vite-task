@@ -1,5 +1,6 @@
 # Changelog
 
+- **Perf** On macOS, `vp run` can reuse a large file's hash across tasks when the file system confirms that its contents have not changed ([#???](https://github.com/voidzero-dev/vite-task/pull/???)).
 - **Perf** `vp run` checks cached tasks faster on Macs with many CPU cores, especially when many tasks read the same large files ([#1174](https://github.com/voidzero-dev/vite-task/pull/1174)).
 - **Added** `vp run --json` now gives each task's `source`: `"config"` for a task in `run.tasks` in its package's `vite.config.*`, `"script"` for a script in its `package.json`. Tools can tell a `build` task from a `build` script that runs the same command without reading `package.json` themselves ([#1065](https://github.com/voidzero-dev/vite-task/issues/1065), [#1144](https://github.com/voidzero-dev/vite-task/pull/1144)).
 - **Changed** On Linux, `vp run` now tracks every program a cached task runs the same way, whether the program is dynamically or statically linked, against glibc or musl. Before, programs linked to glibc were tracked through `LD_PRELOAD`, which only saw the calls they made through glibc. File accesses that Bun makes with direct system calls are now recorded. Statically linked programs, such as esbuild and tsgo, now run much faster when tracked ([#1121](https://github.com/voidzero-dev/vite-task/stack/1121)).
