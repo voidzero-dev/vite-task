@@ -595,7 +595,9 @@ pub fn fingerprint_path(
         }
     };
 
-    let mut reader = io::BufReader::new(file);
+    // Large inputs such as native plugins are read in full on every cache hit.
+    // Read them in larger chunks to reduce the number of system calls.
+    let mut reader = io::BufReader::with_capacity(128 * 1024, file);
     if let Err(io_err) = reader.fill_buf() {
         if io_err.kind() != io::ErrorKind::IsADirectory {
             return Err(io_err.into());

@@ -504,7 +504,7 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 impl ExecutionCache {
-    /// Run `work` on rayon's global thread pool, in the current span, and wait
+    /// Run `work` on a rayon thread pool, in the current span, and wait
     /// for it until `cancel_token` is cancelled.
     ///
     /// The scheduler polls every task's future on one thread, so file and CPU
@@ -532,8 +532,30 @@ impl ExecutionCache {
         cancel_token: &CancellationToken,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        run_off_thread(&self.finish_order, cancel_token, work, rayon::spawn_fifo).await
+        run_off_thread(&self.finish_order, cancel_token, work, spawn_cache_work).await
     }
+}
+
+fn spawn_cache_work(work: Box<dyn FnOnce() + Send>) {
+    // On macOS, opening many inputs in parallel can spend more time in
+    // the kernel than it saves. Share a pool across lookups so their nested
+    // parallel iterators also respect the limit, without resizing the global
+    // pool or limiting how many task commands can run.
+    #[cfg(target_os = "macos")]
+    {
+        const MAX_WORKERS: usize = 4;
+        static POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> =
+            std::sync::LazyLock::new(|| {
+                rayon::ThreadPoolBuilder::new().num_threads(MAX_WORKERS).build().ok()
+            });
+        if rayon::current_num_threads() > MAX_WORKERS
+            && let Some(pool) = &*POOL
+        {
+            pool.spawn_fifo(work);
+            return;
+        }
+    }
+    rayon::spawn_fifo(work);
 }
 
 /// [`ExecutionCache::run_off_thread`], with `submit` starting the job that
@@ -1375,6 +1397,20 @@ mod tests {
     use vt_path::AbsolutePathBuf;
 
     use super::*;
+
+    #[tokio::test]
+    async fn cache_checks_share_a_bounded_pool() {
+        let threads = rayon::current_num_threads();
+        let expected = if cfg!(target_os = "macos") { threads.min(4) } else { threads };
+        let actual = run_off_thread(
+            &Arc::default(),
+            &CancellationToken::new(),
+            rayon::current_num_threads,
+            spawn_cache_work,
+        )
+        .await;
+        assert_eq!(actual, Some(expected));
+    }
 
     /// Results of off-thread work are taken in the order the work finished,
     /// even when the scheduler polls the later task first, as it does when

@@ -5,16 +5,17 @@ use vt_path::AbsolutePath;
 
 use super::redact::{node_modules_bin, pnpm_modules_manifest};
 
-/// Hash content using 8 KiB buffered `xxHash3_64`.
-pub(super) fn hash_content(mut stream: impl io::Read) -> io::Result<u64> {
+/// Hash the bytes already buffered by the reader without copying them.
+pub(super) fn hash_content(mut stream: impl io::BufRead) -> io::Result<u64> {
     let mut hasher = XxHash3_64::default();
-    let mut buf = [0u8; 8192];
     loop {
-        let n = stream.read(&mut buf)?;
+        let buf = stream.fill_buf()?;
+        let n = buf.len();
         if n == 0 {
             break;
         }
-        hasher.write(&buf[..n]);
+        hasher.write(buf);
+        stream.consume(n);
     }
     Ok(hasher.finish())
 }
@@ -22,7 +23,7 @@ pub(super) fn hash_content(mut stream: impl io::Read) -> io::Result<u64> {
 /// Hash the content of the file at `path`, read from `stream`. Files whose
 /// content is noise hash as empty, so only whether they exist is
 /// fingerprinted; see [`super::redact`].
-pub(super) fn hash_file_content(path: &AbsolutePath, stream: impl io::Read) -> io::Result<u64> {
+pub(super) fn hash_file_content(path: &AbsolutePath, stream: impl io::BufRead) -> io::Result<u64> {
     if pnpm_modules_manifest::matches(path) || node_modules_bin::matches(path) {
         return hash_content(io::empty());
     }
@@ -41,6 +42,19 @@ mod tests {
     fn hash_at(relative_path: &str, content: &[u8]) -> u64 {
         let path = vt_path::current_dir().unwrap().join(relative_path);
         hash_file_content(&path, content).unwrap()
+    }
+
+    #[test]
+    fn file_hash_is_independent_of_read_size() {
+        let data = (0..=250u8).cycle().take(3 * 128 * 1024 + 17).collect::<Vec<_>>();
+        let mut expected = XxHash3_64::default();
+        for chunk in data.chunks(8192) {
+            expected.write(chunk);
+        }
+        for size in [4093, 8192, 128 * 1024] {
+            let reader = io::BufReader::with_capacity(size, data.as_slice());
+            assert_eq!(hash_content(reader).unwrap(), expected.finish());
+        }
     }
 
     #[test]
