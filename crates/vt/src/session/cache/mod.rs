@@ -24,7 +24,7 @@ pub use display::{format_cache_status_inline, format_change};
 use rusqlite::{Connection, OptionalExtension as _};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, oneshot};
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
@@ -128,6 +128,9 @@ pub struct CacheEntryValue {
 #[derive(Debug)]
 pub struct ExecutionCache {
     conn: Mutex<Connection>,
+    /// Checks can read the workspace together, but not while a hit unpacks
+    /// files. Tar unlinks existing files before writing their replacements.
+    workspace: Arc<RwLock<()>>,
     /// The folder that holds the database and the output archives.
     dir: AbsolutePathBuf,
     remote_clients: RemoteClients,
@@ -532,7 +535,39 @@ impl ExecutionCache {
         cancel_token: &CancellationToken,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        run_off_thread(&self.finish_order, cancel_token, work, rayon::spawn_fifo).await
+        // Wait before submitting so no rayon worker blocks on a writer.
+        // Release the guard when the work ends, before waiting for its turn.
+        let guard =
+            cancel_token.run_until_cancelled(Arc::clone(&self.workspace).read_owned()).await?;
+        run_off_thread(
+            &self.finish_order,
+            cancel_token,
+            move || {
+                let _guard = guard;
+                work()
+            },
+            rayon::spawn_fifo,
+        )
+        .await
+    }
+
+    /// Take exclusive access before reporting a hit that restores files.
+    /// A cancelled remote hit hasn't been recorded, so discard its download.
+    pub async fn begin_restore(
+        &self,
+        archive_name: &str,
+        source: CacheHitSource,
+        cancel_token: &CancellationToken,
+    ) -> Option<RwLockWriteGuard<'_, ()>> {
+        // run_until_cancelled prefers a ready lock if both became ready.
+        let guard = cancel_token
+            .run_until_cancelled(self.workspace.write())
+            .await
+            .filter(|_| !cancel_token.is_cancelled());
+        if guard.is_none() && source == CacheHitSource::Remote {
+            let _ = std::fs::remove_file(self.dir.join(archive_name).as_path());
+        }
+        guard
     }
 }
 
@@ -729,6 +764,7 @@ impl ExecutionCache {
         // Lock is released when lock_file is dropped
         Ok(Self {
             conn: Mutex::new(conn),
+            workspace: Arc::default(),
             dir: path.to_absolute_path_buf(),
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
@@ -1413,6 +1449,84 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
         (tmp, dir)
+    }
+
+    #[tokio::test]
+    async fn restore_waits_for_an_input_check_even_if_its_caller_is_cancelled() {
+        let (_tmp, root) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&root).unwrap();
+        let check_token = CancellationToken::new();
+        let restore_token = CancellationToken::new();
+        let (started, running) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut check = pin!(cache.run_off_thread(&check_token, move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        }));
+        assert!(futures_util::poll!(&mut check).is_pending());
+        running.await.unwrap();
+        // Other checks can still read. Only an unpack has to wait.
+        assert!(cache.workspace.try_read().is_ok());
+        let mut restore =
+            pin!(cache.begin_restore("out.tar.zst", CacheHitSource::Local, &restore_token));
+        assert!(futures_util::poll!(&mut restore).is_pending());
+        check_token.cancel();
+        assert!(check.await.is_none());
+        assert!(futures_util::poll!(&mut restore).is_pending());
+        release.send(()).unwrap();
+        assert!(restore.await.is_some());
+    }
+
+    #[tokio::test]
+    async fn input_check_sees_the_complete_restored_directory() {
+        use crate::session::execute::fingerprint::{PathRead, fingerprint_path};
+
+        let (_tmp, root) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&root.join("cache")).unwrap();
+        let token = CancellationToken::new();
+        let dir = root.join("dist");
+        std::fs::create_dir(&dir).unwrap();
+        let output = RelativePathBuf::new("dist/index.js").unwrap();
+        let file = root.join(&output);
+        std::fs::write(&file, b"built").unwrap();
+        let archive = cache.dir.join("out.tar.zst");
+        archive::create_output_archive(&root, &[output], &[], &archive).unwrap();
+        let listing = move || {
+            fingerprint_path(&Arc::from(dir.clone()), PathRead { read_dir_entries: true }).unwrap()
+        };
+        let expected = listing();
+        let guard =
+            cache.begin_restore("out.tar.zst", CacheHitSource::Local, &token).await.unwrap();
+        // Pause between tar unlinking the old file and creating the replacement.
+        std::fs::remove_file(&file).unwrap();
+        assert_ne!(listing(), expected);
+        let mut check = pin!(cache.run_off_thread(&token, listing.clone()));
+        assert!(futures_util::poll!(&mut check).is_pending());
+        archive::extract_output_archive(&root, &archive).unwrap();
+        drop(guard);
+        assert_eq!(check.await.unwrap(), expected);
+        // A real deletion after restoration must still invalidate the listing.
+        std::fs::remove_file(&file).unwrap();
+        assert_ne!(cache.run_off_thread(&token, listing).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_waiting_restore_only_removes_an_unrecorded_download() {
+        let (_tmp, root) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&root).unwrap();
+        for source in [CacheHitSource::Remote, CacheHitSource::Local] {
+            let check = cache.workspace.read().await;
+            let path = root.join("out.tar.zst");
+            std::fs::write(&path, b"archive").unwrap();
+            let token = CancellationToken::new();
+            let mut restore = pin!(cache.begin_restore("out.tar.zst", source, &token));
+            assert!(futures_util::poll!(&mut restore).is_pending());
+            token.cancel();
+            // Both the lock and cancellation are ready on the next poll.
+            drop(check);
+            assert!(restore.await.is_none());
+            assert_eq!(path.as_path().exists(), source == CacheHitSource::Local);
+        }
     }
 
     fn open_raw(db: &AbsolutePath) -> Connection {

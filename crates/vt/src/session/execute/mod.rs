@@ -484,6 +484,17 @@ async fn run(
     //    to execute the command — or carry the globbed inputs into the run.
     let (stdio_config, spawn_cache_status, globbed_inputs) = match lookup {
         CacheLookup::Hit { hit, metadata } => {
+            // Wait before start() so a cancelled task never reports a hit.
+            // A dry run or a hit without outputs doesn't touch the workspace.
+            let _restore = match (run_kind, &hit.value.output_archive) {
+                (RunKind::Real, Some(name)) => Some(
+                    cache
+                        .begin_restore(name.as_str(), hit.source, &stop_token)
+                        .await
+                        .ok_or(SpawnReport::Cancelled)?,
+                ),
+                _ => None,
+            };
             let mut stdio_config = reporter.start(&CacheStatus::Hit {
                 replayed_duration: hit.value.duration,
                 source: hit.source,
