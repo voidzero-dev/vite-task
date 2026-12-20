@@ -10,11 +10,10 @@
 
 mod shm_io;
 
-use core::{fmt, marker::PhantomData, mem::MaybeUninit, num::NonZeroUsize};
+use core::{alloc::Allocator, fmt, marker::PhantomData, mem::MaybeUninit, num::NonZeroUsize};
 #[cfg(not(target_os = "none"))]
 use std::{env::temp_dir, ffi::OsStr, io, iter::FusedIterator, path::PathBuf};
 
-use allocator_api2::alloc::Allocator;
 #[cfg(not(target_os = "none"))]
 use fspy_nostd::Fat;
 #[cfg(not(target_os = "none"))]
@@ -166,19 +165,19 @@ fn os_c_string<A: Allocator>(path: &OsStr, allocator: A) -> io::Result<OsCString
 }
 
 #[cfg(unix)]
-fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> allocator_api2::vec::Vec<u8, A> {
+fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u8, A> {
     use std::os::unix::ffi::OsStrExt as _;
 
-    let mut units = allocator_api2::vec::Vec::with_capacity_in(path.len() + 1, allocator);
+    let mut units = Vec::with_capacity_in(path.len() + 1, allocator);
     units.extend_from_slice(path.as_bytes());
     units
 }
 
 #[cfg(windows)]
-fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> allocator_api2::vec::Vec<u16, A> {
+fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u16, A> {
     use std::os::windows::ffi::OsStrExt as _;
 
-    let mut units = allocator_api2::vec::Vec::with_capacity_in(path.len() + 1, allocator);
+    let mut units = Vec::with_capacity_in(path.len() + 1, allocator);
     for unit in path.encode_wide() {
         units.push(unit);
     }
@@ -608,9 +607,8 @@ impl<P> fmt::Debug for CloseError<P> {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, fs, num::NonZeroUsize};
+    use std::{alloc::Global, ffi::OsString, fs, num::NonZeroUsize};
 
-    use allocator_api2::alloc::Global;
     use assert2::assert;
     use bstr::B;
     use fspy_subprocess_test::command_for_fn;

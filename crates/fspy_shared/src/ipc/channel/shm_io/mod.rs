@@ -780,8 +780,7 @@ mod tests {
         let shm_path = crate::ipc::channel::shm_backing_path().unwrap();
         let shm_name = shm_path.to_str().expect("test temp dir is UTF-8").to_owned();
         let c_path =
-            crate::ipc::channel::os_c_string(shm_path.as_os_str(), allocator_api2::alloc::Global)
-                .unwrap();
+            crate::ipc::channel::os_c_string(shm_path.as_os_str(), std::alloc::Global).unwrap();
         let handle = fspy_shm::create(c_path.as_c_str().as_thin(), SHM_SIZE).unwrap();
         let _keeper = crate::ipc::channel::ShmKeeper { path: c_path };
         // Map before the children run. Windows keeps views coherent while they
@@ -796,7 +795,7 @@ mod tests {
                     |(shm_name, child_index): (String, usize)| {
                         let c_path = crate::ipc::channel::os_c_string(
                             std::ffi::OsStr::new(&shm_name),
-                            allocator_api2::alloc::Global,
+                            std::alloc::Global,
                         )
                         .unwrap();
                         let mapping =
@@ -851,8 +850,7 @@ mod tests {
         let shm_path = crate::ipc::channel::shm_backing_path().unwrap();
         let shm_name = shm_path.to_str().expect("test temp dir is UTF-8").to_owned();
         let c_path =
-            crate::ipc::channel::os_c_string(shm_path.as_os_str(), allocator_api2::alloc::Global)
-                .unwrap();
+            crate::ipc::channel::os_c_string(shm_path.as_os_str(), std::alloc::Global).unwrap();
         let handle = fspy_shm::create(c_path.as_c_str().as_thin(), SHM_SIZE).unwrap();
         let _keeper = crate::ipc::channel::ShmKeeper { path: c_path };
         let mapping = handle.map().unwrap();
@@ -860,7 +858,7 @@ mod tests {
         let cmd = command_for_fn!(shm_name, |shm_name: String| {
             let c_path = crate::ipc::channel::os_c_string(
                 std::ffi::OsStr::new(&shm_name),
-                allocator_api2::alloc::Global,
+                std::alloc::Global,
             )
             .unwrap();
             let child_mapping = fspy_shm::open(c_path.as_c_str().as_thin()).unwrap().map().unwrap();

@@ -1,9 +1,9 @@
 pub mod channel;
 mod ipc_path;
+#[cfg(not(target_os = "none"))]
+use core::alloc::Allocator;
 use core::iter;
 
-#[cfg(not(target_os = "none"))]
-use allocator_api2::alloc::Allocator;
 pub use fspy_ipc_str::IpcStr;
 pub use ipc_path::IpcPath;
 use wincode::{SchemaRead, SchemaWrite};

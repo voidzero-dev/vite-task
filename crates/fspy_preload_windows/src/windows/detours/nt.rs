@@ -331,7 +331,7 @@ unsafe fn handle_destination(
     // A bare name is a sibling of the source: resolve it against the source's
     // folder, from the handle's path.
     let bump = pooled_bump();
-    let mut sibling = allocator_api2::vec::Vec::new_in(&bump);
+    let mut sibling = Vec::new_in(&bump);
     let file_name = if root_directory.is_null()
         && !file_name.is_empty()
         && !file_name.contains(&u16::from(b'\\'))

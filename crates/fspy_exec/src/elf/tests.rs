@@ -1,4 +1,5 @@
 use std::{
+    alloc::Global,
     os::{
         fd::AsRawFd as _,
         unix::fs::{PermissionsExt as _, symlink},
@@ -6,7 +7,6 @@ use std::{
     vec::Vec,
 };
 
-use allocator_api2::alloc::Global;
 use fspy_nostd::CWD;
 
 use super::*;

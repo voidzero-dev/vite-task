@@ -1,6 +1,5 @@
 use std::fmt::Debug;
 
-use allocator_api2::vec::Vec;
 use fspy_nostd::{BorrowedHandle, Error, Fat, WideCStr};
 use fspy_nostd_alloc::{
     fs::{combine_paths_in, get_final_path_name_in},

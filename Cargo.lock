@@ -423,21 +423,15 @@ dependencies = [
 
 [[package]]
 name = "bump-scope"
-version = "2.3.3"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4747cadbe8ffeff2a58cb86bcb35f9ec490f2329e12a88a696bccfd3dc97bf4d"
-dependencies = [
- "allocator-api2",
-]
+checksum = "62a5e265e88c8446c6dbb4ffae9e7466cd3bf2867c94a844323d792dabcde2ea"
 
 [[package]]
 name = "bumpalo"
 version = "3.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5dd9dc738b7a8311c7ade152424974d8115f2cdad61e8dab8dac9f2362298510"
-dependencies = [
- "allocator-api2",
-]
 
 [[package]]
 name = "bytemuck"
@@ -1485,9 +1479,8 @@ dependencies = [
 name = "fspy"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
- "bumpalo",
+ "bump-scope",
  "csv-async",
  "ctor",
  "flate2",
@@ -1554,7 +1547,6 @@ version = "0.0.0"
 name = "fspy_client_unix"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
  "bstr",
  "fspy_exec",
@@ -1591,7 +1583,6 @@ dependencies = [
 name = "fspy_elf_loader"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "elf",
  "fspy_nostd",
  "linux-raw-sys 0.12.1",
@@ -1624,7 +1615,6 @@ dependencies = [
 name = "fspy_exec"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "bstr",
  "elf",
  "fspy_nostd",
@@ -1637,7 +1627,6 @@ dependencies = [
 name = "fspy_ipc_str"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "bstr",
  "bytemuck",
  "fspy_nostd",
@@ -1664,7 +1653,6 @@ dependencies = [
 name = "fspy_nostd_alloc"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "bump-scope",
  "fspy_nostd",
  "tempfile",
@@ -1674,7 +1662,6 @@ dependencies = [
 name = "fspy_preload_linux"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "fspy_elf_loader",
  "fspy_exec",
  "fspy_nostd",
@@ -1690,7 +1677,6 @@ dependencies = [
 name = "fspy_preload_macos"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "ctor",
  "fspy_client_unix",
  "fspy_exec",
@@ -1706,7 +1692,6 @@ dependencies = [
 name = "fspy_preload_windows"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "constcat",
  "fspy_detours_sys",
  "fspy_nostd",
@@ -1724,7 +1709,6 @@ dependencies = [
 name = "fspy_shared"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "assert2",
  "bstr",
  "bytemuck",
@@ -1748,7 +1732,6 @@ dependencies = [
 name = "fspy_shared_unix"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
  "base64 0.23.1",
  "bstr",

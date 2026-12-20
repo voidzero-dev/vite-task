@@ -6,7 +6,9 @@
 //! checks on the program. The launcher only finds a problem after the
 //! calling program is gone, when it can no longer fail the exec.
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
+use alloc::vec::Vec;
+use core::alloc::Allocator;
+
 use elf::{
     abi,
     endian::LittleEndian,

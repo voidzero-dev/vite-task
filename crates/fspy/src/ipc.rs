@@ -1,6 +1,5 @@
-use std::io;
+use std::{alloc::Global, io};
 
-use allocator_api2::alloc::Global;
 use fspy_shared::ipc::{
     AccessChannelConf, AccessCloseError, AccessReader, AccessReceiver, AccessSender, PathAccess,
     access_channel,
@@ -105,9 +104,8 @@ impl PathAccessIterable {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{alloc::Global, path::PathBuf};
 
-    use allocator_api2::alloc::Global;
     use fspy_shared::ipc::{IpcStr, TrackingLoss, access_channel};
 
     use super::Tracker;
