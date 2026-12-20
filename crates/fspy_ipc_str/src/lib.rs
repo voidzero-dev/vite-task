@@ -1,5 +1,12 @@
 #![cfg_attr(target_os = "none", no_std)]
 
+#[cfg(feature = "fspy_nostd")]
+extern crate alloc;
+
+#[cfg(feature = "fspy_nostd")]
+use alloc::vec::Vec;
+#[cfg(feature = "fspy_nostd")]
+use core::alloc::Allocator;
 use core::{fmt::Debug, mem::MaybeUninit};
 #[cfg(windows)]
 use std::ffi::OsString;
@@ -12,8 +19,6 @@ use std::os::windows::ffi::OsStringExt as _;
 #[cfg(any(unix, windows))]
 use std::{borrow::Cow, ffi::OsStr};
 
-#[cfg(feature = "fspy_nostd")]
-use allocator_api2::alloc::Allocator;
 #[cfg(any(unix, target_os = "none"))]
 use bstr::BStr;
 use bytemuck::TransparentWrapper;
@@ -127,8 +132,7 @@ impl IpcStr {
     pub fn to_os_c_string_in<A: Allocator>(&self, allocator: A) -> Option<OsCString<Fat, A>> {
         #[cfg(any(unix, target_os = "none"))]
         {
-            let mut units =
-                allocator_api2::vec::Vec::with_capacity_in(self.data.len() + 1, allocator);
+            let mut units = Vec::with_capacity_in(self.data.len() + 1, allocator);
             units.extend_from_slice(&self.data);
             units.push(0);
             OsCString::from_vec_with_nul(units)
@@ -139,7 +143,7 @@ impl IpcStr {
                 return None;
             }
             let len = self.data.len() / 2;
-            let mut units = allocator_api2::vec::Vec::with_capacity_in(len + 1, allocator);
+            let mut units = Vec::with_capacity_in(len + 1, allocator);
             units.resize(len, 0);
             // The destination is aligned `u16` storage; viewing it as bytes
             // sidesteps the source's unspecified alignment (see the field

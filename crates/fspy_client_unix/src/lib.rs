@@ -5,9 +5,8 @@
 
 pub mod convert;
 
-use std::{ffi::OsStr, fmt::Debug, os::unix::ffi::OsStrExt as _, path::Path};
+use std::{alloc::Allocator, ffi::OsStr, fmt::Debug, os::unix::ffi::OsStrExt as _, path::Path};
 
-use allocator_api2::alloc::Allocator;
 use convert::{ToAbsolutePath, ToAccessMode};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_shared::ipc::{AccessMode, AccessSender};

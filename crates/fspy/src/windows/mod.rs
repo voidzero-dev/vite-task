@@ -1,11 +1,11 @@
 use std::{
+    alloc::Global,
     ffi::{CStr, c_char},
     io,
     os::windows::ffi::OsStrExt,
     sync::Arc,
 };
 
-use allocator_api2::alloc::Global;
 use fspy_artifact::{Artifact, artifact};
 use fspy_detours_sys::{
     DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,

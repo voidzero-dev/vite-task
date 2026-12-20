@@ -183,12 +183,12 @@ pub fn unsupported_process_machine(process: BorrowedHandle<'_>) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use std::{
+        alloc::Global,
         ffi::OsString,
         os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _, process::CommandExt as _},
         process::{Child, Command},
     };
 
-    use allocator_api2::alloc::Global;
     use fspy_nostd::{BorrowedHandle, current_process};
     use fspy_nostd_alloc::query_process_image_name_in;
     use winapi::um::winbase::CREATE_SUSPENDED;

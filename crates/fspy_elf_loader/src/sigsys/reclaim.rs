@@ -32,8 +32,9 @@ use super::{Exec, stack, target_filter};
 /// Owns the memory that an exec's arguments point into, such as the arena
 /// they were built in, and frees it when dropped.
 pub struct Scratch {
-    owner: MaybeUninit<[usize; 2]>,
-    drop_owner: unsafe fn(*mut [usize; 2]),
+    // Sized for `bump_scope::Bump` with a pointer-sized base allocator (5 words).
+    owner: MaybeUninit<[usize; 5]>,
+    drop_owner: unsafe fn(*mut [usize; 5]),
 }
 
 impl Scratch {
@@ -45,10 +46,10 @@ impl Scratch {
     /// signal handler: a later trap may drop it on another thread.
     pub unsafe fn new<T: 'static>(owner: T) -> Self {
         const {
-            assert!(size_of::<T>() <= size_of::<[usize; 2]>());
-            assert!(align_of::<T>() <= align_of::<[usize; 2]>());
+            assert!(size_of::<T>() <= size_of::<[usize; 5]>());
+            assert!(align_of::<T>() <= align_of::<[usize; 5]>());
         }
-        let mut storage = MaybeUninit::<[usize; 2]>::uninit();
+        let mut storage = MaybeUninit::<[usize; 5]>::uninit();
         // SAFETY: the assertions above make `storage` fit a `T`.
         unsafe { storage.as_mut_ptr().cast::<T>().write(owner) };
         Self { owner: storage, drop_owner: drop_as::<T> }
@@ -58,7 +59,7 @@ impl Scratch {
 /// # Safety
 ///
 /// `owner` must hold a `T` that is not dropped again.
-unsafe fn drop_as<T>(owner: *mut [usize; 2]) {
+unsafe fn drop_as<T>(owner: *mut [usize; 5]) {
     // SAFETY: the caller passes storage holding a `T`.
     unsafe { owner.cast::<T>().drop_in_place() };
 }

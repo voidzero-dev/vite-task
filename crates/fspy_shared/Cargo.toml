@@ -6,7 +6,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-allocator-api2 = { workspace = true, features = ["alloc"] }
 bytemuck = { workspace = true, features = ["must_cast", "derive"] }
 fspy_ipc_str = { workspace = true, features = ["fspy_nostd"] }
 fspy_nostd = { workspace = true }
