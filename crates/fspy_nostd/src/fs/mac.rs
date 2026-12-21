@@ -91,6 +91,51 @@ pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
     }
 }
 
+/// Gets the caller's access to the file open at `fd`.
+///
+/// This is `fgetattrlist` with `ATTR_CMN_USERACCESS`, which accounts for ACLs
+/// and `noexec` mounts as `access` does, with the effective user and group
+/// IDs. Only the permissions [`AccessFlags`] names are kept.
+///
+/// # Errors
+///
+/// Returns the error reported by `fgetattrlist`.
+pub fn fgetattrlist_user_access(fd: BorrowedFd<'_>) -> Result<AccessFlags> {
+    /// The buffer `fgetattrlist` fills: its length, then the attribute.
+    #[repr(C)]
+    struct UserAccess {
+        length: u32,
+        access: u32,
+    }
+    let mut attributes = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_USERACCESS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut buf = MaybeUninit::<UserAccess>::zeroed();
+    // SAFETY: `fd` remains borrowed, and `attributes` and `buf` are writable
+    // for the call, `buf` for its whole size.
+    let result = unsafe {
+        libc::fgetattrlist(
+            fd.as_raw_fd(),
+            (&raw mut attributes).cast(),
+            buf.as_mut_ptr().cast(),
+            size_of::<UserAccess>(),
+            0,
+        )
+    };
+    if result == -1 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: the buffer started zeroed, and the call wrote both fields.
+    let access = unsafe { buf.assume_init() }.access;
+    Ok(AccessFlags::from_bits_truncate(access))
+}
+
 /// Gets the path associated with `fd`.
 ///
 /// `F_GETPATH` writes a NUL-terminated path into its `MAXPATHLEN` buffer but

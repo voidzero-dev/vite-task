@@ -9,7 +9,7 @@ pub use super::linux::{clear_close_on_exec, readlinkat};
 #[cfg(target_os = "macos")]
 use super::mac as imp;
 #[cfg(target_os = "macos")]
-pub use super::mac::fcntl_getpath;
+pub use super::mac::{fcntl_getpath, fgetattrlist_user_access};
 use crate::{BorrowedFd, CStr, Fat, OwnedFd, Result};
 
 type ModeBits = imp::ModeBits;

@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 use core::{alloc::Allocator, mem::replace};
 
+#[cfg(target_os = "macos")]
+use fspy_nostd::fs::fgetattrlist_user_access;
 use fspy_nostd::{
     BorrowedFd, CWD, Error, Fat, OwnedFd, Result,
     fs::{AccessFlags, Mode, OFlags, faccessat, fstat, openat},
@@ -14,6 +16,9 @@ use crate::which::which;
 
 /// The `PATH` that libc's exec family searches when `PATH` is unset:
 /// macOS's `_PATH_DEFPATH`.
+#[cfg(test)]
+mod tests;
+
 #[cfg(target_os = "macos")]
 const DEFAULT_PATH: &[u8] = b"/usr/bin:/bin";
 
@@ -92,14 +97,39 @@ pub fn c_path<A: Allocator>(path: &[u8], allocator: A) -> Result<CString<Fat, A>
     CString::new_in(path, allocator).ok_or(Error::INVAL)
 }
 
-/// Opens `path`, a file an exec runs, after checking it as exec does.
-fn open_executable<A: Allocator>(
+/// Fails with `EACCES` unless the file open at `fd` may be executed,
+/// counting ACLs and `noexec` mounts as exec does. It checks the open file,
+/// not what its path leads to by now.
+#[cfg(any(target_os = "linux", target_os = "none"))]
+fn check_executable<A: Allocator + Clone>(fd: BorrowedFd<'_>, allocator: A) -> Result<()> {
+    // `/proc/thread-self/fd/<fd>` leads to the open file itself, wherever
+    // its path now leads. `thread-self`, not `self`: a thread may have a
+    // descriptor table of its own.
+    let mut path = Vec::new_in(allocator.clone());
+    path.extend_from_slice(b"/proc/thread-self/fd/");
+    path.extend_from_slice(itoa::Buffer::new().format(fd.as_raw_fd()).as_bytes());
+    faccessat(CWD, c_path(&path, allocator)?.as_c_str(), AccessFlags::X_OK)
+}
+
+/// Fails with `EACCES` unless the file open at `fd` may be executed,
+/// counting ACLs and `noexec` mounts as exec does. It checks the open file,
+/// not what its path leads to by now.
+#[cfg(target_os = "macos")]
+fn check_executable<A: Allocator + Clone>(fd: BorrowedFd<'_>, _allocator: A) -> Result<()> {
+    if fgetattrlist_user_access(fd)?.contains(AccessFlags::X_OK) {
+        Ok(())
+    } else {
+        Err(Error::ACCES)
+    }
+}
+
+/// Opens `path`, a file an exec runs, and checks it as exec does.
+fn open_executable<A: Allocator + Clone>(
     cwd: BorrowedFd<'_>,
     path: &[u8],
     allocator: A,
 ) -> Result<OwnedFd> {
-    let path = c_path(path, allocator)?;
-    faccessat(cwd, path.as_c_str(), AccessFlags::X_OK)?;
+    let path = c_path(path, allocator.clone())?;
     // `NONBLOCK` keeps a FIFO from blocking the open until a writer comes.
     let fd = openat(
         cwd,
@@ -112,6 +142,7 @@ fn open_executable<A: Allocator>(
     if !fstat(fd.as_fd())?.is_file {
         return Err(Error::ACCES);
     }
+    check_executable(fd.as_fd(), allocator)?;
     Ok(fd)
 }
 
