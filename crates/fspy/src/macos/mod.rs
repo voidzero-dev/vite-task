@@ -64,7 +64,8 @@ impl SpyImpl {
     }
 
     pub(crate) fn spawn(&self, mut command: Command) -> Result<(Child, Tracker), SpawnError> {
-        let tracker = Tracker::new().map_err(SpawnError::ChannelCreation)?;
+        let tracker = Tracker::new(command.get_access_buffer_capacity())
+            .map_err(SpawnError::ChannelCreation)?;
 
         let payload = Payload {
             ipc_channel_conf: tracker.conf(),

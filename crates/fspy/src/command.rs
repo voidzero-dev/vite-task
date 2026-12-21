@@ -10,7 +10,7 @@ use std::{
 use fspy_exec::Exec;
 use tokio::process::{Child, Command as TokioCommand};
 
-use crate::{SPY_IMPL, Tracker, error::SpawnError};
+use crate::{SPY_IMPL, Tracker, error::SpawnError, ipc::DEFAULT_ACCESS_BUFFER_CAPACITY};
 
 /// Whether two environment variable names name the same variable: ASCII
 /// letters ignore case on Windows, and names compare exactly elsewhere.
@@ -35,6 +35,8 @@ pub struct Command {
     stderr: Option<Stdio>,
     stdout: Option<Stdio>,
     stdin: Option<Stdio>,
+
+    access_buffer_capacity: usize,
 }
 
 impl Command {
@@ -52,6 +54,7 @@ impl Command {
             stderr: None,
             stdout: None,
             stdin: None,
+            access_buffer_capacity: DEFAULT_ACCESS_BUFFER_CAPACITY,
         }
     }
 
@@ -60,6 +63,11 @@ impl Command {
     #[cfg(target_os = "linux")]
     pub(crate) fn get_current_dir(&self) -> Option<&Path> {
         self.cwd.as_deref()
+    }
+
+    /// The size of the buffer the run records its file accesses in.
+    pub(crate) const fn get_access_buffer_capacity(&self) -> usize {
+        self.access_buffer_capacity
     }
 
     #[cfg(unix)]
@@ -159,6 +167,24 @@ impl Command {
         S: AsRef<OsStr>,
     {
         self.args.extend(args.into_iter().map(|arg| arg.as_ref().to_os_string()));
+        self
+    }
+
+    /// Sets the size, in bytes, of the buffer the program and its descendants
+    /// record their file accesses in. The default is 4 GiB, enough for tens
+    /// of millions of accesses.
+    ///
+    /// The buffer is reserved address space, and only the part that records
+    /// land in becomes memory. When a run records more than fits, the program
+    /// keeps running, and [`Tracker::finish`] returns
+    /// [`TrackingIncomplete::ChannelCapacityExceeded`](crate::TrackingIncomplete::ChannelCapacityExceeded)
+    /// instead of the accesses.
+    ///
+    /// [`Self::spawn`] fails with [`SpawnError::ChannelCreation`] when the
+    /// buffer has no room for the table that indexes the records, which
+    /// takes 512 MiB of it.
+    pub const fn access_buffer_capacity(&mut self, bytes: usize) -> &mut Self {
+        self.access_buffer_capacity = bytes;
         self
     }
 
