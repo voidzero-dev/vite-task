@@ -24,6 +24,7 @@ impl Error {
     pub const BADF: Self = Self(errno::BADF);
     pub const INTR: Self = Self(errno::INTR);
     pub const INVAL: Self = Self(errno::INVAL);
+    pub const LOOP: Self = Self(errno::LOOP);
     pub const NAMETOOLONG: Self = Self(errno::NAMETOOLONG);
     pub const NOENT: Self = Self(errno::NOENT);
     pub const NOEXEC: Self = Self(errno::NOEXEC);
@@ -31,6 +32,8 @@ impl Error {
     pub const NOTDIR: Self = Self(errno::NOTDIR);
     pub const OVERFLOW: Self = Self(errno::OVERFLOW);
     pub const RANGE: Self = Self(errno::RANGE);
+    pub const TOOBIG: Self = Self(errno::TOOBIG);
+    pub const TXTBSY: Self = Self(errno::TXTBSY);
 
     /// Creates an error from a raw errno value.
     #[must_use]
@@ -104,6 +107,7 @@ mod errno {
     pub const BADF: i32 = linux_raw_sys::errno::EBADF.cast_signed();
     pub const INTR: i32 = linux_raw_sys::errno::EINTR.cast_signed();
     pub const INVAL: i32 = linux_raw_sys::errno::EINVAL.cast_signed();
+    pub const LOOP: i32 = linux_raw_sys::errno::ELOOP.cast_signed();
     pub const NAMETOOLONG: i32 = linux_raw_sys::errno::ENAMETOOLONG.cast_signed();
     pub const NOMEM: i32 = linux_raw_sys::errno::ENOMEM.cast_signed();
     pub const NOENT: i32 = linux_raw_sys::errno::ENOENT.cast_signed();
@@ -111,6 +115,8 @@ mod errno {
     pub const NOTDIR: i32 = linux_raw_sys::errno::ENOTDIR.cast_signed();
     pub const OVERFLOW: i32 = linux_raw_sys::errno::EOVERFLOW.cast_signed();
     pub const RANGE: i32 = linux_raw_sys::errno::ERANGE.cast_signed();
+    pub const TOOBIG: i32 = linux_raw_sys::errno::E2BIG.cast_signed();
+    pub const TXTBSY: i32 = linux_raw_sys::errno::ETXTBSY.cast_signed();
 }
 
 #[cfg(target_os = "macos")]
@@ -119,6 +125,7 @@ mod errno {
     pub const BADF: i32 = libc::EBADF;
     pub const INTR: i32 = libc::EINTR;
     pub const INVAL: i32 = libc::EINVAL;
+    pub const LOOP: i32 = libc::ELOOP;
     pub const NAMETOOLONG: i32 = libc::ENAMETOOLONG;
     pub const NOMEM: i32 = libc::ENOMEM;
     pub const NOENT: i32 = libc::ENOENT;
@@ -126,6 +133,8 @@ mod errno {
     pub const NOTDIR: i32 = libc::ENOTDIR;
     pub const OVERFLOW: i32 = libc::EOVERFLOW;
     pub const RANGE: i32 = libc::ERANGE;
+    pub const TOOBIG: i32 = libc::E2BIG;
+    pub const TXTBSY: i32 = libc::ETXTBSY;
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

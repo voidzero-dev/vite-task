@@ -62,10 +62,12 @@ bitflags! {
     }
 }
 
-/// Metadata used by fspy's shared-memory backing files.
+/// Metadata of an open file.
 #[derive(Clone, Copy, Debug)]
 pub struct Stat {
     pub st_size: i64,
+    /// Whether the file is a regular file (`S_ISREG`).
+    pub is_file: bool,
 }
 
 /// The platform's maximum pathname size, including the terminating NUL.

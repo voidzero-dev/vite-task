@@ -5,7 +5,7 @@ Decides what an exec call does before the new program runs: which file runs, wit
 ## Scope
 
 - **Linux: what the kernel's `execve` / `execveat` would do**, up to the kernel's point of no return. fspy never lets the kernel exec a tracked program. It execs the freestanding launcher ([`fspy_preload_linux`](../fspy_preload_linux/README.md)) instead, which loads the program itself. So the kernel never runs these checks on the program, and an error found after the launcher starts can no longer reach the caller: it ends the process instead. `Exec::resolve` must therefore return the errno the kernel's exec would return. That covers exec permission, `#!` handling as in `binfmt_script`, and the ELF checks `binfmt_elf` makes before the point of no return that real programs fail, such as a missing ELF interpreter. `PATH` is not searched on Linux: libc or the shell searches it before the `execve` that fspy traps, and moves on to the next entry based on the errno this crate returns.
-- **macOS: what libc's exec family and `posix_spawn` would do**, including the `PATH` search of the `p` variants. The real exec still runs afterwards and reports its own errors.
+- **macOS: what libc's exec family and `posix_spawn` would do**, including the `PATH` search of the `p` variants. Like libc, which calls `execve` on each `PATH` candidate in turn, the search resolves each candidate fully and moves on to the next entry after the errnos Apple's libc moves on after. The real exec still runs afterwards and reports its own errors.
 
 When an exec under fspy resolves or fails differently from the same exec untracked, fix it here. Launch sites (`fspy`'s spawn, the Linux launcher's `SIGSYS` exec handler, the macOS preload) call `Exec::resolve` and must not add their own checks.
 
@@ -14,7 +14,8 @@ When an exec under fspy resolves or fails differently from the same exec untrack
 ## Limitations
 
 - `binfmt_misc` handlers are not modelled. A file only such a handler could run fails with `ENOEXEC`. Support would belong in this crate.
-- On Linux, a `#!` interpreter is not checked the way the kernel checks it. One that is not executable or not a regular file is still run or fails with another errno, where the kernel fails with `EACCES`, and one that is itself a `#!` script fails with `ENOEXEC`, where the kernel runs it.
+- A `#!` interpreter is only checked for being found and executable. One that is not a regular file is still run or fails with another errno on Linux, where the kernel fails with `EACCES`, and ends a `PATH` search on macOS, where libc moves on. On Linux, one that is itself a `#!` script fails with `ENOEXEC`, where the kernel runs it.
+- On macOS, a file the kernel refuses with `ENOEXEC`, such as a script without `#!`, is not run with `/bin/sh` as `execvp` and `posix_spawnp` run it. This crate doesn't check Mach-O headers, so it only sees `ENOEXEC` for a malformed `#!` line.
 - On Linux, only files the launcher can load succeed: native little-endian ELF64 `ET_EXEC` or `ET_DYN`, or a `#!` script whose interpreter is one. Others, such as 32-bit compat binaries, fail with `ENOEXEC`.
 - On Linux, the launcher reads the program to load it, so a program that is executable but not readable fails with `EACCES`, where the kernel, which needs only exec permission, runs it.
 - On Linux, an ELF interpreter is only checked for being found and executable. If the launcher then cannot load it, the process ends instead of the exec failing. That happens when the interpreter is not a regular file (the kernel fails with `EACCES`; a FIFO blocks the launcher), is not an ELF file for this architecture (`ELIBBAD`), or is not readable (the kernel runs it).
