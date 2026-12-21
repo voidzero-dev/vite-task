@@ -32,12 +32,12 @@ impl Tokens {
 /// - Ctrl-C cancels the root scope's `stop`, through the interrupt token it
 ///   is a child of, and leaves `kill` alone: the running processes have
 ///   received the interrupt themselves and may exit gracefully.
-/// - A failing task cancels both tokens of its scope's `fail_target`, if it
-///   has one. A scope that doesn't bail (`--no-bail`) has none, so the
-///   failure only keeps the failed node's dependents from starting. A
-///   bailing scope targets its parent's target if the parent bails too, and
-///   itself otherwise, so a failure stops the outermost run of bailing
-///   levels that it is nested in.
+/// - A failing task cancels its scope's `fail_target`, both `kill` and
+///   `stop`, unless the scope has already stopped. A scope run with
+///   `--no-bail` has no target, so a failure there only keeps the failed
+///   node's dependents from starting. A bailing scope uses its parent's
+///   target when the parent bails too, and itself otherwise. A failure
+///   therefore stops the outermost of the nested bailing scopes it is in.
 ///
 /// Failures are reported up as return values and acted on by the graph that
 /// owns the failed node, so nothing below a graph cancels its scope.
@@ -73,6 +73,9 @@ impl CancelScope {
 
     /// Acts on a task failing in this scope.
     pub fn fail(&self) {
+        if self.is_stopped() {
+            return;
+        }
         if let Some(target) = &self.fail_target {
             target.cancel();
         }
