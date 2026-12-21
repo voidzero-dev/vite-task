@@ -133,7 +133,9 @@ pub fn channel<P: ChannelProtocol, A: Allocator>(
     capacity: usize,
     allocator: A,
 ) -> io::Result<Receiver<P, A>> {
-    let shm_c_path = os_c_string(shm_backing_path()?.as_os_str(), allocator)?;
+    let shm_path = shm_backing_path()?;
+    let shm_id = Box::<IpcStr>::from(shm_path.as_os_str());
+    let shm_c_path = os_c_string(shm_path.as_os_str(), allocator)?;
     let handle =
         fspy_shm::create(shm_c_path.as_c_str().as_thin(), capacity).map_err(shm_error_to_io)?;
     // The keeper exists from here on, so every error path below cleans up.
@@ -152,7 +154,7 @@ pub fn channel<P: ChannelProtocol, A: Allocator>(
         ));
     }
 
-    Ok(Receiver { keeper, handle, mapping, _protocol: PhantomData })
+    Ok(Receiver { keeper, shm_id, handle, mapping, _protocol: PhantomData })
 }
 
 /// Encodes `path` as an owned NUL-terminated platform C string.
@@ -443,6 +445,8 @@ pub struct Receiver<P, A: Allocator> {
     /// Keeps the shared memory's backing file alive for as long as senders
     /// may attach.
     keeper: ShmKeeper<A>,
+    /// The backing file's path as [`ChannelConf::shm_id`] carries it.
+    shm_id: Box<IpcStr>,
     /// Maps the region again for senders in this process.
     handle: ShmHandle,
     mapping: Mapping,
@@ -466,10 +470,7 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
     /// [`ChannelConf::sender`], borrowing this receiver's storage.
     #[must_use]
     pub fn conf(&self) -> ChannelConf<'_, P> {
-        ChannelConf {
-            shm_id: IpcStr::from_os_c_str(self.keeper.path.as_c_str()),
-            _protocol: PhantomData,
-        }
+        ChannelConf { shm_id: &self.shm_id, _protocol: PhantomData }
     }
 
     /// Creates a sender in this process.
@@ -520,7 +521,7 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
     /// When the region cannot hold the protocol, which [`channel`] proved
     /// it could before any sender saw it.
     pub fn close(self) -> Result<RecordReader<P>, CloseError<P>> {
-        let Self { keeper, handle, mapping, _protocol } = self;
+        let Self { keeper, shm_id: _, handle, mapping, _protocol } = self;
         drop(handle);
         // SAFETY: `mapping` was created zero-initialized by `channel`, its
         // address is stable and independently owned, and all attached
@@ -683,17 +684,12 @@ mod tests {
     async fn sender_round_trips_records() {
         let receiver = channel::<AccessProtocol, _>(CAPACITY, Global).unwrap();
         let sender = receiver.conf().sender(Global).unwrap();
-        // A record path carries the platform's own string form: bytes on
-        // unix, UTF-16 on Windows.
         #[cfg(unix)]
         let owned = ["/tmp/one", "/tmp/two/three"];
         #[cfg(windows)]
-        let owned = [r"C:\tmp\one", r"C:\tmp\two\three"]
-            .map(|path| path.encode_utf16().collect::<Vec<_>>());
-        #[cfg(unix)]
-        let paths = owned.map(<&IpcPath>::from);
-        #[cfg(windows)]
-        let paths = [IpcPath::from_wide(&owned[0]), IpcPath::from_wide(&owned[1])];
+        let owned = [r"C:\tmp\one", r"C:\tmp\two\three"];
+        let owned = owned.map(Box::<IpcStr>::from);
+        let paths = [IpcPath::from_ipc_str(&owned[0]), IpcPath::from_ipc_str(&owned[1])];
 
         for path in paths {
             sender.send(&PathAccess::Read(path));

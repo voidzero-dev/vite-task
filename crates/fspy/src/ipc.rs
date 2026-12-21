@@ -116,14 +116,12 @@ mod tests {
         let receiver = access_channel(1 << 30, Global).unwrap();
         let sender = receiver.sender().unwrap();
 
-        #[cfg(unix)]
-        let raw = b"/usr/bin/esbuild";
-        #[cfg(unix)]
-        let program = IpcStr::from_bytes(raw);
-        #[cfg(windows)]
-        let raw: Vec<u16> = r"C:\tools\esbuild.exe".encode_utf16().collect();
-        #[cfg(windows)]
-        let program = IpcStr::from_wide(&raw);
+        let program = Box::<IpcStr>::from(if cfg!(windows) {
+            r"C:\tools\esbuild.exe"
+        } else {
+            "/usr/bin/esbuild"
+        });
+        let program = &*program;
 
         sender.report_loss(&TrackingLoss::SeccompInstallFailed { program, errno: 1 });
         drop(sender);
@@ -144,14 +142,12 @@ mod tests {
         let receiver = access_channel(1 << 30, Global).unwrap();
         let sender = receiver.sender().unwrap();
 
-        #[cfg(unix)]
-        let raw = b"/windows/syswow64/cmd.exe";
-        #[cfg(unix)]
-        let program = IpcStr::from_bytes(raw);
-        #[cfg(windows)]
-        let raw: Vec<u16> = r"C:\Windows\SysWOW64\cmd.exe".encode_utf16().collect();
-        #[cfg(windows)]
-        let program = IpcStr::from_wide(&raw);
+        let program = Box::<IpcStr>::from(if cfg!(windows) {
+            r"C:\Windows\SysWOW64\cmd.exe"
+        } else {
+            "/windows/syswow64/cmd.exe"
+        });
+        let program = &*program;
 
         sender.report_loss(&TrackingLoss::UnsupportedProcessArchitecture {
             program: Some(program),
