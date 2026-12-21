@@ -50,9 +50,9 @@ pub struct SpyImpl {
 
 impl SpyImpl {
     /// Initialize the fs access spy by writing the launcher on disk, in the
-    /// current user's own `vp_run` folder in the system temp dir.
+    /// current user's own `fspy` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
-        let launcher_path = LAUNCHER.materialize().executable().at_user_temp_dir("vp_run")?;
+        let launcher_path = LAUNCHER.materialize().executable().at_user_temp_dir("fspy")?;
         // Tracked processes exec the launcher by this path from any directory.
         Ok(Self { launcher_path: std::path::absolute(launcher_path.as_path())? })
     }

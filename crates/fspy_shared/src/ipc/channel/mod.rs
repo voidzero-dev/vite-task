@@ -60,7 +60,7 @@ pub trait ChannelProtocol {
 /// would belong to whichever user created it first and block everyone else;
 /// uniquely named `0o600` files in the sticky-bit temp directory avoid that.
 #[cfg(not(target_os = "none"))]
-const SHM_BACKING_PREFIX: &str = "vite-task-fspy-";
+const SHM_BACKING_PREFIX: &str = "fspy-";
 
 /// Descriptor slots in every channel, one per record.
 ///
