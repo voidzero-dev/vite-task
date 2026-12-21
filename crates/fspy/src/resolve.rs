@@ -69,8 +69,11 @@ impl Sys for ProgramSearch<'_> {
         Ok(self.cwd.to_owned())
     }
 
+    /// The home folder variable, unless it is empty, which
+    /// `std::env::home_dir` treats as unset too. `which` would otherwise
+    /// expand `~/bin` in `PATH` to `bin` in the working directory.
     fn home_dir(&self) -> Option<PathBuf> {
-        self.env(HOME_ENV_NAME).map(PathBuf::from)
+        self.env(HOME_ENV_NAME).filter(|home| !home.is_empty()).map(PathBuf::from)
     }
 
     fn env_split_paths(&self, paths: &OsStr) -> Vec<PathBuf> {
