@@ -6,7 +6,7 @@ use std::{
     fmt::{Debug, Display},
     hash::Hash,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -206,6 +206,21 @@ impl AbsolutePath {
     /// Returns true if `self` ends with `path`.
     pub fn ends_with<P: AsRef<Path>>(&self, path: P) -> bool {
         self.0.ends_with(path.as_ref())
+    }
+
+    /// Whether [`clean`](Self::clean) would keep the path's components as they
+    /// are.
+    ///
+    /// A path with a `.` or `..` component isn't clean. On Windows, neither is
+    /// one with a component that reads as more than a name on its own, like the
+    /// second `C:` in `C:\a\C:\b`: cleaning starts the path over from there.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.0.components().all(|component| match component {
+            Component::CurDir | Component::ParentDir => false,
+            Component::Normal(name) => Path::new(name).components().eq([component]),
+            Component::Prefix(_) | Component::RootDir => true,
+        })
     }
 
     /// Lexically normalizes the path by resolving `.` and `..` components
@@ -498,6 +513,24 @@ mod tests {
         assert_eq!(abs_path_with_extension.as_path().as_os_str(), "C:\\home\\foo\\bar.tgz");
         // abs_path is not changed
         assert_eq!(abs_path.as_path().as_os_str(), "C:\\home\\foo\\bar");
+    }
+
+    #[test]
+    fn is_clean() {
+        let is_clean = |path: &str| AbsolutePath::new(Path::new(path)).unwrap().is_clean();
+        #[cfg(not(windows))]
+        let (clean, unclean) = (["/a/b", "/a//b/", "/a/C:/b"], ["/a/../b", "/a/b/.."]);
+        #[cfg(windows)]
+        let (clean, unclean) = (
+            [r"C:\a\b", r"\\?\C:\a\b"],
+            [r"C:\a\..\b", r"\\?\C:\a\..\b", r"\\?\C:\a\.\b", r"C:\a\C:\b", r"\\?\C:\a\C:\b"],
+        );
+        for path in clean {
+            assert!(is_clean(path), "{path}");
+        }
+        for path in unclean {
+            assert!(!is_clean(path), "{path}");
+        }
     }
 
     #[test]
