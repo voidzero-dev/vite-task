@@ -94,3 +94,16 @@ async fn moves_on_after_a_directory() -> anyhow::Result<()> {
     assert_includes(&accesses, &tool, PathAccess::Read);
     Ok(())
 }
+
+/// Exec fails with `EACCES`, without waiting for a writer.
+#[test(tokio::test)]
+async fn moves_on_after_a_fifo() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (first, path) = path_dirs(dir.path())?;
+    let tool = first.join("tool");
+    nix::unistd::mkfifo(&tool, nix::sys::stat::Mode::S_IRWXU)?;
+
+    let accesses = spawn_tool(path).await?;
+    assert_includes(&accesses, &tool, PathAccess::Read);
+    Ok(())
+}
