@@ -10,14 +10,17 @@ use std::{
 use fspy_exec::Exec;
 use tokio::process::{Child, Command as TokioCommand};
 
-use crate::{SPY_IMPL, Tracker, error::SpawnError, ipc::DEFAULT_ACCESS_BUFFER_CAPACITY};
+use crate::{
+    SPY_IMPL, Tracker, error::SpawnError, ipc::DEFAULT_ACCESS_BUFFER_CAPACITY,
+    resolve::ProgramSearch,
+};
 
 /// Whether two environment variable names name the same variable: ASCII
 /// letters ignore case on Windows, and names compare exactly elsewhere.
 ///
 /// Windows ignores the case of non-ASCII letters too, but this compares them
 /// exactly.
-fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
+pub fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
@@ -63,11 +66,6 @@ impl Command {
     #[cfg(target_os = "linux")]
     pub(crate) fn get_current_dir(&self) -> Option<&Path> {
         self.cwd.as_deref()
-    }
-
-    /// The size of the buffer the run records its file accesses in.
-    pub(crate) const fn get_access_buffer_capacity(&self) -> usize {
-        self.access_buffer_capacity
     }
 
     #[cfg(unix)]
@@ -208,29 +206,30 @@ impl Command {
         if crate::os_impl::is_traced_by_outer_fspy() {
             return Err(SpawnError::AlreadyTraced);
         }
-        self.resolve_program()?;
-        SPY_IMPL.spawn(self)
+        let tracker =
+            Tracker::new(self.access_buffer_capacity).map_err(SpawnError::ChannelCreation)?;
+        self.resolve_program(&tracker)?;
+        SPY_IMPL.spawn(self, tracker)
     }
 
-    /// Resolves the program name to a full path using `PATH` and the
-    /// working directory.
-    fn resolve_program(&mut self) -> Result<(), SpawnError> {
-        let path_env = self
-            .envs
-            .iter()
-            .find(|(name, _)| env_name_eq(name, OsStr::new("PATH")))
-            .map(|(_, value)| value.as_os_str());
-
+    /// Resolves the program name to a full path using the command's `PATH`
+    /// and working directory, recording in `tracker` every path the search
+    /// looks at.
+    fn resolve_program(&mut self, tracker: &Tracker) -> Result<(), SpawnError> {
         let cwd = self
             .cwd
             .clone()
             .unwrap_or_else(|| std::env::current_dir().expect("failed to get current dir"));
-        self.program = which::which_in(self.program.as_os_str(), path_env, &cwd)
-            .map_err(|err| SpawnError::Which {
+        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
+        let search = ProgramSearch { envs: &self.envs, cwd: &cwd, sender: &sender };
+        let program = which::WhichConfig::new_with_sys(&search)
+            .binary_name(self.program.clone())
+            .first_result();
+        self.program = program
+            .map_err(|_| SpawnError::ProgramNotFound {
                 program: self.program.clone(),
-                path: path_env.map(OsStr::to_owned),
-                cwd,
-                cause: err,
+                path: which::sys::Sys::env_path(&search),
+                cwd: search.cwd.to_owned(),
             })?
             .into_os_string();
         Ok(())
