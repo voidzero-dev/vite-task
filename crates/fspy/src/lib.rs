@@ -15,6 +15,7 @@ mod os_impl;
 mod os_impl;
 
 mod command;
+mod resolve;
 
 use std::sync::LazyLock;
 

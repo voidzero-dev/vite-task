@@ -59,10 +59,12 @@ impl SpyImpl {
         Ok(Self { ansi_dll_path_with_nul: ansi_dll_path_with_nul.into() })
     }
 
-    pub(crate) fn spawn(&self, mut command: Command) -> Result<(Child, Tracker), SpawnError> {
+    pub(crate) fn spawn(
+        &self,
+        mut command: Command,
+        tracker: Tracker,
+    ) -> Result<(Child, Tracker), SpawnError> {
         let ansi_dll_path_with_nul = &self.ansi_dll_path_with_nul;
-        let tracker = Tracker::new(command.get_access_buffer_capacity())
-            .map_err(SpawnError::ChannelCreation)?;
         command.env("FSPY", "1");
 
         let mut command = command.into_tokio_command();
