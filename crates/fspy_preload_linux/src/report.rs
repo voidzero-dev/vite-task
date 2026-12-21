@@ -1,8 +1,8 @@
 //! Reports the paths that trapped file-system syscalls access.
 
-use core::ptr::with_exposed_provenance;
+use alloc::vec::Vec;
+use core::{alloc::Allocator, ptr::with_exposed_provenance};
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_nostd::{CStr, CWD, Thin};
 use fspy_nostd_alloc::{CString, pooled_bump};
 use fspy_shared::ipc::{AccessMode, IpcPath};

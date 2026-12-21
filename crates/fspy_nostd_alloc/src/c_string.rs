@@ -1,6 +1,6 @@
-use core::{mem::MaybeUninit, ptr, slice};
+use alloc::{boxed::Box, vec::Vec};
+use core::{alloc::Allocator, mem::MaybeUninit, ptr, slice};
 
-use allocator_api2::{alloc::Allocator, boxed::Box, vec::Vec};
 use fspy_nostd::{CStr, CStrUnit, Fat, Thin};
 
 /// An allocator-backed owned C string.
@@ -54,7 +54,7 @@ impl<A: Allocator, U: CStrUnit> CString<Fat, A, U> {
     pub unsafe fn from_vec_with_nul_unchecked(units: Vec<U, A>) -> Self {
         // SAFETY: upheld by the caller.
         let repr = unsafe { CStr::<Fat, U>::from_units_with_nul_unchecked(&units) }.into_repr();
-        let (units, _len, capacity, allocator) = units.into_raw_parts_with_alloc();
+        let (units, _len, capacity, allocator) = units.into_raw_parts_with_allocator();
         let units = ptr::slice_from_raw_parts_mut(units.cast::<MaybeUninit<U>>(), capacity);
 
         Self {
@@ -150,7 +150,8 @@ impl<A: Allocator, U: CStrUnit> CString<Fat, A, U> {
 
 #[cfg(test)]
 mod tests {
-    use allocator_api2::alloc::Global;
+    use alloc::alloc::Global;
+
     use fspy_nostd::Fat;
 
     use super::CString;

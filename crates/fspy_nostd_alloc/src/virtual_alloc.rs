@@ -1,8 +1,10 @@
 //! Page-granularity allocator backed by private virtual-memory regions.
 
-use core::{alloc::Layout, ptr::NonNull};
+use core::{
+    alloc::{AllocError, Allocator, Layout},
+    ptr::NonNull,
+};
 
-use allocator_api2::alloc::{AllocError, Allocator};
 use fspy_nostd::mm::{AllocationType, PageProtection, virtual_alloc, virtual_free};
 
 /// The Windows page size on every supported architecture.

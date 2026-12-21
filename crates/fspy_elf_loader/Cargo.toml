@@ -8,7 +8,6 @@ publish.workspace = true
 rust-version.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
-allocator-api2 = { workspace = true, features = ["alloc"] }
 elf = { workspace = true }
 fspy_nostd = { workspace = true }
 linux-raw-sys = { workspace = true, features = [

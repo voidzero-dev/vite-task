@@ -12,8 +12,8 @@ use document::{
     Baseline, Cache, Change, Changed, CommandStep, Fingerprint, Hit, HowChanged, NestedStep,
     Outputs, PathFingerprint, PlanTask, RunPlan, Setting, Step, Unlisted,
 };
+use fspy_artifact::{Artifact, artifact};
 use rustc_hash::{FxHashMap, FxHashSet};
-use vt_materialized_artifact::{Artifact, artifact};
 use vt_path::AbsolutePath;
 use vt_plan::{
     ExecutionGraph, ExecutionItem, ExecutionItemDisplay, ExecutionItemKind, LeafExecutionKind,
@@ -57,7 +57,12 @@ impl JsonReporterBuilder {
             schema,
             version: Version,
             // `clean` drops a trailing separator, which a workspace root found from such a cwd keeps.
-            workspace_root: Arc::from(workspace_path.clean().as_absolute_path()),
+            workspace_root: Arc::from(
+                workspace_path
+                    .clean()
+                    .unwrap_or_else(|| workspace_path.to_absolute_path_buf())
+                    .as_absolute_path(),
+            ),
             plan,
         };
         Self(JsonGraphReporter {

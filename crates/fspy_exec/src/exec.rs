@@ -1,6 +1,6 @@
-use core::mem::replace;
+use alloc::vec::Vec;
+use core::{alloc::Allocator, mem::replace};
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use bstr::ByteSlice;
 use fspy_nostd::{
     BorrowedFd, CWD, Error, Fat, Result,

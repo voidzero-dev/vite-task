@@ -423,21 +423,15 @@ dependencies = [
 
 [[package]]
 name = "bump-scope"
-version = "2.3.3"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4747cadbe8ffeff2a58cb86bcb35f9ec490f2329e12a88a696bccfd3dc97bf4d"
-dependencies = [
- "allocator-api2",
-]
+checksum = "62a5e265e88c8446c6dbb4ffae9e7466cd3bf2867c94a844323d792dabcde2ea"
 
 [[package]]
 name = "bumpalo"
 version = "3.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5dd9dc738b7a8311c7ade152424974d8115f2cdad61e8dab8dac9f2362298510"
-dependencies = [
- "allocator-api2",
-]
 
 [[package]]
 name = "bytemuck"
@@ -1485,12 +1479,12 @@ dependencies = [
 name = "fspy"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
- "bumpalo",
+ "bump-scope",
  "csv-async",
  "ctor",
  "flate2",
+ "fspy_artifact",
  "fspy_detours_sys",
  "fspy_exec",
  "fspy_nostd",
@@ -1500,13 +1494,14 @@ dependencies = [
  "fspy_preload_windows",
  "fspy_shared",
  "fspy_shared_unix",
+ "fspy_subprocess_test",
  "fspy_test_bin",
  "libc",
  "linux-raw-sys 0.12.1",
  "nix 0.32.0",
  "ntapi",
  "ntest",
- "rustc-hash",
+ "omnipath",
  "sha2 0.11.0",
  "syscalls",
  "tar",
@@ -1514,13 +1509,19 @@ dependencies = [
  "test-log",
  "thiserror 2.0.21",
  "tokio",
- "vt_casefold",
- "vt_materialized_artifact",
- "vt_subprocess_test",
  "which",
  "winapi",
  "wincode",
  "winsafe 0.0.29",
+]
+
+[[package]]
+name = "fspy_artifact"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1547,7 +1548,6 @@ version = "0.0.0"
 name = "fspy_client_unix"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
  "bstr",
  "fspy_exec",
@@ -1574,6 +1574,7 @@ name = "fspy_e2e"
 version = "0.0.0"
 dependencies = [
  "fspy",
+ "omnipath",
  "rustc-hash",
  "serde",
  "tokio",
@@ -1584,7 +1585,6 @@ dependencies = [
 name = "fspy_elf_loader"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "elf",
  "fspy_nostd",
  "linux-raw-sys 0.12.1",
@@ -1617,13 +1617,23 @@ dependencies = [
 name = "fspy_exec"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "bstr",
  "elf",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "libc",
  "tempfile",
+]
+
+[[package]]
+name = "fspy_ipc_str"
+version = "0.0.0"
+dependencies = [
+ "bstr",
+ "fspy_nostd",
+ "fspy_nostd_alloc",
+ "ref-cast",
+ "wincode",
 ]
 
 [[package]]
@@ -1645,7 +1655,6 @@ dependencies = [
 name = "fspy_nostd_alloc"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "bump-scope",
  "fspy_nostd",
  "tempfile",
@@ -1655,7 +1664,6 @@ dependencies = [
 name = "fspy_preload_linux"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "fspy_elf_loader",
  "fspy_exec",
  "fspy_nostd",
@@ -1671,7 +1679,6 @@ dependencies = [
 name = "fspy_preload_macos"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "ctor",
  "fspy_client_unix",
  "fspy_exec",
@@ -1687,7 +1694,6 @@ dependencies = [
 name = "fspy_preload_windows"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "constcat",
  "fspy_detours_sys",
  "fspy_nostd",
@@ -1705,23 +1711,20 @@ dependencies = [
 name = "fspy_shared"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "assert2",
  "bstr",
- "bumpalo",
  "bytemuck",
  "ctor",
+ "fspy_ipc_str",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_shm",
+ "fspy_subprocess_test",
  "omnipath",
  "rustc-hash",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
- "vt_ipc_str",
- "vt_path",
- "vt_subprocess_test",
  "winapi",
  "wincode",
 ]
@@ -1730,7 +1733,6 @@ dependencies = [
 name = "fspy_shared_unix"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
  "base64 0.23.1",
  "bstr",
@@ -1750,9 +1752,21 @@ version = "0.0.0"
 dependencies = [
  "ctor",
  "fspy_nostd",
+ "fspy_subprocess_test",
  "tempfile",
- "vt_subprocess_test",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "fspy_subprocess_test"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "ctor",
+ "fspy",
+ "portable-pty",
+ "rustc-hash",
+ "wincode",
 ]
 
 [[package]]
@@ -5169,6 +5183,7 @@ dependencies = [
  "ctrlc",
  "derive_more",
  "fspy",
+ "fspy_artifact",
  "futures-util",
  "getrandom 0.4.2",
  "nix 0.32.0",
@@ -5196,7 +5211,6 @@ dependencies = [
  "vt_glob",
  "vt_graph",
  "vt_ipc_shared",
- "vt_materialized_artifact",
  "vt_path",
  "vt_plan",
  "vt_pty_terminal_test_client",
@@ -5286,10 +5300,10 @@ dependencies = [
 name = "vt_client"
 version = "0.0.0"
 dependencies = [
+ "fspy_ipc_str",
  "rustc-hash",
  "vt_casefold",
  "vt_ipc_shared",
- "vt_ipc_str",
  "vt_path",
  "vt_socket_ipc",
  "wincode",
@@ -5357,41 +5371,9 @@ dependencies = [
 name = "vt_ipc_shared"
 version = "0.0.0"
 dependencies = [
+ "fspy_ipc_str",
  "rustc-hash",
- "vt_ipc_str",
  "wincode",
-]
-
-[[package]]
-name = "vt_ipc_str"
-version = "0.0.0"
-dependencies = [
- "allocator-api2",
- "bstr",
- "bumpalo",
- "bytemuck",
- "fspy_nostd",
- "fspy_nostd_alloc",
- "wincode",
-]
-
-[[package]]
-name = "vt_materialized_artifact"
-version = "0.0.0"
-dependencies = [
- "libc",
- "tempfile",
- "vt_materialized_artifact_macros",
-]
-
-[[package]]
-name = "vt_materialized_artifact_macros"
-version = "0.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -5400,6 +5382,7 @@ version = "0.1.0"
 dependencies = [
  "assert2",
  "diff-struct",
+ "omnipath",
  "os_str_bytes",
  "path-clean",
  "ref-cast",
@@ -5473,13 +5456,13 @@ dependencies = [
  "anyhow",
  "ctor",
  "ctrlc",
+ "fspy_subprocess_test",
  "nix 0.32.0",
  "ntest",
  "portable-pty",
  "signal-hook 0.4.4",
  "terminal_size",
  "vt100 0.18.1",
- "vt_subprocess_test",
 ]
 
 [[package]]
@@ -5489,11 +5472,11 @@ dependencies = [
  "anyhow",
  "crossterm",
  "ctor",
+ "fspy_subprocess_test",
  "ntest",
  "portable-pty",
  "vt_pty_terminal",
  "vt_pty_terminal_test_client",
- "vt_subprocess_test",
 ]
 
 [[package]]
@@ -5513,6 +5496,7 @@ dependencies = [
  "bytes",
  "ciborium",
  "ctor",
+ "fspy_subprocess_test",
  "rcgen",
  "reqwest",
  "rustls",
@@ -5526,7 +5510,6 @@ dependencies = [
  "url",
  "vt_path",
  "vt_str",
- "vt_subprocess_test",
 ]
 
 [[package]]
@@ -5546,6 +5529,7 @@ dependencies = [
 name = "vt_server"
 version = "0.0.0"
 dependencies = [
+ "fspy_ipc_str",
  "futures",
  "rustc-hash",
  "thiserror 2.0.21",
@@ -5556,7 +5540,6 @@ dependencies = [
  "vt_client",
  "vt_glob",
  "vt_ipc_shared",
- "vt_ipc_str",
  "vt_path",
  "vt_socket_ipc",
  "wincode",
@@ -5603,18 +5586,6 @@ dependencies = [
  "schemars",
  "serde",
  "ts-rs",
- "wincode",
-]
-
-[[package]]
-name = "vt_subprocess_test"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "ctor",
- "fspy",
- "portable-pty",
- "rustc-hash",
  "wincode",
 ]
 

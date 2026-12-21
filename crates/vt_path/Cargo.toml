@@ -18,6 +18,7 @@ ts-rs = { workspace = true, optional = true }
 vt_str = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+omnipath = { workspace = true }
 os_str_bytes = { workspace = true }
 
 [features]

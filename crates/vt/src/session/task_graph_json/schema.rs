@@ -2,7 +2,7 @@
 
 use std::io;
 
-use vt_materialized_artifact::{Artifact, artifact};
+use fspy_artifact::{Artifact, artifact};
 use vt_str::Str;
 
 use crate::session::json;

@@ -1,7 +1,7 @@
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+use std::{alloc::Allocator, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
-use allocator_api2::{SliceExt, alloc::Allocator};
 use fspy_exec::Exec;
+use fspy_nostd_alloc::to_vec_in;
 use phf::{Set, phf_set};
 
 use super::{
@@ -30,13 +30,13 @@ pub fn handle_exec<A: Allocator + Clone>(
         if matches!(parent.as_os_str().as_bytes(), b"/bin" | b"/usr/bin") {
             let artifacts = &encoded_payload.payload.artifacts;
             if matches!(file_name.as_bytes(), b"sh" | b"bash") {
-                command.program = SliceExt::to_vec_in(
+                command.program = to_vec_in(
                     artifacts.bash_path.as_os_str().as_bytes(),
                     command.allocator().clone(),
                 );
                 true
             } else if COREUTILS_FUNCTIONS.contains(file_name.as_bytes()) {
-                command.program = SliceExt::to_vec_in(
+                command.program = to_vec_in(
                     artifacts.coreutils_path.as_os_str().as_bytes(),
                     command.allocator().clone(),
                 );

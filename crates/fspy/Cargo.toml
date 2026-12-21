@@ -6,22 +6,19 @@ license.workspace = true
 publish = false
 
 [dependencies]
-allocator-api2 = { workspace = true, features = ["alloc"] }
-bumpalo = { workspace = true, features = ["allocator-api2"] }
-vt_materialized_artifact = { workspace = true }
+fspy_artifact = { workspace = true }
 fspy_shared = { workspace = true }
 libc = { workspace = true }
-rustc-hash = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
-vt_casefold = { workspace = true }
 which = { workspace = true, features = ["tracing"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fspy_nostd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+bump-scope = { workspace = true, features = ["alloc"] }
 fspy_exec = { workspace = true }
 fspy_shared_unix = { workspace = true }
 nix = { workspace = true, features = ["fs", "process", "socket", "feature"] }
@@ -59,6 +56,7 @@ wincode = { workspace = true }
 winsafe = { workspace = true, features = ["kernel"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+omnipath = { workspace = true }
 winapi = { workspace = true, features = ["synchapi"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
@@ -72,8 +70,8 @@ syscalls = { workspace = true }
 anyhow = { workspace = true }
 csv-async = { workspace = true, features = ["tokio"] }
 ctor = { workspace = true }
+fspy_subprocess_test = { workspace = true, features = ["fspy"] }
 ntest = { workspace = true }
-vt_subprocess_test = { workspace = true, features = ["fspy"] }
 test-log = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std"] }
 

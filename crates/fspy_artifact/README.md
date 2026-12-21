@@ -1,4 +1,4 @@
-# vt_materialized_artifact
+# fspy_artifact
 
 Materialize a compile-time–embedded file to disk on demand, for APIs that
 need a filesystem path (`LoadLibrary`, `LD_PRELOAD`, helper binaries) rather

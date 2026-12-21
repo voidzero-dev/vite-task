@@ -1,8 +1,10 @@
 //! Environment edits for injecting fspy into an exec.
 
-use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
+use std::alloc::Allocator;
+
 use bstr::{BStr, ByteSlice as _};
 use fspy_exec::Env;
+use fspy_nostd_alloc::to_vec_in;
 
 /// Ensures an environment variable is set to the specified value
 ///
@@ -25,10 +27,7 @@ pub fn ensure_env<A: Allocator + Clone>(
         return if existing_value.as_bstr() == value { Ok(()) } else { Err(nix::Error::EINVAL) };
     }
     let allocator = envs.allocator().clone();
-    envs.push((
-        SliceExt::to_vec_in(&**name, allocator.clone()),
-        Some(SliceExt::to_vec_in(&**value, allocator)),
-    ));
+    envs.push((to_vec_in(name, allocator.clone()), Some(to_vec_in(value, allocator))));
     Ok(())
 }
 
@@ -73,23 +72,18 @@ pub fn append_path_env<A: Allocator + Clone>(
         new_value.extend_from_slice(value_bytes);
         entry.1 = Some(new_value);
     } else {
-        envs.push((
-            SliceExt::to_vec_in(&**name, allocator.clone()),
-            Some(SliceExt::to_vec_in(value_bytes, allocator)),
-        ));
+        envs.push((to_vec_in(name, allocator.clone()), Some(to_vec_in(value_bytes, allocator))));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use allocator_api2::{SliceExt, alloc::Global, vec::Vec};
-
     use super::append_path_env;
 
     type Envs = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
-    fn env(envs: &Envs, name: &[u8]) -> Option<std::vec::Vec<u8>> {
-        envs.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.as_ref().map(|v| v.to_vec()))
+    fn env(envs: &Envs, name: &[u8]) -> Option<Vec<u8>> {
+        envs.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.clone())
     }
 
     /// (case, envs before the call, appended `LD_PRELOAD` value, expected value)
@@ -134,10 +128,7 @@ mod tests {
             let mut envs: Envs = existing
                 .iter()
                 .map(|&(name, value)| {
-                    (
-                        SliceExt::to_vec_in(name.as_bytes(), Global),
-                        value.map(|v| SliceExt::to_vec_in(v.as_bytes(), Global)),
-                    )
+                    (name.as_bytes().to_vec(), value.map(|v| v.as_bytes().to_vec()))
                 })
                 .collect();
             append_path_env(&mut envs, "LD_PRELOAD", value);

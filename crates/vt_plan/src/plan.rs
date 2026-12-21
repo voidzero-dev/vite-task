@@ -643,13 +643,22 @@ fn plan_spawn_execution(
     // (`PWD=… command`) is replaced, so none is added where the caller had
     // none. Set before `EnvFingerprints::resolve` so a task that lists `PWD`
     // in `env` fingerprints the value it sees.
+    //
+    // `cwd` can end with a separator: a task of the package at the workspace
+    // root runs in the workspace root joined with an empty relative path, and
+    // a `cwd` option or a `cd` target can be written with one. A shell never
+    // sets `PWD` that way, so compare as paths, which ignore a trailing
+    // separator, and set the value without it. `Components::as_path` drops
+    // trailing separators but keeps a root such as `/` or `C:\`.
     let mut envs = Arc::clone(envs);
     let pwd_key = EnvName::from_ref(OsStr::new("PWD"));
     if !prefix_envs.contains_key(pwd_key)
-        && envs.get(pwd_key).is_some_and(|existing| existing.as_ref() != cwd.as_path().as_os_str())
+        && envs.get(pwd_key).is_some_and(|existing| {
+            AbsolutePath::new(&**existing).is_none_or(|existing| existing != &*cwd)
+        })
         && let Some(pwd) = Arc::make_mut(&mut envs).get_mut(pwd_key)
     {
-        *pwd = Arc::from(cwd.as_path().as_os_str());
+        *pwd = Arc::from(cwd.as_path().components().as_path().as_os_str());
     }
 
     // The child env starts from the full context and is filtered in place by
@@ -1393,5 +1402,71 @@ mod tests {
         .unwrap();
         let meta = exec.cache_metadata.unwrap();
         assert!(!meta.unfiltered_envs.contains_key(pwd_key));
+    }
+
+    #[test]
+    fn pwd_drops_trailing_separator_of_cwd() {
+        use std::{collections::BTreeMap, ffi::OsStr, sync::Arc};
+
+        use rustc_hash::FxHashMap;
+        use vt_casefold::EnvName;
+        use vt_graph::config::ResolvedTaskOptions;
+        use vt_path::AbsolutePath;
+
+        use super::plan_spawn_execution;
+
+        let (pkg, ws) = test_paths();
+        let ws: Arc<AbsolutePath> = ws.into();
+        let program: Arc<AbsolutePath> = ws.join("tool").into();
+        // The `PWD` that a task spawned in `cwd` sees when the caller's is `inherited`.
+        let spawned_pwd = |cwd: &AbsolutePath, inherited: &OsStr| {
+            let envs = Arc::new(FxHashMap::from_iter([(
+                EnvName::new(Arc::<OsStr>::from(OsStr::new("PWD"))),
+                Arc::<OsStr>::from(inherited),
+            )]));
+            let exec = plan_spawn_execution(
+                &ws,
+                None,
+                &BTreeMap::new(),
+                &ResolvedTaskOptions { cwd: cwd.into(), cache_config: None },
+                None,
+                &envs,
+                Arc::clone(&program),
+                Arc::new([]),
+            )
+            .unwrap();
+            exec.spawn_command.spawn_envs.get(EnvName::from_ref(OsStr::new("PWD"))).cloned()
+        };
+
+        // A task of the package at the workspace root runs in the workspace
+        // root joined with the package's empty relative path, which ends with
+        // a separator.
+        let root_package_cwd = ws.join("");
+        assert_ne!(root_package_cwd.as_path().as_os_str(), ws.as_path().as_os_str());
+
+        // An inherited `PWD` of another directory is replaced without the separator.
+        assert_eq!(
+            spawned_pwd(root_package_cwd.as_absolute_path(), OsStr::new("/caller")).as_deref(),
+            Some(ws.as_path().as_os_str())
+        );
+        // An inherited `PWD` that differs from the cwd only by the trailing
+        // separator names the same directory, so it is kept, either way round.
+        assert_eq!(
+            spawned_pwd(root_package_cwd.as_absolute_path(), ws.as_path().as_os_str()).as_deref(),
+            Some(ws.as_path().as_os_str())
+        );
+        let pkg_with_separator = pkg.join("");
+        assert_eq!(
+            spawned_pwd(&pkg, pkg_with_separator.as_path().as_os_str()).as_deref(),
+            Some(pkg_with_separator.as_path().as_os_str())
+        );
+
+        // A filesystem root keeps its separator.
+        let fs_root =
+            AbsolutePathBuf::new(if cfg!(windows) { "C:\\" } else { "/" }.into()).unwrap();
+        assert_eq!(
+            spawned_pwd(&fs_root, OsStr::new("/caller")).as_deref(),
+            Some(fs_root.as_path().as_os_str())
+        );
     }
 }

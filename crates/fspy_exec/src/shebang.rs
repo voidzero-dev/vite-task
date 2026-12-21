@@ -1,6 +1,9 @@
-use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
+use alloc::vec::Vec;
+use core::alloc::Allocator;
+
 use bstr::ByteSlice;
 use fspy_nostd::{Error, Result};
+use fspy_nostd_alloc::to_vec_in;
 
 #[derive(Debug, Clone)]
 pub struct Shebang<A: Allocator> {
@@ -112,18 +115,18 @@ pub fn parse_shebang<A: Allocator + Clone>(
     if options.split_arguments {
         arguments.extend(arguments_buf.split(|ch| is_whitespace(*ch)).filter_map(|arg| {
             let arg = arg.trim_ascii();
-            if arg.is_empty() { None } else { Some(SliceExt::to_vec_in(arg, allocator.clone())) }
+            if arg.is_empty() { None } else { Some(to_vec_in(arg, allocator.clone())) }
         }));
     } else if !arguments_buf.is_empty() {
-        arguments.push(SliceExt::to_vec_in(&**arguments_buf, allocator.clone()));
+        arguments.push(to_vec_in(arguments_buf, allocator.clone()));
     }
 
-    Ok(Some(Shebang { interpreter: SliceExt::to_vec_in(interpreter, allocator), arguments }))
+    Ok(Some(Shebang { interpreter: to_vec_in(interpreter, allocator), arguments }))
 }
 
 #[cfg(test)]
 mod tests {
-    use allocator_api2::alloc::Global;
+    use alloc::alloc::Global;
 
     use super::*;
 
@@ -207,7 +210,7 @@ mod tests {
         let script = [b"#!".as_slice(), &interpreter, b" ", &[b'a'; 100]].concat();
         let shebang = parse(&script, ParseShebangOptions::linux()).unwrap().unwrap();
         assert_eq!(shebang.interpreter, interpreter.as_slice());
-        assert!(shebang.arguments.is_empty());
+        assert_eq!(shebang.arguments, [] as [Vec<u8>; 0]);
     }
 
     #[test]

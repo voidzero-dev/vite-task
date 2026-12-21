@@ -1,0 +1,2 @@
+#!/bin/sh
+cut -d" " -f2 /proc/$$/stat

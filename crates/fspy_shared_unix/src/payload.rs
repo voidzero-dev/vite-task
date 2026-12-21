@@ -1,4 +1,5 @@
-use allocator_api2::alloc::Allocator;
+use core::alloc::Allocator;
+
 use bstr::BStr;
 use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 use wincode::{SchemaRead, SchemaWrite};
@@ -84,10 +85,7 @@ pub fn decode_payload_from_env<'a, A: Allocator + Clone + 'a>(
     let Some(encoded_string) = envs.find_map(|(name, value)| {
         if AsRef::<[u8]>::as_ref(name) == PAYLOAD_ENV_NAME.as_bytes() {
             value.map(|value| {
-                let mut encoded = allocator_api2::vec::Vec::with_capacity_in(
-                    value.as_units().len(),
-                    allocator.clone(),
-                );
+                let mut encoded = Vec::with_capacity_in(value.as_units().len(), allocator.clone());
                 encoded.extend_from_slice(value.as_units());
                 BStr::new(encoded.leak())
             })

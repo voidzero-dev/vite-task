@@ -1,8 +1,8 @@
-# vt_subprocess_test
+# fspy_subprocess_test
 
 Provides the `command_for_fn!` macro for running functions in separate processes during tests.
 
-This crate is shared by both `fspy` and `vt_*` crates, so it uses no prefix.
+Both the `fspy` crates and the `vt_*` crates use it as a dev-dependency.
 
 ## Usage
 
@@ -11,13 +11,13 @@ To use `command_for_fn!`, you need to add `ctor` as a dependency (usually dev-de
 ```toml
 [dev-dependencies]
 ctor = { workspace = true }
-vt_subprocess_test = { workspace = true }
+fspy_subprocess_test = { workspace = true }
 ```
 
 Then use the macro in your tests:
 
 ```rust
-use vt_subprocess_test::command_for_fn;
+use fspy_subprocess_test::command_for_fn;
 
 let cmd = command_for_fn!(42u32, |arg: u32| {
     println!("{}", arg);

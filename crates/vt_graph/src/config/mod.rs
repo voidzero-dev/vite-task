@@ -326,7 +326,12 @@ impl GlobResolver {
 
         let partitioned = self.partition(pattern)?;
 
-        let joined = package_dir.join(partitioned.invariant_prefix.as_str()).clean();
+        // A prefix that cleaning makes relative, which only a malformed
+        // Windows path can do, isn't in the workspace either.
+        let joined =
+            package_dir.join(partitioned.invariant_prefix.as_str()).clean().ok_or_else(|| {
+                ResolveTaskConfigError::GlobOutsideWorkspace { pattern: Str::from(pattern) }
+            })?;
         let stripped = joined.strip_prefix(workspace_root).map_err(|_| {
             ResolveTaskConfigError::GlobOutsideWorkspace { pattern: Str::from(pattern) }
         })?;
