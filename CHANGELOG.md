@@ -1,5 +1,6 @@
 # Changelog
 
+- **Fixed** A script whose `#!` interpreter is itself a script now runs or fails under `vp run` as it does outside it. On Linux, where such a chain of scripts runs, `vp run` failed it with `Exec format error`; on macOS, where it fails, `vp run` ran it ([#1190](https://github.com/voidzero-dev/vite-task/pull/1190)).
 - **Fixed** A program that a task runs by name now runs under `vp run` as it does outside it when an earlier `PATH` entry holds a file of the same name that can't run, such as a directory or a script whose `#!` interpreter is missing or not executable. `vp run` now moves on to the next `PATH` entry instead of failing the command ([#1189](https://github.com/voidzero-dev/vite-task/pull/1189)).
 - **Fixed** `vp run` follows workspace dependencies declared through pnpm catalogs when ordering tasks, filtering packages, and resolving task dependencies ([#1180](https://github.com/voidzero-dev/vite-task/pull/1180)).
 - **Fixed** On Windows, `vp run` now tracks the files a cached task reads and writes when the workspace is on a network share (`\\server\share\…`). Before, it recorded none of them, so a task could replay a stale cache hit after its inputs changed ([#1171](https://github.com/voidzero-dev/vite-task/pull/1171)).
