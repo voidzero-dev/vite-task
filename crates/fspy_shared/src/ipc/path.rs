@@ -1,10 +1,10 @@
 use core::{fmt::Debug, mem::MaybeUninit};
+#[cfg(any(unix, windows))]
+use std::borrow::Cow;
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
-#[cfg(any(unix, windows))]
-use std::{borrow::Cow, path::Path};
 
 use bytemuck::TransparentWrapper;
 use fspy_ipc_str::IpcStr;
@@ -15,16 +15,16 @@ use wincode::{
     io::{Reader, Writer},
 };
 
-/// A path in [`super::PathAccess`], read with [`to_path`](IpcPath::to_path).
+/// A path in [`super::PathAccess`], read with [`to_path`](Path::to_path).
 #[derive(TransparentWrapper, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct IpcPath {
+pub struct Path {
     inner: IpcStr,
 }
 
-// Manual impl: wincode derive requires Sized, but IpcPath wraps unsized IpcStr.
+// Manual impl: wincode derive requires Sized, but Path wraps unsized IpcStr.
 // SAFETY: Delegates to `IpcStr`'s SchemaWrite impl, preserving its invariants.
-unsafe impl<C: Config> SchemaWrite<C> for IpcPath {
+unsafe impl<C: Config> SchemaWrite<C> for Path {
     type Src = Self;
 
     fn size_of(src: &Self::Src) -> WriteResult<usize> {
@@ -37,17 +37,17 @@ unsafe impl<C: Config> SchemaWrite<C> for IpcPath {
 }
 
 // SAFETY: Delegates to `&IpcStr`'s SchemaRead impl; dst is initialized on Ok.
-unsafe impl<'de, C: Config> SchemaRead<'de, C> for &'de IpcPath {
-    type Dst = &'de IpcPath;
+unsafe impl<'de, C: Config> SchemaRead<'de, C> for &'de Path {
+    type Dst = &'de Path;
 
     fn read(mut reader: impl Reader<'de>, dst: &mut MaybeUninit<Self::Dst>) -> ReadResult<()> {
         let inner: &'de IpcStr = <&IpcStr as SchemaRead<'de, C>>::get(&mut reader)?;
-        dst.write(IpcPath::wrap_ref(inner));
+        dst.write(Path::wrap_ref(inner));
         Ok(())
     }
 }
 
-impl IpcPath {
+impl Path {
     #[cfg(any(unix, target_os = "none"))]
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> &Self {
@@ -59,7 +59,7 @@ impl IpcPath {
         Self::wrap_ref(ipc_str)
     }
 
-    /// The path as a [`Path`].
+    /// The path as a [`std::path::Path`].
     ///
     /// On Unix, this is the path as the traced process named it. A relative
     /// path is joined to the working directory without resolving `..`, so
@@ -70,23 +70,23 @@ impl IpcPath {
     /// yours in verbatim form too, as [`std::fs::canonicalize`] returns it.
     #[cfg(any(unix, windows))]
     #[must_use]
-    pub fn to_path(&self) -> Cow<'_, Path> {
+    pub fn to_path(&self) -> Cow<'_, std::path::Path> {
         match self.inner.to_cow_os_str() {
-            Cow::Borrowed(path) => Cow::Borrowed(Path::new(path)),
+            Cow::Borrowed(path) => Cow::Borrowed(std::path::Path::new(path)),
             Cow::Owned(path) => Cow::Owned(path.into()),
         }
     }
 }
 
-impl Debug for IpcPath {
+impl Debug for Path {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         <IpcStr as Debug>::fmt(&self.inner, f)
     }
 }
 
 #[cfg(unix)]
-impl<'a, S: AsRef<OsStr> + ?Sized> From<&'a S> for &'a IpcPath {
+impl<'a, S: AsRef<OsStr> + ?Sized> From<&'a S> for &'a Path {
     fn from(value: &'a S) -> Self {
-        IpcPath::from_bytes(value.as_ref().as_bytes())
+        Path::from_bytes(value.as_ref().as_bytes())
     }
 }

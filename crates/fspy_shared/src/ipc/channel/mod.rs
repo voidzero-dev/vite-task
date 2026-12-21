@@ -615,7 +615,7 @@ mod tests {
     use fspy_subprocess_test::command_for_fn;
 
     use super::*;
-    use crate::ipc::{AccessProtocol, IpcPath, PathAccess};
+    use crate::ipc::{AccessProtocol, Path, PathAccess};
 
     /// Simple protocol carrying `u16` records and `&str` loss reasons for
     /// channel-level unit tests.
@@ -689,7 +689,7 @@ mod tests {
         #[cfg(windows)]
         let owned = [r"C:\tmp\one", r"C:\tmp\two\three"];
         let owned = owned.map(Box::<IpcStr>::from);
-        let paths = [IpcPath::from_ipc_str(&owned[0]), IpcPath::from_ipc_str(&owned[1])];
+        let paths = [Path::from_ipc_str(&owned[0]), Path::from_ipc_str(&owned[1])];
 
         for path in paths {
             sender.send(&PathAccess::Read(path));
