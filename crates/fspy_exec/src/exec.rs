@@ -130,22 +130,18 @@ fn open_executable<A: Allocator + Clone>(
     allocator: A,
 ) -> Result<OwnedFd> {
     let path = c_path(path, allocator.clone())?;
+    // Exec fails a file it may not run with `EACCES` without opening it: a
+    // socket fails no other way, a device's driver doesn't open, a FIFO's
+    // writer doesn't wake. The path may lead to another file by the open, so
+    // the open file is checked again below.
+    faccessat(cwd, path.as_c_str(), AccessFlags::X_OK)?;
     // `NONBLOCK` keeps a FIFO from blocking the open until a writer comes.
-    let fd = match openat(
+    let fd = openat(
         cwd,
         path.as_c_str(),
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        // Exec checks exec permission before it opens the file, so a file
-        // it may not run fails with `EACCES` even where the open fails
-        // otherwise, as it does for a socket.
-        Err(error) => {
-            faccessat(cwd, path.as_c_str(), AccessFlags::X_OK)?;
-            return Err(error);
-        }
-    };
+    )?;
     // Exec fails a directory or other file that is not regular with
     // `EACCES`, without waiting on a FIFO.
     if !fstat(fd.as_fd())?.is_file {
