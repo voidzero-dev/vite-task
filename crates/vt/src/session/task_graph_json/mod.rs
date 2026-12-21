@@ -63,7 +63,8 @@ pub async fn build(
             })
             .collect();
         depends_on.sort_unstable();
-        let cwd = task.resolved_config.resolved_options.cwd.clean();
+        let cwd = &task.resolved_config.resolved_options.cwd;
+        let cwd = cwd.clean().unwrap_or_else(|| cwd.to_absolute_path_buf());
         let cwd = (cwd.as_absolute_path() != &*package_graph[task.id.package_index].absolute_path)
             .then(|| path_key(&cwd, workspace_root));
         tasks.insert(
@@ -86,7 +87,12 @@ pub async fn build(
         schema,
         version: Version,
         // `clean` drops a trailing separator, which a workspace root found from such a cwd keeps.
-        workspace_root: Arc::from(workspace_root.clean().as_absolute_path()),
+        workspace_root: Arc::from(
+            workspace_root
+                .clean()
+                .unwrap_or_else(|| workspace_root.to_absolute_path_buf())
+                .as_absolute_path(),
+        ),
         packages,
         tasks,
     })

@@ -6,7 +6,7 @@ use std::{
     fmt::{Debug, Display},
     hash::Hash,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -208,6 +208,21 @@ impl AbsolutePath {
         self.0.ends_with(path.as_ref())
     }
 
+    /// Whether [`clean`](Self::clean) would keep the path's components as they
+    /// are.
+    ///
+    /// A path with a `.` or `..` component isn't clean. On Windows, neither is
+    /// one with a component that reads as more than a name on its own, like the
+    /// second `C:` in `C:\a\C:\b`: cleaning starts the path over from there.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.0.components().all(|component| match component {
+            Component::CurDir | Component::ParentDir => false,
+            Component::Normal(name) => Path::new(name).components().eq([component]),
+            Component::Prefix(_) | Component::RootDir => true,
+        })
+    }
+
     /// Lexically normalizes the path by resolving `.` and `..` components
     /// without accessing the filesystem.
     ///
@@ -216,14 +231,58 @@ impl AbsolutePath {
     /// `/a/link` is a symlink to `/x/y`, then cleaning `/a/link/../c`
     /// yields `/a/c` instead of the correct `/x/c`. Use
     /// [`std::fs::canonicalize`] when you need symlink-correct resolution.
+    ///
+    /// Returns [`None`] if the cleaned path is no longer absolute. This can
+    /// happen on Windows when a malformed path such as `C:\a\C:\b` is cleaned:
+    /// cleaning starts over at the second `C:`, which gives `C:b`.
     #[must_use]
-    pub fn clean(&self) -> AbsolutePathBuf {
+    pub fn clean(&self) -> Option<AbsolutePathBuf> {
         use path_clean::PathClean as _;
 
-        let cleaned = self.0.clean();
-        // SAFETY: Lexical cleaning of an absolute path preserves absoluteness —
-        // it only removes `.`/`..` components and redundant separators.
-        unsafe { AbsolutePathBuf::assume_absolute(cleaned) }
+        AbsolutePathBuf::new(self.0.clean())
+    }
+
+    /// The verbatim form of `self` on Windows (`\\?\C:\…`,
+    /// `\\?\UNC\server\share\…`), as `std::fs::canonicalize` and fspy report
+    /// paths there, without resolving symlinks. Other platforms have no
+    /// verbatim form, so this returns `Some(self.to_absolute_path_buf())`.
+    ///
+    /// Returns [`None`] on Windows if `self` cannot be converted to an
+    /// absolute verbatim path (for example, when it contains an interior NUL).
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "returns None on Windows when verbatim conversion fails"
+        )
+    )]
+    #[must_use]
+    pub fn to_verbatim(&self) -> Option<AbsolutePathBuf> {
+        #[cfg(windows)]
+        {
+            use std::path::Component;
+
+            let mut verbatim = omnipath::windows::WinPathExt::to_verbatim(&self.0).ok()?;
+            // A bare verbatim prefix (`\\?\C:`, `\\?\UNC\server\share`,
+            // `\\?\Volume{…}`) has no physical `RootDir` component — either
+            // because `omnipath::to_verbatim` stripped the trailing `\` when
+            // `self` did not end with one (e.g. `C:\foo\..`, `\\server\share`)
+            // or because `self` was already a bare verbatim root. Appending
+            // `\` ensures `is_absolute()` holds for `VerbatimDisk` and that
+            // `Path::strip_prefix` strips `RootDir` for child paths under any
+            // verbatim root.
+            let mut components = verbatim.components();
+            if let (Some(Component::Prefix(prefix)), None) = (components.next(), components.next())
+                && prefix.kind().is_verbatim()
+            {
+                verbatim.as_mut_os_string().push(r"\");
+            }
+            AbsolutePathBuf::new(verbatim)
+        }
+        #[cfg(not(windows))]
+        {
+            Some(self.to_absolute_path_buf())
+        }
     }
 }
 
@@ -454,5 +513,70 @@ mod tests {
         assert_eq!(abs_path_with_extension.as_path().as_os_str(), "C:\\home\\foo\\bar.tgz");
         // abs_path is not changed
         assert_eq!(abs_path.as_path().as_os_str(), "C:\\home\\foo\\bar");
+    }
+
+    #[test]
+    fn is_clean() {
+        let is_clean = |path: &str| AbsolutePath::new(Path::new(path)).unwrap().is_clean();
+        #[cfg(not(windows))]
+        let (clean, unclean) = (["/a/b", "/a//b/", "/a/C:/b"], ["/a/../b", "/a/b/.."]);
+        #[cfg(windows)]
+        let (clean, unclean) = (
+            [r"C:\a\b", r"\\?\C:\a\b"],
+            [r"C:\a\..\b", r"\\?\C:\a\..\b", r"\\?\C:\a\.\b", r"C:\a\C:\b", r"\\?\C:\a\C:\b"],
+        );
+        for path in clean {
+            assert!(is_clean(path), "{path}");
+        }
+        for path in unclean {
+            assert!(!is_clean(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn clean() {
+        let clean = |path: &str| AbsolutePath::new(Path::new(path)).unwrap().clean();
+        #[cfg(not(windows))]
+        assert_eq!(clean("/a/./b/../c").unwrap().as_path(), Path::new("/a/c"));
+        #[cfg(windows)]
+        {
+            assert_eq!(clean(r"C:\a\.\b\..\c").unwrap().as_path(), Path::new(r"C:\a\c"));
+            assert_eq!(clean(r"\\?\C:\a\b\..\c").unwrap().as_path(), Path::new(r"\\?\C:\a\c"));
+            // Cleaning starts over at the second `C:`.
+            assert!(clean(r"C:\a\C:\b").is_none());
+            assert!(clean(r"\\?\C:\a\C:\b").is_none());
+        }
+    }
+
+    #[test]
+    fn to_verbatim() {
+        let to_verbatim = |path: &str| AbsolutePath::new(Path::new(path)).unwrap().to_verbatim();
+        #[cfg(not(windows))]
+        assert_eq!(to_verbatim("/a/b").unwrap().as_path(), Path::new("/a/b"));
+        #[cfg(windows)]
+        {
+            assert_eq!(to_verbatim(r"C:\a\b").unwrap().as_path(), Path::new(r"\\?\C:\a\b"));
+            assert_eq!(to_verbatim(r"C:\").unwrap().as_path(), Path::new(r"\\?\C:\"));
+            assert_eq!(to_verbatim(r"C:\foo\..").unwrap().as_path(), Path::new(r"\\?\C:\"));
+            assert_eq!(to_verbatim(r"\\.\C:").unwrap().as_path(), Path::new(r"\\?\C:\"));
+            assert_eq!(
+                to_verbatim(r"\\server\share").unwrap().as_path(),
+                Path::new(r"\\?\UNC\server\share\")
+            );
+            assert_eq!(
+                to_verbatim(r"\\?\UNC\server\share").unwrap().as_path(),
+                Path::new(r"\\?\UNC\server\share\")
+            );
+            assert_eq!(
+                to_verbatim(r"\\server\share\foo\..").unwrap().as_path(),
+                Path::new(r"\\?\UNC\server\share\")
+            );
+            assert_eq!(
+                to_verbatim(r"\\server\share\a").unwrap().as_path(),
+                Path::new(r"\\?\UNC\server\share\a")
+            );
+            assert_eq!(to_verbatim(r"\\?\C:\a\b").unwrap().as_path(), Path::new(r"\\?\C:\a\b"));
+            assert!(to_verbatim("C:\\a\0b").is_none());
+        }
     }
 }

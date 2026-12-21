@@ -1,6 +1,9 @@
-use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
+use alloc::vec::Vec;
+use core::alloc::Allocator;
+
 use bstr::BStr;
 use fspy_nostd::{Error, Result};
+use fspy_nostd_alloc::to_vec_in;
 
 const NAME_MAX: usize = 255;
 
@@ -24,7 +27,7 @@ pub fn which<A: Allocator>(
     }
     // 2. If file contains '/', return it directly
     if file.contains(&b'/') {
-        return Ok(SliceExt::to_vec_in(&**file, allocator));
+        return Ok(to_vec_in(file, allocator));
     }
     // 3. If file is too long, return ENAMETOOLONG
     if file.len() > NAME_MAX {
@@ -58,7 +61,8 @@ pub fn which<A: Allocator>(
 
 #[cfg(test)]
 mod tests {
-    use allocator_api2::alloc::Global;
+    use alloc::alloc::Global;
+
     use bstr::{B, ByteSlice as _};
 
     use super::*;
@@ -117,8 +121,7 @@ mod tests {
         ];
         for &(case, file, path, executable, fail_eacces, fail_enotdir, expected) in cases {
             let access = mock_access(executable, fail_eacces, fail_enotdir);
-            let res = which(B(file).as_bstr(), B(path).as_bstr(), access, Global)
-                .map(|found| found.to_vec());
+            let res = which(B(file).as_bstr(), B(path).as_bstr(), access, Global);
             assert_eq!(res, expected.map(|found| found.as_bytes().to_vec()), "{case}");
         }
     }

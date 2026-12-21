@@ -1,11 +1,11 @@
+#[cfg(unix)]
+use std::alloc::Global;
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
 };
 
-#[cfg(unix)]
-use allocator_api2::{SliceExt, alloc::Global};
 #[cfg(unix)]
 use fspy_exec::Exec;
 use tokio::process::{Child, Command as TokioCommand};
@@ -69,20 +69,12 @@ impl Command {
 
         let arg0 = self.arg0.as_ref().unwrap_or(&self.program);
         Exec {
-            program: SliceExt::to_vec_in(self.program.as_bytes(), Global),
-            args: once(arg0)
-                .chain(&self.args)
-                .map(|arg| SliceExt::to_vec_in(arg.as_bytes(), Global))
-                .collect(),
+            program: self.program.as_bytes().to_vec(),
+            args: once(arg0).chain(&self.args).map(|arg| arg.as_bytes().to_vec()).collect(),
             envs: self
                 .envs
                 .iter()
-                .map(|(name, value)| {
-                    (
-                        SliceExt::to_vec_in(name.as_bytes(), Global),
-                        Some(SliceExt::to_vec_in(value.as_bytes(), Global)),
-                    )
-                })
+                .map(|(name, value)| (name.as_bytes().to_vec(), Some(value.as_bytes().to_vec())))
                 .collect(),
         }
     }

@@ -1,10 +1,13 @@
 //! Allocating filesystem wrappers.
 
-use allocator_api2::alloc::Allocator;
 #[cfg(target_os = "macos")]
-use allocator_api2::boxed::Box;
+use alloc::boxed::Box;
 #[cfg(any(unix, target_os = "none"))]
-use allocator_api2::vec::Vec;
+use alloc::vec::Vec;
+use core::alloc::Allocator;
+#[cfg(target_os = "macos")]
+use core::alloc::Layout;
+
 #[cfg(any(unix, target_os = "none"))]
 use fspy_nostd::Error;
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
@@ -99,21 +102,18 @@ pub fn fcntl_getpath<A: Allocator>(
 
     // SAFETY: `fcntl_getpath` initialized a NUL-terminated string at the start
     // of `bytes`.
-    Ok(unsafe { CString::from_boxed_with_nul_unchecked(Box::slice(bytes)) })
+    Ok(unsafe { CString::from_boxed_with_nul_unchecked(bytes) })
 }
 
 #[cfg(target_os = "macos")]
 fn path_buffer<A: Allocator>(
     allocator: A,
 ) -> Result<Box<[core::mem::MaybeUninit<u8>; fspy_nostd::fs::PATH_MAX], A>> {
-    let bytes =
-        Box::<[core::mem::MaybeUninit<u8>; fspy_nostd::fs::PATH_MAX], A>::try_new_uninit_in(
-            allocator,
-        )
-        .map_err(|_| Error::NOMEM)?;
-
-    // SAFETY: an array of `MaybeUninit<u8>` requires no initialization.
-    Ok(unsafe { bytes.assume_init() })
+    let layout = Layout::new::<[core::mem::MaybeUninit<u8>; fspy_nostd::fs::PATH_MAX]>();
+    let ptr = allocator.allocate(layout).map_err(|_| Error::NOMEM)?;
+    // SAFETY: `ptr` was allocated in `allocator` with `layout`, and
+    // `[MaybeUninit<u8>; PATH_MAX]` requires no initialization.
+    Ok(unsafe { Box::from_non_null_in(ptr.cast(), allocator) })
 }
 
 /// Queries the normalized final path for `file` via
@@ -163,7 +163,7 @@ pub fn combine_paths_in<R1: Copy, R2: Copy, A: Allocator>(
 
 #[cfg(test)]
 mod tests {
-    use allocator_api2::alloc::Global;
+    use alloc::alloc::Global;
 
     #[cfg(any(unix, target_os = "none"))]
     #[test]

@@ -12,5 +12,8 @@ serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }
 toml = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+omnipath = { workspace = true }
+
 [lints]
 workspace = true

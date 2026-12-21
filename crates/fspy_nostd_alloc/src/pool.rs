@@ -1,12 +1,10 @@
 //! A small cache of memory chunks between the bump arenas and the kernel.
 
 use core::{
-    alloc::Layout,
+    alloc::{AllocError, Allocator, Layout},
     ptr::{self, NonNull},
     sync::atomic::{AtomicPtr, Ordering},
 };
-
-use allocator_api2::alloc::{AllocError, Allocator};
 
 use super::PageAllocator;
 
@@ -183,9 +181,7 @@ impl<A: Allocator, const CHUNK_SIZE: usize, const CHUNK_ALIGN: usize, const SLOT
 
 #[cfg(test)]
 mod tests {
-    use std::{thread, vec::Vec};
-
-    use allocator_api2::alloc::Global;
+    use std::{alloc::Global, thread, vec::Vec};
 
     use super::*;
 

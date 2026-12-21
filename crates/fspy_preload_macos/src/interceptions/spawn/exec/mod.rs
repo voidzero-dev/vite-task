@@ -1,6 +1,5 @@
-use std::{ffi::VaList, ptr::null};
+use std::{alloc::Allocator, ffi::VaList, ptr::null};
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use libc::{c_char, c_int};
 

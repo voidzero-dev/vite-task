@@ -1,9 +1,11 @@
+use alloc::vec::Vec;
 use core::{
+    alloc::Allocator,
     ffi::{CStr, c_char},
     ptr::null,
 };
 
-use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
+use fspy_nostd_alloc::to_vec_in;
 
 use crate::exec::Exec;
 
@@ -67,14 +69,13 @@ impl RawExec {
     pub unsafe fn to_exec<A: Allocator + Clone>(self, allocator: A) -> Exec<A> {
         // SAFETY: self.prog is a non-null pointer to a valid null-terminated C
         // string, as guaranteed by the libc exec calling convention.
-        let program =
-            SliceExt::to_vec_in(unsafe { CStr::from_ptr(self.prog) }.to_bytes(), allocator.clone());
+        let program = to_vec_in(unsafe { CStr::from_ptr(self.prog) }.to_bytes(), allocator.clone());
 
         // SAFETY: self.argv is a valid null-terminated array of C string
         // pointers, as guaranteed by the libc exec calling convention.
         let args = unsafe {
             Self::collect_c_str_array(self.argv, allocator.clone(), |arg| {
-                SliceExt::to_vec_in(arg, allocator.clone())
+                to_vec_in(arg, allocator.clone())
             })
         };
 
@@ -83,11 +84,11 @@ impl RawExec {
         let envs = unsafe {
             Self::collect_c_str_array(self.envp, allocator.clone(), |env| {
                 env.iter().position(|b| *b == b'=').map_or_else(
-                    || (SliceExt::to_vec_in(env, allocator.clone()), None),
+                    || (to_vec_in(env, allocator.clone()), None),
                     |eq_pos| {
                         (
-                            SliceExt::to_vec_in(&env[..eq_pos], allocator.clone()),
-                            Some(SliceExt::to_vec_in(&env[(eq_pos + 1)..], allocator.clone())),
+                            to_vec_in(&env[..eq_pos], allocator.clone()),
+                            Some(to_vec_in(&env[(eq_pos + 1)..], allocator.clone())),
                         )
                     },
                 )

@@ -6,7 +6,6 @@ license.workspace = true
 publish = false
 
 [target.'cfg(target_os = "none")'.dependencies]
-allocator-api2 = { workspace = true }
 fspy_elf_loader = { workspace = true }
 fspy_exec = { workspace = true }
 fspy_nostd = { workspace = true }

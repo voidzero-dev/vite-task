@@ -15,9 +15,9 @@
 //! `clone3`'s `CLONE_CLEAR_SIGHAND` does, and runtimes fall back from
 //! `io_uring`, whose requests the filter never sees.
 
-use core::{mem::offset_of, ops::Range};
+use alloc::vec::Vec;
+use core::{alloc::Allocator, mem::offset_of, ops::Range};
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_nostd::{Error, Result};
 use linux_raw_sys::{
     errno::{EINVAL, ENOSYS},
@@ -184,7 +184,7 @@ pub fn install<A: Allocator>(filter: &Filter<A>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use allocator_api2::alloc::Global;
+    use alloc::alloc::Global;
 
     use super::*;
 

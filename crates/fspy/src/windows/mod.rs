@@ -1,11 +1,11 @@
 use std::{
+    alloc::Global,
     ffi::{CStr, c_char},
     io,
     os::windows::ffi::OsStrExt,
     sync::Arc,
 };
 
-use allocator_api2::alloc::Global;
 use fspy_artifact::{Artifact, artifact};
 use fspy_detours_sys::{
     DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,
@@ -82,13 +82,15 @@ impl SpyImpl {
             // loss in the channel first, as the preload DLL does for the
             // processes it spawns.
             if let Some(machine) = unsupported_process_machine(borrowed_process) {
-                let image_name = query_process_image_name_in(borrowed_process, Global)
+                let program = query_process_image_name_in(borrowed_process, Global)
                     .ok()
-                    .filter(|path| !path.as_units().is_empty());
-                let program =
-                    image_name.as_ref().map(|path| IpcStr::from_os_c_str(path.as_c_str()));
+                    .filter(|path| !path.as_units().is_empty())
+                    .and_then(|path| IpcStr::from_wide_in(path.as_units(), Global).ok());
                 tracker.sender().map_err(SpawnError::ChannelCreation)?.report_loss(
-                    &TrackingLoss::UnsupportedProcessArchitecture { program, machine },
+                    &TrackingLoss::UnsupportedProcessArchitecture {
+                        program: program.as_deref(),
+                        machine,
+                    },
                 );
             } else {
                 let payload = Payload {

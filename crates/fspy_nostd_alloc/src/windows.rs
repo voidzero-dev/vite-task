@@ -1,6 +1,6 @@
-use core::mem::MaybeUninit;
+use alloc::vec::Vec;
+use core::{alloc::Allocator, mem::MaybeUninit};
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_nostd::{BorrowedHandle, Error, Fat, Result, WideCStr};
 
 use crate::{CString, OsCString};
@@ -77,9 +77,8 @@ pub fn query_process_image_name_in<A: Allocator>(
 
 #[cfg(test)]
 mod tests {
+    use alloc::alloc::Global;
     use core::mem::MaybeUninit;
-
-    use allocator_api2::alloc::Global;
 
     use super::*;
 

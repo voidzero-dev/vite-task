@@ -1,0 +1,14 @@
+{
+  "tasks": {
+    "read": {
+      "command": "vtt print-file src/main.ts",
+      "cache": {
+        "input": [
+          {
+            "auto": true
+          }
+        ]
+      }
+    }
+  }
+}

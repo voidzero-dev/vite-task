@@ -9,7 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use allocator_api2::SliceExt;
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
 use fspy_shared::ipc::PathAccess;
@@ -70,8 +69,7 @@ impl SpyImpl {
         // when relative, doesn't apply to it a second time.
         let program = std::path::absolute(Path::new(OsStr::from_bytes(&exec.program)))
             .map_err(SpawnError::OsSpawn)?;
-        exec.program =
-            SliceExt::to_vec_in(program.as_os_str().as_bytes(), allocator_api2::alloc::Global);
+        exec.program = program.as_os_str().as_bytes().to_vec();
         // The kernel names the process after the path it execs, before
         // resolving `#!`.
         let exec_path = c_string(&exec.program)?;
@@ -113,7 +111,7 @@ impl SpyImpl {
         drop(cwd);
         drop(sender);
 
-        let bump = bumpalo::Bump::new();
+        let bump: bump_scope::Bump = bump_scope::Bump::new();
         let c_program = c_string(&exec.program)?;
         let launch = Launch {
             mode: LaunchMode::Root,
@@ -122,14 +120,8 @@ impl SpyImpl {
             exec_name: ExecName::Path(exec_path.as_c_str().into()),
         }
         .encode_in(&bump);
-        exec.envs.push((
-            SliceExt::to_vec_in(LAUNCH_ENV_NAME, allocator_api2::alloc::Global),
-            Some(SliceExt::to_vec_in(launch, allocator_api2::alloc::Global)),
-        ));
-        exec.program = SliceExt::to_vec_in(
-            self.launcher_path.as_os_str().as_bytes(),
-            allocator_api2::alloc::Global,
-        );
+        exec.envs.push((LAUNCH_ENV_NAME.to_vec(), Some(launch.to_vec())));
+        exec.program = self.launcher_path.as_os_str().as_bytes().to_vec();
         command.set_exec(exec);
         command.env("FSPY", "1");
 

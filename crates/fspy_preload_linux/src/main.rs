@@ -1,6 +1,9 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
+#[cfg(target_os = "none")]
+extern crate alloc;
+
 #[cfg(not(target_os = "none"))]
 const fn main() {}
 
@@ -11,16 +14,16 @@ mod report;
 
 #[cfg(target_os = "none")]
 mod launcher {
+    use alloc::vec::Vec;
     use core::{cell::UnsafeCell, iter::once, ptr::with_exposed_provenance};
 
-    use allocator_api2::{SliceExt, vec::Vec};
     use fspy_elf_loader::sigsys::{self, Syscall, SyscallAction, SyscallInterceptor};
     use fspy_nostd::{
         CStr, CWD, Fat, Thin,
         env::InitialStack,
         fs::{Mode, OFlags, openat},
     };
-    use fspy_nostd_alloc::{PageBump, page_bump};
+    use fspy_nostd_alloc::{PageBump, page_bump, to_vec_in};
     use fspy_shared::ipc::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss};
     use fspy_shared_unix::{
         linux::{ExecName, Launch, LaunchMode},
@@ -218,7 +221,7 @@ mod launcher {
         // SAFETY: the kernel points `AT_EXECFN` at a C string on the initial
         // stack, which is intact during startup.
         let launcher = unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(execfn)) };
-        let launcher = SliceExt::to_vec_in(launcher.count().as_units(), bump).leak();
+        let launcher = to_vec_in(launcher.count().as_units(), bump).leak();
         let sender = channel.sender(bump);
         // SAFETY: single-threaded, before the filter traps anything.
         unsafe { *RUNTIME.0.get() = Some(Runtime { channel, launcher, sender }) };

@@ -3,8 +3,8 @@ use core::{fmt::Debug, mem::MaybeUninit};
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
-#[cfg(not(target_os = "none"))]
-use std::path::{Path, PathBuf, StripPrefixError};
+#[cfg(any(unix, windows))]
+use std::{borrow::Cow, path::Path};
 
 use bytemuck::TransparentWrapper;
 use fspy_ipc_str::IpcStr;
@@ -15,14 +15,8 @@ use wincode::{
     io::{Reader, Writer},
 };
 
-/// An opaque path type used in [`super::PathAccess`].
-///
-/// On Windows, tracked paths are NT Object Manager paths (`\??` prefix),
-/// whose raw data is not meaningful for direct consumption. The only way
-/// to use the path is through [`strip_path_prefix`](IpcPath::strip_path_prefix)
-/// or [`clean_and_strip_path_prefix`](IpcPath::clean_and_strip_path_prefix),
-/// which normalize platform differences and extract a workspace-relative path.
-#[derive(TransparentWrapper, PartialEq, Eq)]
+/// A path in [`super::PathAccess`], read with [`to_path`](IpcPath::to_path).
+#[derive(TransparentWrapper, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct IpcPath {
     inner: IpcStr,
@@ -60,40 +54,27 @@ impl IpcPath {
         Self::wrap_ref(IpcStr::from_bytes(bytes))
     }
 
-    #[cfg(windows)]
     #[must_use]
-    pub fn from_wide(wide: &[u16]) -> &Self {
-        Self::wrap_ref(IpcStr::from_wide(wide))
+    pub fn from_ipc_str(ipc_str: &IpcStr) -> &Self {
+        Self::wrap_ref(ipc_str)
     }
 
-    #[cfg(not(target_os = "none"))]
-    pub fn strip_path_prefix<P: AsRef<Path>, R, F: FnOnce(Result<&Path, StripPrefixError>) -> R>(
-        &self,
-        base: P,
-        f: F,
-    ) -> R {
-        let me = self.inner.to_cow_os_str();
-        f(vt_path::strip_path_prefix(&me, base.as_ref().as_os_str()))
-    }
-
-    /// Like [`strip_path_prefix`](IpcPath::strip_path_prefix), but resolves
-    /// `.` and `..` in the path lexically first.
+    /// The path as a [`Path`].
     ///
-    /// On Unix, a relative path is tracked as the working directory joined
-    /// with it, `..` included: opening `../site` in `/repo` is tracked as
-    /// `/repo/../site`, which isn't under `/repo`. On Windows, `..` is
-    /// resolved before fspy sees the path.
+    /// On Unix, this is the path as the traced process named it. A relative
+    /// path is joined to the working directory without resolving `..`, so
+    /// opening `../site` in `/repo` is tracked as `/repo/../site`.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if `base` is not a path prefix of the cleaned path.
-    #[cfg(not(target_os = "none"))]
-    pub fn clean_and_strip_path_prefix<P: AsRef<Path>>(
-        &self,
-        base: P,
-    ) -> Result<PathBuf, StripPrefixError> {
-        let me = self.inner.to_cow_os_str();
-        vt_path::clean_and_strip_path_prefix(&me, base.as_ref().as_os_str())
+    /// On Windows, this is a verbatim path (`\\?\…`) naming exactly what the
+    /// traced process opened. To compare it with a path of your own, put
+    /// yours in verbatim form too, as [`std::fs::canonicalize`] returns it.
+    #[cfg(any(unix, windows))]
+    #[must_use]
+    pub fn to_path(&self) -> Cow<'_, Path> {
+        match self.inner.to_cow_os_str() {
+            Cow::Borrowed(path) => Cow::Borrowed(Path::new(path)),
+            Cow::Owned(path) => Cow::Owned(path.into()),
+        }
     }
 }
 
