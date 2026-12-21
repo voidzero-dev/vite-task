@@ -11,7 +11,7 @@ use std::{
 
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::{self, PathAccess};
+use fspy_shared::ipc::{self, AccessSender, PathAccess};
 use fspy_shared_unix::{
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
@@ -61,10 +61,10 @@ impl SpyImpl {
         &self,
         mut command: Command,
         tracker: Tracker,
+        sender: AccessSender,
     ) -> Result<(Child, Tracker), SpawnError> {
         // Record what resolving the program reads in the run's channel, as
         // the launcher does for the execs it traps.
-        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
         // `Command::spawn` resolved the program in this process's working
         // directory. Make it absolute so the command's working directory,

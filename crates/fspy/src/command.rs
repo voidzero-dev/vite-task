@@ -8,6 +8,7 @@ use std::{
 
 #[cfg(unix)]
 use fspy_exec::Exec;
+use fspy_shared::ipc::AccessSender;
 use tokio::process::{Child, Command as TokioCommand};
 
 use crate::{
@@ -208,20 +209,22 @@ impl Command {
         }
         let tracker =
             Tracker::new(self.access_buffer_capacity).map_err(SpawnError::ChannelCreation)?;
-        self.resolve_program(&tracker)?;
-        SPY_IMPL.spawn(self, tracker)
+        // One sender for this process's records: each maps the whole
+        // channel again.
+        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
+        self.resolve_program(&sender)?;
+        SPY_IMPL.spawn(self, tracker, sender)
     }
 
     /// Resolves the program name to a full path using the command's `PATH`
-    /// and working directory, recording in `tracker` every path the search
-    /// looks at.
-    fn resolve_program(&mut self, tracker: &Tracker) -> Result<(), SpawnError> {
+    /// and working directory, recording through `sender` every path the
+    /// search looks at.
+    fn resolve_program(&mut self, sender: &AccessSender) -> Result<(), SpawnError> {
         let cwd = self
             .cwd
             .clone()
             .unwrap_or_else(|| std::env::current_dir().expect("failed to get current dir"));
-        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
-        let search = ProgramSearch { envs: &self.envs, cwd: &cwd, sender: &sender };
+        let search = ProgramSearch { envs: &self.envs, cwd: &cwd, sender };
         let program = which::WhichConfig::new_with_sys(&search)
             .binary_name(self.program.clone())
             .first_result();
