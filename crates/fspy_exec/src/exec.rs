@@ -169,8 +169,8 @@ fn parse_executable<A: Allocator + Clone>(
 const MAX_INTERPRETERS: usize = 5;
 
 /// Does what the exec of `program` does before it runs, without a `PATH`
-/// search, and returns the `#!` lines it follows, in order: none when
-/// `program` is a binary.
+/// search, and returns the `#!` lines it follows, in order (none when
+/// `program` is a binary), with the open file that runs.
 ///
 /// Like the kernel, it checks every file the exec runs the same way:
 /// `program`, then the interpreter of each script it meets, until a file
@@ -183,7 +183,7 @@ fn resolve_program<A: Allocator + Clone>(
     on_path_read: &mut impl FnMut(&[u8]),
     config: &ExecResolveConfig<'_>,
     allocator: &A,
-) -> Result<Vec<Shebang<A>, A>> {
+) -> Result<(Vec<Shebang<A>, A>, OwnedFd)> {
     let mut shebangs: Vec<Shebang<A>, A> = Vec::new_in(allocator.clone());
     loop {
         let file = shebangs.last().map_or(program, |shebang| &shebang.interpreter);
@@ -195,7 +195,7 @@ fn resolve_program<A: Allocator + Clone>(
             return Err(Error::LOOP);
         }
         let Executable::Script(shebang) = parse_executable(fd.as_fd(), config, allocator)? else {
-            return Ok(shebangs);
+            return Ok((shebangs, fd));
         };
         // XNU runs no interpreter that is itself a script: its `#!` handler
         // refuses a second script (`exec_shell_imgact`), and no other
@@ -223,6 +223,11 @@ impl<A: Allocator + Clone> Exec<A> {
     /// scope. Afterwards `self` holds the program that runs and its
     /// arguments; on failure it is unchanged.
     ///
+    /// Returns the program that runs, open for reading and close-on-exec: the
+    /// file every check read. On Linux the launcher loads the program from
+    /// it rather than opening the path again, which may name another file
+    /// by then.
+    ///
     /// `on_path_read` receives every path read, ending with the program that
     /// runs, including when the exec then fails because of that program's
     /// contents. A `PATH` search reports what each candidate it tries reads.
@@ -245,7 +250,7 @@ impl<A: Allocator + Clone> Exec<A> {
         &mut self,
         mut on_path_read: impl FnMut(&[u8]),
         config: ExecResolveConfig,
-    ) -> Result<()> {
+    ) -> Result<OwnedFd> {
         // execve and libc's PATH search both fail an empty program with
         // ENOENT before looking anything up, so nothing is read.
         if self.program.is_empty() {
@@ -256,7 +261,7 @@ impl<A: Allocator + Clone> Exec<A> {
         if let Some(search_path) = config.search_path {
             // Each candidate gets the whole exec resolution, so the search
             // moves on exactly where libc's would after the exec failed.
-            let (program, shebangs) = which(
+            let (program, (shebangs, file)) = which(
                 &self.program,
                 search_path,
                 |candidate| resolve_program(candidate, &mut on_path_read, &config, &allocator),
@@ -269,11 +274,12 @@ impl<A: Allocator + Clone> Exec<A> {
             )?;
             self.program = program;
             self.run_with_interpreters(shebangs);
-            return Ok(());
+            return Ok(file);
         }
-        let shebangs = resolve_program(&self.program, &mut on_path_read, &config, &allocator)?;
+        let (shebangs, file) =
+            resolve_program(&self.program, &mut on_path_read, &config, &allocator)?;
         self.run_with_interpreters(shebangs);
-        Ok(())
+        Ok(file)
     }
 
     /// Makes `self` run the interpreters from the `#!` lines in turn, as

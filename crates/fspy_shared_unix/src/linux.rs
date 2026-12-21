@@ -3,7 +3,8 @@
 //!
 //! The launcher's own `argv` is the program's, so `/proc/<pid>/cmdline` reads
 //! as it would untracked. The [`LAUNCH_ENV_NAME`] environment variable holds
-//! a [`Launch`], which the launcher removes from the program's environment.
+//! a [`Launch`], which the launcher removes from the program's environment,
+//! and the launcher inherits the program's file open.
 
 use core::alloc::Allocator;
 
@@ -23,8 +24,13 @@ pub struct Launch<'a> {
     pub mode: LaunchMode,
     /// The access channel the launcher reports to.
     pub channel: AccessChannelConf<'a>,
-    /// The ELF file to load, with `#!` already resolved.
+    /// The path of the ELF file to load, with `#!` already resolved, which
+    /// the launcher only reports and execs untracked when it cannot track.
     pub program: CStr<'a, Thin>,
+    /// The ELF file to load, open for reading without close-on-exec. It is
+    /// the file fspy checked the exec against, which `program` may no longer
+    /// name. The launcher loads the program from it and closes it.
+    pub program_fd: u32,
     /// What the exec named, from which the launcher names the process as
     /// the kernel's exec would have.
     pub exec_name: ExecName<'a>,
@@ -102,12 +108,17 @@ mod tests {
             LaunchMode::Nested { sigmask: 0, target_filter: false },
             LaunchMode::Nested { sigmask: u64::MAX, target_filter: true },
         ] {
-            for (program, exec_name) in [
-                (c"/a:b/c", ExecName::Path(CStr::<Thin>::from(c"./a:b/c"))),
-                (c"rel/\xff", ExecName::EmptyPath { fd: 3 }),
+            for (program, program_fd, exec_name) in [
+                (c"/a:b/c", 3, ExecName::Path(CStr::<Thin>::from(c"./a:b/c"))),
+                (c"rel/\xff", u32::MAX, ExecName::EmptyPath { fd: 3 }),
             ] {
-                let launch =
-                    Launch { mode, channel, program: CStr::<Thin>::from(program), exec_name };
+                let launch = Launch {
+                    mode,
+                    channel,
+                    program: CStr::<Thin>::from(program),
+                    program_fd,
+                    exec_name,
+                };
                 let decoded = Launch::from_env_entry(&entry(launch.encode_in(Global)), Global)
                     .unwrap()
                     .unwrap();
@@ -120,6 +131,7 @@ mod tests {
                     decoded.program.count().as_units_with_nul(),
                     program.to_bytes_with_nul()
                 );
+                assert_eq!(decoded.program_fd, program_fd);
                 match (decoded.exec_name, exec_name) {
                     (ExecName::Path(decoded), ExecName::Path(path)) => assert_eq!(
                         decoded.count().as_units_with_nul(),

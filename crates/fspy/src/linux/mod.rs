@@ -101,24 +101,31 @@ impl SpyImpl {
         };
         // Fails as `execve` would, since the kernel only execs the launcher:
         // the launcher could no longer report an error to this spawn.
-        exec.resolve(
-            |path| {
-                let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
-                sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
-            },
-            // `Command::spawn` has already resolved the program against `PATH`.
-            ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),
-        )
-        .map_err(|errno| SpawnError::OsSpawn(io::Error::from_raw_os_error(errno.raw_os_error())))?;
+        let program_file = exec
+            .resolve(
+                |path| {
+                    let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
+                    sender.send(&PathAccess::Read(ipc::Path::from_bytes(
+                        path.as_os_str().as_bytes(),
+                    )));
+                },
+                // `Command::spawn` has already resolved the program against `PATH`.
+                ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),
+            )
+            .map_err(|errno| {
+                SpawnError::OsSpawn(io::Error::from_raw_os_error(errno.raw_os_error()))
+            })?;
         drop(cwd);
         drop(sender);
 
         let bump: bump_scope::Bump = bump_scope::Bump::new();
         let c_program = c_string(&exec.program)?;
+        let program_fd = program_file.as_raw_fd();
         let launch = Launch {
             mode: LaunchMode::Root,
             channel: tracker.conf(),
             program: c_program.as_c_str().into(),
+            program_fd: u32::try_from(program_fd).expect("a negative descriptor"),
             exec_name: ExecName::Path(exec_path.as_c_str().into()),
         }
         .encode_in(&bump);
@@ -127,7 +134,23 @@ impl SpyImpl {
         command.set_exec(exec);
         command.env("FSPY", "1");
 
-        let child = command.into_tokio_command().spawn().map_err(SpawnError::OsSpawn)?;
+        let mut child_command = command.into_tokio_command();
+        // The launcher loads the program from the file `resolve` checked.
+        // Only the child may inherit it: in this process, a spawn on another
+        // thread would inherit it too.
+        // SAFETY: `fcntl` is async-signal-safe, so the child may call it
+        // between `fork` and `exec`.
+        unsafe {
+            child_command.pre_exec(move || {
+                if libc::fcntl(program_fd, libc::F_SETFD, 0) == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let child = child_command.spawn().map_err(SpawnError::OsSpawn)?;
+        drop(program_file);
         Ok((child, tracker))
     }
 }

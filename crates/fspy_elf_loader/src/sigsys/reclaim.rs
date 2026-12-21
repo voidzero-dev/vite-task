@@ -24,7 +24,10 @@ use core::{
     sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering},
 };
 
-use fspy_nostd::thread::{set_tid_address, tid_address};
+use fspy_nostd::{
+    fs::clear_close_on_exec,
+    thread::{set_tid_address, tid_address},
+};
 use syscalls::Sysno;
 
 use super::{Exec, stack, target_filter};
@@ -119,18 +122,24 @@ static PARKED_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// `exec`'s pointers must be valid `execve` arguments for as long as its
 /// scratch lives.
 pub unsafe fn exec(exec: Exec, stack: usize) -> isize {
-    let Exec { prog, argv, envp, scratch } = exec;
+    let Exec { prog, argv, envp, fd, scratch } = exec;
     let parked = park(stack, scratch);
-    // SAFETY: the caller passes valid arguments that point into the scratch,
-    // which the slot or `parked` keeps alive.
-    let result = unsafe { syscalls::raw::syscall3(Sysno::execve as usize, prog, argv, envp) };
-    // The exec failed, so this thread goes on to use its stack and scratch.
+    let result = match clear_close_on_exec(fd.as_fd()) {
+        // SAFETY: the caller passes valid arguments that point into the
+        // scratch, which the slot or `parked` keeps alive.
+        Ok(()) => unsafe { syscalls::raw::syscall3(Sysno::execve as usize, prog, argv, envp) }
+            .cast_signed(),
+        Err(error) => -(error.raw_os_error() as isize),
+    };
+    // The exec failed: no new program got the descriptor, and this thread
+    // goes on to use its stack and scratch.
+    drop(fd);
     let scratch = match parked {
         Ok(slot) => unpark(slot),
         Err(scratch) => scratch,
     };
     drop(scratch);
-    result.cast_signed()
+    result
 }
 
 /// Moves `stack` and `scratch` into a free slot whose word the kernel clears
