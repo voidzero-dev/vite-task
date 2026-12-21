@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use fspy::{IpcPath, PathAccess, PathAccessIterable, TrackingIncomplete};
+use fspy::{PathAccess, PathAccessIterable, TrackingIncomplete};
 // Used by the track_child! macro; not all test files use this macro
 #[doc(hidden)]
 #[expect(
@@ -21,7 +21,7 @@ pub use fspy_subprocess_test::command_for_fn;
 ///
 /// On Windows, fspy reports verbatim paths, so `expected` is put in verbatim
 /// form too, unless it already is, as `canonicalize` returns it.
-fn is_path(path: &IpcPath, expected: &Path) -> bool {
+fn is_path(path: &fspy::Path, expected: &Path) -> bool {
     #[cfg(windows)]
     let verbatim = omnipath::windows::WinPathExt::to_verbatim(expected)
         .expect("expected paths can be made verbatim");
@@ -45,7 +45,7 @@ fn is_path(path: &IpcPath, expected: &Path) -> bool {
 pub fn assert_contains<'a>(
     accesses: &'a PathAccessIterable,
     expected_path: &Path,
-    expected: fn(&'a IpcPath) -> PathAccess<'a>,
+    expected: fn(&'a fspy::Path) -> PathAccess<'a>,
 ) {
     // Each access to the path, paired with what it was expected to be.
     let mut path_accesses = Vec::new();
@@ -87,7 +87,7 @@ pub fn assert_contains<'a>(
 pub fn assert_includes<'a>(
     accesses: &'a PathAccessIterable,
     expected_path: &Path,
-    expected: fn(&'a IpcPath) -> PathAccess<'a>,
+    expected: fn(&'a fspy::Path) -> PathAccess<'a>,
 ) {
     let found = accesses.iter().any(|access| {
         access.paths().any(|path| access == expected(path) && is_path(path, expected_path))
