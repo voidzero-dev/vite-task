@@ -6,7 +6,6 @@ license.workspace = true
 publish = false
 
 [target.'cfg(any(unix, target_os = "none"))'.dependencies]
-allocator-api2 = { workspace = true, features = ["alloc"] }
 base64 = { workspace = true }
 fspy_nostd = { workspace = true }
 fspy_shared = { workspace = true }

@@ -36,7 +36,7 @@ impl SpyImpl {
     /// the current user's own `vp_run` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
         let preload_path = {
-            use vt_materialized_artifact::{Artifact, artifact};
+            use fspy_artifact::{Artifact, artifact};
 
             const PRELOAD_CDYLIB: Artifact =
                 artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS");
@@ -77,7 +77,7 @@ impl SpyImpl {
 
         // Spawn-scoped storage for the encoded payload, freed when this
         // spawn returns.
-        let payload_bump = bumpalo::Bump::new();
+        let payload_bump: bump_scope::Bump = bump_scope::Bump::new();
         let encoded_payload = encode_payload(payload, &payload_bump);
 
         // Record what resolving the program reads in the run's channel, as

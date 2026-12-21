@@ -27,6 +27,7 @@ mod reclaim;
 mod stack;
 
 use core::{
+    alloc::Allocator,
     cell::UnsafeCell,
     ffi::{c_int, c_void},
     mem::{MaybeUninit, transmute},
@@ -34,7 +35,6 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
-use allocator_api2::alloc::Allocator;
 use elf::abi::{PF_X, PT_LOAD, PT_PHDR};
 use fspy_nostd::{
     BorrowedFd, CStr, CWD, OwnedFd, Result, Thin,

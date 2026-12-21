@@ -4,12 +4,12 @@ mod os_specific;
 mod env;
 
 use std::{
+    alloc::Allocator,
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Component, Path},
 };
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;
@@ -97,9 +97,7 @@ pub fn handle_exec<A: Allocator + Clone>(
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::ffi::OsStrExt, path::Path};
-
-    use allocator_api2::alloc::Global;
+    use std::{alloc::Global, os::unix::ffi::OsStrExt, path::Path};
 
     use super::absolute;
 

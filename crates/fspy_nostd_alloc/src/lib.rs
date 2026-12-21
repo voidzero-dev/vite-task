@@ -14,6 +14,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 mod c_string;
 #[cfg(any(unix, windows, target_os = "none"))]
 pub mod fs;
@@ -25,15 +27,16 @@ mod virtual_alloc;
 #[cfg(windows)]
 mod windows;
 
-use allocator_api2::alloc::Allocator;
+use alloc::vec::Vec;
+use core::alloc::Allocator;
+
 /// The bump interface [`pooled_bump`] returns, re-exported so callers can
 /// name the bound and call its methods without a direct bump-scope
 /// dependency.
 pub use bump_scope::traits::BumpAllocator;
 use bump_scope::{
     Bump,
-    alloc::compat::AllocatorApi2V02Compat,
-    settings::{BumpAllocatorSettings, BumpSettings},
+    config::{BumpConfig, BumpConfigBuilder, DEFAULT_BUMP_CONFIG},
 };
 pub use c_string::{CString, OsCString};
 #[cfg(any(unix, target_os = "none"))]
@@ -46,7 +49,7 @@ pub use windows::query_process_image_name_in;
 
 /// Every cached chunk is 64 KiB: a whole multiple of the page size on all
 /// supported targets, and big enough that most intercepted calls fit their
-/// allocations into a single chunk. [`PooledBumpSettings`] pins the bumps'
+/// allocations into a single chunk. [`POOLED_BUMP_CONFIG`] pins the bumps'
 /// own chunk sizing to this same value.
 const CHUNK_SIZE: usize = 64 * 1024;
 /// The alignment chunks are allocated with. Must be at least the alignment
@@ -64,32 +67,26 @@ const SLOTS: usize = 64;
 /// first allocation on — even before any constructor has run.
 static CHUNK_POOL: ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOTS> = ChunkPool::new();
 
-/// The `Bump` settings [`pooled_bump`] uses — the defaults, with two
-/// changes:
-///
-/// - `WithGuaranteedAllocated<false>`: a bump starts life without a chunk,
-///   so creating one allocates nothing.
-/// - `WithMinimumChunkSize<CHUNK_SIZE>`: the bump's first chunk request is
-///   sized to the pool's chunks, making the coupling explicit — rather than
-///   relying on the pool rounding the default 512-byte first request up to a
-///   whole chunk. (Both end up serving the same memory: the pool answers any
-///   request up to `CHUNK_SIZE` with a whole chunk, and `Bump` uses the full
-///   returned length.) The request comes out slightly *under* `CHUNK_SIZE` —
-///   bump-scope deducts an assumed allocator-header overhead from its
-///   minimum — which is exactly what keeps a minimum-sized request within
-///   the pool's `size <= CHUNK_SIZE` gate; the
-///   `bump_chunk_requests_fit_the_pool_gates` test pins that fit.
-type PooledBumpSettings = <<BumpSettings as BumpAllocatorSettings>::WithGuaranteedAllocated<false> as BumpAllocatorSettings>::WithMinimumChunkSize<CHUNK_SIZE>;
+/// The `Bump` config [`pooled_bump`] uses — the defaults, with
+/// `min_chunk_size(CHUNK_SIZE)` so the bump's first chunk request is sized to
+/// the pool's chunks, making the coupling explicit — rather than relying on
+/// the pool rounding the default 1 KiB first request up to a whole chunk.
+/// (Both end up serving the same memory: the pool answers any request up to
+/// `CHUNK_SIZE` with a whole chunk, and `Bump` uses the full returned length.)
+/// Because `CHUNK_SIZE` is a whole multiple of bump-scope's page step, the
+/// request comes out at exactly `CHUNK_SIZE`, within the pool's
+/// `size <= CHUNK_SIZE` gate; the `bump_chunk_requests_fit_the_pool_gates`
+/// test pins that fit.
+const POOLED_BUMP_CONFIG: BumpConfig = BumpConfigBuilder::new().min_chunk_size(CHUNK_SIZE).build();
 
-/// `Bump::unallocated` requires its base allocator to implement `Default`
-/// (a bump without chunks has nowhere to store an allocator value, so it
-/// conjures one on first use). Point defaulted references at the
-/// process-wide pool. As an allocator, `&ChunkPool` already works through
-/// allocator-api2's blanket `impl Allocator for &A`.
-impl Default for &'static ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOTS> {
-    fn default() -> Self {
-        &CHUNK_POOL
-    }
+/// Copies `slice` into a new [`Vec`] backed by `allocator`.
+///
+/// Polyfill for the unstable `[T]::to_vec_in` (`allocator_ext`).
+#[must_use]
+pub fn to_vec_in<T: Clone, A: Allocator>(slice: &[T], allocator: A) -> Vec<T, A> {
+    let mut vec = Vec::with_capacity_in(slice.len(), allocator);
+    vec.extend_from_slice(slice);
+    vec
 }
 
 /// A bump allocator drawing whole pages straight from the kernel — never
@@ -99,11 +96,7 @@ impl Default for &'static ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOT
 /// storage; note that a bump is not [`Sync`], so a `static` needs a cell
 /// that hands out access, and no safe code can retain a leaked handle
 /// globally.
-pub type PageBump = Bump<AllocatorApi2V02Compat<PageAllocator>, PageBumpSettings>;
-
-/// [`PageBump`]'s settings: start without a chunk, so creating one
-/// allocates nothing.
-pub type PageBumpSettings = <BumpSettings as BumpAllocatorSettings>::WithGuaranteedAllocated<false>;
+pub type PageBump = Bump<'static, DEFAULT_BUMP_CONFIG, PageAllocator>;
 
 /// Creates an empty [`PageBump`].
 ///
@@ -113,7 +106,7 @@ pub type PageBumpSettings = <BumpSettings as BumpAllocatorSettings>::WithGuarant
 /// permanent.
 #[must_use]
 pub const fn page_bump() -> PageBump {
-    Bump::unallocated()
+    Bump::new_in(PageAllocator)
 }
 
 /// Creates a fresh bump backed by the process-wide chunk pool.
@@ -130,45 +123,36 @@ pub const fn page_bump() -> PageBump {
 /// (see `ChunkPool` and the platform page allocators in this crate's source
 /// for why).
 #[must_use]
-pub fn pooled_bump() -> impl BumpAllocator + Allocator {
-    Bump::<
-        AllocatorApi2V02Compat<&'static ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOTS>>,
-        PooledBumpSettings,
-    >::unallocated()
+pub const fn pooled_bump() -> impl BumpAllocator {
+    Bump::<POOLED_BUMP_CONFIG, &'static ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOTS>>::new_in(&CHUNK_POOL)
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::alloc::Global;
     use core::alloc::Layout;
-
-    use allocator_api2::alloc::Global;
 
     use super::*;
 
     /// Pins the fit between `Bump`'s chunk requests and the pool's gates
     /// (alignment at most [`CHUNK_ALIGN`], size at most [`CHUNK_SIZE`]),
-    /// under the same [`PooledBumpSettings`] the bumps use — including that
-    /// a request under `WithMinimumChunkSize<CHUNK_SIZE>` still fits the
+    /// under the same [`POOLED_BUMP_CONFIG`] the bumps use — including that
+    /// a request under `min_chunk_size(CHUNK_SIZE)` still fits the
     /// `size <= CHUNK_SIZE` gate. bump-scope keeps its request parameters
     /// private, so this test is the enforcement: it fails if an upgrade
     /// ever changes them.
-    /// [`PooledBumpSettings`] with `GuaranteedAllocated` flipped back on:
-    /// without it, `Bump` demands a `Default` base allocator, and a
-    /// reference to the test's stack-local pool cannot provide one. Chunk
-    /// request sizing — what the test pins — is unaffected by that flag.
-    type TestSettings =
-        <PooledBumpSettings as BumpAllocatorSettings>::WithGuaranteedAllocated<true>;
-
     #[test]
     fn bump_chunk_requests_fit_the_pool_gates() {
         let pool = ChunkPool::<Global, CHUNK_SIZE, CHUNK_ALIGN, 4>::new_in(Global);
-        // `try_new_in` requests the first chunk right away, at the settings'
-        // minimum chunk size; if that request were over-aligned or
-        // oversized, the pool would refuse and this would be an error.
         let bump: Bump<
-            AllocatorApi2V02Compat<&ChunkPool<Global, CHUNK_SIZE, CHUNK_ALIGN, 4>>,
-            TestSettings,
-        > = Bump::try_new_in(AllocatorApi2V02Compat(&pool)).unwrap();
+            'static,
+            POOLED_BUMP_CONFIG,
+            &ChunkPool<Global, CHUNK_SIZE, CHUNK_ALIGN, 4>,
+        > = Bump::new_in(&pool);
+        // `try_reserve_chunk(0)` requests the first chunk right away, at the
+        // config's minimum chunk size; if that request were over-aligned or
+        // oversized, the pool would refuse and this would be an error.
+        bump.try_reserve_chunk(0).unwrap();
         let block = bump.allocate(Layout::from_size_align(100, 8).unwrap()).unwrap();
         let block_addr = block.cast::<u8>().as_ptr().addr();
         drop(bump);

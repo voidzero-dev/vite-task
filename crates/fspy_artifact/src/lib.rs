@@ -2,7 +2,7 @@
 //!
 //! Some APIs need a file on disk — `LoadLibrary` and `LD_PRELOAD` take a
 //! path, and helper binaries have to exist as actual files to be spawned —
-//! but we want to ship a single executable. `vt_materialized_artifact` embeds
+//! but we want to ship a single executable. `fspy_artifact` embeds
 //! the file content as a `&'static [u8]` at compile time via the
 //! [`artifact!`] macro (same as `include_bytes!`), and [`Materialize::at`]
 //! writes it out to disk when first needed — that materialization step is
@@ -11,8 +11,10 @@
 //! Materialized files are named `{name}_{hash}{suffix}` in the caller-chosen
 //! directory, normally the current user's own folder in the system temp dir,
 //! which no other user can write to (see [`Materialize::at_user_temp_dir`]).
-//! The hash (computed at macro-expansion time by [`artifact!`]) gives three
-//! properties without any coordination between processes:
+//! The hash is the one a build script published for the content at compile
+//! time, if any (see [`artifact!`]). Otherwise it's the content's xxh3-128,
+//! computed when the artifact is materialized. It gives three properties
+//! without any coordination between processes:
 //!
 //! - **No repeated writes.** [`Materialize::at`] returns the existing path if
 //!   the file is already there; repeated calls and re-runs skip I/O.
@@ -24,10 +26,13 @@
 //!   without overwriting each other.
 
 use std::{
+    borrow::Cow,
     env, fs,
-    io::{self, Write},
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
+
+use xxhash_rust::xxh3::xxh3_128;
 
 /// The folder named after `prefix` in the system temp dir that only the
 /// current user can write to, created if missing: see
@@ -84,18 +89,56 @@ fn user_dir_in(temp_dir: &Path, name: &str) -> io::Result<PathBuf> {
 pub struct Artifact {
     name: &'static str,
     content: &'static [u8],
-    hash: &'static str,
+    /// The hash of `content` that a build script published, if any.
+    hash: Option<&'static str>,
 }
 
 /// Construct an [`Artifact`] from an env var holding a file path at compile
-/// time — see the macro's own docs for usage and design notes.
-pub use vt_materialized_artifact_macros::artifact;
+/// time.
+///
+/// Usage: `artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS")`
+/// where the first argument is the artifact name (used in the materialized
+/// filename) and the second is the env var holding the file's path: a Cargo
+/// artifact dependency's `CARGO_<KIND>_FILE_<DEP>`, or a var the consuming
+/// crate's build script published via `cargo:rustc-env`.
+///
+/// If the env var with `_HASH` appended is set too, its value is a hash of
+/// the file's content, which names the materialized file instead of one
+/// computed at runtime. A build script that already knows a hash of a file it
+/// publishes can publish that too; it must differ for different content, and
+/// be valid in a filename. Cargo sets no such var for artifact dependencies,
+/// so their xxh3-128 is computed when they're materialized.
+#[macro_export]
+macro_rules! artifact {
+    ($name:literal, $env_var:literal $(,)?) => {
+        $crate::Artifact::__new(
+            $name,
+            ::core::include_bytes!(::core::env!(
+                $env_var,
+                "declare the artifact as a Cargo artifact dependency under `[dependencies]`, \
+                 or publish its path from a build script via `cargo:rustc-env`"
+            )),
+            ::core::option_env!(::core::concat!($env_var, "_HASH")),
+        )
+    };
+}
 
 impl Artifact {
     #[doc(hidden)]
     #[must_use]
-    pub const fn __new(name: &'static str, content: &'static [u8], hash: &'static str) -> Self {
+    pub const fn __new(
+        name: &'static str,
+        content: &'static [u8],
+        hash: Option<&'static str>,
+    ) -> Self {
         Self { name, content, hash }
+    }
+
+    /// The hash in the materialized filename: the published one, or else the
+    /// content's xxh3-128 hex.
+    fn hash(&self) -> Cow<'static, str> {
+        self.hash
+            .map_or_else(|| Cow::Owned(format!("{:032x}", xxh3_128(self.content))), Cow::Borrowed)
     }
 
     /// Start a fluent materialize chain. Supply optional [`Materialize::suffix`]
@@ -192,7 +235,7 @@ impl Materialize<'_> {
     pub fn at(self, dir: impl AsRef<Path>) -> io::Result<PathBuf> {
         let dir = dir.as_ref();
         let path =
-            dir.join(format!("{}_{}{}", self.artifact.name, self.artifact.hash, self.suffix));
+            dir.join(format!("{}_{}{}", self.artifact.name, self.artifact.hash(), self.suffix));
 
         // Fast path: the content is assumed correct because the hash is in the
         // filename, so existence is all there is to check. Any stat failure
@@ -284,6 +327,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_is_named_by_the_published_or_computed_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_name = |artifact: Artifact| {
+            let path = artifact.materialize().suffix(".txt").at(temp.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"hello");
+            path.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        assert_eq!(
+            file_name(Artifact::__new("greeting", b"hello", None)),
+            "greeting_b5e9c1ad071b3e7fc779cfaa5e523818.txt"
+        );
+        assert_eq!(
+            file_name(Artifact::__new("greeting", b"hello", Some("published"))),
+            "greeting_published.txt"
+        );
+    }
+
+    #[test]
     fn user_dir_is_created_once() {
         let temp = tempfile::tempdir().unwrap();
         let dir = user_dir_in(temp.path(), "artifacts").unwrap();
@@ -329,7 +390,7 @@ mod tests {
     #[test]
     fn executable_runs_while_a_process_forked_during_the_write_lives() {
         let temp = tempfile::tempdir().unwrap();
-        let script = Artifact::__new("script", b"#!/bin/sh\n", "0");
+        let script = Artifact::__new("script", b"#!/bin/sh\n", Some("0"));
 
         let mut fds = [0; 2];
         // SAFETY: `fds` has room for both ends of the pipe.

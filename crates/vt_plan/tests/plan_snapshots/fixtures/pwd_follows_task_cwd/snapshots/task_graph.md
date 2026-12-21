@@ -2,11 +2,52 @@
 
 ```mermaid
 flowchart TD
-  task_0["<workspace>/packages/a#where"]
-  task_1["<workspace>/packages/a#where-cd"]
-  task_2["<workspace>/packages/a#where-prefix"]
-  task_3["<workspace>/packages/a#where-sub"]
-  task_4["<workspace>/packages/a#where-uncached"]
+  task_0["<workspace>/#where-root"]
+  task_1["<workspace>/packages/a#where"]
+  task_2["<workspace>/packages/a#where-cd"]
+  task_3["<workspace>/packages/a#where-prefix"]
+  task_4["<workspace>/packages/a#where-sub"]
+  task_5["<workspace>/packages/a#where-uncached"]
+```
+
+## `<workspace>/#where-root`
+
+```json
+{
+  "task_display": {
+    "package_name": "pwd-follows-task-cwd",
+    "task_name": "where-root",
+    "package_path": "<workspace>/"
+  },
+  "resolved_config": {
+    "commands": [
+      "vtt print-env PWD"
+    ],
+    "resolved_options": {
+      "cwd": "<workspace>/",
+      "cache_config": {
+        "remote_cache_allowed": true,
+        "env_config": {
+          "fingerprinted_envs": [],
+          "untracked_env": [
+            "<default untracked envs>"
+          ]
+        },
+        "input_config": {
+          "includes_auto": true,
+          "positive_globs": [],
+          "negative_globs": []
+        },
+        "output_config": {
+          "includes_auto": true,
+          "positive_globs": [],
+          "negative_globs": []
+        }
+      }
+    }
+  },
+  "source": "TaskConfig"
+}
 ```
 
 ## `<workspace>/packages/a#where`

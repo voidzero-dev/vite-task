@@ -27,6 +27,12 @@ const MISSING_PATH: &str = r"C:\.fspy-benchmark-missing";
 /// makes the joined result exactly [`MISSING_PATH`], so validation checks
 /// the same captured path in both modes.
 const MISSING_RELATIVE_PATH: &str = ".fspy-benchmark-missing";
+
+/// [`MISSING_PATH`] as fspy reports it: verbatim on Windows.
+#[cfg(unix)]
+const TRACKED_MISSING_PATH: &str = MISSING_PATH;
+#[cfg(windows)]
+const TRACKED_MISSING_PATH: &str = r"\\?\C:\.fspy-benchmark-missing";
 #[cfg(unix)]
 const ROOT_DIR: &str = "/";
 #[cfg(windows)]
@@ -151,11 +157,7 @@ async fn validate(target: &OsString, target_args: &[OsString], relative: bool) {
     assert!(status.success(), "benchmark target failed: {status}");
     let accesses = tracker.finish().expect("the tracking region holds every record this run makes");
     let captured_missing_access = accesses.iter().any(|access| {
-        access.paths().any(|path| {
-            path.strip_path_prefix(MISSING_PATH, |result| {
-                result.is_ok_and(|path| path.as_os_str().is_empty())
-            })
-        })
+        access.paths().any(|path| path.to_path().as_os_str() == TRACKED_MISSING_PATH)
     });
     assert!(captured_missing_access, "failed to capture access to {MISSING_PATH}");
 }

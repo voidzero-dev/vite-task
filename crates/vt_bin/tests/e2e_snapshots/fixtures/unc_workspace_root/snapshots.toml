@@ -1,0 +1,65 @@
+[[e2e]]
+name = "unc_workspace_root___plain"
+cfg = 'windows'
+comment = """
+With the workspace reached through a network share (`\\\\localhost\\C$\\…`), files a task reads are tracked as inputs.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "unc-cwd",
+    "--",
+    "vt",
+    "run",
+    "read",
+  ], comment = "cache miss" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/main.ts",
+    "1",
+    "2",
+  ], comment = "edit the file the task read" },
+  { argv = [
+    "vtt",
+    "unc-cwd",
+    "--",
+    "vt",
+    "run",
+    "read",
+  ], comment = "cache miss, the edit is detected" },
+]
+
+[[e2e]]
+name = "unc_workspace_root___verbatim"
+cfg = 'windows'
+comment = """
+With the workspace reached through a network share in verbatim form (`\\\\?\\UNC\\localhost\\C$\\…`), files a task reads are tracked as inputs.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "unc-cwd",
+    "--verbatim",
+    "--",
+    "vt",
+    "run",
+    "read",
+  ], comment = "cache miss" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/main.ts",
+    "1",
+    "2",
+  ], comment = "edit the file the task read" },
+  { argv = [
+    "vtt",
+    "unc-cwd",
+    "--verbatim",
+    "--",
+    "vt",
+    "run",
+    "read",
+  ], comment = "cache miss, the edit is detected" },
+]

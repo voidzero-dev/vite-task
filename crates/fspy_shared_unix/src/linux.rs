@@ -5,7 +5,8 @@
 //! as it would untracked. The [`LAUNCH_ENV_NAME`] environment variable holds
 //! a [`Launch`], which the launcher removes from the program's environment.
 
-use allocator_api2::alloc::Allocator;
+use core::alloc::Allocator;
+
 use fspy_nostd::{CStr, Thin};
 use fspy_shared::ipc::AccessChannelConf;
 use wincode::{SchemaRead, SchemaWrite};
@@ -81,7 +82,8 @@ impl<'a> Launch<'a> {
 
 #[cfg(test)]
 mod tests {
-    use allocator_api2::alloc::Global;
+    use alloc::alloc::Global;
+
     use fspy_nostd::{CStr, Thin};
     use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 

@@ -1,6 +1,5 @@
-use std::ffi::CStr;
+use std::{alloc::Allocator, ffi::CStr};
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use bstr::ByteSlice;
 use fspy_nostd::{BorrowedFd, CWD};
 use fspy_shared::ipc::AccessMode;

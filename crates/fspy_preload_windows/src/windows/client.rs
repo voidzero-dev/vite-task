@@ -1,6 +1,5 @@
-use std::{cell::UnsafeCell, ffi::CStr, mem::MaybeUninit};
+use std::{alloc::Allocator, cell::UnsafeCell, ffi::CStr, mem::MaybeUninit};
 
-use allocator_api2::alloc::Allocator;
 use fspy_detours_sys::DetourCopyPayloadToProcess;
 use fspy_shared::{
     ipc::{AccessSender, PathAccess, TrackingLoss},

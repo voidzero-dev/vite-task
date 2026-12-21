@@ -6,7 +6,6 @@ publish = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
 fspy_exec = { workspace = true }
-allocator-api2 = { workspace = true, features = ["alloc"] }
 anyhow = { workspace = true }
 bstr = { workspace = true, features = ["alloc", "std"] }
 fspy_shared = { workspace = true }

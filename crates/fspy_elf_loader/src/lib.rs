@@ -16,6 +16,8 @@
 #![cfg(any(target_os = "linux", target_os = "none"))]
 #![no_std]
 
+extern crate alloc;
+
 #[cfg(test)]
 extern crate std;
 

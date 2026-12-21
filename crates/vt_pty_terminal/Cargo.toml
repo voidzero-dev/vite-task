@@ -15,8 +15,8 @@ vt100 = { workspace = true }
 [dev-dependencies]
 ctor = { workspace = true }
 ctrlc = { workspace = true }
+fspy_subprocess_test = { workspace = true, features = ["portable-pty"] }
 ntest = { workspace = true }
-vt_subprocess_test = { workspace = true, features = ["portable-pty"] }
 terminal_size = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
