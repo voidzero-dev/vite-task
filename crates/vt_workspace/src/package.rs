@@ -2,7 +2,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use vt_str::Str;
 
-use crate::PnpmCatalogs;
+use crate::WorkspaceCatalogs;
 
 #[derive(Copy, Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -48,7 +48,7 @@ impl std::fmt::Debug for PackageJson {
 impl PackageJson {
     pub(crate) fn get_workspace_dependencies<'a>(
         &'a self,
-        catalogs: &'a PnpmCatalogs,
+        catalogs: &'a WorkspaceCatalogs,
     ) -> impl Iterator<Item = (Str, DependencyType)> + use<'a> {
         self.dependencies
             .iter()
