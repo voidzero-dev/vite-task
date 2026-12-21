@@ -17,7 +17,7 @@ const fn is_whitespace(c: u8) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ParseShebangOptions {
-    pub split_arguments: bool, // TODO: recursive
+    pub split_arguments: bool,
     /// How many bytes of the file the kernel reads to find the shebang line.
     pub max_line_len: usize,
     /// Whether the line must end within `max_line_len` bytes.

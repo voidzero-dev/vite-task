@@ -1,18 +1,16 @@
 use alloc::vec::Vec;
 use core::{alloc::Allocator, mem::replace};
 
-use bstr::ByteSlice;
 use fspy_nostd::{
     BorrowedFd, CWD, Error, Fat, Result,
-    fs::{AccessFlags, Mode, OFlags, faccessat, openat},
+    fs::{AccessFlags, Mode, OFlags, faccessat, fstat, openat},
     io::read,
 };
 use fspy_nostd_alloc::CString;
 
-use crate::{
-    shebang::{ParseShebangOptions, parse_shebang},
-    which::which,
-};
+use crate::shebang::{ParseShebangOptions, Shebang, parse_shebang};
+#[cfg(target_os = "macos")]
+use crate::which::which;
 
 /// The `PATH` that libc's exec family searches when `PATH` is unset:
 /// macOS's `_PATH_DEFPATH`.
@@ -24,6 +22,7 @@ const DEFAULT_PATH: &[u8] = b"/usr/bin:/bin";
 pub struct ExecResolveConfig<'a> {
     /// The colon-separated directories to search for a program without `/`;
     /// `None` runs it relative to the current directory.
+    #[cfg(target_os = "macos")]
     search_path: Option<&'a [u8]>,
     shebang_options: ParseShebangOptions,
     /// The working directory of the process that execs, which relative
@@ -35,7 +34,12 @@ impl<'a> ExecResolveConfig<'a> {
     /// `execve`: runs the program as given.
     #[must_use]
     pub fn search_path_disabled() -> Self {
-        Self { search_path: None, shebang_options: ParseShebangOptions::default(), cwd: CWD }
+        Self {
+            #[cfg(target_os = "macos")]
+            search_path: None,
+            shebang_options: ParseShebangOptions::default(),
+            cwd: CWD,
+        }
     }
 
     /// Resolves relative paths in `cwd`, the working directory the exec runs
@@ -88,10 +92,8 @@ pub fn c_path<A: Allocator>(path: &[u8], allocator: A) -> Result<CString<Fat, A>
     CString::new_in(path, allocator).ok_or(Error::INVAL)
 }
 
-fn access_executable<A: Allocator>(cwd: BorrowedFd<'_>, path: &[u8], allocator: A) -> Result<()> {
-    faccessat(cwd, c_path(path, allocator)?.as_c_str(), AccessFlags::X_OK)
-}
-
+/// Checks `path` as exec checks the program, then reads its first bytes
+/// into `buf`.
 fn peek_executable<A: Allocator>(
     cwd: BorrowedFd<'_>,
     path: &[u8],
@@ -100,7 +102,18 @@ fn peek_executable<A: Allocator>(
 ) -> Result<usize> {
     let path = c_path(path, allocator)?;
     faccessat(cwd, path.as_c_str(), AccessFlags::X_OK)?;
-    let fd = openat(cwd, path.as_c_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    // `NONBLOCK` keeps a FIFO from blocking the open until a writer comes.
+    let fd = openat(
+        cwd,
+        path.as_c_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    // Exec fails a directory or other file that is not regular with
+    // `EACCES`, without waiting on a FIFO.
+    if !fstat(fd.as_fd())?.is_file {
+        return Err(Error::ACCES);
+    }
     let mut total_read_size = 0;
     loop {
         let read_size = read(fd.as_fd(), &mut buf[total_read_size..])?;
@@ -110,6 +123,71 @@ fn peek_executable<A: Allocator>(
         total_read_size += read_size;
     }
     Ok(total_read_size)
+}
+
+/// How many `#!` interpreters one exec follows on Linux: `exec_binprm`
+/// handles at most six files, the program and five interpreters, and fails
+/// with `ELOOP` when a sixth interpreter would run.
+#[cfg(any(target_os = "linux", target_os = "none"))]
+const MAX_INTERPRETERS: usize = 5;
+
+/// Does what the exec of `program` does before it runs, without a `PATH`
+/// search, and returns the `#!` lines it follows, in order: none when
+/// `program` is a binary.
+///
+/// Like the kernel, it checks every file the exec runs the same way:
+/// `program`, then the interpreter of each script it meets, until a file
+/// is not a script.
+///
+/// `on_path_read` receives every path read, ending with the file that runs.
+fn resolve_program<A: Allocator + Clone>(
+    program: &[u8],
+    on_path_read: &mut impl FnMut(&[u8]),
+    config: &ExecResolveConfig<'_>,
+    allocator: &A,
+) -> Result<Vec<Shebang<A>, A>> {
+    let mut shebangs: Vec<Shebang<A>, A> = Vec::new_in(allocator.clone());
+    loop {
+        let file = shebangs.last().map_or(program, |shebang| &shebang.interpreter);
+        // The kernel opens the interpreter before it fails with `ELOOP`.
+        #[cfg(any(target_os = "linux", target_os = "none"))]
+        if shebangs.len() > MAX_INTERPRETERS {
+            on_path_read(file);
+            peek_executable(config.cwd, file, &mut [], allocator.clone())?;
+            return Err(Error::LOOP);
+        }
+        let Some(shebang) = parse_shebang(
+            |path, buf| {
+                on_path_read(path);
+                peek_executable(config.cwd, path, buf, allocator.clone())
+            },
+            file,
+            config.shebang_options,
+            allocator.clone(),
+        )?
+        else {
+            break;
+        };
+        // XNU runs no interpreter that is itself a script: its `#!` handler
+        // refuses a second script (`exec_shell_imgact`), and no other
+        // handler takes it.
+        #[cfg(target_os = "macos")]
+        if !shebangs.is_empty() {
+            return Err(Error::NOEXEC);
+        }
+        shebangs.push(shebang);
+    }
+
+    // fspy's launcher, not the kernel, loads the program, so the kernel
+    // never checks it. Fail here as the kernel's ELF loader would.
+    #[cfg(any(target_os = "linux", target_os = "none"))]
+    crate::elf::check(
+        config.cwd,
+        shebangs.last().map_or(program, |shebang| &shebang.interpreter),
+        allocator.clone(),
+    )?;
+
+    Ok(shebangs)
 }
 
 impl<A: Allocator + Clone> Exec<A> {
@@ -125,18 +203,22 @@ impl<A: Allocator + Clone> Exec<A> {
     /// and libc's exec family and `posix_spawn` on macOS, including their
     /// `PATH` search and shebang handling. See the crate's README for the
     /// scope. Afterwards `self` holds the program that runs and its
-    /// arguments.
+    /// arguments; on failure it is unchanged.
     ///
     /// `on_path_read` receives every path read, ending with the program that
     /// runs, including when the exec then fails because of that program's
-    /// contents.
+    /// contents. A `PATH` search reports what each candidate it tries reads.
     ///
     /// # Errors
     ///
     /// Returns the errno the exec call would return, for example:
     /// - the program is empty, or is not found in PATH (`ENOENT`);
-    /// - the program cannot be accessed or read (`EACCES`, `EISDIR`, `EIO`);
+    /// - the program cannot be accessed or read, or is not a regular file
+    ///   (`EACCES`, `EIO`);
     /// - the shebang line is malformed (`ENOEXEC`);
+    /// - a `#!` interpreter fails like the program would, or on macOS is
+    ///   itself a script (`ENOEXEC`), or on Linux would run after six scripts
+    ///   in a row (`ELOOP`);
     /// - on Linux, the program is not an ELF image the launcher can load, or
     ///   its program headers or `PT_INTERP` cannot be read (`ENOEXEC`);
     /// - on Linux, its ELF interpreter is missing or not executable (`ENOENT`,
@@ -151,44 +233,36 @@ impl<A: Allocator + Clone> Exec<A> {
         if self.program.is_empty() {
             return Err(Error::NOENT);
         }
+        let allocator = self.allocator().clone();
+        #[cfg(target_os = "macos")]
         if let Some(search_path) = config.search_path {
-            self.program = which(
-                self.program.as_bstr(),
-                search_path.as_bstr(),
-                |path| {
-                    on_path_read(path);
-                    access_executable(config.cwd, path, self.allocator().clone())
+            // Each candidate gets the whole exec resolution, so the search
+            // moves on exactly where libc's would after the exec failed.
+            let (program, shebangs) = which(
+                &self.program,
+                search_path,
+                |candidate| resolve_program(candidate, &mut on_path_read, &config, &allocator),
+                |candidate| {
+                    c_path(candidate, allocator.clone()).is_ok_and(|path| {
+                        faccessat(config.cwd, path.as_c_str(), AccessFlags::empty()).is_ok()
+                    })
                 },
-                self.allocator().clone(),
+                allocator.clone(),
             )?;
+            self.program = program;
+            self.run_with_interpreters(shebangs);
+            return Ok(());
         }
-
-        self.parse_shebang(&mut on_path_read, config.cwd, config.shebang_options)?;
-        on_path_read(&self.program);
-
-        // fspy's launcher, not the kernel, loads the program, so the kernel
-        // never checks it. Fail here as the kernel's ELF loader would.
-        #[cfg(any(target_os = "linux", target_os = "none"))]
-        crate::elf::check(config.cwd, &self.program, self.allocator().clone())?;
-
+        let shebangs = resolve_program(&self.program, &mut on_path_read, &config, &allocator)?;
+        self.run_with_interpreters(shebangs);
         Ok(())
     }
 
-    fn parse_shebang(
-        &mut self,
-        mut on_path_read: impl FnMut(&[u8]),
-        cwd: BorrowedFd<'_>,
-        options: ParseShebangOptions,
-    ) -> Result<()> {
-        if let Some(shebang) = parse_shebang(
-            |path, buf| {
-                on_path_read(path);
-                peek_executable(cwd, path, buf, self.allocator().clone())
-            },
-            &self.program,
-            options,
-            self.allocator().clone(),
-        )? {
+    /// Makes `self` run the interpreters from the `#!` lines in turn, as
+    /// the kernel does: each takes the place of the program, which becomes
+    /// its first argument after the `#!` line's.
+    fn run_with_interpreters(&mut self, shebangs: Vec<Shebang<A>, A>) {
+        for shebang in shebangs {
             // Not `Vec::splice`, whose drop collects into the global
             // allocator, which this crate never uses.
             let allocator = self.allocator().clone();
@@ -200,6 +274,5 @@ impl<A: Allocator + Clone> Exec<A> {
             self.args.push(replace(&mut self.program, shebang.interpreter));
             self.args.extend(old_args);
         }
-        Ok(())
     }
 }
