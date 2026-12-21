@@ -11,7 +11,7 @@ use std::{
 
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::PathAccess;
+use fspy_shared::ipc::{self, PathAccess};
 use fspy_shared_unix::{
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
@@ -103,7 +103,7 @@ impl SpyImpl {
         exec.resolve(
             |path| {
                 let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
-                sender.send(&PathAccess::Read(path.as_path().into()));
+                sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
             },
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),
