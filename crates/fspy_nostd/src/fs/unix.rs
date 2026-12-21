@@ -28,6 +28,9 @@ bitflags! {
         const EXCL = imp::O_EXCL;
         /// Close the descriptor across `exec`.
         const CLOEXEC = imp::O_CLOEXEC;
+        /// Return at once instead of waiting, as opening a FIFO waits for
+        /// the other end.
+        const NONBLOCK = imp::O_NONBLOCK;
         /// Fail with `ELOOP` instead of following a symlink at the end of
         /// the path. With `PATH` on Linux, open the symlink itself.
         const NOFOLLOW = imp::O_NOFOLLOW;

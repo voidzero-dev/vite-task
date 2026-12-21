@@ -102,9 +102,15 @@ fn peek_executable<A: Allocator>(
 ) -> Result<usize> {
     let path = c_path(path, allocator)?;
     faccessat(cwd, path.as_c_str(), AccessFlags::X_OK)?;
-    let fd = openat(cwd, path.as_c_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    // `NONBLOCK` keeps a FIFO from blocking the open until a writer comes.
+    let fd = openat(
+        cwd,
+        path.as_c_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
     // Exec fails a directory or other file that is not regular with
-    // `EACCES`.
+    // `EACCES`, without waiting on a FIFO.
     if !fstat(fd.as_fd())?.is_file {
         return Err(Error::ACCES);
     }

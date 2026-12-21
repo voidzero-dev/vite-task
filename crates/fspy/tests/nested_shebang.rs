@@ -1,6 +1,7 @@
 //! A `#!` interpreter that is itself a script runs, or fails, under fspy as
 //! it does untraced: Linux follows up to five such interpreters and fails
-//! with `ELOOP` after that, and macOS fails with `ENOEXEC`.
+//! with `ELOOP` after that, and macOS fails with `ENOEXEC`. An interpreter
+//! that is a FIFO fails with `EACCES` without waiting for a writer.
 #![cfg(unix)]
 
 mod test_utils;
@@ -100,5 +101,25 @@ async fn nested_interpreters_run_like_untraced() -> anyhow::Result<()> {
     .await?;
     // The nested interpreter is read whether it runs or fails.
     assert_includes(&accesses, &chains[1][1], PathAccess::Read);
+    Ok(())
+}
+
+#[test(tokio::test)]
+async fn fifo_interpreter_fails_without_blocking() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fifo = dir.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
+    let script = dir.path().join("script");
+    std::fs::write(&script, format!("#!{}\n", fifo.display()))?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    let programs = vec![script.to_str().unwrap().to_owned()];
+
+    assert_eq!(spawn_all(&programs), [-libc::EACCES]);
+
+    let accesses = track_fn!(programs, |programs: Vec<String>| {
+        assert_eq!(spawn_all(&programs), [-libc::EACCES]);
+    })
+    .await?;
+    assert_includes(&accesses, &fifo, PathAccess::Read);
     Ok(())
 }

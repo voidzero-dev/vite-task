@@ -12,6 +12,7 @@ pub(super) const O_RDWR: u32 = linux_raw_sys::general::O_RDWR;
 pub(super) const O_CREAT: u32 = linux_raw_sys::general::O_CREAT;
 pub(super) const O_EXCL: u32 = linux_raw_sys::general::O_EXCL;
 pub(super) const O_CLOEXEC: u32 = linux_raw_sys::general::O_CLOEXEC;
+pub(super) const O_NONBLOCK: u32 = linux_raw_sys::general::O_NONBLOCK;
 pub(super) const O_NOFOLLOW: u32 = linux_raw_sys::general::O_NOFOLLOW;
 pub(super) const O_PATH: u32 = linux_raw_sys::general::O_PATH;
 pub(super) const AT_REMOVEDIR: u32 = linux_raw_sys::general::AT_REMOVEDIR;
