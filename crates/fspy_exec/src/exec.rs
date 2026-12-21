@@ -14,11 +14,11 @@ use crate::shebang::{ParseShebangOptions, Shebang, parse_shebang};
 #[cfg(target_os = "macos")]
 use crate::which::which;
 
-/// The `PATH` that libc's exec family searches when `PATH` is unset:
-/// macOS's `_PATH_DEFPATH`.
 #[cfg(test)]
 mod tests;
 
+/// The `PATH` that libc's exec family searches when `PATH` is unset:
+/// macOS's `_PATH_DEFPATH`.
 #[cfg(target_os = "macos")]
 const DEFAULT_PATH: &[u8] = b"/usr/bin:/bin";
 
@@ -131,12 +131,21 @@ fn open_executable<A: Allocator + Clone>(
 ) -> Result<OwnedFd> {
     let path = c_path(path, allocator.clone())?;
     // `NONBLOCK` keeps a FIFO from blocking the open until a writer comes.
-    let fd = openat(
+    let fd = match openat(
         cwd,
         path.as_c_str(),
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-    )?;
+    ) {
+        Ok(fd) => fd,
+        // Exec checks exec permission before it opens the file, so a file
+        // it may not run fails with `EACCES` even where the open fails
+        // otherwise, as it does for a socket.
+        Err(error) => {
+            faccessat(cwd, path.as_c_str(), AccessFlags::X_OK)?;
+            return Err(error);
+        }
+    };
     // Exec fails a directory or other file that is not regular with
     // `EACCES`, without waiting on a FIFO.
     if !fstat(fd.as_fd())?.is_file {

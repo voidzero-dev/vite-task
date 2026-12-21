@@ -1,6 +1,6 @@
 use std::{
     alloc::Global,
-    os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _},
+    os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, net::UnixListener},
 };
 
 use super::*;
@@ -25,4 +25,14 @@ fn open_while_replaced(mode: u32) -> Result<()> {
 fn checks_exec_permission_on_the_open_file() {
     assert_eq!(open_while_replaced(0o755), Ok(()));
     assert_eq!(open_while_replaced(0o644), Err(Error::ACCES));
+}
+
+#[test]
+fn fails_a_socket_it_may_not_run_with_eacces() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("socket");
+    let _listener = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = path.as_os_str().as_bytes();
+    assert_eq!(open_executable(CWD, path, Global).map(drop), Err(Error::ACCES));
 }
