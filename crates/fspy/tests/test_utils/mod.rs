@@ -17,6 +17,19 @@ use fspy::{IpcPath, PathAccess, PathAccessIterable, TrackingIncomplete};
 )]
 pub use fspy_subprocess_test::command_for_fn;
 
+/// Whether fspy tracked `path` as `expected`.
+///
+/// On Windows, fspy reports verbatim paths, so `expected` is put in verbatim
+/// form too, unless it already is, as `canonicalize` returns it.
+fn is_path(path: &IpcPath, expected: &Path) -> bool {
+    #[cfg(windows)]
+    let verbatim = omnipath::windows::WinPathExt::to_verbatim(expected)
+        .expect("expected paths can be made verbatim");
+    #[cfg(windows)]
+    let expected = verbatim.as_path();
+    path.to_path() == expected
+}
+
 /// Asserts that `expected_path` was accessed, and only as `expected` (a
 /// variant such as `PathAccess::Read`).
 ///
@@ -38,10 +51,7 @@ pub fn assert_contains<'a>(
     let mut path_accesses = Vec::new();
     for access in accesses.iter() {
         for path in access.paths() {
-            let is_expected_path = path.strip_path_prefix(expected_path, |strip_result| {
-                strip_result.is_ok_and(|stripped| stripped.as_os_str().is_empty())
-            });
-            if is_expected_path {
+            if is_path(path, expected_path) {
                 path_accesses.push((access, expected(path)));
             }
         }
@@ -80,12 +90,7 @@ pub fn assert_includes<'a>(
     expected: fn(&'a IpcPath) -> PathAccess<'a>,
 ) {
     let found = accesses.iter().any(|access| {
-        access.paths().any(|path| {
-            access == expected(path)
-                && path.strip_path_prefix(expected_path, |strip_result| {
-                    strip_result.is_ok_and(|stripped| stripped.as_os_str().is_empty())
-                })
-        })
+        access.paths().any(|path| access == expected(path) && is_path(path, expected_path))
     });
     assert!(
         found,
@@ -109,13 +114,7 @@ pub fn assert_includes<'a>(
 pub fn assert_not_contains(accesses: &PathAccessIterable, unexpected_path: &Path) {
     let matching = accesses
         .iter()
-        .filter(|access| {
-            access.paths().any(|path| {
-                path.strip_path_prefix(unexpected_path, |strip_result| {
-                    strip_result.is_ok_and(|stripped| stripped.as_os_str().is_empty())
-                })
-            })
-        })
+        .filter(|access| access.paths().any(|path| is_path(path, unexpected_path)))
         .collect::<Vec<_>>();
     assert!(
         matching.is_empty(),

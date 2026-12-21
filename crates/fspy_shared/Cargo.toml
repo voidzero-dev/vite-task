@@ -16,7 +16,6 @@ wincode = { workspace = true, features = ["derive"] }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 uuid = { workspace = true, features = ["v4"] }
-vt_path = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 bytemuck = { workspace = true }

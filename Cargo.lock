@@ -1501,6 +1501,7 @@ dependencies = [
  "nix 0.32.0",
  "ntapi",
  "ntest",
+ "omnipath",
  "sha2 0.11.0",
  "syscalls",
  "tar",
@@ -1573,6 +1574,7 @@ name = "fspy_e2e"
 version = "0.0.0"
 dependencies = [
  "fspy",
+ "omnipath",
  "rustc-hash",
  "serde",
  "tokio",
@@ -1723,7 +1725,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
- "vt_path",
  "winapi",
  "wincode",
 ]
@@ -5381,6 +5382,7 @@ version = "0.1.0"
 dependencies = [
  "assert2",
  "diff-struct",
+ "omnipath",
  "os_str_bytes",
  "path-clean",
  "ref-cast",

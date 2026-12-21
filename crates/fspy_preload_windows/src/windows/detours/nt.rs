@@ -32,6 +32,7 @@ use crate::windows::{
     client::global_client,
     convert::{ToAbsolutePath, ToAccessMode},
     detour::{Detour, DetourAny},
+    verbatim::to_verbatim_in,
 };
 
 // CreateProcess ultimately asks NtCreateUserProcess to open the executable image. Some Windows
@@ -102,7 +103,9 @@ unsafe fn handle_process_image(attribute_list: PPS_ATTRIBUTE_LIST) {
     // SAFETY: NtCreateUserProcess requires its attribute list to remain valid for this call.
     if let Some(image_path) = unsafe { read_process_image_attribute(attribute_list) } {
         let bump = pooled_bump();
-        let path = IpcStr::from_wide_in(image_path, &bump)
+        let mut verbatim_buf = Vec::new_in(&bump);
+        let path = to_verbatim_in(image_path, &mut verbatim_buf)
+            .and_then(|image_path| IpcStr::from_wide_in(image_path, &bump))
             .expect("cannot allocate the tracked image path");
         // SAFETY: accessing the global client which was initialized during DLL_PROCESS_ATTACH
         unsafe { global_client() }.send(PathAccess::Read(IpcPath::from_ipc_str(&path)));
@@ -528,7 +531,9 @@ unsafe fn handle_open(access_mode: impl ToAccessMode, path: impl ToAbsolutePath)
                 &path[..slash_pos]
             });
             let bump = pooled_bump();
-            let tracked_path = IpcStr::from_wide_in(tracked_path, &bump)
+            let mut verbatim_buf = Vec::new_in(&bump);
+            let tracked_path = to_verbatim_in(tracked_path, &mut verbatim_buf)
+                .and_then(|tracked_path| IpcStr::from_wide_in(tracked_path, &bump))
                 .map_err(|_| winsafe::co::ERROR::NOT_ENOUGH_MEMORY)?;
             let tracked_path = IpcPath::from_ipc_str(&tracked_path);
             client.send(if wildcard_pos.is_some() {
