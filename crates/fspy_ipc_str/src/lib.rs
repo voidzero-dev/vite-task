@@ -1,11 +1,13 @@
 #![cfg_attr(target_os = "none", no_std)]
 
-#[cfg(feature = "fspy_nostd")]
+#[cfg(any(windows, feature = "fspy_nostd"))]
 extern crate alloc;
 
-#[cfg(feature = "fspy_nostd")]
+#[cfg(any(windows, feature = "fspy_nostd"))]
 use alloc::vec::Vec;
-#[cfg(feature = "fspy_nostd")]
+#[cfg(windows)]
+use core::alloc::AllocError;
+#[cfg(any(unix, windows, feature = "fspy_nostd"))]
 use core::alloc::Allocator;
 use core::{fmt::Debug, mem::MaybeUninit};
 #[cfg(windows)]
@@ -21,15 +23,11 @@ use std::{borrow::Cow, ffi::OsStr};
 
 #[cfg(any(unix, target_os = "none"))]
 use bstr::BStr;
-use bytemuck::TransparentWrapper;
-#[cfg(any(unix, windows))]
-use bytemuck::TransparentWrapperAlloc;
-#[cfg(windows)]
-use bytemuck::must_cast_slice;
 #[cfg(feature = "fspy_nostd")]
-use fspy_nostd::{Fat, OsCStr};
+use fspy_nostd::Fat;
 #[cfg(feature = "fspy_nostd")]
 use fspy_nostd_alloc::OsCString;
+use ref_cast::{RefCastCustom, ref_cast_custom};
 use wincode::{
     SchemaRead, SchemaWrite,
     config::Config,
@@ -42,39 +40,149 @@ use wincode::{
 /// Similar to [`OsStr`], but:
 /// - Can be infallibly and losslessly encoded/decoded using wincode.
 ///   (`SchemaWrite`/`SchemaRead` implementations for `OsStr` require it to be valid UTF-8. This does not.)
-/// - Can be constructed from wide characters on Windows with zero copy.
 /// - Supports zero-copy `SchemaRead`.
 ///
 /// # Platform representation
 ///
 /// - **Unix**: raw bytes of the `OsStr`.
-/// - **Windows**: raw bytes transmuted from `&[u16]` (wide chars). See `to_os_string` for decoding.
+/// - **Windows**: UTF-8 when the string is valid UTF-16, which is nearly
+///   always, so it borrows as an [`OsStr`] without decoding. A string with an
+///   unpaired surrogate is `0xFF`, which never starts valid UTF-8, followed
+///   by its UTF-16LE code units instead. Every string has exactly one encoding, so equal strings
+///   have equal bytes.
 ///
 /// # Limitations
 ///
 /// **Not portable across platforms.** The binary representation is platform-specific.
-/// Deserializing an `IpcStr` serialized on a different platform leads to unspecified
-/// behavior (garbage data), but is not unsafe. Designed for same-platform IPC only.
-#[derive(TransparentWrapper, PartialEq, Eq, Hash)]
+/// Deserializing an `IpcStr` serialized on a different platform gives garbage data or an
+/// error, but is not unsafe. Designed for same-platform IPC only.
+#[derive(RefCastCustom, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct IpcStr {
-    // On unix, this is the raw bytes of the OsStr.
-    // On windows, this is safely transmuted from `&[u16]` in `IpcStr::from_wide`. We don't declare it as `&[u16]` to allow zero-copy read.
-    // Transmuting back to `&[u16]` would be unsafe because of different alignments between `u8` and `u16` (See `to_os_string`).
+    // On Windows, always a valid encoding (see the type docs): every
+    // constructor and `SchemaRead` ensure it, and `to_cow_os_str` relies on
+    // it.
     data: [u8],
 }
 
+/// The first byte of an [`IpcStr`] holding UTF-16 on Windows. It never
+/// starts valid UTF-8.
+#[cfg(windows)]
+const WIDE_MARKER: u8 = 0xFF;
+
 impl IpcStr {
+    /// Wraps bytes that are a valid encoding (see the type docs).
+    #[ref_cast_custom]
+    const fn wrap_ref(data: &[u8]) -> &Self;
+
+    /// Wraps owned bytes that are a valid encoding (see the type docs).
+    #[cfg(any(unix, windows))]
+    fn wrap_box<A: Allocator>(data: Box<[u8], A>) -> Box<Self, A> {
+        let (ptr, allocator) = Box::into_raw_with_allocator(data);
+        // SAFETY: `IpcStr` is `repr(transparent)` over `[u8]`, so both have
+        // the same layout and pointer metadata; the allocation keeps its
+        // layout and allocator.
+        unsafe { Box::from_raw_in(ptr as *mut Self, allocator) }
+    }
+
     #[cfg(any(unix, target_os = "none"))]
     #[must_use]
-    pub fn from_bytes(bytes: &[u8]) -> &Self {
+    pub const fn from_bytes(bytes: &[u8]) -> &Self {
         Self::wrap_ref(bytes)
     }
 
+    /// Encodes the UTF-16 string `wide` into an owned IPC string allocated in
+    /// `allocator`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AllocError`] when `allocator` can't allocate storage for the
+    /// encoded string.
     #[cfg(windows)]
-    #[must_use]
-    pub fn from_wide(wide: &[u16]) -> &Self {
-        Self::wrap_ref(must_cast_slice(wide))
+    pub fn from_wide_in<A: Allocator>(
+        wide: &[u16],
+        allocator: A,
+    ) -> Result<Box<Self, A>, AllocError> {
+        let mut buf = Vec::new_in(allocator);
+        // Paths are almost always ASCII. Checking the whole string without an
+        // early exit and then narrowing it lets both loops be vectorized.
+        if wide.iter().fold(0, |all, &unit| all | unit) < 0x80 {
+            buf.try_reserve_exact(wide.len()).map_err(|_| AllocError)?;
+            #[expect(clippy::cast_possible_truncation, reason = "every unit is ASCII")]
+            buf.extend(wide.iter().map(|&unit| unit as u8));
+            return Ok(Self::wrap_box(buf.into_boxed_slice()));
+        }
+
+        let utf8_len = char::decode_utf16(wide.iter().copied())
+            .try_fold(0usize, |len, char| char.map(|char| len + char.len_utf8()));
+
+        if let Ok(utf8_len) = utf8_len {
+            buf.try_reserve_exact(utf8_len).map_err(|_| AllocError)?;
+            for char in char::decode_utf16(wide.iter().copied()) {
+                let Ok(char) = char else {
+                    unreachable!("wide was validated as UTF-16 above");
+                };
+                buf.extend_from_slice(char.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        } else {
+            let len =
+                wide.len().checked_mul(2).and_then(|len| len.checked_add(1)).ok_or(AllocError)?;
+            buf.try_reserve_exact(len).map_err(|_| AllocError)?;
+            buf.push(WIDE_MARKER);
+            for unit in wide {
+                buf.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        Ok(Self::wrap_box(buf.into_boxed_slice()))
+    }
+
+    /// Whether `data` is a valid encoding on Windows (see the type docs).
+    #[cfg(windows)]
+    fn is_valid_encoding(data: &[u8]) -> bool {
+        match data {
+            [WIDE_MARKER, wide @ ..] => {
+                wide.len().is_multiple_of(2)
+                    && char::decode_utf16(
+                        wide.as_chunks::<2>().0.iter().map(|&unit| u16::from_le_bytes(unit)),
+                    )
+                    .any(|char| char.is_err())
+            }
+            _ => core::str::from_utf8(data).is_ok(),
+        }
+    }
+
+    /// Checks that `data` read from IPC is a valid encoding.
+    #[cfg(windows)]
+    fn validate(data: &[u8]) -> ReadResult<&[u8]> {
+        if !Self::is_valid_encoding(data) {
+            return Err(wincode::error::invalid_value(
+                "IPC string is neither UTF-8 nor UTF-16 with an unpaired surrogate",
+            ));
+        }
+        Ok(data)
+    }
+
+    /// The UTF-8 string, or `None` for the UTF-16 form.
+    #[cfg(windows)]
+    fn as_str(&self) -> Option<&str> {
+        if self.data.first() == Some(&WIDE_MARKER) {
+            return None;
+        }
+        // SAFETY: data that doesn't start with the marker is valid UTF-8 (see
+        // the field docs).
+        Some(unsafe { core::str::from_utf8_unchecked(&self.data) })
+    }
+
+    /// The UTF-16 code units, decoded from the bytes after the marker.
+    #[cfg(windows)]
+    fn wide_units(&self) -> impl Iterator<Item = u16> + '_ {
+        self.data
+            .get(1..)
+            .unwrap_or_default()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&unit| u16::from_le_bytes(unit))
     }
 
     #[cfg(unix)]
@@ -86,69 +194,52 @@ impl IpcStr {
     #[cfg(windows)]
     #[must_use]
     pub fn to_os_string(&self) -> OsString {
-        use bytemuck::{allocation::pod_collect_to_vec, try_cast_slice};
-
-        try_cast_slice::<u8, u16>(&self.data).map_or_else(
-            |_| {
-                let wide = pod_collect_to_vec::<u8, u16>(&self.data);
-                OsString::from_wide(&wide)
-            },
-            OsString::from_wide,
-        )
+        self.to_cow_os_str().into_owned()
     }
 
+    /// The string as an [`OsStr`]. It borrows, except on Windows for a
+    /// string with an unpaired surrogate.
     #[cfg(any(unix, windows))]
     #[must_use]
     pub fn to_cow_os_str(&self) -> Cow<'_, OsStr> {
         #[cfg(windows)]
-        return Cow::Owned(self.to_os_string());
+        return self.as_str().map_or_else(
+            || Cow::Owned(OsString::from_wide(&self.wide_units().collect::<Vec<_>>())),
+            |str| Cow::Borrowed(OsStr::new(str)),
+        );
         #[cfg(unix)]
         return Cow::Borrowed(self.as_os_str());
     }
 }
 
-/// Conversions to and from fspy's C strings.
+/// Conversions to fspy's C strings.
 #[cfg(feature = "fspy_nostd")]
 impl IpcStr {
-    /// Creates an IPC string that borrows the code units of `path`, without
-    /// its NUL terminator.
-    ///
-    /// This is the inverse of [`to_os_c_string_in`](Self::to_os_c_string_in);
-    /// neither direction goes through [`OsStr`], so both work without std.
-    #[must_use]
-    pub fn from_os_c_str(path: OsCStr<'_, Fat>) -> &Self {
-        #[cfg(any(unix, target_os = "none"))]
-        return Self::wrap_ref(path.as_units());
-        #[cfg(windows)]
-        return Self::wrap_ref(must_cast_slice(path.as_units()));
-    }
-
     /// Decodes this IPC string into an owned NUL-terminated platform C
     /// string allocated in `allocator`.
     ///
-    /// Returns [`None`] when the contents cannot name a path: an odd byte
-    /// length on Windows, or an interior NUL code unit.
+    /// Returns [`None`] when the contents contain an interior NUL code unit,
+    /// so they cannot name a path, or when the allocation fails.
     #[must_use]
     pub fn to_os_c_string_in<A: Allocator>(&self, allocator: A) -> Option<OsCString<Fat, A>> {
         #[cfg(any(unix, target_os = "none"))]
         {
-            let mut units = Vec::with_capacity_in(self.data.len() + 1, allocator);
+            let mut units = Vec::new_in(allocator);
+            units.try_reserve_exact(self.data.len() + 1).ok()?;
             units.extend_from_slice(&self.data);
             units.push(0);
             OsCString::from_vec_with_nul(units)
         }
         #[cfg(windows)]
         {
-            if !self.data.len().is_multiple_of(2) {
-                return None;
+            // UTF-8 takes at least a byte per UTF-16 unit, and the UTF-16
+            // form 2 bytes per unit.
+            let mut units = Vec::new_in(allocator);
+            units.try_reserve_exact(self.data.len() + 1).ok()?;
+            match self.as_str() {
+                Some(str) => units.extend(str.encode_utf16()),
+                None => units.extend(self.wide_units()),
             }
-            let len = self.data.len() / 2;
-            let mut units = Vec::with_capacity_in(len + 1, allocator);
-            units.resize(len, 0);
-            // The destination is aligned `u16` storage; viewing it as bytes
-            // sidesteps the source's unspecified alignment (see the field
-            // docs).
-            bytemuck::must_cast_slice_mut::<u16, u8>(&mut units).copy_from_slice(&self.data);
             units.push(0);
             OsCString::from_vec_with_nul(units)
         }
@@ -178,13 +269,15 @@ unsafe impl<C: Config> SchemaWrite<C> for IpcStr {
     }
 }
 
-// SchemaRead for &IpcStr: zero-copy borrow from input bytes
+// SchemaRead for &IpcStr: zero-copy borrow from input bytes, checked once
 // SAFETY: Delegates to `&[u8]`'s SchemaRead impl; dst is initialized on Ok.
 unsafe impl<'de, C: Config> SchemaRead<'de, C> for &'de IpcStr {
     type Dst = &'de IpcStr;
 
     fn read(mut reader: impl Reader<'de>, dst: &mut MaybeUninit<Self::Dst>) -> ReadResult<()> {
         let data: &'de [u8] = <&[u8] as SchemaRead<'de, C>>::get(&mut reader)?;
+        #[cfg(windows)]
+        let data = IpcStr::validate(data)?;
         dst.write(IpcStr::wrap_ref(data));
         Ok(())
     }
@@ -212,6 +305,8 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for Box<IpcStr> {
 
     fn read(mut reader: impl Reader<'de>, dst: &mut MaybeUninit<Self::Dst>) -> ReadResult<()> {
         let data: &[u8] = <&[u8] as SchemaRead<'de, C>>::get(&mut reader)?;
+        #[cfg(windows)]
+        let data = IpcStr::validate(data)?;
         dst.write(IpcStr::wrap_box(data.into()));
         Ok(())
     }
@@ -233,37 +328,112 @@ impl<S: AsRef<OsStr>> From<S> for Box<IpcStr> {
 
     #[cfg(windows)]
     fn from(value: S) -> Self {
-        let wide: Vec<u16> = value.as_ref().encode_wide().collect();
-        let data: &[u8] = must_cast_slice(&wide);
-        IpcStr::wrap_box(data.into())
+        let value = value.as_ref();
+        if let Some(str) = value.to_str() {
+            return IpcStr::wrap_box(str.as_bytes().into());
+        }
+        // Not UTF-8, so it has an unpaired surrogate: the UTF-16 form.
+        let mut data = vec![WIDE_MARKER];
+        for unit in value.encode_wide() {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        IpcStr::wrap_box(data.into_boxed_slice())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
-    #[cfg(windows)]
+    use std::{
+        alloc::{Global, Layout},
+        ptr::NonNull,
+    };
+
     use super::*;
 
-    #[cfg(windows)]
+    struct FailingAllocator;
+
+    // SAFETY: `allocate` always fails, so `deallocate` is unreachable.
+    unsafe impl Allocator for FailingAllocator {
+        fn allocate(&self, _layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            Err(AllocError)
+        }
+
+        unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
+    }
+
+    fn wide(str: &str) -> Vec<u16> {
+        str.encode_utf16().collect()
+    }
+
+    fn encode(wide: &[u16]) -> Box<IpcStr> {
+        IpcStr::from_wide_in(wide, Global).unwrap()
+    }
+
+    /// Serializes `ipc_str`, reads it back both ways, and returns its UTF-16
+    /// code units.
+    fn round_trip(ipc_str: &IpcStr) -> Vec<u16> {
+        let encoded = wincode::serialize(ipc_str).unwrap();
+        let borrowed: &IpcStr = wincode::deserialize(&encoded).unwrap();
+        let owned: Box<IpcStr> = wincode::deserialize(&encoded).unwrap();
+        assert_eq!(&*owned, borrowed);
+        borrowed.to_cow_os_str().encode_wide().collect()
+    }
+
     #[test]
-    fn test_from_wide() {
-        use std::os::windows::ffi::OsStrExt;
+    fn valid_utf16_is_utf8() {
+        for str in ["", r"C:\foo\bar", "ünï\u{4E2D}\u{10348}code"] {
+            let ipc_str = encode(&wide(str));
+            assert_eq!(&ipc_str.data, str.as_bytes());
+            assert!(matches!(ipc_str.to_cow_os_str(), Cow::Borrowed(_)));
+            assert_eq!(round_trip(&ipc_str), wide(str));
+            assert_eq!(*Box::<IpcStr>::from(str), *ipc_str);
+        }
+    }
 
-        let wide_str: &[u16] = &[528, 491];
-        let ipc_str = IpcStr::from_wide(wide_str);
+    #[test]
+    fn allocation_failure_returns_err() {
+        let empty = IpcStr::from_wide_in(&[], FailingAllocator).unwrap();
+        assert_eq!(empty.data, []);
+        assert!(IpcStr::from_wide_in(&wide("abc"), FailingAllocator).is_err());
+        assert!(IpcStr::from_wide_in(&wide("ünï"), FailingAllocator).is_err());
+        assert!(IpcStr::from_wide_in(&[0xD800], FailingAllocator).is_err());
+    }
 
-        let mut encoded = wincode::serialize(ipc_str).unwrap();
+    #[test]
+    fn unpaired_surrogates_are_utf16() {
+        let units = [u16::from(b'a'), 0xD800, u16::from(b'b')];
+        let ipc_str = encode(&units);
+        assert_eq!(&ipc_str.data, &[WIDE_MARKER, b'a', 0, 0x00, 0xD8, b'b', 0]);
+        assert_eq!(round_trip(&ipc_str), units);
+        assert_eq!(*Box::<IpcStr>::from(OsString::from_wide(&units)), *ipc_str);
+    }
 
-        let decoded: &IpcStr = wincode::deserialize(&encoded).unwrap();
-        let decoded_wide = decoded.to_os_string().encode_wide().collect::<Vec<u16>>();
-        assert_eq!(decoded_wide, wide_str);
+    #[cfg(feature = "fspy_nostd")]
+    #[test]
+    fn decodes_to_c_strings() {
+        for units in [wide(r"C:\foo"), vec![0xDC00, u16::from(b'x')]] {
+            let ipc_str = encode(&units);
+            let c_string = ipc_str.to_os_c_string_in(Global).unwrap();
+            assert_eq!(c_string.as_units(), units);
+        }
+    }
 
-        let encoded_len = encoded.len();
-        encoded.push(0);
-        encoded.copy_within(..encoded_len, 1);
-
-        let decoded: &IpcStr = wincode::deserialize(&encoded[1..]).unwrap();
-        let decoded_wide = decoded.to_os_string().encode_wide().collect::<Vec<u16>>();
-        assert_eq!(decoded_wide, wide_str);
+    #[test]
+    fn invalid_encodings_are_rejected() {
+        for data in [
+            &b"\xC0\x80"[..],
+            &[WIDE_MARKER, b'a'],
+            // An unpaired surrogate and an odd trailing byte.
+            &[WIDE_MARKER, 0x00, 0xD8, b'a'],
+            // Valid UTF-16, the empty string and a surrogate pair included,
+            // must be UTF-8 instead.
+            &[WIDE_MARKER],
+            &[WIDE_MARKER, b'a', 0],
+            &[WIDE_MARKER, 0x00, 0xD8, 0x00, 0xDC],
+        ] {
+            let encoded = wincode::serialize(data).unwrap();
+            assert!(wincode::deserialize::<&IpcStr>(&encoded).is_err(), "{data:?}");
+            assert!(wincode::deserialize::<Box<IpcStr>>(&encoded).is_err(), "{data:?}");
+        }
     }
 }

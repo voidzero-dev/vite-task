@@ -1628,9 +1628,9 @@ name = "fspy_ipc_str"
 version = "0.0.0"
 dependencies = [
  "bstr",
- "bytemuck",
  "fspy_nostd",
  "fspy_nostd_alloc",
+ "ref-cast",
  "wincode",
 ]
 

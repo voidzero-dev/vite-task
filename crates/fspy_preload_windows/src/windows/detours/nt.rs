@@ -2,7 +2,7 @@ use std::mem::{offset_of, size_of, size_of_val};
 
 use fspy_nostd::BorrowedHandle;
 use fspy_nostd_alloc::{fs::get_final_path_name_in, pooled_bump};
-use fspy_shared::ipc::{AccessMode, IpcPath, PathAccess};
+use fspy_shared::ipc::{AccessMode, IpcPath, IpcStr, PathAccess};
 use ntapi::{
     ntioapi::{
         FILE_CREATE, FILE_DIRECTORY_FILE, FILE_INFORMATION_CLASS, FILE_OPEN_IF,
@@ -101,10 +101,11 @@ static DETOUR_NT_CREATE_USER_PROCESS: Detour<
 unsafe fn handle_process_image(attribute_list: PPS_ATTRIBUTE_LIST) {
     // SAFETY: NtCreateUserProcess requires its attribute list to remain valid for this call.
     if let Some(image_path) = unsafe { read_process_image_attribute(attribute_list) } {
-        // Sender serialization completes before this call returns, so IpcPath does not retain
-        // the borrowed PS_ATTRIBUTE_IMAGE_NAME buffer past the NtCreateUserProcess call.
+        let bump = pooled_bump();
+        let path = IpcStr::from_wide_in(image_path, &bump)
+            .expect("cannot allocate the tracked image path");
         // SAFETY: accessing the global client which was initialized during DLL_PROCESS_ATTACH
-        unsafe { global_client() }.send(PathAccess::Read(IpcPath::from_wide(image_path)));
+        unsafe { global_client() }.send(PathAccess::Read(IpcPath::from_ipc_str(&path)));
     }
 }
 
@@ -517,18 +518,24 @@ unsafe fn handle_open(access_mode: impl ToAccessMode, path: impl ToAbsolutePath)
                 return Ok(());
             };
             let path = path.as_slice();
-            let path_access = path.iter().rposition(|c| *c == u16::from(b'*')).map_or_else(
-                || access_mode.with_path(IpcPath::from_wide(path)),
-                |wildcard_pos| {
-                    let path_before_wildcard = &path[..wildcard_pos];
-                    let slash_pos = path_before_wildcard
-                        .iter()
-                        .rposition(|c| *c == u16::from(b'\\') || *c == u16::from(b'/'))
-                        .unwrap_or(0);
-                    PathAccess::ReadDir(IpcPath::from_wide(&path[..slash_pos]))
-                },
-            );
-            client.send(path_access);
+            let wildcard_pos = path.iter().rposition(|c| *c == u16::from(b'*'));
+            let tracked_path = wildcard_pos.map_or(path, |wildcard_pos| {
+                let path_before_wildcard = &path[..wildcard_pos];
+                let slash_pos = path_before_wildcard
+                    .iter()
+                    .rposition(|c| *c == u16::from(b'\\') || *c == u16::from(b'/'))
+                    .unwrap_or(0);
+                &path[..slash_pos]
+            });
+            let bump = pooled_bump();
+            let tracked_path = IpcStr::from_wide_in(tracked_path, &bump)
+                .map_err(|_| winsafe::co::ERROR::NOT_ENOUGH_MEMORY)?;
+            let tracked_path = IpcPath::from_ipc_str(&tracked_path);
+            client.send(if wildcard_pos.is_some() {
+                PathAccess::ReadDir(tracked_path)
+            } else {
+                access_mode.with_path(tracked_path)
+            });
             Ok(())
         })
     }
