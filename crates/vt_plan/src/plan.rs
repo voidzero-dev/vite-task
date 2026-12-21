@@ -182,7 +182,10 @@ async fn plan_task_as_execution_node(
                             return Err(Error::CdCommand(CdCommandError::TooManyArgs));
                         }
                     };
-                    cwd = cwd.join(cd_target.as_ref()).into();
+                    // Resolve `.` and `..` lexically, as a shell's `cd` does, so one directory has
+                    // one path. Otherwise `cd ../..` keeps the parent components and the current
+                    // workspace compares as an external one.
+                    cwd = cwd.join(cd_target.as_ref()).clean().into();
                     continue;
                 }
 

@@ -1,0 +1,11 @@
+# Tests that `cd ../..` from a nested directory resolves back to this workspace root, so a nested `vpr`
+# plans the root's own `hello` task instead of being spawned as written as an external workspace.
+
+[fields]
+key = true
+execution_item_display = { command = true, cwd = true }
+spawn_command = { program_path = true, args = true, cwd = true }
+
+[[plan]]
+name = "cd_parent_then_vpr"
+args = ["run", "plain"]
