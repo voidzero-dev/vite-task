@@ -18,6 +18,7 @@ mod elf;
 mod exec;
 mod raw_exec;
 mod shebang;
+#[cfg(target_os = "macos")]
 mod which;
 
 pub use exec::{Env, Exec, ExecResolveConfig};

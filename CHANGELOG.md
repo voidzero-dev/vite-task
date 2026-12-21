@@ -1,5 +1,6 @@
 # Changelog
 
+- **Fixed** A program that a task runs by name now runs under `vp run` as it does outside it when an earlier `PATH` entry holds a file of the same name that can't run, such as a directory or a script whose `#!` interpreter is missing or not executable. `vp run` now moves on to the next `PATH` entry instead of failing the command ([#1189](https://github.com/voidzero-dev/vite-task/pull/1189)).
 - **Fixed** `vp run` follows workspace dependencies declared through pnpm catalogs when ordering tasks, filtering packages, and resolving task dependencies ([#1180](https://github.com/voidzero-dev/vite-task/pull/1180)).
 - **Fixed** On Windows, `vp run` now tracks the files a cached task reads and writes when the workspace is on a network share (`\\server\share\…`). Before, it recorded none of them, so a task could replay a stale cache hit after its inputs changed ([#1171](https://github.com/voidzero-dev/vite-task/pull/1171)).
 - **Added** `vp run --json` now gives each task's `source`: `"config"` for a task in `run.tasks` in its package's `vite.config.*`, `"script"` for a script in its `package.json`. Tools can tell a `build` task from a `build` script that runs the same command without reading `package.json` themselves ([#1065](https://github.com/voidzero-dev/vite-task/issues/1065), [#1144](https://github.com/voidzero-dev/vite-task/pull/1144)).

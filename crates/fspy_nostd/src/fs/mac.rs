@@ -13,6 +13,7 @@ pub(super) const O_RDWR: u32 = libc::O_RDWR.cast_unsigned();
 pub(super) const O_CREAT: u32 = libc::O_CREAT.cast_unsigned();
 pub(super) const O_EXCL: u32 = libc::O_EXCL.cast_unsigned();
 pub(super) const O_CLOEXEC: u32 = libc::O_CLOEXEC.cast_unsigned();
+pub(super) const O_NONBLOCK: u32 = libc::O_NONBLOCK.cast_unsigned();
 pub(super) const O_NOFOLLOW: u32 = libc::O_NOFOLLOW.cast_unsigned();
 pub(super) const AT_REMOVEDIR: u32 = libc::AT_REMOVEDIR.cast_unsigned();
 pub(super) const X_OK: u32 = libc::X_OK.cast_unsigned();
@@ -77,7 +78,7 @@ pub(super) fn fstat(fd: BorrowedFd<'_>) -> Result<Stat> {
     }
     // SAFETY: a successful `fstat` initialized the complete structure.
     let raw = unsafe { raw.assume_init() };
-    Ok(Stat { st_size: raw.st_size })
+    Ok(Stat { st_size: raw.st_size, is_file: raw.st_mode & libc::S_IFMT == libc::S_IFREG })
 }
 
 pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
