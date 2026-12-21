@@ -3,7 +3,7 @@ mod macos_artifacts;
 use std::{io, os::unix::ffi::OsStrExt as _};
 
 use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::{self, IpcStr, PathAccess};
+use fspy_shared::ipc::{self, AccessSender, IpcStr, PathAccess};
 use fspy_shared_unix::{
     payload::{Payload, encode_payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
@@ -67,6 +67,7 @@ impl SpyImpl {
         &self,
         mut command: Command,
         tracker: Tracker,
+        sender: AccessSender,
     ) -> Result<(Child, Tracker), SpawnError> {
         let payload = Payload {
             ipc_channel_conf: tracker.conf(),
@@ -84,7 +85,6 @@ impl SpyImpl {
 
         // Record what resolving the program reads in the run's channel, as
         // the preload library does for the execs it intercepts.
-        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
         handle_exec(
             &mut exec,
