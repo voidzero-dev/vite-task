@@ -38,7 +38,11 @@ run(
 );
 run('cargo', ['run', ...(target === undefined ? [] : ['--target', target])], {
   ...options,
-  env: { ...process.env, VITE_TASK_PREBUILT_DIR: resolve(prebuiltDir) },
+  env: {
+    ...process.env,
+    FSPY_PREBUILT_DIR: resolve(prebuiltDir),
+    VITE_TASK_PREBUILT_DIR: resolve(prebuiltDir),
+  },
 });
 
 // The addon vt embeds for the target. Like the `cargo` calls, `rustc` runs in

@@ -7,32 +7,14 @@ use fspy_shared::ipc::{
 
 use crate::error::TrackingIncomplete;
 
-/// Shared memory for one tracked run's file-access records.
+/// Shared memory for one tracked run's file-access records, unless
+/// [`Command::access_buffer_capacity`](crate::Command::access_buffer_capacity)
+/// sets another size.
 ///
 /// 4 GiB of sparse address space: none of it becomes real memory until
 /// records land in it, and it leaves room for tens of millions of
 /// accesses.
-const DEFAULT_SHM_CAPACITY: usize = 4 * 1024 * 1024 * 1024;
-
-/// Overrides [`DEFAULT_SHM_CAPACITY`] with a byte count. Internal: it
-/// exists so a test can shrink the region until a run overruns it, and
-/// nothing outside this repository should set it.
-const SHM_CAPACITY_ENV: &str = "VP_RUN_INTERNAL_FSPY_SHM_CAPACITY";
-
-/// How much shared memory to give the next tracked run.
-///
-/// # Panics
-///
-/// When the override is set to something that is not a byte count. It is
-/// ours to set, so a value we cannot read is a mistake worth stopping for
-/// rather than quietly ignoring.
-pub fn shm_capacity() -> usize {
-    std::env::var_os(SHM_CAPACITY_ENV).map_or(DEFAULT_SHM_CAPACITY, |value| {
-        value.to_str().and_then(|value| value.parse().ok()).unwrap_or_else(|| {
-            panic!("{SHM_CAPACITY_ENV} is not a byte count: {}", value.display())
-        })
-    })
-}
+pub const DEFAULT_ACCESS_BUFFER_CAPACITY: usize = 4 * 1024 * 1024 * 1024;
 
 /// Collects the file accesses of a tracked child and its descendants.
 ///
@@ -44,9 +26,10 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// Creates the shared-memory channel a tracked run reports into.
-    pub(crate) fn new() -> io::Result<Self> {
-        Ok(Self { receiver: access_channel(shm_capacity(), Global)? })
+    /// Creates the shared-memory channel of `capacity` bytes a tracked run
+    /// reports into.
+    pub(crate) fn new(capacity: usize) -> io::Result<Self> {
+        Ok(Self { receiver: access_channel(capacity, Global)? })
     }
 
     /// The configuration the tracked processes attach to the channel with.

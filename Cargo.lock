@@ -438,20 +438,6 @@ name = "bytemuck"
 version = "1.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec"
-dependencies = [
- "bytemuck_derive",
-]
-
-[[package]]
-name = "bytemuck_derive"
-version = "1.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
 
 [[package]]
 name = "bytes"
@@ -1265,12 +1251,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "env_home"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f84e12ccf0a7ddc17a6c41c93326024c42920d7ee630d04950e6926645c0fe"
-
-[[package]]
 name = "env_logger"
 version = "0.11.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1512,7 +1492,7 @@ dependencies = [
  "which",
  "winapi",
  "wincode",
- "winsafe 0.0.29",
+ "winsafe",
 ]
 
 [[package]]
@@ -1704,7 +1684,7 @@ dependencies = [
  "winapi",
  "wincode",
  "windows-sys 0.101.0",
- "winsafe 0.0.29",
+ "winsafe",
 ]
 
 [[package]]
@@ -1721,6 +1701,7 @@ dependencies = [
  "fspy_shm",
  "fspy_subprocess_test",
  "omnipath",
+ "ref-cast",
  "rustc-hash",
  "thiserror 2.0.21",
  "tokio",
@@ -5904,14 +5885,12 @@ dependencies = [
 
 [[package]]
 name = "which"
-version = "8.0.0"
+version = "8.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fabb953106c3c8eea8306e4393700d7657561cb43122571b172bbfb7c7ba1d"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
 dependencies = [
- "env_home",
- "rustix",
+ "libc",
  "tracing",
- "winsafe 0.0.19",
 ]
 
 [[package]]
@@ -6205,12 +6184,6 @@ checksum = "80d0f4e272c85def139476380b12f9ac60926689dd2e01d4923222f40580869d"
 dependencies = [
  "winapi",
 ]
-
-[[package]]
-name = "winsafe"
-version = "0.0.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d135d17ab770252ad95e9a872d365cf3090e3be864a34ab46f48555993efc904"
 
 [[package]]
 name = "winsafe"

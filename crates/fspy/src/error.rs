@@ -2,19 +2,16 @@ use std::{ffi::OsString, fmt, path::PathBuf};
 
 #[derive(thiserror::Error, Debug)]
 pub enum SpawnError {
+    /// No executable named by the command's program was found: on its
+    /// `PATH`, or in its working directory when the name has a path
+    /// separator.
     #[error(
-        "could not resolve the full path of program '{}' with PATH={} under cwd({})",
+        "could not find program '{}' with PATH={} in cwd {}",
         .program.display(),
         .path.as_deref().unwrap_or_else(|| std::ffi::OsStr::new("<not set>")).display(),
         .cwd.display()
     )]
-    Which {
-        program: OsString,
-        path: Option<OsString>,
-        cwd: PathBuf,
-        #[source]
-        cause: which::Error,
-    },
+    ProgramNotFound { program: OsString, path: Option<OsString>, cwd: PathBuf },
 
     #[error("failed to create IPC channel: {0}")]
     ChannelCreation(std::io::Error),

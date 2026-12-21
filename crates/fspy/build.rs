@@ -163,7 +163,7 @@ fn fetch_macos_binaries(out_dir: &Path) -> anyhow::Result<()> {
 /// remove them. Their `prebuilt.txt` lists the preloads built from the same
 /// source, as `<key> <sha256> <url>` lines, with each URL an asset of the tag's
 /// GitHub Release. This downloads the target's preload into `OUT_DIR`, or reads
-/// it from the folder that `VITE_TASK_PREBUILT_DIR` names, checks its SHA-256,
+/// it from the folder that `FSPY_PREBUILT_DIR` names, checks its SHA-256,
 /// and publishes it under the env var Cargo would have set for the artifact
 /// dependency, so `artifact!` embeds it unchanged. The SHA-256 is published
 /// as its hash too, under that env var with `_HASH` appended, so `artifact!`
@@ -199,7 +199,7 @@ fn publish_prebuilt_preload(out_dir: &Path) -> anyhow::Result<()> {
     let preload = out_dir.join(file_name);
     let preload_str = preload.to_str().expect("OUT_DIR path must be valid UTF-8");
     println!("cargo:rerun-if-changed={preload_str}");
-    println!("cargo:rerun-if-env-changed=VITE_TASK_PREBUILT_DIR");
+    println!("cargo:rerun-if-env-changed=FSPY_PREBUILT_DIR");
     let cached = matches!(
         fs::read(&preload),
         Ok(existing) if sha256_hex(&existing) == expected_sha256,
@@ -207,11 +207,11 @@ fn publish_prebuilt_preload(out_dir: &Path) -> anyhow::Result<()> {
     if !cached {
         // The folder has the files of the tag's GitHub Release, under their
         // asset names.
-        let data = if let Some(dir) = env::var_os("VITE_TASK_PREBUILT_DIR") {
+        let data = if let Some(dir) = env::var_os("FSPY_PREBUILT_DIR") {
             // Build scripts run in the package's folder, not the caller's.
             let dir = PathBuf::from(dir);
             if !dir.is_absolute() {
-                bail!("VITE_TASK_PREBUILT_DIR must be an absolute path, not '{}'", dir.display());
+                bail!("FSPY_PREBUILT_DIR must be an absolute path, not '{}'", dir.display());
             }
             let asset_name = url.rsplit('/').next().unwrap();
             let path = dir.join(asset_name);

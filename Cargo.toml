@@ -181,7 +181,7 @@ vt_server = { path = "crates/vt_server" }
 vt_workspace = { path = "crates/vt_workspace" }
 vt100 = "0.18.0"
 wax = "0.7.0"
-which = "8.0.0"
+which = "8.0.7"
 widestring = "1.2.0"
 winapi = "0.3.9"
 windows-sys = "0.101"

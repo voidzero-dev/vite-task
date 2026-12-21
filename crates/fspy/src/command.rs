@@ -8,16 +8,20 @@ use std::{
 
 #[cfg(unix)]
 use fspy_exec::Exec;
+use fspy_shared::ipc::AccessSender;
 use tokio::process::{Child, Command as TokioCommand};
 
-use crate::{SPY_IMPL, Tracker, error::SpawnError};
+use crate::{
+    SPY_IMPL, Tracker, error::SpawnError, ipc::DEFAULT_ACCESS_BUFFER_CAPACITY,
+    resolve::ProgramSearch,
+};
 
 /// Whether two environment variable names name the same variable: ASCII
 /// letters ignore case on Windows, and names compare exactly elsewhere.
 ///
 /// Windows ignores the case of non-ASCII letters too, but this compares them
 /// exactly.
-fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
+pub fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
@@ -35,6 +39,8 @@ pub struct Command {
     stderr: Option<Stdio>,
     stdout: Option<Stdio>,
     stdin: Option<Stdio>,
+
+    access_buffer_capacity: usize,
 }
 
 impl Command {
@@ -52,6 +58,7 @@ impl Command {
             stderr: None,
             stdout: None,
             stdin: None,
+            access_buffer_capacity: DEFAULT_ACCESS_BUFFER_CAPACITY,
         }
     }
 
@@ -162,6 +169,24 @@ impl Command {
         self
     }
 
+    /// Sets the size, in bytes, of the buffer the program and its descendants
+    /// record their file accesses in. The default is 4 GiB, enough for tens
+    /// of millions of accesses.
+    ///
+    /// The buffer is reserved address space, and only the part that records
+    /// land in becomes memory. When a run records more than fits, the program
+    /// keeps running, and [`Tracker::finish`] returns
+    /// [`TrackingIncomplete::ChannelCapacityExceeded`](crate::TrackingIncomplete::ChannelCapacityExceeded)
+    /// instead of the accesses.
+    ///
+    /// [`Self::spawn`] fails with [`SpawnError::ChannelCreation`] when the
+    /// buffer has no room for the table that indexes the records, which
+    /// takes 512 MiB of it.
+    pub const fn access_buffer_capacity(&mut self, bytes: usize) -> &mut Self {
+        self.access_buffer_capacity = bytes;
+        self
+    }
+
     /// Spawns the program with file access tracking.
     ///
     /// Returns the child and the [`Tracker`] collecting the file accesses of
@@ -182,29 +207,32 @@ impl Command {
         if crate::os_impl::is_traced_by_outer_fspy() {
             return Err(SpawnError::AlreadyTraced);
         }
-        self.resolve_program()?;
-        SPY_IMPL.spawn(self)
+        let tracker =
+            Tracker::new(self.access_buffer_capacity).map_err(SpawnError::ChannelCreation)?;
+        // One sender for this process's records: each maps the whole
+        // channel again.
+        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
+        self.resolve_program(&sender)?;
+        SPY_IMPL.spawn(self, tracker, sender)
     }
 
-    /// Resolves the program name to a full path using `PATH` and the
-    /// working directory.
-    fn resolve_program(&mut self) -> Result<(), SpawnError> {
-        let path_env = self
-            .envs
-            .iter()
-            .find(|(name, _)| env_name_eq(name, OsStr::new("PATH")))
-            .map(|(_, value)| value.as_os_str());
-
+    /// Resolves the program name to a full path using the command's `PATH`
+    /// and working directory, recording through `sender` every path the
+    /// search looks at.
+    fn resolve_program(&mut self, sender: &AccessSender) -> Result<(), SpawnError> {
         let cwd = self
             .cwd
             .clone()
             .unwrap_or_else(|| std::env::current_dir().expect("failed to get current dir"));
-        self.program = which::which_in(self.program.as_os_str(), path_env, &cwd)
-            .map_err(|err| SpawnError::Which {
+        let search = ProgramSearch { envs: &self.envs, cwd: &cwd, sender };
+        let program = which::WhichConfig::new_with_sys(&search)
+            .binary_name(self.program.clone())
+            .first_result();
+        self.program = program
+            .map_err(|_| SpawnError::ProgramNotFound {
                 program: self.program.clone(),
-                path: path_env.map(OsStr::to_owned),
-                cwd,
-                cause: err,
+                path: which::sys::Sys::env_path(&search),
+                cwd: search.cwd.to_owned(),
             })?
             .into_os_string();
         Ok(())

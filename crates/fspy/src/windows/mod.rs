@@ -12,7 +12,7 @@ use fspy_detours_sys::{
 };
 use fspy_nostd_alloc::query_process_image_name_in;
 use fspy_shared::{
-    ipc::{IpcStr, TrackingLoss},
+    ipc::{AccessSender, IpcStr, TrackingLoss},
     windows::{PAYLOAD_ID, Payload, unsupported_process_machine},
 };
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};
@@ -42,9 +42,9 @@ pub struct SpyImpl {
 
 impl SpyImpl {
     /// Initialize the fs access spy by writing the interpose DLL on disk, in the
-    /// current user's own `vp_run` folder in the system temp dir.
+    /// current user's own `fspy` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
-        let dll_path = INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("vp_run")?;
+        let dll_path = INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("fspy")?;
 
         let wide_dll_path = dll_path.as_os_str().encode_wide().collect::<Vec<u16>>();
         let mut ansi_dll_path =
@@ -59,9 +59,13 @@ impl SpyImpl {
         Ok(Self { ansi_dll_path_with_nul: ansi_dll_path_with_nul.into() })
     }
 
-    pub(crate) fn spawn(&self, mut command: Command) -> Result<(Child, Tracker), SpawnError> {
+    pub(crate) fn spawn(
+        &self,
+        mut command: Command,
+        tracker: Tracker,
+        sender: AccessSender,
+    ) -> Result<(Child, Tracker), SpawnError> {
         let ansi_dll_path_with_nul = &self.ansi_dll_path_with_nul;
-        let tracker = Tracker::new().map_err(SpawnError::ChannelCreation)?;
         command.env("FSPY", "1");
 
         let mut command = command.into_tokio_command();
@@ -86,12 +90,10 @@ impl SpyImpl {
                     .ok()
                     .filter(|path| !path.as_units().is_empty())
                     .and_then(|path| IpcStr::from_wide_in(path.as_units(), Global).ok());
-                tracker.sender().map_err(SpawnError::ChannelCreation)?.report_loss(
-                    &TrackingLoss::UnsupportedProcessArchitecture {
-                        program: program.as_deref(),
-                        machine,
-                    },
-                );
+                sender.report_loss(&TrackingLoss::UnsupportedProcessArchitecture {
+                    program: program.as_deref(),
+                    machine,
+                });
             } else {
                 let payload = Payload {
                     channel_conf: tracker.conf(),
@@ -138,6 +140,7 @@ impl SpyImpl {
 
             Ok(())
         })();
+        drop(sender);
 
         if let Err(err) = preparation {
             // Do not leave a suspended process behind if tracking initialization fails.
