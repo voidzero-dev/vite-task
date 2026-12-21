@@ -1,13 +1,9 @@
 use core::{fmt::Debug, mem::MaybeUninit};
 #[cfg(any(unix, windows))]
 use std::borrow::Cow;
-#[cfg(unix)]
-use std::ffi::OsStr;
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt as _;
 
-use bytemuck::TransparentWrapper;
 use fspy_ipc_str::IpcStr;
+use ref_cast::{RefCastCustom, ref_cast_custom};
 use wincode::{
     SchemaRead, SchemaWrite,
     config::Config,
@@ -15,8 +11,13 @@ use wincode::{
     io::{Reader, Writer},
 };
 
-/// A path in [`super::PathAccess`], read with [`to_path`](Path::to_path).
-#[derive(TransparentWrapper, PartialEq, Eq, Hash)]
+/// A path a traced process accessed, recorded in a [`super::PathAccess`].
+///
+/// Read it with [`to_path`](Self::to_path), which says what form fspy
+/// records it in. Equality and hashing compare the path in that form, and
+/// fspy records the same path in the same form every time (verbatim on
+/// Windows), so they can be used to dedupe accesses.
+#[derive(RefCastCustom, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct Path {
     inner: IpcStr,
@@ -48,14 +49,21 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for &'de Path {
 }
 
 impl Path {
+    #[ref_cast_custom]
+    const fn wrap_ref(inner: &IpcStr) -> &Self;
+
+    // The constructors are for the fspy crates' own use.
+
+    #[doc(hidden)]
     #[cfg(any(unix, target_os = "none"))]
     #[must_use]
-    pub fn from_bytes(bytes: &[u8]) -> &Self {
+    pub const fn from_bytes(bytes: &[u8]) -> &Self {
         Self::wrap_ref(IpcStr::from_bytes(bytes))
     }
 
+    #[doc(hidden)]
     #[must_use]
-    pub fn from_ipc_str(ipc_str: &IpcStr) -> &Self {
+    pub const fn from_ipc_str(ipc_str: &IpcStr) -> &Self {
         Self::wrap_ref(ipc_str)
     }
 
@@ -81,12 +89,5 @@ impl Path {
 impl Debug for Path {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         <IpcStr as Debug>::fmt(&self.inner, f)
-    }
-}
-
-#[cfg(unix)]
-impl<'a, S: AsRef<OsStr> + ?Sized> From<&'a S> for &'a Path {
-    fn from(value: &'a S) -> Self {
-        Path::from_bytes(value.as_ref().as_bytes())
     }
 }
