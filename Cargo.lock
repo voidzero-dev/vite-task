@@ -3158,15 +3158,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "os_str_bytes"
-version = "7.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63eceb7b5d757011a87d08eb2123db15d87fb0c281f65d101ce30a1e96c3ad5c"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "owo-colors"
 version = "4.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5383,7 +5374,6 @@ dependencies = [
  "assert2",
  "diff-struct",
  "omnipath",
- "os_str_bytes",
  "path-clean",
  "ref-cast",
  "serde",
