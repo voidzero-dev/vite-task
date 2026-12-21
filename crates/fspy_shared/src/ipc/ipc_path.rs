@@ -16,7 +16,7 @@ use wincode::{
 };
 
 /// A path in [`super::PathAccess`], read with [`to_path`](IpcPath::to_path).
-#[derive(TransparentWrapper, PartialEq, Eq)]
+#[derive(TransparentWrapper, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct IpcPath {
     inner: IpcStr,
