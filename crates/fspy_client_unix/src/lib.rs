@@ -9,7 +9,7 @@ use std::{alloc::Allocator, ffi::OsStr, fmt::Debug, os::unix::ffi::OsStrExt as _
 
 use convert::{ToAbsolutePath, ToAccessMode};
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_shared::ipc::{AccessMode, AccessSender};
+use fspy_shared::ipc::{self, AccessMode, AccessSender};
 use fspy_shared_unix::{
     payload::{EncodedPayload, decode_payload_from_env},
     spawn::handle_exec,
@@ -76,7 +76,7 @@ impl<'a> Client<'a> {
         }
         // The interception proceeds whether or not the record could be
         // sent — a preload library can never panic its host process.
-        ipc_sender.send(&mode.with_path(path.into()));
+        ipc_sender.send(&mode.with_path(ipc::Path::from_bytes(path_bytes)));
     }
 
     /// Resolves and reports an exec, returning the transformed arguments to

@@ -11,7 +11,7 @@ use std::{
 
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::PathAccess;
+use fspy_shared::ipc::{self, PathAccess};
 use fspy_shared_unix::{
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
@@ -50,15 +50,16 @@ pub struct SpyImpl {
 
 impl SpyImpl {
     /// Initialize the fs access spy by writing the launcher on disk, in the
-    /// current user's own `vp_run` folder in the system temp dir.
+    /// current user's own `fspy` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
-        let launcher_path = LAUNCHER.materialize().executable().at_user_temp_dir("vp_run")?;
+        let launcher_path = LAUNCHER.materialize().executable().at_user_temp_dir("fspy")?;
         // Tracked processes exec the launcher by this path from any directory.
         Ok(Self { launcher_path: std::path::absolute(launcher_path.as_path())? })
     }
 
     pub(crate) fn spawn(&self, mut command: Command) -> Result<(Child, Tracker), SpawnError> {
-        let tracker = Tracker::new().map_err(SpawnError::ChannelCreation)?;
+        let tracker = Tracker::new(command.get_access_buffer_capacity())
+            .map_err(SpawnError::ChannelCreation)?;
 
         // Record what resolving the program reads in the run's channel, as
         // the launcher does for the execs it traps.
@@ -102,7 +103,7 @@ impl SpyImpl {
         exec.resolve(
             |path| {
                 let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
-                sender.send(&PathAccess::Read(path.as_path().into()));
+                sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
             },
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),

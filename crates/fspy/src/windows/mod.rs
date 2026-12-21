@@ -42,9 +42,9 @@ pub struct SpyImpl {
 
 impl SpyImpl {
     /// Initialize the fs access spy by writing the interpose DLL on disk, in the
-    /// current user's own `vp_run` folder in the system temp dir.
+    /// current user's own `fspy` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
-        let dll_path = INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("vp_run")?;
+        let dll_path = INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("fspy")?;
 
         let wide_dll_path = dll_path.as_os_str().encode_wide().collect::<Vec<u16>>();
         let mut ansi_dll_path =
@@ -61,7 +61,8 @@ impl SpyImpl {
 
     pub(crate) fn spawn(&self, mut command: Command) -> Result<(Child, Tracker), SpawnError> {
         let ansi_dll_path_with_nul = &self.ansi_dll_path_with_nul;
-        let tracker = Tracker::new().map_err(SpawnError::ChannelCreation)?;
+        let tracker = Tracker::new(command.get_access_buffer_capacity())
+            .map_err(SpawnError::ChannelCreation)?;
         command.env("FSPY", "1");
 
         let mut command = command.into_tokio_command();

@@ -2,7 +2,7 @@ use std::mem::{offset_of, size_of, size_of_val};
 
 use fspy_nostd::BorrowedHandle;
 use fspy_nostd_alloc::{fs::get_final_path_name_in, pooled_bump};
-use fspy_shared::ipc::{AccessMode, IpcPath, IpcStr, PathAccess};
+use fspy_shared::ipc::{AccessMode, IpcStr, Path, PathAccess};
 use ntapi::{
     ntioapi::{
         FILE_CREATE, FILE_DIRECTORY_FILE, FILE_INFORMATION_CLASS, FILE_OPEN_IF,
@@ -108,7 +108,7 @@ unsafe fn handle_process_image(attribute_list: PPS_ATTRIBUTE_LIST) {
             .and_then(|image_path| IpcStr::from_wide_in(image_path, &bump))
             .expect("cannot allocate the tracked image path");
         // SAFETY: accessing the global client which was initialized during DLL_PROCESS_ATTACH
-        unsafe { global_client() }.send(PathAccess::Read(IpcPath::from_ipc_str(&path)));
+        unsafe { global_client() }.send(PathAccess::Read(Path::from_ipc_str(&path)));
     }
 }
 
@@ -535,7 +535,7 @@ unsafe fn handle_open(access_mode: impl ToAccessMode, path: impl ToAbsolutePath)
             let tracked_path = to_verbatim_in(tracked_path, &mut verbatim_buf)
                 .and_then(|tracked_path| IpcStr::from_wide_in(tracked_path, &bump))
                 .map_err(|_| winsafe::co::ERROR::NOT_ENOUGH_MEMORY)?;
-            let tracked_path = IpcPath::from_ipc_str(&tracked_path);
+            let tracked_path = Path::from_ipc_str(&tracked_path);
             client.send(if wildcard_pos.is_some() {
                 PathAccess::ReadDir(tracked_path)
             } else {
