@@ -137,10 +137,9 @@ pub unsafe fn handle(
 
     let runtime = runtime();
     let launch = Launch {
-        mode: LaunchMode::Nested { sigmask, target_filter: sigsys::target_filter() },
+        mode: LaunchMode::Nested { program_fd, sigmask, target_filter: sigsys::target_filter() },
         channel: runtime.channel,
         program: c_program.as_c_str().as_thin(),
-        program_fd,
         exec_name,
     }
     .encode_in(&bump);

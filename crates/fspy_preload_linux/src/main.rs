@@ -18,7 +18,11 @@ mod launcher {
     use core::{cell::UnsafeCell, iter::once, ptr::with_exposed_provenance};
 
     use fspy_elf_loader::sigsys::{self, Syscall, SyscallAction, SyscallInterceptor};
-    use fspy_nostd::{CStr, Fat, OwnedFd, Thin, env::InitialStack};
+    use fspy_nostd::{
+        CStr, CWD, Fat, OwnedFd, Thin,
+        env::InitialStack,
+        fs::{Mode, OFlags, openat},
+    };
     use fspy_nostd_alloc::{PageBump, page_bump, to_vec_in};
     use fspy_shared::ipc::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss};
     use fspy_shared_unix::{
@@ -203,7 +207,7 @@ mod launcher {
                 None => envs.push(env),
             }
         }
-        let Some(Ok(Launch { mode, channel, program, program_fd, exec_name })) = launch else {
+        let Some(Ok(Launch { mode, channel, program, exec_name })) = launch else {
             panic!("usage: FSPY_LAUNCH=<launch> fspy_preload_linux ARGV0 [ARGS...]");
         };
         let args = stack.args();
@@ -222,10 +226,18 @@ mod launcher {
         // SAFETY: single-threaded, before the filter traps anything.
         unsafe { *RUNTIME.0.get() = Some(Runtime { channel, launcher, sender }) };
 
-        let program_fd = i32::try_from(program_fd).expect("invalid program descriptor");
-        // SAFETY: the process that exec'd this launcher left it the program's
-        // file open at `program_fd` for this launcher alone.
-        let file = unsafe { OwnedFd::from_raw_fd(program_fd) };
+        let file = match mode {
+            LaunchMode::Root => {
+                openat(CWD, program, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                    .expect("cannot open the program")
+            }
+            LaunchMode::Nested { program_fd, .. } => {
+                let program_fd = i32::try_from(program_fd).expect("invalid program descriptor");
+                // SAFETY: the process that exec'd this launcher left it the
+                // program's file open at `program_fd` for this launcher alone.
+                unsafe { OwnedFd::from_raw_fd(program_fd) }
+            }
+        };
         // `/proc/self/exe` names the program by its resolved path.
         let exe_path = report::fd_path(bump, file.as_raw_fd()).expect("cannot resolve the program");
         if let LaunchMode::Nested { target_filter: true, .. } = mode {
