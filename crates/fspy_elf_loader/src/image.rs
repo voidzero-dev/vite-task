@@ -8,12 +8,11 @@
 //!
 //! See ELF's program-header definitions in <https://man7.org/linux/man-pages/man5/elf.5.html>.
 
-use core::{ops::Range, ptr};
+use core::{alloc::Allocator, ops::Range, ptr};
 
 use elf::{
     abi,
     endian::LittleEndian,
-    file::{self, Class, FileHeader},
     segment::{ProgramHeader, SegmentTable},
 };
 use fspy_nostd::{
@@ -21,24 +20,21 @@ use fspy_nostd::{
     mm::{self, MapFlags, MprotectFlags, ProtFlags},
 };
 
-use crate::mapping::{Mapping, add, align_up, sub, word};
+use crate::{
+    headers::Elf,
+    mapping::{Mapping, add, align_up, sub, word},
+};
 
 #[cfg(test)]
 mod tests;
 
-pub const EHDR_SIZE: usize = 64;
-pub const PHDR_SIZE: usize = 56;
-
-#[cfg(target_arch = "aarch64")]
-const MACHINE: u16 = abi::EM_AARCH64;
-#[cfg(target_arch = "x86_64")]
-const MACHINE: u16 = abi::EM_X86_64;
-
-/// A temporary read-only view used to parse file offsets, not to execute code.
-pub struct File {
+/// An ELF file to map, with its headers read.
+pub struct File<A: Allocator> {
     fd: OwnedFd,
-    view: Mapping,
-    header: FileHeader<LittleEndian>,
+    elf: Elf<A>,
+    /// The file's size.
+    len: usize,
+    /// The program-header table's file offsets.
     headers: Range<usize>,
 }
 
@@ -75,77 +71,32 @@ impl Image {
     }
 }
 
-impl File {
-    pub fn new(fd: OwnedFd) -> Self {
+impl<A: Allocator + Clone> File<A> {
+    /// Reads the headers of the ELF file open at `fd`, with [`Elf::read`],
+    /// which fspy's check before the launcher also uses.
+    pub fn new(fd: OwnedFd, allocator: A) -> Self {
+        let elf = Elf::read(fd.as_fd(), allocator)
+            .unwrap_or_else(|error| panic!("cannot read the ELF headers: {error:?}"));
         let len = usize::try_from(fs::fstat(fd.as_fd()).expect("cannot stat ELF").st_size)
             .expect("invalid ELF file size");
-        assert!(len >= EHDR_SIZE, "truncated ELF header");
-        let view = Mapping::file(fd.as_fd(), len);
-        // SAFETY: this is the unchanged, read-only file view.
-        let bytes = unsafe { view.bytes() };
-        // The 16-byte identity tells us how to decode the rest of the 64-byte
-        // ELF64 header. Section headers describe linker/debugger information;
-        // loading these images needs only the separate program-header table.
-        let ident = file::parse_ident::<LittleEndian>(&bytes[..16]).expect("invalid ELF identity");
-        assert_eq!(ident.1, Class::ELF64, "only ELF64 is supported");
-        let header =
-            FileHeader::parse_tail(ident, &bytes[16..EHDR_SIZE]).expect("invalid ELF header");
-        assert_eq!(header.e_machine, MACHINE, "ELF architecture mismatch");
-        // ET_DYN permits a load bias chosen for the available address space.
-        // Position-independent executables (PIE) and their interpreters use it.
-        // ET_EXEC instead uses its declared addresses with no load bias.
-        assert!(
-            matches!(header.e_type, abi::ET_DYN | abi::ET_EXEC),
-            "only ET_DYN and ET_EXEC images are supported"
-        );
-        assert_eq!(header.version, u32::from(abi::EV_CURRENT), "invalid ELF version");
-        assert_eq!(usize::from(header.e_phentsize), PHDR_SIZE, "invalid program-header size");
-        // 0xffff is an escape to a count stored in section metadata. This MVP
-        // accepts only counts carried in the ELF header itself.
-        assert!(
-            header.e_phnum != 0 && header.e_phnum != 0xffff,
-            "unsupported program-header count"
-        );
-        let start = word(header.e_phoff);
-        let end = add(start, usize::from(header.e_phnum) * PHDR_SIZE);
-        assert!(bytes.get(start..end).is_some(), "truncated program headers");
-        Self { fd, view, header, headers: start..end }
+        // `Elf::read` read the whole table, which therefore lies in the file.
+        let start = word(elf.header().e_phoff);
+        let headers = start..add(start, elf.phdrs_len());
+        Self { fd, elf, len, headers }
     }
+}
 
+impl<A: Allocator> File<A> {
     fn segments(&self) -> SegmentTable<'_, LittleEndian> {
-        // SAFETY: the file remains unchanged and mapped read-only.
-        SegmentTable::new(
-            LittleEndian,
-            Class::ELF64,
-            &unsafe { self.view.bytes() }[self.headers.clone()],
-        )
+        self.elf.segments()
     }
 
     pub const fn is_dynamic(&self) -> bool {
-        self.header.e_type == abi::ET_DYN
+        self.elf.header().e_type == abi::ET_DYN
     }
 
     pub fn interpreter(&self) -> Option<CStr<'_, Fat>> {
-        let mut result = None;
-        for segment in self.segments().iter() {
-            if segment.p_type == abi::PT_INTERP {
-                assert!(result.is_none(), "multiple PT_INTERP entries");
-                let start = word(segment.p_offset);
-                let end = add(start, word(segment.p_filesz));
-                // SAFETY: the file remains unchanged and mapped read-only.
-                let bytes =
-                    unsafe { self.view.bytes() }.get(start..end).expect("truncated PT_INTERP");
-                // Linux requires only that the last byte is NUL, then treats
-                // the slice as a C string. Linkers may pad with extra NULs.
-                assert!(bytes.last() == Some(&0), "unterminated PT_INTERP");
-                let len = bytes.iter().position(|byte| *byte == 0).unwrap() + 1;
-                let path =
-                    CStr::from_units_with_nul(&bytes[..len]).expect("invalid PT_INTERP path");
-                assert!(!path.as_units().is_empty(), "empty PT_INTERP path");
-                result = Some(path);
-            }
-        }
-        result
+        self.elf.interpreter()
     }
 
     fn assert_disjoint_load(&self, index: usize, start: usize, end: usize) {
@@ -173,7 +124,7 @@ impl File {
                 let end = add(start, word(segment.p_memsz));
                 let file_end = add(word(segment.p_offset), word(segment.p_filesz));
                 assert!(segment.p_filesz <= segment.p_memsz, "ELF filesz exceeds memsz");
-                assert!(file_end <= self.view.len, "truncated ELF segment");
+                assert!(file_end <= self.len, "truncated ELF segment");
                 // Byte ranges must not overlap. Header order need not match
                 // vaddr order; mapping below still walks headers so a later
                 // MAP_FIXED can share a page with an earlier load.
@@ -200,7 +151,7 @@ impl File {
         // Reserve the whole image, including holes, before replacing pages
         // with MAP_FIXED. That flag discards existing mappings at its address;
         // restricting it to our reservation protects the loader and old stack.
-        let (mapping, bias) = if self.header.e_type == abi::ET_EXEC {
+        let (mapping, bias) = if self.elf.header().e_type == abi::ET_EXEC {
             // Fixed-address executables cannot move. Refuse collisions rather
             // than replacing resident loader code or other process state.
             (Mapping::reserve_at(low, span), 0)
@@ -223,8 +174,8 @@ impl File {
             self.segments().iter().filter(|ph| ph.p_type == abi::PT_LOAD && ph.p_memsz != 0)
         {
             let file_start = word(segment.p_offset);
-            // AT_PHDR must point into the final image, not our temporary file
-            // view. Find the LOAD covering the table and translate its offset.
+            // AT_PHDR must point into the final image, not our copy of the
+            // table. Find the LOAD covering the table and translate its offset.
             // This also works when the ELF has no explicit PT_PHDR header.
             if self.headers.start >= file_start
                 && self.headers.end <= add(file_start, word(segment.p_filesz))
@@ -241,8 +192,8 @@ impl File {
                 code.end = code.end.max(add(start, word(segment.p_filesz)));
             }
             executable_entry |= executable
-                && self.header.e_entry >= segment.p_vaddr
-                && self.header.e_entry
+                && self.elf.header().e_entry >= segment.p_vaddr
+                && self.elf.header().e_entry
                     < segment
                         .p_vaddr
                         .checked_add(segment.p_memsz)
@@ -255,9 +206,9 @@ impl File {
         Image {
             mapping,
             bias,
-            entry: add(bias, word(self.header.e_entry)),
+            entry: add(bias, word(self.elf.header().e_entry)),
             phdr,
-            phnum: usize::from(self.header.e_phnum),
+            phnum: usize::from(self.elf.header().e_phnum),
             code,
         }
     }

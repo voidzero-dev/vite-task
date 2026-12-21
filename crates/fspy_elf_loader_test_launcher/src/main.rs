@@ -76,7 +76,14 @@ mod freestanding {
         // parent selects a trusted fixture and kernel auxv references stay
         // valid until copied. There is no runtime requiring stack cleanup.
         unsafe {
-            fspy_elf_loader::exec_elf(file, path, args, stack.envs().iter().copied(), stack.auxv())
+            fspy_elf_loader::exec_elf(
+                file,
+                &fspy_nostd_alloc::page_bump(),
+                path,
+                args,
+                stack.envs().iter().copied(),
+                stack.auxv(),
+            )
         }
     }
 }
