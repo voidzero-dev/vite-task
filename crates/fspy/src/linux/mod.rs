@@ -100,7 +100,10 @@ impl SpyImpl {
             fspy_nostd::BorrowedFd::borrow_raw(cwd.as_ref().map_or(libc::AT_FDCWD, File::as_raw_fd))
         };
         // Fails as `execve` would, since the kernel only execs the launcher:
-        // the launcher could no longer report an error to this spawn.
+        // the launcher could no longer report an error to this spawn. The
+        // launcher opens the program by path again rather than inheriting
+        // this file: clearing its close-on-exec flag in the child only would
+        // take a `pre_exec`, which makes std `fork` instead of `posix_spawn`.
         exec.resolve(
             |path| {
                 let path = report_dir.join(Path::new(OsStr::from_bytes(path)));

@@ -5,7 +5,5 @@ The task runs a command in Codex CLI's sandbox. On Linux without a system `bwrap
 ## `node compare.mjs`
 
 ```
-different result inside `vt run`: exit code 101
-panicked at crates/fspy_preload_linux/src/main.rs:230:14:
-cannot open the program: Error(2)
+same result inside and outside `vt run`
 ```

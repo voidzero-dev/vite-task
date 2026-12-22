@@ -5,7 +5,7 @@ use bitflags::bitflags;
 #[cfg(any(target_os = "linux", target_os = "none"))]
 use super::linux as imp;
 #[cfg(any(target_os = "linux", target_os = "none"))]
-pub use super::linux::readlinkat;
+pub use super::linux::{clear_close_on_exec, readlinkat};
 #[cfg(target_os = "macos")]
 use super::mac as imp;
 #[cfg(target_os = "macos")]

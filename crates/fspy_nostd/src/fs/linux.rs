@@ -107,6 +107,26 @@ pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
     Ok(())
 }
 
+/// Keeps `fd` open across `execve` by clearing its close-on-exec flag.
+///
+/// # Errors
+///
+/// Returns the error reported by `fcntl`.
+pub fn clear_close_on_exec(fd: BorrowedFd<'_>) -> Result<()> {
+    // SAFETY: `fd` remains borrowed, and `F_SETFD` takes the new descriptor
+    // flags by value.
+    unsafe {
+        syscalls::syscall!(
+            syscalls::Sysno::fcntl,
+            fd.as_raw_fd(),
+            linux_raw_sys::general::F_SETFD,
+            0
+        )
+    }
+    .map_err(Error::from)?;
+    Ok(())
+}
+
 /// Reads the target of `path` relative to `dirfd` into `buf`.
 ///
 /// The returned bytes borrow the initialized prefix of `buf`. As with the

@@ -123,19 +123,21 @@ pub unsafe fn handle(
     exec.program = program;
     // Fails as the kernel's exec would, while the program can still handle
     // the error: after the launcher is exec'd it no longer can.
-    if let Err(errno) = exec.resolve(
+    let file = match exec.resolve(
         |path| report::path_bytes_at(AT_FDCWD, path, AccessMode::Read),
         ExecResolveConfig::search_path_disabled(),
     ) {
-        return error(errno);
-    }
+        Ok(file) => file,
+        Err(errno) => return error(errno),
+    };
+    let program_fd = u32::try_from(file.as_raw_fd()).expect("a negative descriptor");
     let Some(c_program) = CString::<Fat, _>::new_in(&exec.program, &bump) else {
         return error(Error::NOENT);
     };
 
     let runtime = runtime();
     let launch = Launch {
-        mode: LaunchMode::Nested { sigmask, target_filter: sigsys::target_filter() },
+        mode: LaunchMode::Nested { program_fd, sigmask, target_filter: sigsys::target_filter() },
         channel: runtime.channel,
         program: c_program.as_c_str().as_thin(),
         exec_name,
@@ -151,6 +153,8 @@ pub unsafe fn handle(
         prog: raw.prog.expose_provenance(),
         argv: raw.argv.expose_provenance(),
         envp: raw.envp.expose_provenance(),
+        // The launcher loads the program from the file `resolve` checked.
+        fd: file,
         // SAFETY: the bump's chunks go back to the process-wide pool, which
         // any thread may free into from a signal handler.
         scratch: unsafe { Scratch::new(bump) },
