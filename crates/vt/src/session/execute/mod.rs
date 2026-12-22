@@ -1,5 +1,6 @@
 mod cache_update;
 pub mod cancel;
+mod file_version;
 pub mod fingerprint;
 pub mod fingerprint_reader;
 pub mod glob;
