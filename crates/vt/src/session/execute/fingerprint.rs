@@ -38,7 +38,7 @@ pub enum TrackedEnvQuery {
 }
 
 /// Path read access info
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PathRead {
     pub read_dir_entries: bool,
 }

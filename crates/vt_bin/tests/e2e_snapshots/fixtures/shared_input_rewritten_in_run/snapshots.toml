@@ -1,0 +1,78 @@
+[[e2e]]
+name = "tracked_input"
+comment = """
+In one `vt run`, the lookup of the first task reads `shared.txt`, an automatically tracked input, then an uncached command rewrites it with content of the same size. The second task has the same input, so it must miss, even though the first lookup's read could be reused if the file hadn't changed.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "tracked-first",
+  ], comment = "cache miss, records `one`" },
+  { argv = [
+    "vt",
+    "run",
+    "tracked-second",
+  ], comment = "cache miss, records `one`" },
+  { argv = [
+    "vt",
+    "run",
+    "tracked",
+  ], comment = "the first task hits, the second misses and prints `two`" },
+  { argv = [
+    "vt",
+    "run",
+    "tracked-second",
+  ], comment = "cache hit, since the entry saved in the last run records `two`" },
+]
+
+[[e2e]]
+name = "explicit_input"
+comment = """
+In one `vt run`, the lookup of the first task reads `shared.txt`, which its `input` names, then an uncached command rewrites it with content of the same size. The second task has the same input, so it must miss, even though the first lookup's read could be reused if the file hadn't changed.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "explicit-first",
+  ], comment = "cache miss, records `one`" },
+  { argv = [
+    "vt",
+    "run",
+    "explicit-second",
+  ], comment = "cache miss, records `one`" },
+  { argv = [
+    "vt",
+    "run",
+    "explicit",
+  ], comment = "the first task hits, the second misses and prints `two`" },
+  { argv = [
+    "vt",
+    "run",
+    "explicit-second",
+  ], comment = "cache hit, since the entry saved in the last run records `two`" },
+]
+
+[[e2e]]
+name = "rewritten_by_cached_task"
+comment = """
+In one `vt run`, the lookup of the first task reads `shared.txt`, then a cached task that reads it too rewrites it with content of the same size. Its cache entry must record the new content, not what the lookup read.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "tracked-first",
+  ], comment = "cache miss, records `one`" },
+  { argv = [
+    "vt",
+    "run",
+    "rewrite-after-first",
+  ], comment = "`tracked-first` hits, `rewrite` misses and records `two`" },
+  { argv = [
+    "vt",
+    "run",
+    "rewrite",
+  ], comment = "cache hit" },
+]
