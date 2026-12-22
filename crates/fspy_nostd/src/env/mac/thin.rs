@@ -26,7 +26,8 @@ impl Iterator for PointerIter {
     }
 }
 
-/// An iterator over process arguments as thin C strings.
+/// An iterator over the process's arguments, as strings without a length.
+/// Returned by [`args`].
 #[derive(Clone)]
 pub struct ThinArgs {
     inner: PointerIter,
@@ -40,7 +41,8 @@ impl Iterator for ThinArgs {
     }
 }
 
-/// An iterator over process environment entries as thin C strings.
+/// An iterator over the process's environment variables, with values as strings
+/// without a length. Returned by [`envs`].
 #[derive(Clone)]
 pub struct ThinEnvs {
     inner: PointerIter,
@@ -80,16 +82,15 @@ fn split_thin(entry: CStr<'static, Thin>) -> Entry<Thin> {
     (BStr::new(name), None)
 }
 
-/// Returns direct thin C-string views of the macOS process arguments.
+/// Iterates over the process's arguments, starting with `argv[0]`, without
+/// finding their lengths.
 ///
-/// This snapshots the pointer currently exposed by `_NSGetArgv`; it does not
-/// count the strings or allocate.
+/// Available on macOS. The arguments come from `_NSGetArgv`.
 ///
 /// # Safety
 ///
-/// Until the iterator and every view yielded from it are discarded, the
-/// caller must ensure that the argument pointer array and strings remain
-/// mapped, readable, and immutable and that no new image is executed.
+/// The arguments must not change as long as the iterator or any string from it
+/// is in use.
 #[must_use]
 pub unsafe fn args() -> ThinArgs {
     // SAFETY: `_NSGetArgv` returns the address of the live argument pointer,
@@ -98,16 +99,15 @@ pub unsafe fn args() -> ThinArgs {
     ThinArgs { inner: PointerIter { current: first } }
 }
 
-/// Returns direct thin C-string views of the macOS process environment.
+/// Iterates over the process's environment variables, without finding the
+/// lengths of their values.
 ///
-/// This snapshots the pointer currently exposed by `_NSGetEnviron`; it does
-/// not count the strings or allocate.
+/// Available on macOS. The variables come from `_NSGetEnviron`.
 ///
 /// # Safety
 ///
-/// Until the iterator and every view yielded from it are discarded, the
-/// caller must ensure that no thread mutates the environment or executes a new
-/// image. Such operations may replace the pointer array or its strings.
+/// The environment must not change as long as the iterator or any string from it
+/// is in use. In particular, nothing may call `setenv`, `putenv` or `unsetenv`.
 #[must_use]
 pub unsafe fn envs() -> ThinEnvs {
     // SAFETY: `_NSGetEnviron` returns the address of the live environment

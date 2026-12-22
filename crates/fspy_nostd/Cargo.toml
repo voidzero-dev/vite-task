@@ -39,9 +39,6 @@ windows-sys = { workspace = true, features = [
   "Win32_UI_Shell",
 ] }
 
-[lib]
-doctest = false
-
 [lints]
 workspace = true
 

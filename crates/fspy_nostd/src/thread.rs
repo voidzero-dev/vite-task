@@ -1,9 +1,9 @@
-//! The calling thread's clear-tid address and name.
+//! The calling thread's clear-tid address and name, on Linux.
 //!
-//! When a thread exits, or execs while another task shares its memory, the
-//! kernel writes 0 to the address registered for it and wakes a futex waiter
-//! there. A libc registers one for every thread it creates, and joins the
-//! thread by waiting on it.
+//! When a thread exits, the kernel writes 0 to its clear-tid address and wakes
+//! a futex waiter there. It does the same when the thread calls `exec` while
+//! another task shares its memory. A libc sets the address for every thread it
+//! creates, and joins the thread by waiting on it.
 
 use core::sync::atomic::AtomicI32;
 
@@ -12,10 +12,10 @@ use syscalls::Sysno;
 
 use crate::{CStr, Error, Result, Thin};
 
-/// Registers `word` as the calling thread's clear-tid address, or none.
+/// Sets the calling thread's clear-tid address, or clears it with `None`.
 ///
-/// It replaces the address registered before, so replace only one that
-/// [`tid_address`] reports as NULL: a libc needs its own to join the thread.
+/// This replaces the current address. If a libc set it, replacing it breaks
+/// joining the thread, so check first that [`tid_address`] returns 0.
 pub fn set_tid_address(word: Option<&'static AtomicI32>) {
     let address = word.map_or(0, |word| word.as_ptr().expose_provenance());
     // SAFETY: the kernel writes to the address only while it is registered,
@@ -23,12 +23,13 @@ pub fn set_tid_address(word: Option<&'static AtomicI32>) {
     let _ = unsafe { syscalls::raw::syscall1(Sysno::set_tid_address as usize, address) };
 }
 
-/// Returns the calling thread's clear-tid address, or 0 for none. Fails with
-/// `EINVAL` on a kernel built without `CONFIG_CHECKPOINT_RESTORE`.
+/// Returns the calling thread's clear-tid address, or 0 if it has none.
 ///
 /// # Errors
 ///
-/// Returns the error `prctl(PR_GET_TID_ADDRESS)` fails with.
+/// Returns [`Error::INVAL`] if the kernel was built without
+/// `CONFIG_CHECKPOINT_RESTORE`, or another error from
+/// `prctl(PR_GET_TID_ADDRESS)`.
 pub fn tid_address() -> Result<usize> {
     let mut address = 0_usize;
     // SAFETY: the kernel writes a pointer-sized address to `address`.
@@ -43,12 +44,12 @@ pub fn tid_address() -> Result<usize> {
     Ok(address)
 }
 
-/// Names the calling thread, the `comm` that `/proc` shows. The kernel keeps
-/// the first 15 bytes.
+/// Sets the calling thread's name, which `/proc` shows as `comm`. The kernel
+/// keeps the first 15 bytes.
 ///
 /// # Errors
 ///
-/// Returns the error `prctl(PR_SET_NAME)` fails with.
+/// Returns the error from `prctl(PR_SET_NAME)`.
 pub fn set_name(name: CStr<'_, Thin>) -> Result<()> {
     // SAFETY: the kernel reads `name` as a C string, which it is.
     unsafe {

@@ -23,30 +23,49 @@ mod private {
     }
 }
 
-/// A code unit supported by [`CStr`].
+/// A code unit that a [`CStr`] can be made of: `u8` or `u16`.
 pub trait CStrUnit: private::Sealed + Copy + Eq {}
 
 impl CStrUnit for u8 {}
 impl CStrUnit for u16 {}
 
-/// Marks a [`CStr`] whose length is not known.
+/// Marks a [`CStr`] that is only a pointer. Finding its length takes a scan for
+/// the terminating NUL.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Thin {
     _private: (),
 }
 
-/// Marks a [`CStr`] that retains its length, including the terminating NUL.
+/// Marks a [`CStr`] that stores its length next to the pointer.
 #[derive(Clone, Copy)]
 pub struct Fat {
     len_with_nul: NonZeroUsize,
 }
 
-/// A borrowed NUL-terminated string of code units.
+/// A borrowed NUL-terminated string.
 ///
-/// [`CStr<'_, Thin>`] stores only the string pointer, while
-/// [`CStr<'_, Fat>`] also stores the length including the terminating NUL.
-/// A thin view has the memory layout of a non-null code-unit pointer.
+/// `R` says whether the length is stored: [`Thin`] strings are only a pointer,
+/// and [`Fat`] strings are a pointer and a length. `U` is the type of the code
+/// units, `u8` by default.
+///
+/// A thin string has the same memory layout as a non-null `*const U`, so it can
+/// be read directly from a C structure or array.
+///
+/// ```
+/// use fspy_nostd::{CStr, Fat, Thin};
+///
+/// let thin = CStr::<Thin>::from(c"abc");
+/// let fat = thin.count();
+/// assert_eq!(fat.as_units(), b"abc");
+/// assert_eq!(fat.len_with_nul(), 4);
+///
+/// assert!(CStr::<Fat>::from_units_with_nul(b"abc\0").is_some());
+/// assert!(CStr::<Fat>::from_units_with_nul(b"abc").is_none());
+/// ```
+///
+/// With `u8` units, a thin string also implements wincode's [`SchemaWrite`] and
+/// [`SchemaRead`]. The string it reads borrows from the input.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct CStr<'a, R, U: CStrUnit = u8> {
@@ -67,19 +86,21 @@ const _: () = {
     assert!(offset_of!(CStr<'_, Thin, u16>, ptr) == 0);
 };
 
-/// A borrowed NUL-terminated string of `u16` code units.
+/// A borrowed NUL-terminated string of `u16` code units, as Windows functions
+/// ending in `W` take.
 pub type WideCStr<'a, R> = CStr<'a, R, u16>;
 
-/// A borrowed NUL-terminated string of the platform's native path code
-/// units: bytes on Unix and wide (`u16`) code units on Windows.
+/// A borrowed NUL-terminated string in the form the operating system takes
+/// paths: `u8` units on Linux and macOS, `u16` units on Windows.
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 pub type OsCStr<'a, R> = CStr<'a, R>;
-/// A borrowed NUL-terminated string of the platform's native path code
-/// units: bytes on Unix and wide (`u16`) code units on Windows.
+/// A borrowed NUL-terminated string in the form the operating system takes
+/// paths: `u8` units on Linux and macOS, `u16` units on Windows.
 #[cfg(windows)]
 pub type OsCStr<'a, R> = WideCStr<'a, R>;
 
-/// An iterator over the non-NUL code units of a thin C string.
+/// An iterator over the code units of a string, without the terminating NUL.
+/// Returned by [`CStr::units`].
 #[derive(Clone)]
 pub struct Units<'a, U: CStrUnit> {
     ptr: NonNull<U>,
@@ -109,13 +130,13 @@ impl<U: CStrUnit> Iterator for Units<'_, U> {
 impl<U: CStrUnit> FusedIterator for Units<'_, U> {}
 
 impl<R, U: CStrUnit> CStr<'_, R, U> {
-    /// Returns a pointer to the first code unit of this C string.
+    /// Returns a pointer to the first code unit.
     #[must_use]
     pub const fn as_ptr(&self) -> *const U {
         self.ptr.as_ptr()
     }
 
-    /// Consumes this C string view and returns its representation metadata.
+    /// Returns the [`Thin`] or [`Fat`] value of this string.
     #[must_use]
     pub fn into_repr(self) -> R {
         self.repr
@@ -123,7 +144,7 @@ impl<R, U: CStrUnit> CStr<'_, R, U> {
 }
 
 impl Fat {
-    /// Returns the represented length, including the terminating NUL.
+    /// Returns the number of code units, including the terminating NUL.
     #[must_use]
     pub const fn len_with_nul(self) -> usize {
         self.len_with_nul.get()
@@ -131,25 +152,23 @@ impl Fat {
 }
 
 impl<'a, U: CStrUnit> CStr<'a, Thin, U> {
-    /// Creates a thin C string view from a non-null code-unit pointer without
-    /// finding its length.
+    /// Makes a string from a pointer. This doesn't read the string.
     ///
     /// # Safety
     ///
-    /// `ptr` must point to an immutable NUL-terminated string that remains
-    /// valid for the lifetime of the returned view.
+    /// `ptr` must point to a NUL-terminated string that stays valid and
+    /// unchanged for `'a`.
     #[must_use]
     pub const unsafe fn from_non_null(ptr: NonNull<U>) -> Self {
         Self { ptr, repr: Thin { _private: () }, lifetime: PhantomData }
     }
 
-    /// Creates a thin C string view from a code-unit pointer without finding
-    /// its length.
+    /// Makes a string from a pointer. This doesn't read the string.
     ///
     /// # Safety
     ///
-    /// `ptr` must be non-null and point to an immutable NUL-terminated string
-    /// that remains valid for the lifetime of the returned view.
+    /// `ptr` must not be null, and must point to a NUL-terminated string that
+    /// stays valid and unchanged for `'a`.
     #[must_use]
     pub const unsafe fn from_ptr(ptr: *const U) -> Self {
         // SAFETY: the caller guarantees that `ptr` is non-null.
@@ -158,14 +177,15 @@ impl<'a, U: CStrUnit> CStr<'a, Thin, U> {
         unsafe { Self::from_non_null(ptr) }
     }
 
-    /// Returns an iterator over the code units before the terminating NUL.
+    /// Iterates over the code units, without the terminating NUL.
     #[inline]
     #[must_use]
     pub const fn units(self) -> Units<'a, U> {
         Units { ptr: self.ptr, lifetime: PhantomData }
     }
 
-    /// Counts through the terminating NUL and returns a length-retaining view.
+    /// Scans for the terminating NUL and returns the same string with its
+    /// length.
     #[inline]
     #[must_use]
     pub fn count(self) -> CStr<'a, Fat, U> {
@@ -185,11 +205,10 @@ impl<'a, U: CStrUnit> CStr<'a, Thin, U> {
 }
 
 impl<'a, U: CStrUnit> CStr<'a, Fat, U> {
-    /// Creates a length-retaining C string from code units that end with the
-    /// single NUL terminator.
+    /// Makes a string from code units that include the terminating NUL.
     ///
-    /// Returns [`None`] when `units` is empty, does not end with a NUL code
-    /// unit, or contains an interior NUL code unit.
+    /// Returns [`None`] if `units` doesn't end with a NUL or has another NUL
+    /// before the end.
     #[must_use]
     pub fn from_units_with_nul(units: &'a [U]) -> Option<Self> {
         let (last, rest) = units.split_last()?;
@@ -201,12 +220,12 @@ impl<'a, U: CStrUnit> CStr<'a, Fat, U> {
         Some(unsafe { Self::from_units_with_nul_unchecked(units) })
     }
 
-    /// Creates a length-retaining C string from code units without validation.
+    /// Like [`from_units_with_nul`](Self::from_units_with_nul), without the
+    /// checks.
     ///
     /// # Safety
     ///
-    /// `units` must end with exactly one NUL code unit and contain no other
-    /// NUL code units.
+    /// `units` must end with a NUL and have no other NUL.
     #[must_use]
     pub const unsafe fn from_units_with_nul_unchecked(units: &'a [U]) -> Self {
         Self {
@@ -220,28 +239,27 @@ impl<'a, U: CStrUnit> CStr<'a, Fat, U> {
         }
     }
 
-    /// Discards the retained length and returns a thin view of the same
-    /// string.
+    /// Returns the same string without its length.
     #[must_use]
     pub const fn as_thin(self) -> CStr<'a, Thin, U> {
         CStr { ptr: self.ptr, repr: Thin { _private: () }, lifetime: PhantomData }
     }
 
-    /// Returns the string's code units without the terminating NUL.
+    /// Returns the code units without the terminating NUL.
     #[must_use]
     pub const fn as_units(&self) -> &'a [U] {
         let units = self.as_units_with_nul();
         units.split_at(units.len() - 1).0
     }
 
-    /// Returns the string's code units, including the terminating NUL.
+    /// Returns the code units, including the terminating NUL.
     #[must_use]
     pub const fn as_units_with_nul(&self) -> &'a [U] {
         // SAFETY: this view carries the exact initialized C string length.
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len_with_nul()) }
     }
 
-    /// Returns the number of code units including the terminating NUL.
+    /// Returns the number of code units, including the terminating NUL.
     #[must_use]
     pub const fn len_with_nul(&self) -> usize {
         self.repr.len_with_nul()
@@ -280,8 +298,8 @@ unsafe impl<C: Config> SchemaWrite<C> for CStr<'_, Thin> {
     }
 }
 
-/// Borrows the string from the serialized bytes, which must hold exactly one
-/// NUL, at the end.
+/// Borrows the string from the serialized bytes. Fails unless they have exactly
+/// one NUL, at the end.
 // SAFETY: `read` initializes `dst` only when it returns `Ok`.
 unsafe impl<'de, C: Config> SchemaRead<'de, C> for CStr<'de, Thin> {
     type Dst = Self;

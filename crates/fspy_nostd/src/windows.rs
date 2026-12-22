@@ -15,14 +15,13 @@ use windows_sys::Win32::{
 
 use crate::{CStr, Error, Fat, Result, Thin, WideCStr};
 
-/// A raw Windows kernel handle.
+/// A raw Windows handle.
 pub type RawHandle = *mut c_void;
 
-/// A borrowed Windows kernel handle.
+/// A borrowed Windows handle.
 ///
-/// Its lifetime is tied to the value that keeps the handle open. The sentinel
-/// values `NULL` and `-1` are also permitted because some Win32 calls define
-/// them as meaningful arguments.
+/// It can also be `NULL` or `-1`, which mean something special to some Win32
+/// functions.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct BorrowedHandle<'handle> {
@@ -30,20 +29,17 @@ pub struct BorrowedHandle<'handle> {
     lifetime: PhantomData<&'handle OwnedHandle>,
 }
 
-/// An owned Windows kernel handle.
-///
-/// The handle is closed on drop, so sentinel values such as `NULL` and `-1`
-/// are never permitted here.
+/// An owned Windows handle, closed on drop. Functions such as
+/// [`create_file`](crate::fs::create_file) return it.
 #[repr(transparent)]
 pub struct OwnedHandle {
     handle: RawHandle,
 }
 
-/// Opaque security attributes accepted by Win32 creation functions.
+/// Security attributes for functions that create an object.
 ///
-/// This type has no public constructor. Non-default security attributes will
-/// remain unavailable to safe callers until their embedded security
-/// descriptor can be represented safely.
+/// There is no way to make one yet, so pass `None` to these functions.
+// A constructor needs a safe type for the security descriptor inside.
 #[repr(transparent)]
 pub struct SecurityAttributes(SECURITY_ATTRIBUTES);
 
@@ -58,15 +54,14 @@ impl BorrowedHandle<'_> {
     ///
     /// # Safety
     ///
-    /// `handle` must be a valid open handle that remains open for the lifetime
-    /// of the returned value, or a sentinel value (`NULL` or `-1`) that every
-    /// call receiving the borrow defines as meaningful.
+    /// `handle` must stay open for the returned lifetime, or be `NULL` or `-1`
+    /// if every function it is passed to accepts that value.
     #[must_use]
     pub const unsafe fn borrow_raw(handle: RawHandle) -> Self {
         Self { handle, lifetime: PhantomData }
     }
 
-    /// Returns the raw handle without transferring ownership.
+    /// Returns the raw handle.
     #[must_use]
     pub const fn as_raw_handle(&self) -> RawHandle {
         self.handle
@@ -84,7 +79,7 @@ impl OwnedHandle {
         Self { handle }
     }
 
-    /// Borrows this handle.
+    /// Borrows the handle.
     #[must_use]
     pub const fn as_handle(&self) -> BorrowedHandle<'_> {
         // SAFETY: `self` keeps the same valid handle open for the returned
@@ -111,26 +106,27 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Converts a Win32 `BOOL` result into a [`Result`].
+/// Converts the `BOOL` that a Win32 function returned into a [`Result`].
 ///
-/// As with [`crate::Error::last_os_error`], call this immediately after the
-/// Win32 call whose result it receives.
+/// Call this right after the function, for the reason given at
+/// [`Error::last_os_error`].
 ///
 /// # Errors
 ///
-/// Returns the calling thread's last Win32 error when `result` is zero.
+/// Returns the calling thread's last error if `result` is 0.
 pub fn bool_result(result: i32) -> Result<()> {
     if result == 0 { Err(crate::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// Returns a handle to the loaded module named by `name`.
+/// Finds a module that is already loaded, such as `kernel32.dll`.
 ///
-/// This does not load the module or increment its loader reference count. The
-/// returned handle must not be passed to `FreeLibrary`.
+/// This doesn't load the module or keep it loaded, so don't pass the result to
+/// `FreeLibrary`. It can wait for the loader lock, so don't call it while holding
+/// a lock that a `DllMain` may need.
 ///
 /// # Errors
 ///
-/// Returns the Windows error reported when no matching loaded module exists.
+/// Returns the error from `GetModuleHandleW` if no such module is loaded.
 #[expect(clippy::needless_pass_by_value, reason = "CStr is a borrowed value type")]
 pub fn get_module_handle<R>(name: WideCStr<'_, R>) -> Result<NonNull<c_void>> {
     // SAFETY: `name` remains a valid NUL-terminated wide string for the call.
@@ -138,12 +134,16 @@ pub fn get_module_handle<R>(name: WideCStr<'_, R>) -> Result<NonNull<c_void>> {
     NonNull::new(module).ok_or_else(crate::Error::last_os_error)
 }
 
-/// Resolves an exported symbol from an already-loaded module.
+/// Finds a function or variable that a loaded module exports, or returns `None`
+/// if there is no such export.
+///
+/// If the export is forwarded to another DLL, this may load that DLL, which is
+/// not allowed in `DllMain`.
 ///
 /// # Safety
 ///
-/// `module` must be a valid handle to a module that remains loaded for the
-/// duration of the call.
+/// `module` must be a module handle, and the module must stay loaded during the
+/// call. The result is only valid while the module is loaded.
 #[expect(clippy::needless_pass_by_value, reason = "CStr is a borrowed value type")]
 #[must_use]
 pub unsafe fn get_proc_address<R>(
@@ -156,7 +156,7 @@ pub unsafe fn get_proc_address<R>(
     NonNull::new(proc as *mut c_void)
 }
 
-/// Returns a borrowed pseudo-handle representing the current process.
+/// Returns the special handle that stands for the current process.
 #[must_use]
 pub fn current_process() -> BorrowedHandle<'static> {
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that remains valid
@@ -164,16 +164,17 @@ pub fn current_process() -> BorrowedHandle<'static> {
     unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) }
 }
 
-/// Queries the target process's PE machine architecture (`IMAGE_FILE_MACHINE_*`)
-/// via `GetProcessInformation(ProcessMachineTypeInfo)`.
+/// Returns the architecture that a process runs as, one of the
+/// `IMAGE_FILE_MACHINE_*` constants.
 ///
-/// Available on Windows 11 / Server 2022 and later.
+/// This calls `GetProcessInformation` with `ProcessMachineTypeInfo`, which needs
+/// Windows 11 or Windows Server 2022.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `GetProcessInformation`, for example when the
-/// OS version does not support `ProcessMachineTypeInfo` or the handle lacks
-/// `PROCESS_QUERY_LIMITED_INFORMATION` access.
+/// Returns the error from `GetProcessInformation`. It fails on older versions of
+/// Windows, and if `process` doesn't have the
+/// `PROCESS_QUERY_LIMITED_INFORMATION` access right.
 pub fn get_process_machine(process: BorrowedHandle<'_>) -> Result<u16> {
     let mut info = PROCESS_MACHINE_INFORMATION::default();
     let info_size = u32::try_from(size_of::<PROCESS_MACHINE_INFORMATION>())
@@ -199,25 +200,27 @@ type IsWow64Process2Fn = unsafe extern "system" fn(
     pnativemachine: *mut u16,
 ) -> i32;
 
-/// `IsWow64Process2`, which `kernelbase.dll` exports from Windows 10 1709 /
-/// Server 2019 on.
+/// The Windows function `IsWow64Process2`, which exists since Windows 10 1709.
 ///
-/// A value proves that this process has the function; only
-/// [`get_is_wow64_process2`] creates one. The value is `Copy`, so callers can
-/// keep it instead of looking it up again.
+/// Get it from [`get_is_wow64_process2`]. To avoid looking it up again, keep the
+/// value.
 #[derive(Clone, Copy)]
 pub struct IsWow64Process2 {
     function: IsWow64Process2Fn,
 }
 
-/// Looks [`IsWow64Process2`] up from `kernelbase.dll` at run time rather than
-/// statically importing it, so binaries still load on Windows releases before
-/// Windows 10 1709 / Server 2019.
+/// Looks up [`IsWow64Process2`], or returns `None` on Windows versions before
+/// Windows 10 1709.
 ///
-/// Safe under the loader lock: `kernelbase.dll` is loaded in every Win32
-/// process and implements `IsWow64Process2` directly without forwarding.
+/// This can be called from `DllMain`.
 #[must_use]
 pub fn get_is_wow64_process2() -> Option<IsWow64Process2> {
+    // Importing the function would keep the binary from loading on Windows
+    // versions without it.
+    //
+    // This is safe under the loader lock. `kernelbase.dll` is loaded in every
+    // Win32 process, and it implements the function instead of forwarding it,
+    // so `GetProcAddress` doesn't load a DLL.
     let kernelbase = get_module_handle(crate::wide_cstr!("kernelbase.dll")).ok()?;
     let name = CStr::<Thin>::from(c"IsWow64Process2");
     // SAFETY: `kernelbase.dll` stays loaded for the lifetime of the process.
@@ -230,8 +233,8 @@ pub fn get_is_wow64_process2() -> Option<IsWow64Process2> {
 }
 
 impl IsWow64Process2 {
-    /// Returns the resolved function pointer so callers can cache it in an
-    /// atomic pointer without taking locks.
+    /// Returns the function's address, for example to store it in an
+    /// `AtomicPtr`.
     #[must_use]
     pub fn into_raw(self) -> NonNull<c_void> {
         // SAFETY: `self.function` is a non-null function pointer returned by
@@ -239,12 +242,11 @@ impl IsWow64Process2 {
         unsafe { NonNull::new_unchecked(self.function as *mut c_void) }
     }
 
-    /// Reconstructs [`IsWow64Process2`] from a pointer returned by
-    /// [`Self::into_raw`].
+    /// Converts an address from [`into_raw`](Self::into_raw) back.
     ///
     /// # Safety
     ///
-    /// `ptr` must have been returned by [`Self::into_raw`] in this process.
+    /// `ptr` must come from [`into_raw`](Self::into_raw) in this process.
     #[must_use]
     pub unsafe fn from_raw(ptr: NonNull<c_void>) -> Self {
         // SAFETY: caller guarantees `ptr` came from `Self::into_raw`, which
@@ -254,11 +256,16 @@ impl IsWow64Process2 {
         Self { function }
     }
 
-    /// Calls `IsWow64Process2` and returns `(process_machine, native_machine)`.
+    /// Calls the function and returns `(process_machine, native_machine)`, both
+    /// `IMAGE_FILE_MACHINE_*` constants.
+    ///
+    /// `process_machine` is `IMAGE_FILE_MACHINE_UNKNOWN` (0) if the process
+    /// doesn't run under WOW64. `native_machine` is the architecture of the
+    /// system.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by `IsWow64Process2`.
+    /// Returns the error from `IsWow64Process2`.
     pub fn call(self, process: BorrowedHandle<'_>) -> Result<(u16, u16)> {
         let mut process_machine = IMAGE_FILE_MACHINE_UNKNOWN;
         let mut native_machine = IMAGE_FILE_MACHINE_UNKNOWN;
@@ -276,11 +283,11 @@ impl IsWow64Process2 {
     }
 }
 
-/// Calls `IsWow64Process` to determine whether `process` is running under WOW64.
+/// Returns whether a process runs under WOW64, using `IsWow64Process`.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `IsWow64Process`.
+/// Returns the error from `IsWow64Process`.
 pub fn is_wow64_process(process: BorrowedHandle<'_>) -> Result<bool> {
     let mut is_wow64: i32 = 0;
     // SAFETY: `process` keeps the opaque handle open for the call and
@@ -290,18 +297,13 @@ pub fn is_wow64_process(process: BorrowedHandle<'_>) -> Result<bool> {
     Ok(is_wow64 != 0)
 }
 
-/// Queries the full Win32 executable image path of `process` into `buf`.
-///
-/// The returned wide C string borrows the initialized prefix of `buf`,
-/// including its terminating NUL.
-///
-/// This function performs one `QueryFullProcessImageNameW` call and does not
-/// retry when `buf` is too small.
+/// Writes the full path of a process's executable to the start of `buf` and
+/// returns it.
 ///
 /// # Errors
 ///
-/// Returns [`Error::INSUFFICIENT_BUFFER`] when `buf` cannot hold the path and
-/// its terminating NUL, or the error reported by `QueryFullProcessImageNameW`.
+/// Returns [`Error::INSUFFICIENT_BUFFER`] if the path and its terminating NUL
+/// don't fit in `buf`, or another error from `QueryFullProcessImageNameW`.
 pub fn query_process_image_name<'buf>(
     process: BorrowedHandle<'_>,
     buf: &'buf mut [MaybeUninit<u16>],

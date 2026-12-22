@@ -1,55 +1,56 @@
-//! Unix shared memory backed by a sparse temporary file and identified by its
-//! path.
+//! The Unix implementation. A file is sparse from the start on Unix: setting
+//! its length makes a hole.
 
 use core::ptr::{self, NonNull};
 
 use fspy_nostd::{OsCStr, Result, Thin};
 
-/// Opened shared memory that is not mapped yet.
+/// Shared memory that was created or opened, but isn't mapped by itself.
 ///
-/// [`map`](Self::map) can be called more than once; every call returns another
-/// view of the same bytes. Drop the handle once the mappings exist.
+/// Call [`map`](Self::map) to access the bytes. Mappings don't need the handle,
+/// so it can be dropped once they exist.
 pub struct ShmHandle {
     file: fspy_nostd::OwnedFd,
     size: usize,
 }
 
-/// The mapped shared bytes.
+/// The bytes of the shared memory, mapped into this process for reading and
+/// writing.
 ///
-/// A `Mapping` keeps the bytes alive until it is dropped and cannot affect the
-/// shared memory's identifier.
+/// The bytes stay mapped until this is dropped, even after the [`ShmHandle`] is
+/// dropped and the file is removed. Synchronizing access to them is up to the
+/// caller.
+///
+/// Accessing a byte raises `SIGBUS` if the file has been made shorter than
+/// that, or if the byte is the first one written in its page and the disk is
+/// full.
 pub struct Mapping {
     ptr: NonNull<u8>,
     len: usize,
 }
 
-// SAFETY: a mapping owns no thread-affine state; access synchronization is
-// supplied by the fspy channel built on top of it.
+// SAFETY: a mapping owns no thread-affine state. Its bytes are only accessed
+// through raw pointers and `as_slice`, whose callers synchronize the access.
 unsafe impl Send for Mapping {}
-// SAFETY: sharing a `Mapping` does not itself access its bytes, and all actual
-// concurrent access is synchronized by the fspy channel.
+// SAFETY: as above; sharing a `Mapping` does not itself access its bytes.
 unsafe impl Sync for Mapping {}
 
-/// Creates `size` bytes of zero-initialized shared memory backed by the file
-/// at `path`.
+/// Creates a file at `path` as `size` bytes of shared memory, all zero, and
+/// returns a handle to it.
 ///
-/// The file must not exist yet and is created with mode `0o600`. The path is
-/// how other processes reach the shared memory, so the caller should supply
-/// an absolute path that keeps working across working-directory changes.
+/// Nothing may exist at `path` yet. Other processes pass the same path to
+/// [`open`], so make it absolute if they may have another current directory.
+/// The file's mode is `0o600`: only the user who created it can open it.
 ///
-/// Returns an already opened [`ShmHandle`], so the creating process never has
-/// to look its own file up by path.
+/// The file is sparse, so only the parts that are written take disk space. On a
+/// filesystem without sparse files, the whole size may be allocated here.
 ///
-/// Only pages that are actually written occupy memory or disk, so a large
-/// capacity is cheap.
-///
-/// A `size` of zero is not rejected here: mapping the empty file fails with
-/// the OS's own error.
+/// A `size` of zero is accepted, but [`map`](ShmHandle::map) then fails.
 ///
 /// # Errors
 ///
-/// Returns the error reported while creating or sizing the shared memory. A
-/// file created by the failing call is removed before it returns.
+/// Returns the error from creating the file or setting its size. If setting the
+/// size fails, the file is removed again.
 pub fn create(path: OsCStr<'_, Thin>, size: usize) -> Result<ShmHandle> {
     let file = fspy_nostd::fs::openat(
         fspy_nostd::CWD,
@@ -72,15 +73,15 @@ pub fn create(path: OsCStr<'_, Thin>, size: usize) -> Result<ShmHandle> {
     Ok(ShmHandle { file, size })
 }
 
-/// Opens the shared memory backed by the file at `path`.
+/// Opens the shared memory that [`create`] made at `path`, with its current
+/// contents.
 ///
-/// The file's size is read here but validated by [`map`](ShmHandle::map):
-/// mapping an empty or oversized file fails there with the OS's own error.
+/// This doesn't check that the file came from `create`.
 ///
 /// # Errors
 ///
-/// Returns the error reported while opening the file, which is the common
-/// case once the backing file has been removed.
+/// Returns the error from opening the file or reading its size. After
+/// [`remove`], that is [`Error::NOENT`](fspy_nostd::Error::NOENT).
 pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
     let file = fspy_nostd::fs::openat(
         fspy_nostd::CWD,
@@ -88,9 +89,9 @@ pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
         fspy_nostd::fs::OFlags::RDWR | fspy_nostd::fs::OFlags::CLOEXEC,
         fspy_nostd::fs::Mode::empty(),
     )?;
-    // If another process shrinks the file before `map`, mapping fails. If it
-    // resizes afterwards, nothing here touches the mapped pages. A concurrent
-    // resize cannot make a mapping access invalid memory.
+    // Nothing in this crate resizes the file after `create`. If something else
+    // shrinks it, `map` still succeeds, and accessing a page past the new end
+    // raises SIGBUS.
     //
     // A regular file's size is never negative.
     let size =
@@ -98,25 +99,27 @@ pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
     Ok(ShmHandle { file, size })
 }
 
-/// Removes the shared memory at `path`.
+/// Removes the file at `path`, so that [`open`] fails from now on.
 ///
-/// Removal is cleanup, not a stop signal: later opens fail, but existing
-/// [`ShmHandle`]s and [`Mapping`]s keep reading and writing. To stop them,
-/// store a flag in the shared bytes, as the fspy channel's close gate does.
+/// Existing [`ShmHandle`]s and [`Mapping`]s keep working in every process, and
+/// the memory is freed when the last of them is dropped.
 ///
 /// # Errors
 ///
-/// Returns the error reported while unlinking the path.
+/// Returns the error from removing the file.
 pub fn remove(path: OsCStr<'_, Thin>) -> Result<()> {
     fspy_nostd::fs::unlinkat(fspy_nostd::CWD, path, fspy_nostd::fs::AtFlags::empty())
 }
 
 impl ShmHandle {
-    /// Maps the shared bytes.
+    /// Maps the shared memory into this process.
+    ///
+    /// Each call makes another mapping of the same bytes.
     ///
     /// # Errors
     ///
-    /// Returns an error if the mapping cannot be established.
+    /// Returns the error from mapping the file. Mapping fails if the file is
+    /// empty or there is no room for it in the address space.
     pub fn map(&self) -> Result<Mapping> {
         let len = self.size;
         // SAFETY: the address is only a hint, the descriptor remains
@@ -161,24 +164,28 @@ impl Drop for Mapping {
 
 #[expect(clippy::len_without_is_empty, reason = "shared-memory mappings are always non-empty")]
 impl Mapping {
-    /// Returns the mapped length in bytes.
+    /// Returns the length in bytes, which is never zero. It is the size of the
+    /// file when it was created or opened.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
 
-    /// Returns a raw pointer to the first mapped byte.
+    /// Returns a pointer to the first byte.
+    ///
+    /// It is aligned to the page size and can be used to read and write
+    /// [`len`](Self::len) bytes until the mapping is dropped.
     #[must_use]
     pub const fn as_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 
-    /// Returns the mapped bytes as a shared slice.
+    /// Returns the bytes as a slice.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that no process or thread mutates the mapping for
-    /// the lifetime of the returned slice.
+    /// No thread in any process may write to the bytes while the slice is
+    /// borrowed, and nothing may shorten the file.
     #[must_use]
     pub const unsafe fn as_slice(&self) -> &[u8] {
         // SAFETY: The mapping is valid for its full length, which fits the

@@ -1,35 +1,30 @@
 # fspy_ipc_str
 
-A platform-native string type for lossless, zero-copy IPC.
+`IpcStr` is an OS string that can be sent to another process on the same machine and read there without copying.
 
-`IpcStr` is a `#[repr(transparent)]` newtype over `[u8]` that represents OS strings losslessly:
-
-- **Unix**: raw bytes (same as `OsStr`)
-- **Windows**: UTF-8 when the string is valid UTF-16, which is nearly always, so it borrows as an `OsStr` without decoding. A string with an unpaired surrogate is `0xFF`, which never starts valid UTF-8, followed by its UTF-16LE code units. Every string has exactly one encoding, and reading one checks it.
-
-## Why not `OsStr`?
-
-`OsStr` requires valid UTF-8 for serialization. `IpcStr` can be serialized/deserialized losslessly regardless of encoding, with zero-copy support via wincode's `SchemaRead`.
-
-## Limitations
-
-**Not portable across platforms.** The binary representation of an `IpcStr` is platform-specific. Deserializing an `IpcStr` that was serialized on a different platform gives garbage data or an error, but is not unsafe.
-
-This type is designed for same-platform IPC (e.g., shared memory between a parent process and its children), not for cross-platform data exchange or persistent storage. For portable paths, use UTF-8 strings instead.
-
-## Usage
+`OsStr` and `Path` can hold text that isn't valid Unicode, so converting them to `str` before sending can fail or lose data. `IpcStr` keeps every string exactly as it was. It implements `SchemaWrite` and `SchemaRead` from [wincode](https://docs.rs/wincode/0.6) 0.6.
 
 ```rust
+use std::ffi::OsStr;
+
 use fspy_ipc_str::IpcStr;
 
-// Unix: borrow raw bytes
-#[cfg(unix)]
-let s: &IpcStr = IpcStr::from_bytes(b"/tmp/foo");
+let sent = Box::<IpcStr>::from(OsStr::new("/tmp/foo"));
+let bytes = wincode::serialize(&sent)?;
 
-// Windows: encode UTF-16 code units into an owned IPC string
-#[cfg(windows)]
-let s: Box<IpcStr> = IpcStr::from_wide_in(&[0x0048, 0x0069], std::alloc::Global)?; // "Hi"
-
-// Convert back to OsStr/OsString
-let os = s.to_cow_os_str();
+// In the receiving process. `received` borrows from `bytes`.
+let received: &IpcStr = wincode::deserialize(&bytes)?;
+assert_eq!(received.to_cow_os_str(), OsStr::new("/tmp/foo"));
 ```
+
+Unix and Windows encode strings differently. Use `IpcStr` between processes on one machine. Don't write it to files that another OS may read, or send it to a machine running another OS.
+
+## Requirements
+
+Rust 1.100 or later, on Unix or Windows. The crate also builds without `std` for targets whose `target_os` is `none`, where it encodes strings as on Unix.
+
+The optional `fspy_nostd` feature adds `IpcStr::to_os_c_string_in`, which makes a NUL-terminated string to pass to system calls. It supports Linux, macOS and Windows.
+
+## Stability
+
+This is a support crate for [fspy](https://github.com/voidzero-dev/vite-task/tree/main/crates/fspy), the file access tracker behind `vp run`. Its API may change between releases.

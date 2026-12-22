@@ -107,11 +107,14 @@ pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
     Ok(())
 }
 
-/// Keeps `fd` open across `execve` by clearing its close-on-exec flag.
+/// Keeps `fd` open when the process calls `exec`, by clearing its close-on-exec
+/// flag.
+///
+/// Available on Linux.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `fcntl`.
+/// Returns the error from `fcntl(2)`.
 pub fn clear_close_on_exec(fd: BorrowedFd<'_>) -> Result<()> {
     // SAFETY: `fd` remains borrowed, and `F_SETFD` takes the new descriptor
     // flags by value.
@@ -127,17 +130,20 @@ pub fn clear_close_on_exec(fd: BorrowedFd<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Reads the target of `path` relative to `dirfd` into `buf`.
+/// Writes the target of the symbolic link at `path` to the start of `buf` and
+/// returns it, without a terminating NUL.
 ///
-/// The returned bytes borrow the initialized prefix of `buf`. As with the
-/// underlying syscall, they do not include a terminating NUL, and a result
-/// that fills `buf` may have been truncated.
+/// A target that is too long for `buf` is cut off without an error. If the
+/// result is as long as `buf`, try again with a larger one.
 ///
-/// This function performs one syscall and does not retry a full buffer.
+/// A relative `path` starts at `dirfd`, or at the current directory if that is
+/// [`CWD`](crate::CWD).
+///
+/// Available on Linux.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `readlinkat`.
+/// Returns the error from `readlinkat(2)`.
 pub fn readlinkat<'buf>(
     dirfd: BorrowedFd<'_>,
     path: CStr<'_, Thin>,
