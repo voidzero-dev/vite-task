@@ -2,30 +2,40 @@ name: Cache hit benchmark
 
 permissions: {}
 
+# Runs for pushes to main, and for pull requests with the `ci: bench_hit` label,
+# because it takes longer than the rest of CI.
 # No job here is a required check or a dependency of `done` in ci.yml, so a slow
 # or failing benchmark doesn't block merging.
 on:
   workflow_dispatch:
   pull_request:
-  # Runs on main keep the build cache warm.
+    # `labeled` runs the benchmark when a pull request gets the label; later
+    # pushes rerun it while the label stays.
+    types: [opened, synchronize, labeled]
   push:
     branches:
       - main
+    paths-ignore:
+      - '**/*.md'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.ref_name != 'main' }}
 
 defaults:
   run:
     shell: bash
 
-# Each pull request job builds `vp run` from the pull request and from its base,
-# and runs both by turns on the same machine, because results of different
-# runners aren't comparable. See crates/vt_cache_hit_benchmark/README.md.
+# Each job builds `vp run` from the pull request and from its base, or from main
+# after and before a push, and runs both by turns on the same machine, because
+# results of different runners aren't comparable. See
+# crates/vt_cache_hit_benchmark/README.md.
 jobs:
   benchmark:
     name: Cache hit benchmark (${{ matrix.platform }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'ci: bench_hit')
     permissions:
       contents: read
     strategy:
@@ -56,21 +66,27 @@ jobs:
           save-cache: ${{ github.ref_name == 'main' }}
           cache-key: cache-hit-benchmark-${{ matrix.platform }}
 
-      - name: Check out merge base
-        if: github.event_name == 'pull_request'
+      - name: Check out baseline
         run: |
-          # The checkout is the pull request merged into the base branch, so
-          # its first parent is exactly the base tip the merge was built on.
-          git fetch --depth 2 origin "refs/pull/${{ github.event.pull_request.number }}/merge"
-          git worktree add "$BASE_DIR" "$(git rev-parse FETCH_HEAD^1)"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            # Merging a stack of pull requests pushes several commits at once,
+            # so compare with main before the push.
+            base="${{ github.event.before }}"
+            git fetch --depth 1 origin "$base"
+          else
+            # The checkout is the pull request merged into the base branch, so
+            # its first parent is exactly the base tip the merge was built on.
+            base="$GITHUB_SHA^1"
+            git fetch --depth 2 origin "$GITHUB_SHA"
+          fi
+          git worktree add "$BASE_DIR" "$base"
 
       - name: Update baseline Detours submodule
-        if: github.event_name == 'pull_request' && matrix.platform == 'windows'
+        if: matrix.platform == 'windows'
         working-directory: ${{ env.BASE_DIR }}
         run: git submodule update --init --recursive
 
       - name: Build baseline
-        if: github.event_name == 'pull_request'
         working-directory: ${{ env.BASE_DIR }}
         env:
           # Share the head build's target directory so registry dependencies
@@ -99,13 +115,9 @@ jobs:
         run: |
           exe=""
           [[ "$RUNNER_OS" == "Windows" ]] && exe=.exe
-          args=()
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            args=(--base "$RUNNER_TEMP/vt-base$exe")
-          fi
           mkdir -p .benchmark-results
           set -o pipefail
-          "target/release/vt_cache_hit_benchmark$exe" "${args[@]}" |
+          "target/release/vt_cache_hit_benchmark$exe" --base "$RUNNER_TEMP/vt-base$exe" |
             tee ".benchmark-results/${{ matrix.platform }}.txt"
 
       - name: Add job summary
@@ -138,6 +150,7 @@ jobs:
     name: Report cache hit benchmark
     if: >-
       !cancelled() &&
+      needs.benchmark.result != 'skipped' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     needs: benchmark
