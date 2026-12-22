@@ -89,6 +89,13 @@ pub struct Exec {
     pub prog: usize,
     pub argv: usize,
     pub envp: usize,
+    /// A descriptor for the new program to inherit. The handler clears its
+    /// close-on-exec flag right before the `execve`, so a fork on another
+    /// thread is unlikely to inherit it too, and closes it if the exec fails.
+    ///
+    /// It is not part of `scratch`: a `vfork` child's scratch may be freed by
+    /// its parent, whose descriptor with the same number is another file.
+    pub fd: OwnedFd,
     pub scratch: Scratch,
 }
 

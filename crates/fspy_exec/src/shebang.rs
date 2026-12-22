@@ -64,22 +64,18 @@ impl Default for ParseShebangOptions {
     }
 }
 
-/// Parses the shebang line of the executable at `path` the way the kernel
-/// does, copying the interpreter and arguments into `allocator`.
+/// Parses the shebang line the way the kernel does from `buf`, the first
+/// `options.max_line_len` bytes of the file, or the whole file if it is
+/// shorter, copying the interpreter and arguments into `allocator`.
 ///
 /// Returns `ENOEXEC` where the kernel would refuse the script instead of
 /// running a truncated interpreter path.
 pub fn parse_shebang<A: Allocator + Clone>(
-    mut peek_executable: impl FnMut(&[u8], &mut [u8]) -> Result<usize>,
-    path: &[u8],
+    buf: &[u8],
     options: ParseShebangOptions,
     allocator: A,
 ) -> Result<Option<Shebang<A>>> {
-    let mut buf = Vec::new_in(allocator.clone());
-    buf.resize(options.max_line_len, 0);
-
-    let total_read_size = peek_executable(path, &mut buf)?;
-    let buf = &buf[..total_read_size];
+    let total_read_size = buf.len();
 
     let Some(line) = buf.strip_prefix(b"#!") else {
         return Ok(None);
@@ -131,16 +127,7 @@ mod tests {
     use super::*;
 
     fn parse(content: &[u8], options: ParseShebangOptions) -> Result<Option<Shebang<Global>>> {
-        parse_shebang(
-            |_, buf| {
-                let len = content.len().min(buf.len());
-                buf[..len].copy_from_slice(&content[..len]);
-                Ok(len)
-            },
-            b"/script",
-            options,
-            Global,
-        )
+        parse_shebang(&content[..content.len().min(options.max_line_len)], options, Global)
     }
 
     fn script_with_interpreter_len(len: usize) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
