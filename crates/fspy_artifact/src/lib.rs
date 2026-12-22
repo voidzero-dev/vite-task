@@ -59,7 +59,30 @@ fn user_dir_in(temp_dir: &Path, name: &str) -> io::Result<PathBuf> {
 ///
 /// Construct with [`artifact!`]; materialize to disk via
 /// [`Artifact::materialize`] + [`Materialize::at_user_temp_dir`] or
-/// [`Materialize::at`]. See the crate's README for the design rationale.
+/// [`Materialize::at`].
+///
+/// Some APIs need a file on disk — `LoadLibrary` and `DYLD_INSERT_LIBRARIES`
+/// take a path, and helper binaries have to exist as actual files to be
+/// spawned — but we want to ship a single executable. [`artifact!`] embeds the
+/// content like `include_bytes!`, and [`Materialize::at`] writes it out to disk
+/// when first needed.
+///
+/// Materialized files are named `{name}_{hash}{suffix}` in the caller-chosen
+/// directory, normally the current user's own folder in the system temp dir,
+/// which no other user can write to (see [`Materialize::at_user_temp_dir`]).
+/// The hash is the one a build script published for the content at compile
+/// time, if any (see [`artifact!`]). Otherwise it's the content's xxh3-128,
+/// computed when the artifact is materialized. It gives three properties
+/// without any coordination between processes:
+///
+/// - **No repeated writes.** [`Materialize::at`] returns the existing path if
+///   the file is already there; repeated calls and re-runs skip I/O.
+/// - **Correctness.** Two binaries with different embedded content produce
+///   different filenames, so a stale file from an older build is never
+///   mistaken for the current one.
+/// - **Coexistence.** Multiple versions of a materialized artifact (e.g. from
+///   different builds of the host program on the same machine) share `dir`
+///   without overwriting each other.
 #[derive(Clone, Copy)]
 pub struct Artifact {
     name: &'static str,

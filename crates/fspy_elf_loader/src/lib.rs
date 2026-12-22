@@ -25,6 +25,21 @@ pub use headers::Elf;
 
 /// Loads an ELF executable into the current process and enters it.
 ///
+/// For a dynamic executable, the kernel maps the executable and its ELF
+/// interpreter, writes startup data onto a new stack, and enters the
+/// interpreter. The interpreter (such as `ld-linux`) loads shared libraries,
+/// fixes addresses through relocations, and enters the executable's startup
+/// code. That startup code eventually calls the application's `main`.
+///
+/// For a static executable there is no `PT_INTERP`. The kernel maps only the
+/// executable and enters its `e_entry`. `AT_BASE` is 0. Static-PIE images are
+/// `ET_DYN` without an interpreter; their CRT applies `RELATIVE` relocations.
+///
+/// This implements the mapping, stack, and entry steps after the kernel has
+/// already executed our freestanding loader. It leaves the loader's mappings
+/// and signal handlers in place. Calling another kernel exec here would
+/// discard them.
+///
 /// Takes ownership of a private executable descriptor and closes it after
 /// mapping. Reads its headers with [`Elf::read`], which callers use to check
 /// beforehand that it loads, and keeps them in `allocator`. Loads the
