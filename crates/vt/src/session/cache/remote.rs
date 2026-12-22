@@ -816,6 +816,7 @@ mod tests {
         cache::{Change, FileCheck, InputChangeKind},
         execute::{
             fingerprint::{PostRunFingerprint, TrackedEnvQuery},
+            fingerprint_reader::FingerprintReader,
             pipe::{OutputKind, StdOutput},
         },
     };
@@ -919,6 +920,7 @@ mod tests {
         move |value| {
             let workspace_root = vt_path::current_dir().unwrap();
             value.validate(
+                &FingerprintReader::default(),
                 &FxHashMap::default(),
                 &globbed_inputs,
                 &PathGlobSet::default(),

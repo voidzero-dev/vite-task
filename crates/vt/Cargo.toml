@@ -20,6 +20,7 @@ cow-utils = { workspace = true }
 wincode = { workspace = true, features = ["derive"] }
 clap = { workspace = true, features = ["derive"] }
 ctrlc = { workspace = true }
+dashmap = { workspace = true }
 derive_more = { workspace = true, features = ["debug", "from"] }
 fspy_artifact = { workspace = true }
 futures-util = { workspace = true }
@@ -87,7 +88,15 @@ fspy = { workspace = true }
 nix = { workspace = true, features = ["dir", "poll"] }
 
 [target.'cfg(windows)'.dependencies]
-winapi = { workspace = true, features = ["handleapi", "jobapi2", "winnt"] }
+winapi = { workspace = true, features = [
+  "fileapi",
+  "handleapi",
+  "jobapi2",
+  "libloaderapi",
+  "minwinbase",
+  "winbase",
+  "winnt",
+] }
 
 [lib]
 doctest = false

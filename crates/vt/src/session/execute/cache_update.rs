@@ -158,6 +158,7 @@ pub(super) async fn update_cache(
     // Listings leave out the entries input exclusions match, as reads do.
     let input_negative_globs = fspy.map_or(&no_globs, |fspy| &fspy.input_negative_globs);
     let post_run_fingerprint = match PostRunFingerprint::create(
+        cache.fingerprint_reader(),
         path_reads,
         rebuildable,
         input_negative_globs,

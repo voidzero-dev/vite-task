@@ -6,8 +6,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::File,
-    io::{self, BufRead},
     sync::Arc,
     time::Instant,
 };
@@ -22,7 +20,10 @@ use vt_plan::cache_metadata::EnvValueHash;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite};
 
-use super::{ignored_paths::IgnoredDirEntries, rebuildable::Rebuildable};
+use super::{
+    fingerprint_reader::FingerprintReader, ignored_paths::IgnoredDirEntries,
+    rebuildable::Rebuildable,
+};
 use crate::{
     collections::HashMap,
     session::cache::{Change, EnvMismatch, EnvSource, FileCheck, InputChangeKind},
@@ -37,7 +38,7 @@ pub enum TrackedEnvQuery {
 }
 
 /// Path read access info
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PathRead {
     pub read_dir_entries: bool,
 }
@@ -135,6 +136,7 @@ impl PostRunFingerprint {
     /// the names validation can't tell from the globs (see [`DirListing`]).
     ///
     /// # Arguments
+    /// * `reader` - Reads the paths' fingerprints
     /// * `inferred_path_reads` - Map of paths that were read during execution (from fspy)
     /// * `rebuildable` - What the task can rebuild, so a later run may find it missing
     /// * `input_negative_globs` - The input negative globs, which also exclude listing entries
@@ -150,6 +152,7 @@ impl PostRunFingerprint {
     )]
     #[tracing::instrument(level = "debug", skip_all, name = "create_post_run_fingerprint")]
     pub fn create(
+        reader: &FingerprintReader,
         inferred_path_reads: &HashMap<RelativePathBuf, PathRead>,
         rebuildable: &Rebuildable,
         input_negative_globs: &PathGlobSet,
@@ -171,7 +174,7 @@ impl PostRunFingerprint {
             })
             .map(|(relative_path, path_read)| {
                 let full_path = Arc::<AbsolutePath>::from(base_dir.join(relative_path));
-                let mut fingerprint = fingerprint_path(&full_path, *path_read)?;
+                let mut fingerprint = reader.fingerprint_path(&full_path, *path_read)?;
                 tracing::trace!(
                     parent: &span,
                     path = relative_path.as_str(),
@@ -228,6 +231,7 @@ impl PostRunFingerprint {
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn input_changes(
         &self,
+        reader: &FingerprintReader,
         base_dir: &AbsolutePath,
         input_negative_globs: &PathGlobSet,
         cache_root: Option<&RelativePath>,
@@ -245,10 +249,11 @@ impl PostRunFingerprint {
             let path_read = PathRead {
                 read_dir_entries: matches!(path_fingerprint, PathFingerprint::Folder(Some(_))),
             };
-            let mut current_path_fingerprint = match fingerprint_path(&input_full_path, path_read) {
-                Ok(ok) => ok,
-                Err(err) => return vec![Err(err)],
-            };
+            let mut current_path_fingerprint =
+                match reader.fingerprint_path(&input_full_path, path_read) {
+                    Ok(ok) => ok,
+                    Err(err) => return vec![Err(err)],
+                };
             // The ignored entries may be missing or present, so the current
             // listing records and leaves out the same names, built-in ignored
             // paths, and the entries the input negative globs exclude.
@@ -564,159 +569,6 @@ fn leave_out_excluded_entries(
     });
 }
 
-/// Check if a directory entry should be ignored in fingerprinting
-const fn should_ignore_entry(name: &[u8]) -> bool {
-    matches!(name, b"." | b".." | b".DS_Store")
-}
-
-/// Fingerprint a single path
-pub fn fingerprint_path(
-    path: &Arc<AbsolutePath>,
-    path_read: PathRead,
-) -> anyhow::Result<PathFingerprint> {
-    let std_path = path.as_path();
-
-    let file = match File::open(std_path) {
-        Ok(file) => file,
-        Err(err) => {
-            // On Windows, File::open fails specifically for directories with PermissionDenied
-            #[cfg(windows)]
-            {
-                if err.kind() == io::ErrorKind::PermissionDenied {
-                    // This might be a directory - try reading it as such
-                    return process_directory(std_path, path_read);
-                }
-                // On Windows, paths with trailing backslash (from joining empty path)
-                // fail with NotFound (error code 3). Try as directory in this case.
-                if err.raw_os_error() == Some(3) && std_path.to_string_lossy().ends_with('\\') {
-                    return process_directory(std_path, path_read);
-                }
-            }
-            if err.kind() != io::ErrorKind::NotFound {
-                tracing::trace!(
-                    "Uncommon error when opening {} for fingerprinting: {}",
-                    std_path.display(),
-                    err
-                );
-            }
-            // Treat all open errors as NotFound for fingerprinting purposes
-            return Ok(PathFingerprint::NotFound);
-        }
-    };
-
-    let mut reader = io::BufReader::new(file);
-    if let Err(io_err) = reader.fill_buf() {
-        if io_err.kind() != io::ErrorKind::IsADirectory {
-            return Err(io_err.into());
-        }
-        // Is a directory on Unix - use the optimized nix implementation
-        #[cfg(unix)]
-        {
-            return process_directory_unix(reader.get_ref(), path_read);
-        }
-        #[cfg(windows)]
-        {
-            return process_directory(std_path, path_read);
-        }
-    }
-    Ok(PathFingerprint::FileContentHash(super::hash::hash_file_content(path, reader)?))
-}
-
-/// Process a directory on Windows using `std::fs::read_dir`
-#[cfg(windows)]
-#[expect(clippy::disallowed_types, reason = "Windows fallback uses std::path::Path directly")]
-fn process_directory(
-    path: &std::path::Path,
-    path_read: PathRead,
-) -> anyhow::Result<PathFingerprint> {
-    if !path_read.read_dir_entries {
-        return Ok(PathFingerprint::Folder(None));
-    }
-
-    let mut entries = BTreeMap::new();
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_bytes = name.as_encoded_bytes();
-
-        if should_ignore_entry(name_bytes) {
-            continue;
-        }
-
-        let file_type = entry.file_type()?;
-        let kind = if file_type.is_file() {
-            DirEntryKind::File
-        } else if file_type.is_dir() {
-            DirEntryKind::Dir
-        } else {
-            DirEntryKind::Symlink
-        };
-
-        let name_str = name.to_string_lossy();
-        entries.insert(Str::from(name_str.as_ref()), kind);
-    }
-
-    Ok(PathFingerprint::Folder(Some(DirListing { entries, ignored_entries: BTreeSet::new() })))
-}
-
-/// Process a directory on Unix using nix for efficiency
-#[cfg(unix)]
-fn process_directory_unix(file: &File, path_read: PathRead) -> anyhow::Result<PathFingerprint> {
-    use std::os::fd::AsFd;
-
-    if !path_read.read_dir_entries {
-        return Ok(PathFingerprint::Folder(None));
-    }
-
-    let fd = file.as_fd();
-    let mut dir = nix::dir::Dir::from_fd(fd.try_clone_to_owned()?)?;
-
-    let mut entries = BTreeMap::new();
-    for entry in dir.iter() {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-
-        if should_ignore_entry(name) {
-            continue;
-        }
-
-        let kind = match entry.file_type() {
-            Some(nix::dir::Type::Directory) => DirEntryKind::Dir,
-            Some(nix::dir::Type::Symlink) => DirEntryKind::Symlink,
-            // Treat files and other types as files for fingerprinting
-            Some(_) => DirEntryKind::File,
-            // The file system doesn't report entry types: stat the entry
-            // without following a symlink, as std does, so this agrees with
-            // `Rebuildable`'s folder climb.
-            None => {
-                use nix::{
-                    fcntl::AtFlags,
-                    sys::stat::{SFlag, fstatat},
-                };
-
-                let stat = fstatat(fd, entry.file_name(), AtFlags::AT_SYMLINK_NOFOLLOW)?;
-                let file_type = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
-                if file_type == SFlag::S_IFDIR {
-                    DirEntryKind::Dir
-                } else if file_type == SFlag::S_IFLNK {
-                    DirEntryKind::Symlink
-                } else {
-                    DirEntryKind::File
-                }
-            }
-        };
-
-        #[expect(
-            clippy::disallowed_types,
-            reason = "from_utf8_lossy returns Cow referencing String"
-        )]
-        let name_str = String::from_utf8_lossy(name);
-        entries.insert(Str::from(name_str.as_ref()), kind);
-    }
-
-    Ok(PathFingerprint::Folder(Some(DirListing { entries, ignored_entries: BTreeSet::new() })))
-}
-
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
@@ -901,6 +753,7 @@ mod tests {
         let path_reads = HashMap::from([(path.clone(), PathRead { read_dir_entries: false })]);
         let create = |written| {
             PostRunFingerprint::create(
+                &FingerprintReader::default(),
                 &path_reads,
                 &Rebuildable::new(
                     written,
@@ -923,7 +776,13 @@ mod tests {
         let read_only = create(FxHashSet::default());
         let validate = |fingerprint: &PostRunFingerprint| {
             fingerprint
-                .input_changes(&workspace_root, &PathGlobSet::default(), None, FileCheck::First)
+                .input_changes(
+                    &FingerprintReader::default(),
+                    &workspace_root,
+                    &PathGlobSet::default(),
+                    None,
+                    FileCheck::First,
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -960,6 +819,7 @@ mod tests {
             .map(|dir| (rel(dir), PathRead { read_dir_entries: true }))
             .collect();
         let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
             &path_reads,
             &Rebuildable::new(
                 written.into_iter().map(rel).collect(),
@@ -1044,6 +904,7 @@ mod tests {
             .map(|dir| (rel(dir), PathRead { read_dir_entries: false }))
             .collect();
         let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
             &path_reads,
             &rebuildable,
             &PathGlobSet::default(),
@@ -1091,6 +952,7 @@ mod tests {
             (rel("deps/a.js"), PathRead { read_dir_entries: false }),
         ]);
         let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
             &path_reads,
             &rebuildable,
             &PathGlobSet::default(),
@@ -1131,6 +993,7 @@ mod tests {
         let path_reads = [".vite", ".vite/deps_temp_1a2b", ".vite/probe"]
             .map(|read| (rel(read), PathRead { read_dir_entries: false }));
         let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
             &HashMap::from(path_reads),
             &Rebuildable::new(
                 FxHashSet::from_iter([rel(".vite/deps_temp_1a2b/package.json")]),
@@ -1186,6 +1049,7 @@ mod tests {
         assert!(!rebuildable.is_rebuildable_folder(&rel("deps")));
         let path_reads = HashMap::from([(rel("deps"), PathRead { read_dir_entries: false })]);
         let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
             &path_reads,
             &rebuildable,
             &PathGlobSet::default(),
@@ -1215,6 +1079,7 @@ mod tests {
 
         let path_reads = HashMap::from([(rel("pkg"), PathRead { read_dir_entries: true })]);
         let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
             &path_reads,
             &Rebuildable::new(
                 written.into_iter().map(rel).collect(),
@@ -1243,7 +1108,13 @@ mod tests {
 
         let validate = || {
             fingerprint
-                .input_changes(&workspace_root, &PathGlobSet::default(), None, FileCheck::First)
+                .input_changes(
+                    &FingerprintReader::default(),
+                    &workspace_root,
+                    &PathGlobSet::default(),
+                    None,
+                    FileCheck::First,
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -1279,6 +1150,7 @@ mod tests {
             FxHashSet::from_iter([rel("pkg/tool.log"), rel("pkg/.cache"), rel("other/x")]);
         let path_reads = HashMap::from([(rel("pkg"), PathRead { read_dir_entries: true })]);
         let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
             &path_reads,
             &Rebuildable::default(),
             &input_negative_globs,
@@ -1303,7 +1175,13 @@ mod tests {
 
         let validate = || {
             fingerprint
-                .input_changes(&workspace_root, &input_negative_globs, None, FileCheck::First)
+                .input_changes(
+                    &FingerprintReader::default(),
+                    &workspace_root,
+                    &input_negative_globs,
+                    None,
+                    FileCheck::First,
+                )
                 .pop()
                 .map(Result::unwrap)
         };
@@ -1360,6 +1238,7 @@ mod tests {
             (rel("packages/app/node_modules"), PathRead { read_dir_entries: true }),
         ]);
         let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
             &path_reads,
             &Rebuildable::default(),
             &PathGlobSet::default(),
@@ -1386,6 +1265,7 @@ mod tests {
         let validate = || {
             fingerprint
                 .input_changes(
+                    &FingerprintReader::default(),
                     &workspace_root,
                     &PathGlobSet::default(),
                     Some(&cache_root),
