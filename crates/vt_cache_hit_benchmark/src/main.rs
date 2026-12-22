@@ -20,7 +20,6 @@ use std::{
 };
 
 use vt_path::{AbsolutePath, AbsolutePathBuf};
-use vt_str::Str;
 
 /// Runs of each build per row. A row stops at the first even number, so that
 /// each build goes first equally often, once it has spent [`ROW_BUDGET`].
@@ -209,38 +208,33 @@ enum CacheState {
     Filled,
 }
 
-/// Prints a row: how much slower the pull request is than its base, and the
-/// times of both. Each is a median, followed by the quartiles.
+/// Prints a row: how much slower the pull request is than its base, as a median
+/// and quartiles, and the median time of the pull request's build.
 #[expect(clippy::print_stdout, reason = "the report is the benchmark's output")]
 fn report(name: &str, head: &[f64], base: Option<&Vec<f64>>) {
-    let count = head.len();
-    let head_times = summary(head.iter().copied(), seconds);
+    let time = quartile(&sorted(head.iter().copied()), 2) * 1000.0;
     if let Some(base) = base {
-        let change = summary(head.iter().zip(base).map(|(head, base)| head / base - 1.0), percent);
-        let base_times = summary(base.iter().copied(), seconds);
+        let changes = sorted(head.iter().zip(base).map(|(head, base)| head / base - 1.0));
         println!(
-            "{name:<20} change {change}  base {base_times}  head {head_times}  ({count} runs)"
+            "{name:<26} change {:>+6.2}%  [{:>+6.2}% .. {:>+6.2}%]  time {time:>6.0} ms",
+            quartile(&changes, 2) * 100.0,
+            quartile(&changes, 1) * 100.0,
+            quartile(&changes, 3) * 100.0,
         );
     } else {
-        println!("{name:<20} {head_times}  ({count} runs)");
+        println!("{name:<26} time {time:>6.0} ms");
     }
 }
 
-fn summary(values: impl Iterator<Item = f64>, format: fn(f64) -> Str) -> Str {
+fn sorted(values: impl Iterator<Item = f64>) -> Vec<f64> {
     let mut values: Vec<f64> = values.collect();
     values.sort_unstable_by(f64::total_cmp);
-    let quartile = |quarters: usize| {
-        let position = (values.len() - 1) * quarters;
-        let (low, high) = (values[position / 4], values[position.div_ceil(4)]);
-        format((high - low).mul_add([0.0, 0.25, 0.5, 0.75][position % 4], low))
-    };
-    vt_str::format!("{} [{} .. {}]", quartile(2), quartile(1), quartile(3))
+    values
 }
 
-fn seconds(value: f64) -> Str {
-    vt_str::format!("{value:>6.3} s")
-}
-
-fn percent(value: f64) -> Str {
-    vt_str::format!("{:>+6.1}%", value * 100.0)
+/// The median is the second quartile.
+fn quartile(sorted: &[f64], number: usize) -> f64 {
+    let position = (sorted.len() - 1) * number;
+    let (low, high) = (sorted[position / 4], sorted[position.div_ceil(4)]);
+    (high - low).mul_add([0.0, 0.25, 0.5, 0.75][position % 4], low)
 }

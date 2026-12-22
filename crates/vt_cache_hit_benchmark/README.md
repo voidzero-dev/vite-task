@@ -19,7 +19,7 @@ It needs about 1 GB in the temporary folder.
 
 ## How builds are compared
 
-Results from different machines aren't comparable, as the [fspy benchmark](../fspy_benchmark/README.md#how-regressions-are-caught) explains. So CI builds `vp run` twice, from the pull request and from its base, and one job runs both by turns. Each iteration gives one ratio between the two builds. The reported change is the median of these ratios, with its quartiles in brackets.
+Results from different machines aren't comparable, as the [fspy benchmark](../fspy_benchmark/README.md#how-regressions-are-caught) explains. So CI builds `vp run` twice, from the pull request and from its base, and one job runs both by turns. Each iteration gives one ratio between the two builds. The reported change is the median of these ratios, with its quartiles in brackets. The time next to it is the median of the pull request's build.
 
 A row takes 4 to 100 iterations, and stops after a minute, or two on Windows, if it has enough. With the same code in both builds, the reported changes in CI stayed within about 1% on Linux and macOS, and 3% on Windows. When a run takes many seconds, the row has few iterations and varies more.
 

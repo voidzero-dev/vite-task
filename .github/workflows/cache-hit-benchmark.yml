@@ -159,8 +159,6 @@ jobs:
           {
             echo '## Cache hit benchmark'
             echo
-            echo 'Wall time of a run in which every task hits the cache, against the base of this pull request. Medians, with quartiles in brackets.'
-            echo
             for platform in linux macos windows; do
               echo "### $platform"
               echo
