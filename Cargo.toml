@@ -9,7 +9,7 @@ license = "MIT"
 publish = false
 # For the crates that are internal to fspy. Their own README.md is for people
 # working in this repo, so they exclude it from the package.
-readme = "crates/fspy/INTERNAL.md"
+readme = "crates/fspy/INTERNAL_CRATES_README.md"
 rust-version = "1.100.0"
 
 [workspace.lints.rust]

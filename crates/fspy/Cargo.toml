@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
-exclude = ["/INTERNAL.md"]
+exclude = ["/INTERNAL_CRATES_README.md"]
 
 [dependencies]
 fspy_artifact = { workspace = true }
