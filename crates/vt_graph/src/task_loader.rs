@@ -36,11 +36,17 @@ impl Keyed for TaskNode {
 pub struct RootSettings {
     pub global_cache: ResolvedGlobalCacheConfig,
     pub pre_post_scripts_enabled: bool,
+    /// `bail` in the root config.
+    pub bail: Option<bool>,
 }
 
 impl Default for RootSettings {
     fn default() -> Self {
-        Self { global_cache: ResolvedGlobalCacheConfig::default(), pre_post_scripts_enabled: true }
+        Self {
+            global_cache: ResolvedGlobalCacheConfig::default(),
+            pre_post_scripts_enabled: true,
+            bail: None,
+        }
     }
 }
 
@@ -95,6 +101,7 @@ impl<'l> TaskLoader<'l> {
             self.root_settings.get_or_init(|| RootSettings {
                 global_cache,
                 pre_post_scripts_enabled: user_config.enable_pre_post_scripts.unwrap_or(true),
+                bail: user_config.bail,
             });
         } else {
             if user_config.cache.is_some() {
@@ -104,6 +111,11 @@ impl<'l> TaskLoader<'l> {
             }
             if user_config.enable_pre_post_scripts.is_some() {
                 return Err(TaskGraphLoadError::PrePostScriptsInNonRootPackage {
+                    package_path: Arc::clone(package_dir),
+                });
+            }
+            if user_config.bail.is_some() {
+                return Err(TaskGraphLoadError::BailInNonRootPackage {
                     package_path: Arc::clone(package_dir),
                 });
             }

@@ -56,7 +56,9 @@ struct BinaryDownload {
     /// On-disk filename in `OUT_DIR`.
     name: &'static str,
     /// Env var published via `cargo:rustc-env`, through which
-    /// `vt_materialized_artifact::artifact!` finds and embeds the binary.
+    /// `fspy_artifact::artifact!` finds and embeds the binary.
+    /// The SHA-256 is published as the binary's hash, under the same name
+    /// with `_HASH` appended.
     env_var: &'static str,
     /// GitHub release asset URL.
     url: &'static str,
@@ -149,13 +151,103 @@ fn fetch_macos_binaries(out_dir: &Path) -> anyhow::Result<()> {
             fs::write(&dest, &data).with_context(|| format!("writing {}", dest.display()))?;
         }
         println!("cargo:rustc-env={env_var}={dest_str}");
+        println!("cargo:rustc-env={env_var}_HASH={expected_sha256}");
     }
     Ok(())
+}
+
+/// Embeds the prebuilt preload of a commit made usable with stable Rust.
+///
+/// Stable Cargo can't parse artifact dependencies, so the commits that
+/// `prebuilt-*` tags point at (made by `.github/workflows/prebuilt.yml`)
+/// remove them. Their `prebuilt.txt` lists the preloads built from the same
+/// source, as `<key> <sha256> <url>` lines, with each URL an asset of the tag's
+/// GitHub Release. This downloads the target's preload into `OUT_DIR`, or reads
+/// it from the folder that `FSPY_PREBUILT_DIR` names, checks its SHA-256,
+/// and publishes it under the env var Cargo would have set for the artifact
+/// dependency, so `artifact!` embeds it unchanged. The SHA-256 is published
+/// as its hash too, under that env var with `_HASH` appended, so `artifact!`
+/// names the materialized preload without hashing it at runtime. Source
+/// checkouts have a `prebuilt.txt` that lists nothing, and build the preloads
+/// through the artifact dependencies.
+fn publish_prebuilt_preload(out_dir: &Path) -> anyhow::Result<()> {
+    // The file always exists, so watching it doesn't rerun this script on every
+    // build, as watching a missing file would. Switching to or from a
+    // `prebuilt-*` commit, or between two of them, changes it.
+    println!("cargo:rerun-if-changed=prebuilt.txt");
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("prebuilt.txt");
+    let manifest =
+        fs::read_to_string(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
+    let entries = manifest_entries(&manifest);
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let (env_var, file_name) = match target_os.as_str() {
+        "linux" => ("CARGO_BIN_FILE_FSPY_PRELOAD_LINUX", "fspy_preload_linux"),
+        "macos" => ("CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS", "libfspy_preload_macos.dylib"),
+        "windows" => ("CARGO_CDYLIB_FILE_FSPY_PRELOAD_WINDOWS", "fspy_preload_windows.dll"),
+        // fspy has no implementation for other platforms.
+        _ => return Ok(()),
+    };
+    let key = format!("{target_arch}-{target_os}");
+    let Some(&[_, expected_sha256, url]) = entries.iter().find(|entry| entry[0] == key) else {
+        bail!("this fspy commit has no prebuilt preload for {key}");
+    };
+
+    let preload = out_dir.join(file_name);
+    let preload_str = preload.to_str().expect("OUT_DIR path must be valid UTF-8");
+    println!("cargo:rerun-if-changed={preload_str}");
+    println!("cargo:rerun-if-env-changed=FSPY_PREBUILT_DIR");
+    let cached = matches!(
+        fs::read(&preload),
+        Ok(existing) if sha256_hex(&existing) == expected_sha256,
+    );
+    if !cached {
+        // The folder has the files of the tag's GitHub Release, under their
+        // asset names.
+        let data = if let Some(dir) = env::var_os("FSPY_PREBUILT_DIR") {
+            // Build scripts run in the package's folder, not the caller's.
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                bail!("FSPY_PREBUILT_DIR must be an absolute path, not '{}'", dir.display());
+            }
+            let asset_name = url.rsplit('/').next().unwrap();
+            let path = dir.join(asset_name);
+            fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+        } else {
+            download(url).with_context(|| format!("Failed to download {url}"))?
+        };
+        let actual_sha256 = sha256_hex(&data);
+        if actual_sha256 != expected_sha256 {
+            bail!(
+                "the prebuilt preload for {key} has SHA-256 {actual_sha256}, but prebuilt.txt lists {expected_sha256}"
+            );
+        }
+        fs::write(&preload, &data).with_context(|| format!("writing {}", preload.display()))?;
+    }
+    println!("cargo:rustc-env={env_var}={preload_str}");
+    println!("cargo:rustc-env={env_var}_HASH={expected_sha256}");
+    Ok(())
+}
+
+/// The `<key> <sha256> <url>` lines of `prebuilt.txt`, without its comments.
+fn manifest_entries(manifest: &str) -> Vec<[&str; 3]> {
+    manifest
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.try_into().unwrap_or_else(|_| panic!("malformed prebuilt.txt line: {line}"))
+        })
+        .collect()
 }
 
 fn main() -> anyhow::Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    publish_prebuilt_preload(&out_dir)?;
     fetch_macos_binaries(&out_dir).context("Failed to fetch macOS binaries")?;
     Ok(())
 }

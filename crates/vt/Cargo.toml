@@ -20,7 +20,9 @@ cow-utils = { workspace = true }
 wincode = { workspace = true, features = ["derive"] }
 clap = { workspace = true, features = ["derive"] }
 ctrlc = { workspace = true }
+dashmap = { workspace = true }
 derive_more = { workspace = true, features = ["debug", "from"] }
+fspy_artifact = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 once_cell = { workspace = true }
@@ -47,7 +49,6 @@ tokio = { workspace = true, features = [
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 twox-hash = { workspace = true }
-vt_materialized_artifact = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 vt_casefold = { workspace = true }
 vt_glob = { workspace = true }
@@ -59,7 +60,9 @@ vt_str = { workspace = true }
 # Cargo would compile it with the build-override profile (opt-level 0 in
 # release; see https://github.com/rust-lang/cargo/issues/16719). Cargo
 # provides `CARGO_CDYLIB_FILE_VT_CLIENT_NAPI` while compiling this crate
-# for `artifact!` to embed.
+# for `artifact!` to embed. `prebuilt-*` tags point at commits that remove
+# it, which stable Cargo can't parse, and download a prebuilt addon instead;
+# see `build.rs`.
 vt_client_napi = { workspace = true }
 vt_graph = { workspace = true }
 vt_ipc_shared = { workspace = true }
@@ -76,6 +79,9 @@ tempfile = { workspace = true }
 vt_snapshot_test = { workspace = true }
 vt_str = { workspace = true, features = ["schemars"] }
 
+[build-dependencies]
+sha2 = { workspace = true }
+
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 fspy = { workspace = true }
 
@@ -83,7 +89,15 @@ fspy = { workspace = true }
 nix = { workspace = true, features = ["dir", "poll"] }
 
 [target.'cfg(windows)'.dependencies]
-winapi = { workspace = true, features = ["handleapi", "jobapi2", "winnt"] }
+winapi = { workspace = true, features = [
+  "fileapi",
+  "handleapi",
+  "jobapi2",
+  "libloaderapi",
+  "minwinbase",
+  "winbase",
+  "winnt",
+] }
 
 [lib]
 doctest = false

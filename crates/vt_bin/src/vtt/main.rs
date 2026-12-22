@@ -7,6 +7,7 @@
 #![expect(clippy::print_stdout, reason = "CLI tool output")]
 
 mod barrier;
+mod broken_stdout;
 mod check_tty;
 mod cp;
 mod exit;
@@ -34,6 +35,8 @@ mod stat_file;
 mod stat_many;
 mod symlink;
 mod touch_file;
+#[cfg(windows)]
+mod unc_cwd;
 mod write_file;
 
 fn main() {
@@ -41,13 +44,14 @@ fn main() {
     if args.len() < 2 {
         eprintln!("Usage: vtt <subcommand> [args...]");
         eprintln!(
-            "Subcommands: barrier, check-tty, cp, exit, exit-on-ctrlc, fs, grep-file, hold-reads, list-dir, mkdir, pipe-stdin, pipe-stdout, print, print-color, print-cwd, print-env, print-file, read-link, read-stdin, replace-file-content, rm, small_dev_shm, stalled-remote-cache, stat-file, stat-many, symlink, touch-file, write-file"
+            "Subcommands: barrier, broken-stdout, check-tty, cp, exit, exit-on-ctrlc, fs, grep-file, hold-reads, list-dir, mkdir, pipe-stdin, pipe-stdout, print, print-color, print-cwd, print-env, print-file, read-link, read-stdin, replace-file-content, rm, small_dev_shm, stalled-remote-cache, stat-file, stat-many, symlink, touch-file, unc-cwd, write-file"
         );
         std::process::exit(1);
     }
 
     let result: Result<(), Box<dyn std::error::Error>> = match args[1].as_str() {
         "barrier" => barrier::run(&args[2..]),
+        "broken-stdout" => broken_stdout::run(&args[2..]),
         "check-tty" => {
             check_tty::run();
             Ok(())
@@ -89,6 +93,10 @@ fn main() {
         "stat-many" => stat_many::run(&args[2..]),
         "symlink" => symlink::run(&args[2..]),
         "touch-file" => touch_file::run(&args[2..]),
+        #[cfg(windows)]
+        "unc-cwd" => unc_cwd::run(&args[2..]),
+        #[cfg(not(windows))]
+        "unc-cwd" => Err("vtt unc-cwd is only supported on Windows".into()),
         "write-file" => write_file::run(&args[2..]),
         other => {
             eprintln!("Unknown subcommand: {other}");

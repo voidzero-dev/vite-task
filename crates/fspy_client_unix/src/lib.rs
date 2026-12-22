@@ -1,24 +1,19 @@
 //! Reusable Unix client for reporting file accesses to the fspy supervisor.
 
-// Compile as an empty crate on non-Unix targets and on musl, matching the
-// current preload client. Musl support will be enabled as its dependencies are
-// made usable before libc initialization.
-#![cfg(all(unix, not(target_env = "musl")))]
+// Compile as an empty crate on targets other than macOS.
+#![cfg(target_os = "macos")]
 
 pub mod convert;
-pub mod raw_exec;
 
-use std::{ffi::OsStr, fmt::Debug, os::unix::ffi::OsStrExt as _, path::Path};
+use std::{alloc::Allocator, ffi::OsStr, fmt::Debug, os::unix::ffi::OsStrExt as _, path::Path};
 
-use allocator_api2::alloc::Allocator;
 use convert::{ToAbsolutePath, ToAccessMode};
-use fspy_shared::ipc::{AccessMode, AccessSender, TrackingLoss};
+use fspy_exec::{ExecResolveConfig, RawExec};
+use fspy_shared::ipc::{self, AccessMode, AccessSender};
 use fspy_shared_unix::{
-    exec::ExecResolveConfig,
     payload::{EncodedPayload, decode_payload_from_env},
-    spawn::{PreExec, handle_exec},
+    spawn::handle_exec,
 };
-use raw_exec::RawExec;
 
 pub struct Client<'a> {
     encoded_payload: EncodedPayload<'a>,
@@ -76,30 +71,16 @@ impl<'a> Client<'a> {
             return;
         };
         let path_bytes = path.as_os_str().as_bytes();
-        if path_bytes.starts_with(b"/dev/")
-            || (cfg!(target_os = "linux")
-                && (path_bytes.starts_with(b"/proc/") || path_bytes.starts_with(b"/sys/")))
-        {
+        if path_bytes.starts_with(b"/dev/") {
             return;
         }
         // The interception proceeds whether or not the record could be
         // sent — a preload library can never panic its host process.
-        ipc_sender.send(&mode.with_path(path.into()));
-    }
-
-    /// Marks the run's trace incomplete with a structured loss reason, so the
-    /// receiver treats it as untracked and the runner does not cache it. Call
-    /// it before the process does something that tracking cannot record, such
-    /// as an exec that continues untracked because [`PreExec::run`] failed. It
-    /// does nothing when this client has no channel sender.
-    pub fn report_loss(&self, loss: TrackingLoss<'_>) {
-        if let Some(ipc_sender) = &self.ipc_sender {
-            ipc_sender.report_loss(&loss);
-        }
+        ipc_sender.send(&mode.with_path(ipc::Path::from_bytes(path_bytes)));
     }
 
     /// Resolves and reports an exec, returning the transformed arguments to
-    /// forward and what to run before forwarding them.
+    /// forward.
     ///
     /// # Safety
     ///
@@ -115,14 +96,14 @@ impl<'a> Client<'a> {
         config: ExecResolveConfig,
         raw_exec: RawExec,
         allocator: &A,
-    ) -> nix::Result<(RawExec, Option<PreExec>)> {
+    ) -> nix::Result<RawExec> {
         // SAFETY: raw_exec contains valid pointers to C strings and
         // null-terminated arrays, as provided by the caller.
         let mut exec = unsafe { raw_exec.to_exec(allocator) };
-        let pre_exec = handle_exec(&mut exec, config, &self.encoded_payload, |path| {
+        handle_exec(&mut exec, config, &self.encoded_payload, |path| {
             self.send(AccessMode::Read, path);
         })?;
-        Ok((RawExec::from_exec(exec), pre_exec))
+        Ok(RawExec::from_exec(exec))
     }
 
     /// Resolves and reports one intercepted file access.

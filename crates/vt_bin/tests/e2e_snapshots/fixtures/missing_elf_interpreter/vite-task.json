@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "spawn": {
+      "command": "node spawn.mjs",
+      "cache": true
+    }
+  }
+}

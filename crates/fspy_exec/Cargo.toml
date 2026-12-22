@@ -1,0 +1,27 @@
+[package]
+name = "fspy_exec"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "none"))'.dependencies]
+bstr = { workspace = true }
+fspy_nostd = { workspace = true }
+fspy_nostd_alloc = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
+fspy_elf_loader = { workspace = true }
+itoa = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+elf = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

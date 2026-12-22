@@ -7,10 +7,9 @@ use std::{
     process::{self, Stdio},
 };
 
-use fspy::{IpcPath, PathAccess};
+use fspy::PathAccess;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 
 #[derive(Serialize, Deserialize)]
 struct Config {
@@ -39,10 +38,8 @@ impl AccessCollector {
     }
 
     pub fn add(&mut self, access: PathAccess) {
-        let relative = |path: &IpcPath| {
-            path.strip_path_prefix(&self.dir, |result| {
-                result.ok().and_then(|p| p.to_str().map(str::to_owned))
-            })
+        let relative = |path: &fspy::Path| {
+            path.to_path().strip_prefix(&self.dir).ok().and_then(|p| p.to_str().map(str::to_owned))
         };
         let line = match access {
             PathAccess::Read(path) => relative(path).map(|path| format!("{path}: Read")),
@@ -87,35 +84,28 @@ async fn main() {
             .stderr(Stdio::piped())
             .current_dir(&dir);
 
-        let mut tracked_child =
-            cmd.spawn(tokio_util::sync::CancellationToken::new()).await.unwrap();
+        let (child, tracker) = cmd.spawn().unwrap();
+        let output = child.wait_with_output().await.unwrap();
 
-        let mut stdout_bytes = Vec::<u8>::new();
-        tracked_child.stdout.take().unwrap().read_to_end(&mut stdout_bytes).await.unwrap();
-
-        let mut stderr_bytes = Vec::<u8>::new();
-        tracked_child.stderr.take().unwrap().read_to_end(&mut stderr_bytes).await.unwrap();
-
-        let termination = tracked_child.wait_handle.await.unwrap();
-
-        if !termination.status.success() {
+        if !output.status.success() {
             eprintln!("----- stdout begin -----");
-            stderr().write_all(&stdout_bytes).unwrap();
+            stderr().write_all(&output.stdout).unwrap();
             eprintln!("----- stdout end -----");
             eprintln!("----- stderr begin-----");
-            stderr().write_all(&stderr_bytes).unwrap();
+            stderr().write_all(&output.stderr).unwrap();
             eprintln!("----- stderr end -----");
 
-            eprintln!("Case `{}` failed with status: {}", name, termination.status);
+            eprintln!("Case `{}` failed with status: {}", name, output.status);
             process::exit(1);
         }
 
+        let accesses =
+            tracker.finish().expect("the tracking region holds every record this run makes");
+        // fspy reports verbatim paths on Windows.
+        #[cfg(windows)]
+        let dir = omnipath::windows::WinPathExt::to_verbatim(dir.as_path()).unwrap();
         let mut collector = AccessCollector::new(dir);
-        for access in termination
-            .path_accesses
-            .expect("the tracking region holds every record this run makes")
-            .iter()
-        {
+        for access in accesses.iter() {
             collector.add(access);
         }
         let snap_file = File::create(manifest_dir.join(format!("snaps/{name}.txt"))).unwrap();

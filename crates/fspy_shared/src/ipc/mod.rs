@@ -1,13 +1,11 @@
 pub mod channel;
-mod ipc_path;
+mod path;
+#[cfg(not(target_os = "none"))]
+use core::alloc::Allocator;
 use core::iter;
 
-#[cfg(not(target_os = "none"))]
-use allocator_api2::alloc::Allocator;
-#[cfg(not(target_os = "none"))]
-use bumpalo::Bump;
-pub use ipc_path::IpcPath;
-pub use vt_ipc_str::IpcStr;
+pub use fspy_ipc_str::IpcStr;
+pub use path::Path;
 use wincode::{SchemaRead, SchemaWrite};
 
 /// Structured reason a traced process could not record everything it went on
@@ -18,8 +16,8 @@ use wincode::{SchemaRead, SchemaWrite};
 #[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
 #[wincode(tag_encoding = "u8")]
 pub enum TrackingLoss<'a> {
-    /// Installing the Linux seccomp-unotify filter failed before executing a
-    /// binary, so the process proceeded untracked.
+    /// Installing the Linux seccomp filter failed before executing a binary,
+    /// so the process proceeded untracked.
     SeccompInstallFailed {
         /// Executable path after exec resolution (may be a script's `#!`
         /// interpreter, or remain relative when `PATH` search is disabled).
@@ -96,7 +94,7 @@ pub enum AccessMode {
 
 impl AccessMode {
     #[must_use]
-    pub const fn with_path(self, path: &IpcPath) -> PathAccess<'_> {
+    pub const fn with_path(self, path: &Path) -> PathAccess<'_> {
         match self {
             Self::Read => PathAccess::Read(path),
             Self::Write => PathAccess::Write(path),
@@ -113,21 +111,21 @@ impl AccessMode {
 #[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
 #[wincode(tag_encoding = "u8")]
 pub enum PathAccess<'a> {
-    Read(&'a IpcPath),
-    Write(&'a IpcPath),
-    ReadWrite(&'a IpcPath),
-    ReadDir(&'a IpcPath),
+    Read(&'a Path),
+    Write(&'a Path),
+    ReadWrite(&'a Path),
+    ReadDir(&'a Path),
     /// The new path of a rename. What is there after the call, a file or a
     /// whole folder, was put there without being opened.
-    RenameTarget(&'a IpcPath),
+    RenameTarget(&'a Path),
     /// A folder made by `mkdir`, recorded whether or not the call succeeded,
     /// so the folder may have been there already.
-    Mkdir(&'a IpcPath),
+    Mkdir(&'a Path),
 }
 
 impl<'a> PathAccess<'a> {
     /// The paths this access touched.
-    pub fn paths(self) -> impl Iterator<Item = &'a IpcPath> {
+    pub fn paths(self) -> impl Iterator<Item = &'a Path> {
         match self {
             PathAccess::Read(path)
             | PathAccess::Write(path)
@@ -135,19 +133,6 @@ impl<'a> PathAccess<'a> {
             | PathAccess::ReadDir(path)
             | PathAccess::RenameTarget(path)
             | PathAccess::Mkdir(path) => iter::once(path),
-        }
-    }
-
-    #[cfg(not(target_os = "none"))]
-    #[must_use]
-    pub fn clone_in<'bump>(&self, bump: &'bump Bump) -> PathAccess<'bump> {
-        match self {
-            PathAccess::Read(path) => PathAccess::Read(path.clone_in(bump)),
-            PathAccess::Write(path) => PathAccess::Write(path.clone_in(bump)),
-            PathAccess::ReadWrite(path) => PathAccess::ReadWrite(path.clone_in(bump)),
-            PathAccess::ReadDir(path) => PathAccess::ReadDir(path.clone_in(bump)),
-            PathAccess::RenameTarget(path) => PathAccess::RenameTarget(path.clone_in(bump)),
-            PathAccess::Mkdir(path) => PathAccess::Mkdir(path.clone_in(bump)),
         }
     }
 }

@@ -5,7 +5,7 @@
 //! negative globs filter them out. The input path adds per-file content
 //! hashing on top; the output path only needs the paths.
 
-use std::{collections::BTreeMap, fs::File, io, ops::ControlFlow};
+use std::{collections::BTreeMap, io, ops::ControlFlow};
 
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
@@ -13,6 +13,8 @@ use wax::{
     Glob,
     walk::{Entry as _, FileIterator as _},
 };
+
+use super::fingerprint_reader::{FingerprintReader, ReadError};
 
 /// Walk positive globs (rooted at `root`), filtering with negative globs, and
 /// call `for_each_file` with the absolute path and type of each file or symlink. Stripping
@@ -73,6 +75,7 @@ fn walk_glob_files(
 /// graph stage). Returns a sorted map of paths relative to `root` to their
 /// content hashes. Only files are included (directories are skipped).
 pub fn compute_globbed_inputs(
+    reader: &FingerprintReader,
     root: &AbsolutePath,
     positive_globs: &std::collections::BTreeSet<Str>,
     negative_globs: &std::collections::BTreeSet<Str>,
@@ -88,11 +91,11 @@ pub fn compute_globbed_inputs(
         let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(relative) else {
             return Ok(ControlFlow::Continue(())); // already hashed via earlier pattern
         };
-        match hash_file_content(&absolute) {
+        match reader.hash_file(&absolute.into()) {
             Ok(hash) => {
                 vacant.insert(hash);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(ReadError::Open(err)) if err.kind() == io::ErrorKind::NotFound => {
                 // File was deleted between walk and hash, skip it
             }
             Err(err) => return Err(err.into()),
@@ -131,10 +134,6 @@ fn strip_root(
     absolute: &AbsolutePath,
 ) -> anyhow::Result<Option<RelativePathBuf>> {
     absolute.strip_prefix(root).map_err(|err| anyhow::anyhow!("{err}"))
-}
-
-fn hash_file_content(path: &AbsolutePath) -> io::Result<u64> {
-    super::hash::hash_file_content(path, io::BufReader::new(File::open(path.as_path())?))
 }
 
 #[cfg(test)]
@@ -179,7 +178,9 @@ mod tests {
             std::iter::once("packages/my-pkg/src/**/*.ts".into()).collect();
         let negative = std::collections::BTreeSet::new();
 
-        let result = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
 
         // Should match all .ts files in src/
         assert_eq!(result.len(), 5);
@@ -210,7 +211,9 @@ mod tests {
         let negative: std::collections::BTreeSet<Str> =
             std::iter::once("**/*.test.ts".into()).collect();
 
-        let result = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
 
         // Should match only non-test .ts files
         assert_eq!(result.len(), 3);
@@ -244,7 +247,9 @@ mod tests {
         let negative: std::collections::BTreeSet<Str> =
             std::iter::once("**/*.test.ts".into()).collect();
 
-        let result = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
 
         // Should include .ts files (excluding tests) plus package.json
         assert_eq!(result.len(), 4);
@@ -273,7 +278,9 @@ mod tests {
         let negative: std::collections::BTreeSet<Str> =
             ["**/*.test.ts".into(), "**/*.md".into()].into_iter().collect();
 
-        let result = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
 
         // Should exclude both test files and markdown files
         assert_eq!(result.len(), 3);
@@ -297,7 +304,9 @@ mod tests {
         let negative: std::collections::BTreeSet<Str> =
             std::iter::once("**/*.test.ts".into()).collect();
 
-        let result = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
 
         // No positive globs means empty result (negative globs alone don't select anything)
         assert!(result.is_empty());
@@ -311,7 +320,9 @@ mod tests {
         let negative = std::collections::BTreeSet::new();
 
         // Get initial hash
-        let result1 = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result1 =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
         let hash1 =
             result1.get(&RelativePathBuf::new("packages/my-pkg/src/index.ts").unwrap()).unwrap();
 
@@ -320,7 +331,9 @@ mod tests {
         fs::write(&file_path, "export const a = 999;").unwrap();
 
         // Get new hash
-        let result2 = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result2 =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
         let hash2 =
             result2.get(&RelativePathBuf::new("packages/my-pkg/src/index.ts").unwrap()).unwrap();
 
@@ -335,7 +348,9 @@ mod tests {
             std::iter::once("packages/my-pkg/src/*".into()).collect();
         let negative = std::collections::BTreeSet::new();
 
-        let result = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
 
         // Should only have files, not directories
         for path in result.keys() {
@@ -351,7 +366,9 @@ mod tests {
             std::iter::once("packages/my-pkg/nonexistent/**/*.xyz".into()).collect();
         let negative = std::collections::BTreeSet::new();
 
-        let result = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
         assert!(result.is_empty());
     }
 
@@ -383,7 +400,9 @@ mod tests {
         let negative: std::collections::BTreeSet<Str> =
             std::iter::once("packages/shared/dist/**".into()).collect();
 
-        let result = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
         assert!(
             result.contains_key(&RelativePathBuf::new("packages/shared/src/utils.ts").unwrap()),
             "should include non-excluded sibling file"
@@ -434,7 +453,9 @@ mod tests {
             ["dist/dangling", "dist/dependency", "dist/file.js", "dist/regular.js"]
         );
         // Inputs are unchanged: a link is not a globbed input.
-        let inputs = compute_globbed_inputs(&workspace, &positive, &negative).unwrap();
+        let inputs =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
         assert_eq!(
             inputs.keys().map(|path| path.as_str()).collect::<Vec<_>>(),
             ["dist/regular.js"]

@@ -1,10 +1,10 @@
 use std::io::Write;
 
+use fspy_subprocess_test::command_for_fn;
 use ntest::timeout;
 use portable_pty::CommandBuilder;
 use vt_pty_terminal::geo::ScreenSize;
 use vt_pty_terminal_test::TestTerminal;
-use vt_subprocess_test::command_for_fn;
 
 #[test]
 #[timeout(5000)]

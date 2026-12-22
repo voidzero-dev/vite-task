@@ -60,7 +60,7 @@ type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHas
 /// this function never reports by itself. The guard clauses run in priority
 /// order — each names the reason the run is *not* cached, and only a run that
 /// passes them all is stored. A run cancelled by Ctrl-C or fast-fail
-/// (`cancel_token`) isn't cached.
+/// (`stop_token`) isn't cached.
 #[cfg_attr(
     fspy,
     expect(
@@ -76,7 +76,7 @@ pub(super) async fn update_cache(
     #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
     reports: Option<&Reports>,
     duration: Duration,
-    cancel_token: &CancellationToken,
+    stop_token: &CancellationToken,
 ) -> CacheUpdateOutcome {
     let CacheState { metadata, globbed_inputs, std_outputs, tracking } = state;
     let fspy = tracking.fspy.as_ref();
@@ -91,14 +91,12 @@ pub(super) async fn update_cache(
 
     // Tool-reported paths to exclude from auto input tracking. Absolute paths
     // are normalized to workspace-relative; anything outside is dropped.
-    let ignored_input_rels: FxHashSet<RelativePathBuf> = reports
-        .map(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root))
-        .unwrap_or_default();
-    let ignored_output_rels: FxHashSet<RelativePathBuf> = reports
-        .map(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root))
-        .unwrap_or_default();
+    let ignored_input_rels: FxHashSet<RelativePathBuf> =
+        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root));
+    let ignored_output_rels: FxHashSet<RelativePathBuf> =
+        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root));
 
-    if cancel_token.is_cancelled() {
+    if stop_token.is_cancelled() {
         // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled);
     }
@@ -160,6 +158,7 @@ pub(super) async fn update_cache(
     // Listings leave out the entries input exclusions match, as reads do.
     let input_negative_globs = fspy.map_or(&no_globs, |fspy| &fspy.input_negative_globs);
     let post_run_fingerprint = match PostRunFingerprint::create(
+        cache.fingerprint_reader(),
         path_reads,
         rebuildable,
         input_negative_globs,

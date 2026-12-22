@@ -1,6 +1,5 @@
-use std::{cell::SyncUnsafeCell, ffi::CStr, mem::MaybeUninit};
+use std::{alloc::Allocator, cell::UnsafeCell, ffi::CStr, mem::MaybeUninit};
 
-use allocator_api2::alloc::Allocator;
 use fspy_detours_sys::DetourCopyPayloadToProcess;
 use fspy_shared::{
     ipc::{AccessSender, PathAccess, TrackingLoss},
@@ -64,6 +63,24 @@ impl<'a> Client<'a> {
     pub const fn ansi_dll_path(&self) -> &'a CStr {
         // SAFETY: payload.ansi_dll_path_with_nul is guaranteed to be a valid null-terminated byte string
         unsafe { CStr::from_bytes_with_nul_unchecked(self.payload.ansi_dll_path_with_nul) }
+    }
+}
+
+/// An `UnsafeCell` that can be a `static`, like the unstable
+/// `std::cell::SyncUnsafeCell`: whoever accesses it upholds the aliasing rules.
+struct SyncUnsafeCell<T>(UnsafeCell<T>);
+
+// SAFETY: sharing it across threads only hands out the raw pointer from `get`;
+// `T: Sync` keeps the shared `&T` that callers build from it sound.
+unsafe impl<T: Sync> Sync for SyncUnsafeCell<T> {}
+
+impl<T> SyncUnsafeCell<T> {
+    const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    const fn get(&self) -> *mut T {
+        self.0.get()
     }
 }
 

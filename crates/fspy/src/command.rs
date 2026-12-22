@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::alloc::Global;
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -5,21 +7,31 @@ use std::{
 };
 
 #[cfg(unix)]
-use allocator_api2::alloc::Global;
-#[cfg(unix)]
-use fspy_shared_unix::exec::{Exec, to_vec_in};
-use rustc_hash::FxHashMap;
-use tokio::process::Command as TokioCommand;
-use tokio_util::sync::CancellationToken;
-use vt_casefold::EnvName;
+use fspy_exec::Exec;
+use fspy_shared::ipc::AccessSender;
+use tokio::process::{Child, Command as TokioCommand};
 
-use crate::{SPY_IMPL, TrackedChild, error::SpawnError};
+use crate::{
+    SPY_IMPL, Tracker, error::SpawnError, ipc::DEFAULT_ACCESS_BUFFER_CAPACITY,
+    resolve::ProgramSearch,
+};
 
-#[derive(derive_more::Debug)]
+/// Whether two environment variable names name the same variable: ASCII
+/// letters ignore case on Windows, and names compare exactly elsewhere.
+///
+/// Windows ignores the case of non-ASCII letters too, but this compares them
+/// exactly.
+pub fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// A program to run with file access tracking, configured like
+/// [`std::process::Command`].
+#[derive(Debug)]
 pub struct Command {
     program: OsString,
     args: Vec<OsString>,
-    envs: FxHashMap<EnvName<OsString>, OsString>,
+    envs: Vec<(OsString, OsString)>,
     cwd: Option<PathBuf>,
     #[cfg(unix)]
     arg0: Option<OsString>,
@@ -28,9 +40,7 @@ pub struct Command {
     stdout: Option<Stdio>,
     stdin: Option<Stdio>,
 
-    #[cfg(unix)]
-    #[debug("({} pre_exec closures)", pre_exec_closures.len())]
-    pre_exec_closures: Vec<Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>>,
+    access_buffer_capacity: usize,
 }
 
 impl Command {
@@ -41,16 +51,22 @@ impl Command {
         Self {
             program: program.as_ref().to_os_string(),
             args: Vec::new(),
-            envs: FxHashMap::default(),
+            envs: Vec::new(),
             cwd: None,
             #[cfg(unix)]
             arg0: None,
             stderr: None,
             stdout: None,
             stdin: None,
-            #[cfg(unix)]
-            pre_exec_closures: Vec::new(),
+            access_buffer_capacity: DEFAULT_ACCESS_BUFFER_CAPACITY,
         }
+    }
+
+    /// The working directory the program runs in, or `None` for this
+    /// process's.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn get_current_dir(&self) -> Option<&Path> {
+        self.cwd.as_deref()
     }
 
     #[cfg(unix)]
@@ -60,20 +76,12 @@ impl Command {
 
         let arg0 = self.arg0.as_ref().unwrap_or(&self.program);
         Exec {
-            program: to_vec_in(self.program.as_bytes(), Global),
-            args: once(arg0)
-                .chain(&self.args)
-                .map(|arg| to_vec_in(arg.as_bytes(), Global))
-                .collect(),
+            program: self.program.as_bytes().to_vec(),
+            args: once(arg0).chain(&self.args).map(|arg| arg.as_bytes().to_vec()).collect(),
             envs: self
                 .envs
                 .iter()
-                .map(|(name, value)| {
-                    (
-                        to_vec_in(name.inner().as_bytes(), Global),
-                        Some(to_vec_in(value.as_bytes(), Global)),
-                    )
-                })
+                .map(|(name, value)| (name.as_bytes().to_vec(), Some(value.as_bytes().to_vec())))
                 .collect(),
         }
     }
@@ -90,16 +98,13 @@ impl Command {
             .envs
             .iter()
             .map(|(name, value)| {
-                (
-                    EnvName::new(to_os_string(name)),
-                    to_os_string(value.as_deref().unwrap_or_default()),
-                )
+                (to_os_string(name), to_os_string(value.as_deref().unwrap_or_default()))
             })
             .collect();
     }
 
     pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Self {
-        self.envs.remove(EnvName::from_ref(key.as_ref()));
+        self.envs.retain(|(name, _)| !env_name_eq(name, key.as_ref()));
         self
     }
 
@@ -123,7 +128,13 @@ impl Command {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        self.envs.insert(EnvName::new(key.as_ref().to_os_string()), val.as_ref().to_os_string());
+        let (key, val) = (key.as_ref(), val.as_ref());
+        // Like a map insert: an existing name keeps its spelling.
+        if let Some((_, value)) = self.envs.iter_mut().find(|(name, _)| env_name_eq(name, key)) {
+            val.clone_into(value);
+        } else {
+            self.envs.push((key.to_os_string(), val.to_os_string()));
+        }
         self
     }
 
@@ -133,9 +144,9 @@ impl Command {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        self.envs.extend(vars.into_iter().map(|(key, val)| {
-            (EnvName::new(key.as_ref().to_os_string()), val.as_ref().to_os_string())
-        }));
+        for (key, val) in vars {
+            self.env(key, val);
+        }
         self
     }
 
@@ -158,73 +169,73 @@ impl Command {
         self
     }
 
-    #[cfg(unix)]
-    pub fn arg0<S>(&mut self, arg: S) -> &mut Self
-    where
-        S: AsRef<OsStr>,
-    {
-        self.arg0 = Some(arg.as_ref().to_os_string());
+    /// Sets the size, in bytes, of the buffer the program and its descendants
+    /// record their file accesses in. The default is 4 GiB, enough for tens
+    /// of millions of accesses.
+    ///
+    /// The buffer is reserved address space, and only the part that records
+    /// land in becomes memory. When a run records more than fits, the program
+    /// keeps running, and [`Tracker::finish`] returns
+    /// [`TrackingIncomplete::ChannelCapacityExceeded`](crate::TrackingIncomplete::ChannelCapacityExceeded)
+    /// instead of the accesses.
+    ///
+    /// [`Self::spawn`] fails with [`SpawnError::ChannelCreation`] when the
+    /// buffer has no room for the table that indexes the records, which
+    /// takes 512 MiB of it.
+    pub const fn access_buffer_capacity(&mut self, bytes: usize) -> &mut Self {
+        self.access_buffer_capacity = bytes;
         self
     }
 
-    /// Spawn the command with file system access tracking.
+    /// Spawns the program with file access tracking.
+    ///
+    /// Returns the child and the [`Tracker`] collecting the file accesses of
+    /// the child and its descendants. Wait for the child with
+    /// [`Child::wait`], and kill it with [`Child::start_kill`] to cancel the
+    /// run, then call [`Tracker::finish`] for the accesses.
     ///
     /// # Errors
     ///
     /// Returns [`SpawnError::AlreadyTraced`] if the current process is already
     /// tracked by an outer fspy session, or another [`SpawnError`] if program
     /// resolution fails or the process cannot be spawned.
-    pub async fn spawn(
-        mut self,
-        cancellation_token: CancellationToken,
-    ) -> Result<TrackedChild, SpawnError> {
-        if crate::os_impl::is_traced_by_outer_fspy() {
-            return Err(SpawnError::AlreadyTraced);
-        }
-        self.resolve_program()?;
-        SPY_IMPL.spawn(self, cancellation_token).await
-    }
-
-    /// Resolve program name to full path using `PATH` and cwd.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SpawnError::Which`] if the program cannot be found in `PATH`.
     ///
     /// # Panics
     ///
     /// Panics if no `cwd` is set and `std::env::current_dir()` fails.
-    pub fn resolve_program(&mut self) -> Result<(), SpawnError> {
-        let path_env =
-            self.envs.get(EnvName::from_ref(OsStr::new("PATH"))).map(OsString::as_os_str);
+    pub fn spawn(mut self) -> Result<(Child, Tracker), SpawnError> {
+        if crate::os_impl::is_traced_by_outer_fspy() {
+            return Err(SpawnError::AlreadyTraced);
+        }
+        let tracker =
+            Tracker::new(self.access_buffer_capacity).map_err(SpawnError::ChannelCreation)?;
+        // One sender for this process's records: each maps the whole
+        // channel again.
+        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
+        self.resolve_program(&sender)?;
+        SPY_IMPL.spawn(self, tracker, sender)
+    }
 
+    /// Resolves the program name to a full path using the command's `PATH`
+    /// and working directory, recording through `sender` every path the
+    /// search looks at.
+    fn resolve_program(&mut self, sender: &AccessSender) -> Result<(), SpawnError> {
         let cwd = self
             .cwd
             .clone()
             .unwrap_or_else(|| std::env::current_dir().expect("failed to get current dir"));
-        self.program = which::which_in(self.program.as_os_str(), path_env, &cwd)
-            .map_err(|err| SpawnError::Which {
+        let search = ProgramSearch { envs: &self.envs, cwd: &cwd, sender };
+        let program = which::WhichConfig::new_with_sys(&search)
+            .binary_name(self.program.clone())
+            .first_result();
+        self.program = program
+            .map_err(|_| SpawnError::ProgramNotFound {
                 program: self.program.clone(),
-                path: path_env.map(OsStr::to_owned),
-                cwd,
-                cause: err,
+                path: which::sys::Sys::env_path(&search),
+                cwd: search.cwd.to_owned(),
             })?
             .into_os_string();
         Ok(())
-    }
-
-    /// Schedules a closure to be run just before the exec function is invoked.
-    ///
-    /// # Safety
-    ///
-    /// <https://doc.rust-lang.org/1.91.1/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec>
-    #[cfg(unix)]
-    pub unsafe fn pre_exec<F>(&mut self, f: F) -> &mut Self
-    where
-        F: FnMut() -> std::io::Result<()> + Send + Sync + 'static,
-    {
-        self.pre_exec_closures.push(Box::new(f));
-        self
     }
 
     /// Convert to a `tokio::process::Command` without tracking.
@@ -255,12 +266,6 @@ impl Command {
             tokio_cmd.stderr(stderr);
         }
 
-        #[cfg(unix)]
-        for pre_exec in self.pre_exec_closures {
-            // Safety: The caller of `pre_exec` is responsible for ensuring safety.
-            unsafe { tokio_cmd.pre_exec(pre_exec) };
-        }
-
         tokio_cmd
     }
 }
@@ -275,7 +280,7 @@ mod tests {
         command.env("Path", "first").env("PATH", "second");
 
         let mut envs: Vec<_> =
-            command.envs.iter().map(|(name, value)| (&**name.inner(), &**value)).collect();
+            command.envs.iter().map(|(name, value)| (&**name, &**value)).collect();
         envs.sort_unstable();
         if cfg!(windows) {
             assert_eq!(envs, [(OsStr::new("Path"), OsStr::new("second"))]);

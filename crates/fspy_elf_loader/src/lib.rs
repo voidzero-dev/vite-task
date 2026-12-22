@@ -16,20 +16,31 @@
 #![cfg(any(target_os = "linux", target_os = "none"))]
 #![no_std]
 
+extern crate alloc;
+
 #[cfg(test)]
 extern crate std;
+
+use core::alloc::Allocator;
 
 use fspy_nostd::{CStr, OwnedFd, Thin, env::AuxEntry};
 use linux_raw_sys::auxvec::AT_PAGESZ;
 
+mod headers;
 mod image;
 mod mapping;
+mod records;
+pub mod sigsys;
 mod stack;
+
+pub use headers::Elf;
 
 /// Loads an ELF executable into the current process and enters it.
 ///
 /// Takes ownership of a private executable descriptor and closes it after
-/// mapping. Loads the executable and, when present, its `PT_INTERP`. Builds an
+/// mapping. Reads its headers with [`Elf::read`], which callers use to check
+/// beforehand that it loads, and keeps them in `allocator`. Loads the
+/// executable and, when present, its `PT_INTERP`. Builds an
 /// initial stack and transfers control to the interpreter, or to the
 /// executable when there is no interpreter.
 ///
@@ -52,8 +63,11 @@ mod stack;
 /// (`ET_EXEC`) images are supported, with or without `PT_INTERP`.
 /// Fixed-address images must not overlap any existing process mappings.
 /// The new stack has a fixed 8 MiB capacity and a guard page. Existing loader
-/// mappings, the old stack, and kernel process metadata (including `/proc`
-/// identity and `brk`) are retained. This does not emulate a complete exec.
+/// mappings and the old stack are retained. Where the kernel allows it, the
+/// `/proc` records of the code, stack, argument and environment strings, and
+/// auxiliary vector describe the program; the `exe` link, the process name,
+/// and the data and `brk` records stay as they were. This does not emulate a
+/// complete exec.
 /// Processor-specific GNU properties are not applied.
 ///
 /// # Safety
@@ -74,8 +88,9 @@ mod stack;
 /// or malformed image, runs out of stack capacity, or fails to map or open a
 /// file. The freestanding panic handler must terminate the process. Faults
 /// after entering the interpreter or executable are not converted into panics.
-pub unsafe fn exec_elf<'a>(
+pub unsafe fn exec_elf<'a, A: Allocator + Clone>(
     elf_file: OwnedFd,
+    allocator: A,
     execfn: CStr<'a, Thin>,
     argv: impl Iterator<Item = CStr<'a, Thin>>,
     envp: impl Iterator<Item = CStr<'a, Thin>>,
@@ -87,7 +102,7 @@ pub unsafe fn exec_elf<'a>(
         .expect("missing AT_PAGESZ")
         .value;
     assert!(page_size.is_power_of_two(), "invalid AT_PAGESZ");
-    let executable = image::File::new(elf_file);
+    let executable = image::File::new(elf_file, allocator.clone());
     // PT_INTERP names a second ELF file. Loading it here lets us delegate
     // dynamic linking and libc startup to the program's own interpreter.
     // Static and static-PIE images omit it; the executable is the startup image.
@@ -99,7 +114,7 @@ pub unsafe fn exec_elf<'a>(
             fspy_nostd::fs::Mode::empty(),
         )
         .expect("cannot open ELF interpreter");
-        let file = image::File::new(fd);
+        let file = image::File::new(fd, allocator);
         assert!(file.is_dynamic(), "fixed-address PT_INTERP is unsupported");
         assert!(file.interpreter().is_none(), "nested PT_INTERP is unsupported");
         file
@@ -107,7 +122,7 @@ pub unsafe fn exec_elf<'a>(
     let executable_image = executable.map(page_size);
     let interpreter_image = interpreter.as_ref().map(|file| file.map(page_size));
     // SAFETY: the caller supplies live auxiliary payloads from this process.
-    let stack = unsafe {
+    let (stack, strings) = unsafe {
         stack::build(
             execfn,
             argv,
@@ -123,10 +138,12 @@ pub unsafe fn exec_elf<'a>(
     // Without PT_INTERP, AT_BASE is 0 and the executable's e_entry starts.
     let entry = interpreter_image.as_ref().map_or(executable_image.entry, |image| image.entry);
     // File mappings keep their backing storage alive after close. Release
-    // only our parsing views and descriptors, then retain the execution maps
+    // only our header copies and descriptors, then retain the execution maps
     // so Rust destructors cannot unmap code the target is about to use.
     drop(interpreter);
     drop(executable);
+    // SAFETY: `stack::build` laid out the stack.
+    unsafe { records::publish(&executable_image.code, stack, &strings) };
     executable_image.retain();
     if let Some(image) = interpreter_image {
         image.retain();

@@ -1,0 +1,26 @@
+[package]
+name = "fspy_preload_linux"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(target_os = "none")'.dependencies]
+fspy_elf_loader = { workspace = true }
+fspy_exec = { workspace = true }
+fspy_nostd = { workspace = true }
+fspy_nostd_alloc = { workspace = true }
+fspy_shared = { workspace = true }
+fspy_shared_unix = { workspace = true }
+itoa = { workspace = true }
+linux-raw-sys = { workspace = true, features = ["errno", "general", "no_std"] }
+syscalls = { workspace = true }
+
+[[bin]]
+name = "fspy_preload_linux"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true

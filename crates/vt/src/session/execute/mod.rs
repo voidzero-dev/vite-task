@@ -1,5 +1,8 @@
 mod cache_update;
+pub mod cancel;
+mod file_version;
 pub mod fingerprint;
+pub mod fingerprint_reader;
 pub mod glob;
 mod hash;
 pub mod ignored_paths;
@@ -32,13 +35,10 @@ use vt_server::{Recorder, Reports, ServerHandle, StopAccepting, serve};
 use self::{
     glob::compute_globbed_inputs,
     pipe::{PipeSinks, StdOutput, pipe_stdio},
-    spawn::{ChildOutcome, ChildWait, PipedChild, PipedMode, spawn_inherited, spawn_piped},
+    spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
 };
 use super::{
-    cache::{
-        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck,
-        run_off_thread,
-    },
+    cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
         CacheUpdateOutcome, ExecutionError, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -214,7 +214,7 @@ impl<'a> ExecutionMode<'a> {
         self,
         spawn_command: &vt_plan::SpawnCommand,
         start: Instant,
-        fast_fail_token: &CancellationToken,
+        kill_token: &CancellationToken,
     ) -> Result<RunOutcome<'a>, ExecutionError> {
         match self {
             Self::Cached { mut pipe_writers, mut state } => {
@@ -223,14 +223,8 @@ impl<'a> ExecutionMode<'a> {
                 } else {
                     PipedMode::Plain
                 };
-                let child = spawn_piped(
-                    spawn_command,
-                    piped_mode,
-                    fast_fail_token.clone(),
-                    &state.tracking.injected_envs(),
-                )
-                .await
-                .map_err(ExecutionError::Spawn)?;
+                let child = spawn_piped(spawn_command, piped_mode, &state.tracking.injected_envs())
+                    .map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = (piped_mode == PipedMode::Tracked),
                     elapsed = ?start.elapsed(),
@@ -253,8 +247,7 @@ impl<'a> ExecutionMode<'a> {
                 };
                 let stop_accepting = &state.tracking.stop_accepting;
                 let child_work = async {
-                    let result =
-                        Box::pin(run_piped_child(child, sinks, fast_fail_token.clone())).await;
+                    let result = Box::pin(run_piped_child(child, sinks, kill_token.clone())).await;
                     stop_accepting.signal();
                     result
                 };
@@ -270,10 +263,8 @@ impl<'a> ExecutionMode<'a> {
                 })
             }
             Self::Uncached { pipe_writers: Some(mut pipe_writers) } => {
-                let child =
-                    spawn_piped(spawn_command, PipedMode::Plain, fast_fail_token.clone(), &[])
-                        .await
-                        .map_err(ExecutionError::Spawn)?;
+                let child = spawn_piped(spawn_command, PipedMode::Plain, &[])
+                    .map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = false,
                     elapsed = ?start.elapsed(),
@@ -285,12 +276,11 @@ impl<'a> ExecutionMode<'a> {
                     stderr_writer: &mut pipe_writers.stderr_writer,
                     capture: None,
                 };
-                let child_work = Box::pin(run_piped_child(child, sinks, fast_fail_token.clone()));
+                let child_work = Box::pin(run_piped_child(child, sinks, kill_token.clone()));
                 Ok(RunOutcome::Uncached { outcome: child_work.await? })
             }
             Self::Uncached { pipe_writers: None } => {
-                let child = spawn_inherited(spawn_command, fast_fail_token.clone())
-                    .map_err(ExecutionError::Spawn)?;
+                let mut process = spawn_inherited(spawn_command).map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = false,
                     elapsed = ?start.elapsed(),
@@ -299,7 +289,8 @@ impl<'a> ExecutionMode<'a> {
 
                 // Measure post-spawn runtime for the exit debug log, matching
                 // `run_piped_child` rather than including spawn overhead.
-                Ok(RunOutcome::Uncached { outcome: wait_child(child.wait, Instant::now()).await? })
+                let outcome = wait_child(&mut process, kill_token, Instant::now()).await?;
+                Ok(RunOutcome::Uncached { outcome })
             }
         }
     }
@@ -403,9 +394,10 @@ impl SpawnReport {
 ///
 /// `file_check` says how many changed files a cache miss lists.
 ///
-/// Cancelling `fast_fail_token` kills the process. `cancel_token` must be a
-/// child of `fast_fail_token` that Ctrl-C also cancels: cancelling it stops
-/// remote cache lookups and prevents caching. A cached run's upload to the
+/// Cancelling `kill_token` kills the process. This function cancels it too
+/// when forwarding the process's output fails, so it must belong to this
+/// spawn alone. Cancelling `stop_token` stops cache lookups and prevents
+/// caching: see [`cancel::CancelScope`]. A cached run's upload to the
 /// remote cache runs in the background, and the caller waits for it with
 /// [`ExecutionCache::wait_for_uploads`].
 ///
@@ -426,8 +418,8 @@ pub async fn execute_spawn(
     program_name: &str,
     run_kind: RunKind,
     file_check: FileCheck,
-    fast_fail_token: CancellationToken,
-    cancel_token: CancellationToken,
+    kill_token: CancellationToken,
+    stop_token: CancellationToken,
 ) -> SpawnOutcome {
     let pipeline = run(
         leaf_reporter.as_mut(),
@@ -438,8 +430,8 @@ pub async fn execute_spawn(
         program_name,
         run_kind,
         file_check,
-        fast_fail_token,
-        cancel_token,
+        kill_token,
+        stop_token,
     );
     let report = match pipeline.await {
         Ok(report) | Err(report) => report,
@@ -465,8 +457,8 @@ async fn run(
     program_name: &str,
     run_kind: RunKind,
     file_check: FileCheck,
-    fast_fail_token: CancellationToken,
-    cancel_token: CancellationToken,
+    kill_token: CancellationToken,
+    stop_token: CancellationToken,
 ) -> Result<SpawnReport, SpawnReport> {
     let cache_metadata = spawn_execution.cache_metadata.as_ref();
 
@@ -482,10 +474,10 @@ async fn run(
         cache_dir,
         run_kind,
         file_check,
-        &cancel_token,
+        &stop_token,
     )
     .await?;
-    if cancel_token.is_cancelled() {
+    if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
     }
 
@@ -552,7 +544,7 @@ async fn run(
     // 5 & 6. Spawn the child, drain pipes (if piped), and wait for exit
     //        (concurrently with the IPC driver when cached).
     let run_outcome =
-        match mode.spawn_and_run(&spawn_execution.spawn_command, start, &fast_fail_token).await {
+        match mode.spawn_and_run(&spawn_execution.spawn_command, start, &kill_token).await {
             Ok(result) => result,
             Err(err) => return Err(spawn_err(spawn_cache_status, err)),
         };
@@ -603,7 +595,7 @@ async fn run(
                 outcome.path_accesses.as_ref(),
                 Some(&reports),
                 duration,
-                &cancel_token,
+                &stop_token,
             )
             .await
         }
@@ -637,8 +629,9 @@ enum CacheLookup<'a> {
 /// Phase 1: compute the globbed inputs and try to hit the cache. A remote hit
 /// downloads its output archive into `cache_dir`, except in a dry run. The
 /// inputs are hashed, and entries checked, off the scheduler's thread (see
-/// [`run_off_thread`]). The lookup stops when `cancel_token` is cancelled, and
-/// is then [`SpawnReport::Cancelled`] or a miss that isn't reported.
+/// [`ExecutionCache::run_off_thread`]). The lookup stops when `stop_token` is
+/// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
+/// reported.
 async fn lookup_cache<'a>(
     cache_metadata: Option<&'a CacheMetadata>,
     cache: &ExecutionCache,
@@ -646,7 +639,7 @@ async fn lookup_cache<'a>(
     cache_dir: &AbsolutePath,
     run_kind: RunKind,
     file_check: FileCheck,
-    cancel_token: &CancellationToken,
+    stop_token: &CancellationToken,
 ) -> Result<CacheLookup<'a>, SpawnReport> {
     let Some(cache_metadata) = cache_metadata else {
         return Ok(CacheLookup::Disabled);
@@ -655,22 +648,25 @@ async fn lookup_cache<'a>(
     // Compute globbed inputs from positive globs at execution time.
     // Globs are already workspace-root-relative (resolved at task graph stage).
     let (root, input_config) = (Arc::clone(workspace_root), cache_metadata.input_config.clone());
-    let hashed = run_off_thread(cancel_token, move || {
-        let start = Instant::now();
-        let globbed_inputs = compute_globbed_inputs(
-            &root,
-            &input_config.positive_globs,
-            &input_config.negative_globs,
-        )?;
-        tracing::debug!(
-            files = globbed_inputs.len(),
-            elapsed = ?start.elapsed(),
-            "hashed the globbed inputs"
-        );
-        anyhow::Ok(globbed_inputs)
-    })
-    .await
-    .ok_or(SpawnReport::Cancelled)?;
+    let reader = Arc::clone(cache.fingerprint_reader());
+    let hashed = cache
+        .run_off_thread(stop_token, move || {
+            let start = Instant::now();
+            let globbed_inputs = compute_globbed_inputs(
+                &reader,
+                &root,
+                &input_config.positive_globs,
+                &input_config.negative_globs,
+            )?;
+            tracing::debug!(
+                files = globbed_inputs.len(),
+                elapsed = ?start.elapsed(),
+                "hashed the globbed inputs"
+            );
+            anyhow::Ok(globbed_inputs)
+        })
+        .await
+        .ok_or(SpawnReport::Cancelled)?;
     let globbed_inputs = Arc::new(hashed.map_err(|err| {
         SpawnReport::FailedBeforeStart(ExecutionError::Cache {
             kind: CacheErrorKind::Lookup,
@@ -686,7 +682,7 @@ async fn lookup_cache<'a>(
             cache_dir,
             run_kind,
             file_check,
-            cancel_token,
+            stop_token,
         )
         .await
     {
@@ -747,9 +743,17 @@ async fn replay_cache_hit(
     }
 }
 
-/// Wait for an already-spawned child to exit and log its exit status.
-async fn wait_child(wait: ChildWait, start: Instant) -> Result<ChildOutcome, ExecutionError> {
-    let wait_result = wait.await.map_err(|err| ExecutionError::WaitForTaskProcessExit(err.into()));
+/// Wait for an already-spawned child to exit, killing it if
+/// `cancellation_token` fires, and log its exit status.
+async fn wait_child(
+    process: &mut TaskProcess,
+    cancellation_token: &CancellationToken,
+    start: Instant,
+) -> Result<ChildOutcome, ExecutionError> {
+    let wait_result = process
+        .wait(cancellation_token)
+        .await
+        .map_err(|err| ExecutionError::WaitForTaskProcessExit(err.into()));
     if let Ok(outcome) = &wait_result {
         tracing::debug!(
             success = outcome.exit_status.success(),
@@ -761,32 +765,35 @@ async fn wait_child(wait: ChildWait, start: Instant) -> Result<ChildOutcome, Exe
     wait_result
 }
 
-/// Phase 6 (piped): drain the child's stdout/stderr pipes and wait for exit.
-/// A pipe failure cancels the child so the wait future kills it instead of
-/// orphaning it.
+/// Phase 6 (piped): drain the child's stdout/stderr pipes while waiting for
+/// it to exit.
+///
+/// The wait runs alongside the drain rather than after it: fspy tracking ends
+/// when the process exits, and descendants can keep the pipes open longer.
+/// A pipe failure cancels `kill_token` so the wait kills the child instead
+/// of orphaning it.
 async fn run_piped_child(
     child: PipedChild,
     sinks: PipeSinks<'_>,
-    fast_fail_token: CancellationToken,
+    kill_token: CancellationToken,
 ) -> Result<ChildOutcome, ExecutionError> {
+    let PipedChild { pipes, mut process } = child;
     let start = Instant::now();
-    #[expect(
-        clippy::large_futures,
-        reason = "pipe_stdio streams child I/O and creates a large future"
-    )]
-    let pipe_result =
-        pipe_stdio(child.pipes.stdout, child.pipes.stderr, sinks, fast_fail_token.clone())
+    let drain = async {
+        #[expect(
+            clippy::large_futures,
+            reason = "pipe_stdio streams child I/O and creates a large future"
+        )]
+        let result = pipe_stdio(pipes.stdout, pipes.stderr, sinks, kill_token.clone())
             .await
             .map_err(|err| ExecutionError::ForwardTaskProcessOutput(err.into()));
-
-    match pipe_result {
-        Ok(()) => wait_child(child.wait, start).await,
-        Err(err) => {
-            // Pipe failed — cancel so `child.wait` kills the child instead of
-            // orphaning it.
-            fast_fail_token.cancel();
-            let _ = child.wait.await;
-            Err(err)
+        if result.is_err() {
+            kill_token.cancel();
         }
-    }
+        result
+    };
+    let (pipe_result, wait_result) =
+        tokio::join!(drain, wait_child(&mut process, &kill_token, start));
+    pipe_result?;
+    wait_result
 }

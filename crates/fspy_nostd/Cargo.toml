@@ -5,18 +5,23 @@ license.workspace = true
 publish = false
 
 [dependencies]
-# Only the borrowed `BStr` type is used. Keeping every feature disabled makes
-# the environment iterator usable without `alloc` or `std`.
-bstr = { workspace = true }
 bitflags = { workspace = true }
+# `CStr<'_, Thin>` travels in wincode payloads such as the Linux launch
+# description.
+wincode = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))'.dependencies]
+# Only the borrowed `BStr` type is used. Keeping every feature disabled makes
+# the environment iterator usable without `alloc` or `std`.
+bstr = { workspace = true }
+
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
 # Parsing remains allocation-free and no-std; `atoi` enables `std` by default.
 atoi = { version = "3.1.0", default-features = false }
-linux-raw-sys = { workspace = true, features = ["errno", "general", "no_std"] }
+linux-raw-sys = { workspace = true, features = ["errno", "general", "no_std", "prctl"] }
 syscalls = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

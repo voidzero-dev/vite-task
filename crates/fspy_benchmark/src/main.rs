@@ -25,9 +25,7 @@ use std::{
 };
 
 const HEAD_LAUNCHER: &str = env!("CARGO_BIN_FILE_FSPY_BENCHMARK_LAUNCHER");
-const DYNAMIC_TARGET: &str = env!("CARGO_BIN_FILE_FSPY_BENCHMARK_TARGET");
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const STATIC_TARGET: &str = env!("CARGO_BIN_FILE_FSPY_BENCHMARK_STATIC_TARGET");
+const TARGET: &str = env!("CARGO_BIN_FILE_FSPY_BENCHMARK_TARGET");
 
 /// What a suite reads out of its launches.
 #[derive(Clone, Copy)]
@@ -110,33 +108,17 @@ const CONTENDED_ACCESS_SUITE: Suite = Suite {
     relative: false,
 };
 
-struct Backend {
-    name: &'static str,
-    target: &'static str,
-}
-
 fn main() {
     let base_launcher = parse_base_launcher();
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let backends = [
-        Backend { name: "dynamic", target: DYNAMIC_TARGET },
-        Backend { name: "static", target: STATIC_TARGET },
-    ];
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let backends = [Backend { name: "dynamic", target: DYNAMIC_TARGET }];
-
-    for backend in &backends {
-        for relative in [false, true] {
-            validate(HEAD_LAUNCHER.as_ref(), backend.target, relative);
-            if let Some(base_launcher) = &base_launcher {
-                validate(base_launcher, backend.target, relative);
-            }
+    for relative in [false, true] {
+        validate(HEAD_LAUNCHER.as_ref(), relative);
+        if let Some(base_launcher) = &base_launcher {
+            validate(base_launcher, relative);
         }
-        for suite in [&LAUNCH_SUITE, &ACCESS_SUITE, &RELATIVE_ACCESS_SUITE, &CONTENDED_ACCESS_SUITE]
-        {
-            run_suite(backend, suite, base_launcher.as_deref());
-        }
+    }
+    for suite in [&LAUNCH_SUITE, &ACCESS_SUITE, &RELATIVE_ACCESS_SUITE, &CONTENDED_ACCESS_SUITE] {
+        run_suite(suite, base_launcher.as_deref());
     }
 }
 
@@ -186,7 +168,7 @@ enum Arm {
 }
 
 /// Runs a suite and reports its row.
-fn run_suite(backend: &Backend, suite: &Suite, base_launcher: Option<&OsStr>) {
+fn run_suite(suite: &Suite, base_launcher: Option<&OsStr>) {
     let orders = if base_launcher.is_some() { ORDERS_WITH_BASE } else { ORDERS_WITHOUT_BASE };
     // Whole cycles only, so that each ordering runs equally often.
     let iterations = suite.iterations.next_multiple_of(orders.len());
@@ -196,14 +178,14 @@ fn run_suite(backend: &Backend, suite: &Suite, base_launcher: Option<&OsStr>) {
         for &arm in orders[index % orders.len()] {
             match arm {
                 Arm::Head => {
-                    iteration.head = launch(HEAD_LAUNCHER.as_ref(), None, backend, suite);
+                    iteration.head = launch(HEAD_LAUNCHER.as_ref(), None, suite);
                 }
                 Arm::Untracked => {
                     iteration.untracked =
-                        launch(HEAD_LAUNCHER.as_ref(), Some("--untracked"), backend, suite);
+                        launch(HEAD_LAUNCHER.as_ref(), Some("--untracked"), suite);
                 }
                 Arm::Base => {
-                    iteration.base = launch(base_launcher.unwrap(), None, backend, suite);
+                    iteration.base = launch(base_launcher.unwrap(), None, suite);
                 }
             }
         }
@@ -212,13 +194,13 @@ fn run_suite(backend: &Backend, suite: &Suite, base_launcher: Option<&OsStr>) {
         }
     }
 
-    report(backend, suite, &measured, base_launcher.is_some());
+    report(suite, &measured, base_launcher.is_some());
 }
 
 /// Prints the suite's row.
 #[expect(clippy::print_stdout, reason = "the report is the benchmark's output")]
-fn report(backend: &Backend, suite: &Suite, iterations: &[Iteration], has_base: bool) {
-    let name = [backend.name, "/", suite.name].concat();
+fn report(suite: &Suite, iterations: &[Iteration], has_base: bool) {
+    let name = suite.name;
     let overheads = sorted(iterations.iter().map(|it| it.head / it.untracked - 1.0));
     let overhead = quantile(&overheads, 1, 2);
 
@@ -248,7 +230,7 @@ const fn quantile(sorted: &[f64], numerator: usize, denominator: usize) -> f64 {
 
 /// Launches one arm and reads the metric the suite names out of the two
 /// numbers its launcher printed.
-fn launch(launcher: &OsStr, mode: Option<&str>, backend: &Backend, suite: &Suite) -> f64 {
+fn launch(launcher: &OsStr, mode: Option<&str>, suite: &Suite) -> f64 {
     let mut command = Command::new(launcher);
     if let Some(mode) = mode {
         command.arg(mode);
@@ -257,7 +239,7 @@ fn launch(launcher: &OsStr, mode: Option<&str>, backend: &Backend, suite: &Suite
         command.arg("--relative");
     }
     let output = command
-        .args([backend.target, suite.threads, suite.opens])
+        .args([TARGET, suite.threads, suite.opens])
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
@@ -275,14 +257,14 @@ fn launch(launcher: &OsStr, mode: Option<&str>, backend: &Backend, suite: &Suite
     }
 }
 
-fn validate(launcher: &OsStr, target: &str, relative: bool) {
+fn validate(launcher: &OsStr, relative: bool) {
     let mut command = Command::new(launcher);
     command.arg("--validate");
     if relative {
         command.arg("--relative");
     }
     let status = command
-        .arg(target)
+        .arg(TARGET)
         // One thread opening one batch: the count matches the target's
         // OPENS_PER_SAMPLE. Fewer would open nothing, which validation
         // catches by failing to capture the access.

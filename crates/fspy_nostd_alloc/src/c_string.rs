@@ -1,6 +1,6 @@
-use core::{mem::MaybeUninit, ptr, slice};
+use alloc::{boxed::Box, vec::Vec};
+use core::{alloc::Allocator, mem::MaybeUninit, ptr, slice};
 
-use allocator_api2::{alloc::Allocator, boxed::Box, vec::Vec};
 use fspy_nostd::{CStr, CStrUnit, Fat, Thin};
 
 /// An allocator-backed owned C string.
@@ -19,6 +19,18 @@ pub type OsCString<R, A> = CString<R, A>;
 pub type OsCString<R, A> = CString<R, A, u16>;
 
 impl<A: Allocator, U: CStrUnit> CString<Fat, A, U> {
+    /// Copies `units` into `allocator` and appends a NUL terminator, like
+    /// std's `CString::new`.
+    ///
+    /// Returns [`None`] when `units` contains a NUL code unit.
+    #[must_use]
+    pub fn new_in(units: &[U], allocator: A) -> Option<Self> {
+        let mut units_with_nul = Vec::with_capacity_in(units.len() + 1, allocator);
+        units_with_nul.extend_from_slice(units);
+        units_with_nul.push(U::NUL);
+        Self::from_vec_with_nul(units_with_nul)
+    }
+
     /// Converts a code-unit vector that ends with the single NUL terminator
     /// to a C string.
     ///
@@ -42,7 +54,7 @@ impl<A: Allocator, U: CStrUnit> CString<Fat, A, U> {
     pub unsafe fn from_vec_with_nul_unchecked(units: Vec<U, A>) -> Self {
         // SAFETY: upheld by the caller.
         let repr = unsafe { CStr::<Fat, U>::from_units_with_nul_unchecked(&units) }.into_repr();
-        let (units, _len, capacity, allocator) = units.into_raw_parts_with_alloc();
+        let (units, _len, capacity, allocator) = units.into_raw_parts_with_allocator();
         let units = ptr::slice_from_raw_parts_mut(units.cast::<MaybeUninit<U>>(), capacity);
 
         Self {
@@ -133,5 +145,21 @@ impl<A: Allocator, U: CStrUnit> CString<Fat, A, U> {
         // SAFETY: the box was allocated for `capacity` units with `allocator`.
         // The first `len` units are initialized.
         unsafe { Vec::from_raw_parts_in(units.cast::<U>(), len, capacity, allocator) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::alloc::Global;
+
+    use fspy_nostd::Fat;
+
+    use super::CString;
+
+    #[test]
+    fn new_in_appends_a_nul() {
+        let path = CString::<Fat, _>::new_in(b"/bin/sh", Global).unwrap();
+        assert_eq!(path.as_units_with_nul(), b"/bin/sh\0");
+        assert!(CString::<Fat, _>::new_in(b"a\0b", Global).is_none());
     }
 }

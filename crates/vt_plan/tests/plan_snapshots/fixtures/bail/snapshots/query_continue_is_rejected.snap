@@ -1,0 +1,7 @@
+error: unexpected argument '--continue' found
+
+  tip: use '--no-bail' to keep running other tasks after a task fails (tasks that depend on a failed task still don't run)
+
+Usage: vt run [OPTIONS] [TASK_SPECIFIER] [ADDITIONAL_ARGS]...
+
+For more information, try '--help'.

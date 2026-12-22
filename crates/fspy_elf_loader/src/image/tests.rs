@@ -1,4 +1,5 @@
 use super::*;
+use crate::headers::{EHDR_SIZE, MACHINE, PHDR_SIZE};
 
 #[test]
 fn zeroes_the_entire_last_file_page_and_anonymous_bss() {
@@ -167,6 +168,20 @@ fn maps_unordered_non_overlapping_loads() {
 }
 
 #[test]
+fn records_the_file_bytes_of_executable_segments_as_code() {
+    let page = fspy_nostd::param::page_size();
+    let mut bytes = std::vec![0; 3 * page];
+    write_header(&mut bytes, 3, 0x200);
+    // A writable segment above two executable ones, listed between them.
+    load(&mut bytes, 0, page, 0x80, page, abi::PF_R | abi::PF_X, page);
+    load(&mut bytes, 1, 2 * page, 0x40, 0x40, abi::PF_R | abi::PF_W, page);
+    load(&mut bytes, 2, 0, 0x300, 0x300, abi::PF_R | abi::PF_X, page);
+    let image = map_bytes(&bytes);
+    // Only file bytes count, as in the kernel's exec.
+    assert_eq!(image.code, image.bias..image.bias + page + 0x80);
+}
+
+#[test]
 fn accepts_page_congruent_segment_incongruent_with_large_p_align() {
     let page = fspy_nostd::param::page_size();
     let mut bytes = std::vec![0; 3 * page];
@@ -202,32 +217,6 @@ fn rejects_overlapping_load_segments() {
     map_bytes(&bytes);
 }
 
-#[test]
-fn reports_no_interpreter_when_pt_interp_is_absent() {
-    let page = fspy_nostd::param::page_size();
-    let file = File::new(open_bytes(&fixture(page, 0x180, abi::PF_R | abi::PF_W)));
-    assert!(file.interpreter().is_none());
-}
-
-#[test]
-fn accepts_pt_interp_padded_with_extra_nuls() {
-    let file = File::new(open_bytes(&interp_image(b"ld.so\0\0\0")));
-    let path = file.interpreter().unwrap();
-    assert_eq!(path.as_units(), b"ld.so");
-}
-
-#[test]
-#[should_panic(expected = "unterminated PT_INTERP")]
-fn rejects_unterminated_pt_interp() {
-    let _ = File::new(open_bytes(&interp_image(b"ld.so"))).interpreter();
-}
-
-#[test]
-#[should_panic(expected = "empty PT_INTERP path")]
-fn rejects_empty_pt_interp() {
-    let _ = File::new(open_bytes(&interp_image(b"\0\0\0"))).interpreter();
-}
-
 fn fixture(page: usize, memory_size: usize, flags: u32) -> std::vec::Vec<u8> {
     let mut bytes = std::vec![0xa5; 3 * page];
     write_header(&mut bytes, 2, 0x200);
@@ -260,25 +249,6 @@ impl Phdr {
         out[40..48].copy_from_slice(&self.p_memsz.to_le_bytes());
         out[48..56].copy_from_slice(&self.p_align.to_le_bytes());
     }
-}
-
-fn interp_image(path: &[u8]) -> std::vec::Vec<u8> {
-    let start = EHDR_SIZE + PHDR_SIZE;
-    let mut bytes = std::vec![0; start + path.len()];
-    write_header(&mut bytes, 1, 0);
-    let len = u64::try_from(path.len()).unwrap();
-    Phdr {
-        p_type: abi::PT_INTERP,
-        p_flags: 0,
-        p_offset: u64::try_from(start).unwrap(),
-        p_vaddr: 0,
-        p_filesz: len,
-        p_memsz: len,
-        p_align: 1,
-    }
-    .write_to(&mut bytes, 0);
-    bytes[start..start + path.len()].copy_from_slice(path);
-    bytes
 }
 
 fn write_header(bytes: &mut [u8], phnum: u16, entry: u64) {
@@ -318,7 +288,7 @@ fn load(
 }
 
 fn map_bytes(bytes: &[u8]) -> Image {
-    File::new(open_bytes(bytes)).map(fspy_nostd::param::page_size())
+    File::new(open_bytes(bytes), std::alloc::Global).map(fspy_nostd::param::page_size())
 }
 
 fn open_bytes(bytes: &[u8]) -> OwnedFd {

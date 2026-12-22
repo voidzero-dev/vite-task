@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "program": {
+      "command": "./program",
+      "cache": true
+    }
+  }
+}

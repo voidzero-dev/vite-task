@@ -223,7 +223,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Client, Error,
+        Client, Error, TlsConfig,
         test_server::{contains, no_request_waiting, serve_once},
     };
 
@@ -259,9 +259,13 @@ mod tests {
                 vt_str::format!("http://{}/token?api-version=2.0", token.local_addr().unwrap());
             let auth = Arc::new(GithubOidc::new(&request_url, "request-token", AUDIENCE));
             let endpoint = vt_str::format!("http://{}/projects/test", cache.local_addr().unwrap());
-            let client =
-                Client::new(&endpoint, Arc::clone(&auth) as Arc<dyn Auth>, HeaderMap::new())
-                    .unwrap();
+            let client = Client::new(
+                &endpoint,
+                Arc::clone(&auth) as Arc<dyn Auth>,
+                HeaderMap::new(),
+                &TlsConfig::default(),
+            )
+            .unwrap();
             Self { token: Arc::new(token), cache: Arc::new(cache), auth, client }
         }
 
@@ -455,7 +459,9 @@ mod tests {
         // Nothing can listen on port 0.
         let auth = GithubOidc::new("http://127.0.0.1:0/token", "request-token", AUDIENCE);
         let endpoint = vt_str::format!("http://{}/projects/test", cache.local_addr().unwrap());
-        let client = Client::new(&endpoint, Arc::new(auth), HeaderMap::new()).unwrap();
+        let client =
+            Client::new(&endpoint, Arc::new(auth), HeaderMap::new(), &TlsConfig::default())
+                .unwrap();
 
         let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
         let messages = messages(&error);
@@ -486,7 +492,9 @@ mod tests {
             let cache = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
             let auth = GithubOidc::new(request_url, request_token, AUDIENCE);
             let endpoint = vt_str::format!("http://{}/projects/test", cache.local_addr().unwrap());
-            let client = Client::new(&endpoint, Arc::new(auth), HeaderMap::new()).unwrap();
+            let client =
+                Client::new(&endpoint, Arc::new(auth), HeaderMap::new(), &TlsConfig::default())
+                    .unwrap();
 
             let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
             assert_eq!(messages(&error)[..2], ["failed to authenticate", message]);

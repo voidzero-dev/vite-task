@@ -67,8 +67,8 @@ jobs:
       # --locked: verify Cargo.lock is up to date (replaces the removed `cargo check --locked`)
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: |
-          cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher --target x86_64-unknown-none -- -D warnings
-          cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher --target aarch64-unknown-none-softfloat -- -D warnings
+          cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher -p fspy_preload_linux --target x86_64-unknown-none -- -D warnings
+          cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher -p fspy_preload_linux --target aarch64-unknown-none-softfloat -- -D warnings
 
   # fspy builds only on Windows, macOS, and Linux, but vp must still build
   # without it on other platforms. Cross-building `vt_bin` for FreeBSD catches
@@ -173,10 +173,9 @@ jobs:
             pnpm --filter vite-task-tools rebuild --pending
           fi
 
-      - name: Install Chromium system dependencies
-        if: env.TEST_TARGET == 'x86_64-unknown-linux-gnu'
-        run: pnpm --filter vite-task-tools exec playwright install-deps chromium
-
+      # The Linux runner image already has every library Playwright's Chromium and
+      # Firefox need, so don't run `playwright install-deps` here: it downloads
+      # 97 MB from an Ubuntu mirror that is often slow, taking up to 17 minutes.
       - name: Run ignored tests
         run: $TEST_CARGO_CMD test --target $TEST_BUILD_TARGET -- --ignored
 
@@ -266,16 +265,6 @@ jobs:
           # `export RUSTFLAGS="";` — actually remove it so it cannot shadow the
           # target-specific rustflags set above.
           unset RUSTFLAGS
-          if [[ "$WINDOWS_TARGET" == "aarch64-pc-windows-msvc" ]]; then
-            # ring's build script switches from clang-cl to plain clang on
-            # Windows ARM64, which rejects clang-cl's `/imsvc`. Using plain
-            # clang for C with `-idirafter` keeps MSVC SDK headers after
-            # Clang's builtin headers (so `arm64_neon.h` resolves to Clang's
-            # intrinsics for zstd-sys) while keeping `CXX` as `clang-cl` for
-            # Detours.
-            export CC_aarch64_pc_windows_msvc="clang"
-            export CFLAGS_aarch64_pc_windows_msvc="${CFLAGS_aarch64_pc_windows_msvc//\/imsvc/-idirafter}"
-          fi
           cargo nextest archive --workspace --target "$WINDOWS_TARGET" --archive-file "windows-${WINDOWS_ARCH}-tests.tar.zst"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -357,10 +346,10 @@ jobs:
         if: matrix.mode == 'ignored'
         run: |
           if [[ "$WINDOWS_ARCH" == "arm64" ]]; then
-            # Playwright has no Windows ARM64 Chromium build (it would download
-            # x64); `vitest_browser_cache` uses pre-installed native ARM64
-            # Microsoft Edge on Windows ARM64, so skip downloading an unusable
-            # browser binary.
+            # Playwright has no Windows ARM64 Chromium or Firefox build (it
+            # would download x64); `vitest_browser_cache` uses pre-installed
+            # native ARM64 Microsoft Edge and Firefox on Windows ARM64, so skip
+            # downloading unusable browser binaries.
             export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
           fi
           pnpm --filter vite-task-tools rebuild --pending
@@ -414,8 +403,9 @@ jobs:
       # On musl, concurrent PTY operations can trigger SIGSEGV in musl internals.
       # Run test threads sequentially to avoid the race.
       RUST_TEST_THREADS: 1
-      # Playwright's bundled Chromium does not support musl. The browser fixture
-      # is filtered out there, so avoid downloading an unusable glibc binary.
+      # Playwright's bundled Chromium and Firefox do not support musl. The
+      # browser cases are filtered out there, so avoid downloading unusable
+      # glibc binaries.
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
     steps:
       - name: Install Alpine dependencies
@@ -449,6 +439,12 @@ jobs:
 
       - uses: oxc-project/setup-node@f46a72f95efdc55273fcd042d61c84e723b2892c # v1.4.1
 
+      # setup-node installs with --ignore-scripts, which leaves a placeholder
+      # in place of Bun's binary. Rebuild only Bun: Deno's postinstall throws
+      # on musl, where Deno has no build.
+      - name: Install Bun
+        run: pnpm --filter vite-task-tools rebuild bun
+
       - name: Run ignored tests
         run: cargo test -- --ignored
 
@@ -473,9 +469,7 @@ jobs:
       - run: cargo autoinherit && git diff --exit-code
       - run: cargo shear --deny-warnings
       - run: cargo fmt --check
-      # --exclude fspy_benchmark: documenting it would build its musl artifact
-      # dependency, which needs a rust-std this job otherwise has no use for.
-      - run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --exclude fspy_benchmark --no-deps --document-private-items
+      - run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --document-private-items
 
       - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
         with:

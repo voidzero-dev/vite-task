@@ -1,0 +1,29 @@
+// run a#where-prefix
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/packages/a",
+        "where-prefix"
+      ],
+      "node": {
+        "items": [
+          {
+            "kind": {
+              "Leaf": {
+                "Spawn": {
+                  "spawn_command": {
+                    "spawn_envs": {
+                      "PWD": "/custom"
+                    },
+                    "cwd": "<workspace>/packages/a"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

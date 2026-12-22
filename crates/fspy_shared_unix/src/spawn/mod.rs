@@ -1,27 +1,24 @@
-#[cfg(target_os = "linux")]
-#[path = "./linux/mod.rs"]
-mod os_specific;
-
-#[cfg(target_os = "macos")]
 #[path = "./macos.rs"]
 mod os_specific;
 
+mod env;
+
 use std::{
+    alloc::Allocator,
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Component, Path},
 };
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
+use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
-#[cfg(target_os = "macos")]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;
-pub use os_specific::PreExec;
 
-use crate::{
-    exec::{Exec, ExecResolveConfig},
-    payload::EncodedPayload,
-};
+use crate::payload::EncodedPayload;
+
+const fn to_nix(errno: fspy_nostd::Error) -> nix::Error {
+    nix::Error::from_raw(errno.raw_os_error())
+}
 
 /// Makes the relative `path` absolute against the current directory, as
 /// [`std::path::absolute`] does, but in `allocator` rather than libc's heap:
@@ -44,9 +41,7 @@ pub(crate) fn absolute<A: Allocator>(path: &Path, allocator: A) -> nix::Result<V
     if path.as_os_str().is_empty() {
         return Err(nix::Error::EINVAL);
     }
-    let mut absolute = fspy_nostd_alloc::fs::getcwd(allocator)
-        .map_err(|errno| nix::Error::from_raw(errno.raw_os_error()))?
-        .into_units();
+    let mut absolute = fspy_nostd_alloc::fs::getcwd(allocator).map_err(to_nix)?.into_units();
     // A relative path's only `.` component is a leading one, which
     // `std::path::absolute` drops.
     for component in path.components().filter(|component| *component != Component::CurDir) {
@@ -65,7 +60,7 @@ pub(crate) fn absolute<A: Allocator>(path: &Path, allocator: A) -> nix::Result<V
 /// Handles exec command resolution and injection
 ///
 /// Resolves the program path and prepares the command for execution with
-/// appropriate environment variables and hooks.
+/// the environment variables that inject the preload library.
 ///
 /// # Errors
 ///
@@ -82,7 +77,7 @@ pub fn handle_exec<A: Allocator + Clone>(
     config: ExecResolveConfig,
     encoded_payload: &EncodedPayload,
     mut on_path_read: impl FnMut(&Path),
-) -> nix::Result<Option<PreExec>> {
+) -> nix::Result<()> {
     let allocator = command.allocator().clone();
     let mut on_path_read = |path: &Path| {
         if path.is_absolute() {
@@ -93,17 +88,19 @@ pub fn handle_exec<A: Allocator + Clone>(
         }
     };
 
-    command.resolve(&mut on_path_read, config)?;
-    on_path_read(Path::new(OsStr::from_bytes(&command.program)));
+    // The real exec that follows opens the program itself.
+    drop(
+        command
+            .resolve(|path| on_path_read(Path::new(OsStr::from_bytes(path))), config)
+            .map_err(to_nix)?,
+    );
 
     os_specific::handle_exec(command, encoded_payload)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::ffi::OsStrExt, path::Path};
-
-    use allocator_api2::alloc::Global;
+    use std::{alloc::Global, os::unix::ffi::OsStrExt, path::Path};
 
     use super::absolute;
 

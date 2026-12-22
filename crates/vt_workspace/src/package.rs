@@ -2,6 +2,8 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use vt_str::Str;
 
+use crate::WorkspaceCatalogs;
+
 #[derive(Copy, Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DependencyType {
@@ -44,16 +46,20 @@ impl std::fmt::Debug for PackageJson {
 }
 
 impl PackageJson {
-    pub fn get_workspace_dependencies(
-        &self,
-    ) -> impl Iterator<Item = (Str, DependencyType)> + use<'_> {
+    pub(crate) fn get_workspace_dependencies<'a>(
+        &'a self,
+        catalogs: &'a WorkspaceCatalogs,
+    ) -> impl Iterator<Item = (Str, DependencyType)> + use<'a> {
         self.dependencies
             .iter()
             .map(|entry| (entry, DependencyType::Normal))
             .chain(self.dev_dependencies.iter().map(|entry| (entry, DependencyType::Dev)))
             .chain(self.peer_dependencies.iter().map(|entry| (entry, DependencyType::Peer)))
-            .filter_map(|((key, value), dep_type)| {
-                let Some(workspace_version) = value.strip_prefix("workspace:") else {
+            .filter_map(move |((key, value), dep_type)| {
+                let Some(workspace_version) = value
+                    .strip_prefix("workspace:")
+                    .or_else(|| catalogs.resolve(key, value)?.strip_prefix("workspace:"))
+                else {
                     // TODO: support link-workspace-packages: https://pnpm.io/workspaces#workspace-protocol-workspace)
                     return None;
                 };

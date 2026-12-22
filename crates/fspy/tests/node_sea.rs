@@ -83,10 +83,7 @@ async fn node_sea() -> anyhow::Result<()> {
 
     let mut command = fspy::Command::new(&sea);
     command.arg(&input);
-    let termination =
-        command.spawn(tokio_util::sync::CancellationToken::new()).await?.wait_handle.await?;
-    assert!(termination.status.success(), "{:?}", termination.status);
-    let accesses = termination.path_accesses.expect("the test region holds every record");
+    let accesses = test_utils::track(command).await?;
     assert_contains(&accesses, &input, PathAccess::Read);
     Ok(())
 }

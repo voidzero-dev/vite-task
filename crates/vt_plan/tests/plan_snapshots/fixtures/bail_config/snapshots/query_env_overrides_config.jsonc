@@ -1,0 +1,11 @@
+// run build
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "build"
+      ]
+    }
+  ]
+}

@@ -69,6 +69,12 @@ impl BorrowedFd<'_> {
     }
 }
 
+impl fmt::Debug for BorrowedFd<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BorrowedFd").field(&self.fd).finish()
+    }
+}
+
 /// Writes UTF-8 directly, retrying interrupted and partial writes.
 ///
 /// Zero progress and other write errors return [`fmt::Error`]. Output may
@@ -95,12 +101,14 @@ fn write_all(mut bytes: &[u8], mut write: impl FnMut(&[u8]) -> Result<usize>) ->
 }
 
 impl OwnedFd {
-    /// Takes ownership of a raw descriptor returned by the operating system.
+    /// Takes ownership of a raw descriptor, such as one returned by the
+    /// operating system or inherited across `execve`.
     ///
     /// # Safety
     ///
     /// `fd` must be a valid, uniquely owned descriptor that may be closed.
-    pub(crate) const unsafe fn from_raw_fd(fd: RawFd) -> Self {
+    #[must_use]
+    pub const unsafe fn from_raw_fd(fd: RawFd) -> Self {
         debug_assert!(fd >= 0);
         Self { fd }
     }

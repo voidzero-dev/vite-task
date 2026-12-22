@@ -1,39 +1,29 @@
 use std::{
-    ffi::{CStr, OsString, c_char},
+    alloc::Global,
+    ffi::{CStr, c_char},
     io,
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        io::{AsRawHandle, BorrowedHandle},
-    },
-    path::PathBuf,
+    os::windows::ffi::OsStrExt,
     sync::Arc,
 };
 
-use allocator_api2::alloc::Global;
+use fspy_artifact::{Artifact, artifact};
 use fspy_detours_sys::{
     DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,
 };
 use fspy_nostd_alloc::query_process_image_name_in;
 use fspy_shared::{
-    ipc::{AccessReceiver, PathAccess, access_channel},
+    ipc::{AccessSender, IpcStr, TrackingLoss},
     windows::{PAYLOAD_ID, Payload, unsupported_process_machine},
 };
-use futures_util::FutureExt;
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};
-use tokio_util::sync::CancellationToken;
-use vt_materialized_artifact::{Artifact, artifact};
+use tokio::process::Child;
 use winapi::{
     shared::{minwindef::TRUE, ntdef::NT_SUCCESS},
     um::winbase::CREATE_SUSPENDED,
 };
 use winsafe::co::{CP, WC};
 
-use crate::{
-    ChildTermination, TrackedChild,
-    command::Command,
-    error::{SpawnError, TrackingIncomplete},
-    ipc::ChannelAccesses,
-};
+use crate::{Tracker, command::Command, error::SpawnError};
 
 /// Returns whether the current process is already traced by an outer fspy
 /// session via Detours payload injection.
@@ -42,32 +32,8 @@ pub fn is_traced_by_outer_fspy() -> bool {
     unsafe { !DetourFindPayloadEx(&PAYLOAD_ID, std::ptr::null_mut()).is_null() }
 }
 
-enum TrackingState {
-    Channel(AccessReceiver<Global>),
-    Lost(TrackingIncomplete),
-}
-
 const INTERPOSE_CDYLIB: Artifact =
     artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_WINDOWS");
-
-pub struct PathAccessIterable {
-    ipc_accesses: ChannelAccesses,
-}
-
-impl PathAccessIterable {
-    /// Iterates over the path accesses in the order they were made.
-    ///
-    /// Accesses made at the same time by different threads or processes
-    /// appear in an unspecified order relative to each other.
-    pub fn iter(&self) -> impl Iterator<Item = PathAccess<'_>> {
-        self.ipc_accesses.iter_path_accesses()
-    }
-}
-
-// pub struct TracedProcess {
-//     pub child: Child,
-//     pub path_access_stream: PathAccessIter,
-// }
 
 #[derive(Debug, Clone)]
 pub struct SpyImpl {
@@ -76,9 +42,9 @@ pub struct SpyImpl {
 
 impl SpyImpl {
     /// Initialize the fs access spy by writing the interpose DLL on disk, in the
-    /// current user's own `vp_run` folder in the system temp dir.
+    /// current user's own `fspy` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
-        let dll_path = INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("vp_run")?;
+        let dll_path = INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("fspy")?;
 
         let wide_dll_path = dll_path.as_os_str().encode_wide().collect::<Vec<u16>>();
         let mut ansi_dll_path =
@@ -95,17 +61,10 @@ impl SpyImpl {
 
     pub(crate) fn spawn(
         &self,
-        command: Command,
-        cancellation_token: CancellationToken,
-    ) -> std::future::Ready<Result<TrackedChild, SpawnError>> {
-        std::future::ready(self.spawn_inner(command, cancellation_token))
-    }
-
-    fn spawn_inner(
-        &self,
         mut command: Command,
-        cancellation_token: CancellationToken,
-    ) -> Result<TrackedChild, SpawnError> {
+        tracker: Tracker,
+        sender: AccessSender,
+    ) -> Result<(Child, Tracker), SpawnError> {
         let ansi_dll_path_with_nul = &self.ansi_dll_path_with_nul;
         command.env("FSPY", "1");
 
@@ -114,36 +73,30 @@ impl SpyImpl {
         let mut child = command.spawn().map_err(SpawnError::OsSpawn)?;
 
         let preparation = (|| {
-            // Duplicate the process handle before the child is moved into the background
-            // task so it stays valid after Tokio closes its copy when the process exits.
-            // SAFETY: the child owns this handle and is not waited on during this borrow.
-            let process = unsafe { BorrowedHandle::borrow_raw(child.raw_handle().unwrap()) };
-            let process_handle = process.try_clone_to_owned().map_err(SpawnError::OsSpawn)?;
-            let raw_process = process_handle.as_raw_handle().cast::<winapi::ctypes::c_void>();
-            // SAFETY: `process_handle` owns this valid process handle for the
-            // duration of the closure.
-            let borrowed_process =
-                unsafe { fspy_nostd::BorrowedHandle::borrow_raw(process_handle.as_raw_handle()) };
+            let raw_process =
+                child.raw_handle().expect("a child that was just spawned has a process handle");
+            // SAFETY: the child owns this valid process handle, and nothing
+            // waits on the child while it is borrowed here.
+            let borrowed_process = unsafe { fspy_nostd::BorrowedHandle::borrow_raw(raw_process) };
+            let raw_process = raw_process.cast::<winapi::ctypes::c_void>();
 
             // Skip DLL injection when the spawned process uses a different
             // architecture (e.g. a 32-bit x86 binary on 64-bit Windows):
-            // resume it untracked and mark tracking incomplete instead of
-            // failing the spawn.
-            let tracking = if let Some(machine) = unsupported_process_machine(borrowed_process) {
+            // resume it untracked instead of failing the spawn, reporting the
+            // loss in the channel first, as the preload DLL does for the
+            // processes it spawns.
+            if let Some(machine) = unsupported_process_machine(borrowed_process) {
                 let program = query_process_image_name_in(borrowed_process, Global)
                     .ok()
                     .filter(|path| !path.as_units().is_empty())
-                    .map(|path| PathBuf::from(OsString::from_wide(path.as_units())));
-                TrackingState::Lost(TrackingIncomplete::UnsupportedProcessArchitecture {
-                    program,
+                    .and_then(|path| IpcStr::from_wide_in(path.as_units(), Global).ok());
+                sender.report_loss(&TrackingLoss::UnsupportedProcessArchitecture {
+                    program: program.as_deref(),
                     machine,
-                })
+                });
             } else {
-                let receiver = access_channel(crate::ipc::shm_capacity(), Global)
-                    .map_err(SpawnError::ChannelCreation)?;
-
                 let payload = Payload {
-                    channel_conf: receiver.conf(),
+                    channel_conf: tracker.conf(),
                     ansi_dll_path_with_nul: ansi_dll_path_with_nul.to_bytes(),
                 };
                 let payload_bytes = wincode::serialize(&payload).unwrap();
@@ -171,11 +124,9 @@ impl SpyImpl {
                 if success != TRUE {
                     return Err(SpawnError::Injection(io::Error::last_os_error()));
                 }
+            }
 
-                TrackingState::Channel(receiver)
-            };
-
-            // Resume using the process handle, without the nightly main-thread handle API.
+            // Resume using the process handle: tokio's `Child` does not expose the main thread handle.
             // SAFETY: raw_process is a valid child process handle with PROCESS_SUSPEND_RESUME access.
             let status = unsafe { NtResumeProcess(raw_process) };
             if !NT_SUCCESS(status) {
@@ -187,41 +138,15 @@ impl SpyImpl {
                 )));
             }
 
-            Ok((process_handle, tracking))
+            Ok(())
         })();
+        drop(sender);
 
-        let (process_handle, tracking) = preparation.inspect_err(|_| {
+        if let Err(err) = preparation {
             // Do not leave a suspended process behind if tracking initialization fails.
             let _ = child.start_kill();
-        })?;
-
-        Ok(TrackedChild {
-            stdin: child.stdin.take(),
-            stdout: child.stdout.take(),
-            stderr: child.stderr.take(),
-            process_handle,
-            // Keep polling for the child to exit in the background even if `wait_handle` is not awaited,
-            // because we need to stop the supervisor and close the channel as soon as the child exits.
-            wait_handle: tokio::spawn(async move {
-                let status = tokio::select! {
-                    status = child.wait() => status?,
-                    () = cancellation_token.cancelled() => {
-                        child.start_kill()?;
-                        child.wait().await?
-                    }
-                };
-                // Close the ipc channel after the child has exited.
-                // We are not interested in path accesses from descendants after the main child has exited.
-                let path_accesses = match tracking {
-                    TrackingState::Channel(receiver) => ChannelAccesses::try_from(receiver)
-                        .map(|ipc_accesses| PathAccessIterable { ipc_accesses }),
-                    TrackingState::Lost(loss) => Err(loss),
-                };
-
-                io::Result::Ok(ChildTermination { status, path_accesses })
-            })
-            .map(|f| f?) // flatten JoinError and io::Result
-            .boxed(),
-        })
+            return Err(err);
+        }
+        Ok((child, tracker))
     }
 }

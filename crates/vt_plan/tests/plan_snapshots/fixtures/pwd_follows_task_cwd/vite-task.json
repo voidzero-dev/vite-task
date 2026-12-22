@@ -1,0 +1,8 @@
+{
+  "cache": true,
+  "tasks": {
+    "where-root": {
+      "command": "vtt print-env PWD"
+    }
+  }
+}

@@ -8,8 +8,7 @@ publish = false
 doctest = false
 
 [dependencies]
-allocator-api2 = { workspace = true, features = ["alloc"] }
-bump-scope = { workspace = true, features = ["allocator-api2-02"] }
+bump-scope = { workspace = true }
 fspy_nostd = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]

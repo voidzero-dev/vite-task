@@ -1,9 +1,6 @@
-use core::{ptr, ptr::NonNull, slice};
+use core::{ptr, ptr::NonNull};
 
-use fspy_nostd::{
-    BorrowedFd,
-    mm::{self, MapFlags, ProtFlags},
-};
+use fspy_nostd::mm::{self, MapFlags, ProtFlags};
 
 pub const fn add(left: usize, right: usize) -> usize {
     left.checked_add(right).expect("ELF address overflow")
@@ -23,7 +20,7 @@ pub fn word(value: u64) -> usize {
     usize::try_from(value).expect("ELF value exceeds native word")
 }
 
-/// An owned address range: a parsing view, image reservation, or new stack.
+/// An owned address range: an image reservation or a new stack.
 ///
 /// Drop releases the range during loading or unwinding. Retain hands its
 /// lifetime to the target; the kernel reclaims it on a later exec or exit.
@@ -72,18 +69,6 @@ impl Mapping {
         mapping
     }
 
-    pub fn file(fd: BorrowedFd<'_>, len: usize) -> Self {
-        Self::check_len(len);
-        // One contiguous view makes file-offset parsing possible. This is
-        // separate from the segments mapped at their final execution addresses.
-        // SAFETY: private read-only view at a kernel-selected address. The
-        // exec_elf contract keeps the file unchanged while this view is used.
-        let ptr =
-            unsafe { mm::mmap(ptr::null_mut(), len, ProtFlags::READ, MapFlags::PRIVATE, fd, 0) }
-                .expect("cannot map ELF metadata");
-        Self::new(ptr.cast(), len)
-    }
-
     fn check_len(len: usize) {
         assert!(len != 0 && isize::try_from(len).is_ok(), "invalid mapping length");
     }
@@ -96,13 +81,6 @@ impl Mapping {
             panic!("mapping returned address zero");
         };
         Self { ptr, len }
-    }
-
-    /// Only called on immutable, fully readable file mappings.
-    pub const unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: caller establishes readability; length and non-nullness
-        // were checked when creating the mapping.
-        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     pub const fn retain(self) {

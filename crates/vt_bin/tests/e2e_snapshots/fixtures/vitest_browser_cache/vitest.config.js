@@ -6,13 +6,51 @@ class NoTestSummaryReporter extends DefaultReporter {
   reportTestSummary() {}
 }
 
-// Playwright does not ship a Windows ARM64 Chromium build (it downloads x64
-// `chrome-headless-shell-win64`), which a native ARM64 preload DLL cannot
-// inject into. Use pre-installed native ARM64 Microsoft Edge instead.
-const playwrightOptions =
-  process.platform === 'win32' && process.arch === 'arm64'
-    ? { launchOptions: { channel: 'msedge' } }
-    : undefined;
+// Keep each browser's own sandbox on, as an unmodified browser runs: on Linux
+// each adds seccomp filters of its own, which trap syscalls into the
+// browser's `SIGSYS` handlers.
+//
+// Playwright launches Chromium with `--no-sandbox` unless `chromiumSandbox`
+// is set. Firefox's content sandbox is on by default; set its level anyway,
+// to Firefox's default on each platform.
+//
+// Playwright has no Windows ARM64 build of Chromium or Firefox (it downloads
+// x64 ones), which a native ARM64 preload DLL cannot inject into. Use the
+// pre-installed native ARM64 Microsoft Edge and Firefox instead; Playwright
+// drives an installed Firefox over WebDriver BiDi.
+const windowsArm64 = process.platform === 'win32' && process.arch === 'arm64';
+
+const chromium = playwright({
+  launchOptions: {
+    chromiumSandbox: true,
+    ...(windowsArm64 ? { channel: 'msedge' } : {}),
+  },
+});
+
+const firefoxSandboxLevel = { linux: 6, darwin: 3, win32: 9 }[process.platform];
+// Work around a Windows-only shutdown deadlock in Playwright's bundled Firefox:
+// `StartupOSIntegration.onStartupIdle` -> `CustomIconManager` ->
+// `SelectableProfileService` can re-initialize `ProfilesDatastoreService`
+// during `profile-change-teardown`, leaking an unclosed `<storeID>.sqlite`
+// `AsyncShutdown` blocker when a short test exits soon after launch.
+// An invalid path segment in `toolkit.profiles.storeID` makes `PathUtils.join`
+// fail cleanly before `Sqlite.openConnection` runs; disabling Nimbus's
+// datastore integration keeps Nimbus from touching the uninitialized service.
+const firefoxUserPrefs = {
+  'security.sandbox.content.level': firefoxSandboxLevel,
+  ...(process.platform === 'win32'
+    ? {
+        'nimbus.profilesdatastoreservice.enabled': false,
+        'toolkit.profiles.storeID': 'disabled/store',
+      }
+    : {}),
+};
+const firefox = playwright({
+  launchOptions: {
+    firefoxUserPrefs,
+    ...(windowsArm64 ? { channel: 'moz-firefox' } : {}),
+  },
+});
 
 export default defineConfig({
   plugins: [
@@ -42,8 +80,11 @@ export default defineConfig({
     browser: {
       enabled: true,
       headless: true,
-      provider: playwright(playwrightOptions),
-      instances: [{ browser: 'chromium' }],
+      // Each task picks one instance with `--browser`.
+      instances: [
+        { browser: 'chromium', provider: chromium },
+        { browser: 'firefox', provider: firefox },
+      ],
     },
   },
 });

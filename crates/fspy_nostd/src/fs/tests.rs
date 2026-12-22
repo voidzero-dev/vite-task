@@ -60,3 +60,43 @@ fn readlinkat_returns_the_initialized_target() {
 
     assert_eq!(target, std::fs::read_link("/proc/self/exe").unwrap().as_os_str().as_bytes());
 }
+
+#[test]
+fn faccessat_checks_execute_permission() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"").unwrap();
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is NUL-terminated and lives for the calls.
+    let c_path = unsafe { crate::CStr::<crate::Thin>::from_ptr(c_path.as_ptr().cast()) };
+
+    assert_eq!(super::faccessat(crate::CWD, c_path, super::AccessFlags::empty()), Ok(()));
+    assert_eq!(super::faccessat(crate::CWD, c_path, super::AccessFlags::X_OK), Err(Error::ACCES));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(super::faccessat(crate::CWD, c_path, super::AccessFlags::X_OK), Ok(()));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fgetattrlist_user_access_reports_exec_permission() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"").unwrap();
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let fd = super::openat(
+        crate::CWD,
+        crate::CStr::<crate::Fat>::from_units_with_nul(c_path.as_bytes_with_nul()).unwrap(),
+        super::OFlags::RDONLY,
+        super::Mode::empty(),
+    )
+    .unwrap();
+    for (mode, executable) in [(0o755, true), (0o644, false)] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let access = super::fgetattrlist_user_access(fd.as_fd()).unwrap();
+        assert_eq!(access.contains(super::AccessFlags::X_OK), executable, "{mode:o}");
+    }
+}

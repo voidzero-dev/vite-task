@@ -44,10 +44,10 @@ async fn track_oxlint(dir: &std::path::Path, args: &[&str]) -> anyhow::Result<Pa
 
     command.args(args).envs(vars_os()).env("PATH", new_path).current_dir(dir);
 
-    let child = command.spawn(tokio_util::sync::CancellationToken::new()).await?;
-    let termination = child.wait_handle.await?;
+    let (mut child, tracker) = command.spawn()?;
     // oxlint may return non-zero if it finds lint errors, that's OK
-    Ok(termination.path_accesses.expect("the test region holds every record"))
+    child.wait().await?;
+    Ok(tracker.finish()?)
 }
 
 #[test(tokio::test)]
@@ -84,6 +84,10 @@ async fn oxlint_reads_directory() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Skipped on musl: type-aware linting needs `oxlint-tsgolint`, which has no
+// musl build. Since 7.1.2000 its linux-x64 binary needs glibc's dynamic
+// loader: https://github.com/oxc-project/tsgolint/issues/1625
+#[cfg(not(target_env = "musl"))]
 #[test(tokio::test)]
 #[ignore = "requires `pnpm install` (workspace root)"]
 async fn oxlint_type_aware() -> anyhow::Result<()> {
@@ -105,9 +109,7 @@ declare const _foo: Foo;
     let accesses = track_oxlint(&tmpdir_path, &[""]).await?;
     let access_to_types_ts = accesses.iter().find(|access| {
         access.paths().any(|path| {
-            path.strip_path_prefix(&tmpdir_path, |result| {
-                result.is_ok_and(|p| p.ends_with("types.ts"))
-            })
+            path.to_path().strip_prefix(&tmpdir_path).is_ok_and(|p| p.ends_with("types.ts"))
         })
     });
     assert_eq!(access_to_types_ts, None, "oxlint should not read types.ts without --type-aware");
