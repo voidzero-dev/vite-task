@@ -1,10 +1,10 @@
 [[e2e]]
 name = "codex_sandbox_in_task"
 comment = """
-The task runs a command in Codex CLI's sandbox. On Linux without a system `bwrap`, Codex opens the `bwrap` it bundles, checks its digest, and execs the open file through `/proc/self/fd/<n>`.
+The task runs a command in Codex CLI's sandbox. On Linux without a system `bwrap`, Codex opens the `bwrap` it bundles, checks its digest, and execs the open file through `/proc/self/fd/<n>`. The step compares the task with the same command run outside `vt run`, because some machines, such as CI's, forbid the `pivot_root` that `bwrap` then makes.
 """
 # Skipped on musl: CI's Alpine container can't create the user namespace the
 # sandbox needs.
 cfg = 'all(target_os = "linux", target_env = "gnu")'
 ignore = true
-steps = [["vt", "run", "sandboxed"]]
+steps = [["node", "compare.mjs"]]
