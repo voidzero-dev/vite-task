@@ -5,9 +5,6 @@
 //! and deserialize it on the other side as `&IpcStr` to borrow from the
 //! received bytes, or as `Box<IpcStr>` to own the string.
 //! [`IpcStr::to_cow_os_str`] converts it back.
-//!
-//! With the `fspy_nostd` feature, `IpcStr::to_os_c_string_in` converts it to a
-//! NUL-terminated string for system calls.
 
 #![cfg_attr(target_os = "none", no_std)]
 
@@ -265,7 +262,6 @@ impl IpcStr {
     }
 }
 
-/// Conversions to C strings, with the `fspy_nostd` feature.
 #[cfg(feature = "fspy_nostd")]
 impl IpcStr {
     /// Copies the string into a NUL-terminated string allocated in
@@ -273,6 +269,9 @@ impl IpcStr {
     /// UTF-16 code units on Windows.
     ///
     /// Returns [`None`] if the string contains a NUL or the allocation fails.
+    // Hidden because the type it returns comes from `fspy_nostd_alloc`, which
+    // is internal to fspy.
+    #[doc(hidden)]
     #[must_use]
     pub fn to_os_c_string_in<A: Allocator>(&self, allocator: A) -> Option<OsCString<Fat, A>> {
         #[cfg(any(unix, target_os = "none"))]

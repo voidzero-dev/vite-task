@@ -23,8 +23,6 @@ Unix and Windows encode strings differently. Use `IpcStr` between processes on o
 
 Rust 1.100 or later, on Unix or Windows. The crate also builds without `std` for targets whose `target_os` is `none`, where it encodes strings as on Unix.
 
-The optional `fspy_nostd` feature adds `IpcStr::to_os_c_string_in`, which makes a NUL-terminated string to pass to system calls. It supports Linux, macOS and Windows.
-
 ## Stability
 
 This is a support crate for [fspy](https://github.com/voidzero-dev/vite-task/tree/main/crates/fspy), the file access tracker behind `vp run`. Its API may change between releases.
