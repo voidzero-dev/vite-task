@@ -9,10 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use allocator_api2::SliceExt;
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::PathAccess;
+use fspy_shared::ipc::{self, AccessSender, PathAccess};
 use fspy_shared_unix::{
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
@@ -51,27 +50,28 @@ pub struct SpyImpl {
 
 impl SpyImpl {
     /// Initialize the fs access spy by writing the launcher on disk, in the
-    /// current user's own `vp_run` folder in the system temp dir.
+    /// current user's own `fspy` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
-        let launcher_path = LAUNCHER.materialize().executable().at_user_temp_dir("vp_run")?;
+        let launcher_path = LAUNCHER.materialize().executable().at_user_temp_dir("fspy")?;
         // Tracked processes exec the launcher by this path from any directory.
         Ok(Self { launcher_path: std::path::absolute(launcher_path.as_path())? })
     }
 
-    pub(crate) fn spawn(&self, mut command: Command) -> Result<(Child, Tracker), SpawnError> {
-        let tracker = Tracker::new().map_err(SpawnError::ChannelCreation)?;
-
+    pub(crate) fn spawn(
+        &self,
+        mut command: Command,
+        tracker: Tracker,
+        sender: AccessSender,
+    ) -> Result<(Child, Tracker), SpawnError> {
         // Record what resolving the program reads in the run's channel, as
         // the launcher does for the execs it traps.
-        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
         // `Command::spawn` resolved the program in this process's working
         // directory. Make it absolute so the command's working directory,
         // when relative, doesn't apply to it a second time.
         let program = std::path::absolute(Path::new(OsStr::from_bytes(&exec.program)))
             .map_err(SpawnError::OsSpawn)?;
-        exec.program =
-            SliceExt::to_vec_in(program.as_os_str().as_bytes(), allocator_api2::alloc::Global);
+        exec.program = program.as_os_str().as_bytes().to_vec();
         // The kernel names the process after the path it execs, before
         // resolving `#!`.
         let exec_path = c_string(&exec.program)?;
@@ -100,11 +100,14 @@ impl SpyImpl {
             fspy_nostd::BorrowedFd::borrow_raw(cwd.as_ref().map_or(libc::AT_FDCWD, File::as_raw_fd))
         };
         // Fails as `execve` would, since the kernel only execs the launcher:
-        // the launcher could no longer report an error to this spawn.
+        // the launcher could no longer report an error to this spawn. The
+        // launcher opens the program by path again rather than inheriting
+        // this file: clearing its close-on-exec flag in the child only would
+        // take a `pre_exec`, which makes std `fork` instead of `posix_spawn`.
         exec.resolve(
             |path| {
                 let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
-                sender.send(&PathAccess::Read(path.as_path().into()));
+                sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
             },
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),
@@ -113,7 +116,7 @@ impl SpyImpl {
         drop(cwd);
         drop(sender);
 
-        let bump = bumpalo::Bump::new();
+        let bump: bump_scope::Bump = bump_scope::Bump::new();
         let c_program = c_string(&exec.program)?;
         let launch = Launch {
             mode: LaunchMode::Root,
@@ -122,14 +125,8 @@ impl SpyImpl {
             exec_name: ExecName::Path(exec_path.as_c_str().into()),
         }
         .encode_in(&bump);
-        exec.envs.push((
-            SliceExt::to_vec_in(LAUNCH_ENV_NAME, allocator_api2::alloc::Global),
-            Some(SliceExt::to_vec_in(launch, allocator_api2::alloc::Global)),
-        ));
-        exec.program = SliceExt::to_vec_in(
-            self.launcher_path.as_os_str().as_bytes(),
-            allocator_api2::alloc::Global,
-        );
+        exec.envs.push((LAUNCH_ENV_NAME.to_vec(), Some(launch.to_vec())));
+        exec.program = self.launcher_path.as_os_str().as_bytes().to_vec();
         command.set_exec(exec);
         command.env("FSPY", "1");
 

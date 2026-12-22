@@ -1,6 +1,9 @@
-use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
+use alloc::vec::Vec;
+use core::alloc::Allocator;
+
 use bstr::ByteSlice;
 use fspy_nostd::{Error, Result};
+use fspy_nostd_alloc::to_vec_in;
 
 #[derive(Debug, Clone)]
 pub struct Shebang<A: Allocator> {
@@ -14,7 +17,7 @@ const fn is_whitespace(c: u8) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ParseShebangOptions {
-    pub split_arguments: bool, // TODO: recursive
+    pub split_arguments: bool,
     /// How many bytes of the file the kernel reads to find the shebang line.
     pub max_line_len: usize,
     /// Whether the line must end within `max_line_len` bytes.
@@ -61,22 +64,18 @@ impl Default for ParseShebangOptions {
     }
 }
 
-/// Parses the shebang line of the executable at `path` the way the kernel
-/// does, copying the interpreter and arguments into `allocator`.
+/// Parses the shebang line the way the kernel does from `buf`, the first
+/// `options.max_line_len` bytes of the file, or the whole file if it is
+/// shorter, copying the interpreter and arguments into `allocator`.
 ///
 /// Returns `ENOEXEC` where the kernel would refuse the script instead of
 /// running a truncated interpreter path.
 pub fn parse_shebang<A: Allocator + Clone>(
-    mut peek_executable: impl FnMut(&[u8], &mut [u8]) -> Result<usize>,
-    path: &[u8],
+    buf: &[u8],
     options: ParseShebangOptions,
     allocator: A,
 ) -> Result<Option<Shebang<A>>> {
-    let mut buf = Vec::new_in(allocator.clone());
-    buf.resize(options.max_line_len, 0);
-
-    let total_read_size = peek_executable(path, &mut buf)?;
-    let buf = &buf[..total_read_size];
+    let total_read_size = buf.len();
 
     let Some(line) = buf.strip_prefix(b"#!") else {
         return Ok(None);
@@ -112,32 +111,23 @@ pub fn parse_shebang<A: Allocator + Clone>(
     if options.split_arguments {
         arguments.extend(arguments_buf.split(|ch| is_whitespace(*ch)).filter_map(|arg| {
             let arg = arg.trim_ascii();
-            if arg.is_empty() { None } else { Some(SliceExt::to_vec_in(arg, allocator.clone())) }
+            if arg.is_empty() { None } else { Some(to_vec_in(arg, allocator.clone())) }
         }));
     } else if !arguments_buf.is_empty() {
-        arguments.push(SliceExt::to_vec_in(&**arguments_buf, allocator.clone()));
+        arguments.push(to_vec_in(arguments_buf, allocator.clone()));
     }
 
-    Ok(Some(Shebang { interpreter: SliceExt::to_vec_in(interpreter, allocator), arguments }))
+    Ok(Some(Shebang { interpreter: to_vec_in(interpreter, allocator), arguments }))
 }
 
 #[cfg(test)]
 mod tests {
-    use allocator_api2::alloc::Global;
+    use alloc::alloc::Global;
 
     use super::*;
 
     fn parse(content: &[u8], options: ParseShebangOptions) -> Result<Option<Shebang<Global>>> {
-        parse_shebang(
-            |_, buf| {
-                let len = content.len().min(buf.len());
-                buf[..len].copy_from_slice(&content[..len]);
-                Ok(len)
-            },
-            b"/script",
-            options,
-            Global,
-        )
+        parse_shebang(&content[..content.len().min(options.max_line_len)], options, Global)
     }
 
     fn script_with_interpreter_len(len: usize) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
@@ -207,7 +197,7 @@ mod tests {
         let script = [b"#!".as_slice(), &interpreter, b" ", &[b'a'; 100]].concat();
         let shebang = parse(&script, ParseShebangOptions::linux()).unwrap().unwrap();
         assert_eq!(shebang.interpreter, interpreter.as_slice());
-        assert!(shebang.arguments.is_empty());
+        assert_eq!(shebang.arguments, [] as [Vec<u8>; 0]);
     }
 
     #[test]

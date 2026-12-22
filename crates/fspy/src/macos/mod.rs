@@ -1,9 +1,9 @@
 mod macos_artifacts;
 
-use std::io;
+use std::{io, os::unix::ffi::OsStrExt as _};
 
 use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::{IpcStr, PathAccess};
+use fspy_shared::ipc::{self, AccessSender, IpcStr, PathAccess};
 use fspy_shared_unix::{
     payload::{Payload, encode_payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
@@ -33,7 +33,7 @@ pub struct SpyImpl {
 
 impl SpyImpl {
     /// Initialize the fs access spy by writing the preload library on disk, in
-    /// the current user's own `vp_run` folder in the system temp dir.
+    /// the current user's own `fspy` folder in the system temp dir.
     pub fn init() -> io::Result<Self> {
         let preload_path = {
             use fspy_artifact::{Artifact, artifact};
@@ -42,7 +42,7 @@ impl SpyImpl {
                 artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS");
 
             let preload_cdylib_path =
-                PRELOAD_CDYLIB.materialize().suffix(".dylib").at_user_temp_dir("vp_run")?;
+                PRELOAD_CDYLIB.materialize().suffix(".dylib").at_user_temp_dir("fspy")?;
             preload_cdylib_path.as_path().into()
         };
 
@@ -51,21 +51,24 @@ impl SpyImpl {
             bash_path: macos_artifacts::OILS_BINARY
                 .materialize()
                 .executable()
-                .at_user_temp_dir("vp_run")?
+                .at_user_temp_dir("fspy")?
                 .as_path()
                 .into(),
             coreutils_path: macos_artifacts::COREUTILS_BINARY
                 .materialize()
                 .executable()
-                .at_user_temp_dir("vp_run")?
+                .at_user_temp_dir("fspy")?
                 .as_path()
                 .into(),
         })
     }
 
-    pub(crate) fn spawn(&self, mut command: Command) -> Result<(Child, Tracker), SpawnError> {
-        let tracker = Tracker::new().map_err(SpawnError::ChannelCreation)?;
-
+    pub(crate) fn spawn(
+        &self,
+        mut command: Command,
+        tracker: Tracker,
+        sender: AccessSender,
+    ) -> Result<(Child, Tracker), SpawnError> {
         let payload = Payload {
             ipc_channel_conf: tracker.conf(),
             preload_path: &self.preload_path,
@@ -77,19 +80,20 @@ impl SpyImpl {
 
         // Spawn-scoped storage for the encoded payload, freed when this
         // spawn returns.
-        let payload_bump = bumpalo::Bump::new();
+        let payload_bump: bump_scope::Bump = bump_scope::Bump::new();
         let encoded_payload = encode_payload(payload, &payload_bump);
 
         // Record what resolving the program reads in the run's channel, as
         // the preload library does for the execs it intercepts.
-        let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         let mut exec = command.get_exec();
         handle_exec(
             &mut exec,
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled(),
             &encoded_payload,
-            |path| sender.send(&PathAccess::Read(path.into())),
+            |path| {
+                sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
+            },
         )
         .map_err(|err| SpawnError::Injection(err.into()))?;
         drop(sender);

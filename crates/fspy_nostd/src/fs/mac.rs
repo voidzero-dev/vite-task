@@ -13,6 +13,7 @@ pub(super) const O_RDWR: u32 = libc::O_RDWR.cast_unsigned();
 pub(super) const O_CREAT: u32 = libc::O_CREAT.cast_unsigned();
 pub(super) const O_EXCL: u32 = libc::O_EXCL.cast_unsigned();
 pub(super) const O_CLOEXEC: u32 = libc::O_CLOEXEC.cast_unsigned();
+pub(super) const O_NONBLOCK: u32 = libc::O_NONBLOCK.cast_unsigned();
 pub(super) const O_NOFOLLOW: u32 = libc::O_NOFOLLOW.cast_unsigned();
 pub(super) const AT_REMOVEDIR: u32 = libc::AT_REMOVEDIR.cast_unsigned();
 pub(super) const X_OK: u32 = libc::X_OK.cast_unsigned();
@@ -77,7 +78,7 @@ pub(super) fn fstat(fd: BorrowedFd<'_>) -> Result<Stat> {
     }
     // SAFETY: a successful `fstat` initialized the complete structure.
     let raw = unsafe { raw.assume_init() };
-    Ok(Stat { st_size: raw.st_size })
+    Ok(Stat { st_size: raw.st_size, is_file: raw.st_mode & libc::S_IFMT == libc::S_IFREG })
 }
 
 pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
@@ -88,6 +89,51 @@ pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Gets the caller's access to the file open at `fd`.
+///
+/// This is `fgetattrlist` with `ATTR_CMN_USERACCESS`, which accounts for ACLs
+/// and `noexec` mounts as `access` does, with the effective user and group
+/// IDs. Only the permissions [`AccessFlags`] names are kept.
+///
+/// # Errors
+///
+/// Returns the error reported by `fgetattrlist`.
+pub fn fgetattrlist_user_access(fd: BorrowedFd<'_>) -> Result<AccessFlags> {
+    /// The buffer `fgetattrlist` fills: its length, then the attribute.
+    #[repr(C)]
+    struct UserAccess {
+        length: u32,
+        access: u32,
+    }
+    let mut attributes = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_USERACCESS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut buf = MaybeUninit::<UserAccess>::zeroed();
+    // SAFETY: `fd` remains borrowed, and `attributes` and `buf` are writable
+    // for the call, `buf` for its whole size.
+    let result = unsafe {
+        libc::fgetattrlist(
+            fd.as_raw_fd(),
+            (&raw mut attributes).cast(),
+            buf.as_mut_ptr().cast(),
+            size_of::<UserAccess>(),
+            0,
+        )
+    };
+    if result == -1 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: the buffer started zeroed, and the call wrote both fields.
+    let access = unsafe { buf.assume_init() }.access;
+    Ok(AccessFlags::from_bits_truncate(access))
 }
 
 /// Gets the path associated with `fd`.

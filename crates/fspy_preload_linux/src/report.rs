@@ -1,11 +1,11 @@
 //! Reports the paths that trapped file-system syscalls access.
 
-use core::ptr::with_exposed_provenance;
+use alloc::vec::Vec;
+use core::{alloc::Allocator, ptr::with_exposed_provenance};
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_nostd::{CStr, CWD, Thin};
 use fspy_nostd_alloc::{CString, pooled_bump};
-use fspy_shared::ipc::{AccessMode, IpcPath};
+use fspy_shared::ipc::{AccessMode, Path};
 use linux_raw_sys::general::{AT_FDCWD, O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, open_how};
 use syscalls::Sysno;
 
@@ -86,7 +86,7 @@ fn send(mode: AccessMode, path: &[u8]) {
         return;
     }
     if let Some(sender) = &runtime().sender {
-        sender.send(&mode.with_path(IpcPath::from_bytes(path)));
+        sender.send(&mode.with_path(Path::from_bytes(path)));
     }
 }
 

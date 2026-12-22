@@ -12,6 +12,7 @@ pub(super) const O_RDWR: u32 = linux_raw_sys::general::O_RDWR;
 pub(super) const O_CREAT: u32 = linux_raw_sys::general::O_CREAT;
 pub(super) const O_EXCL: u32 = linux_raw_sys::general::O_EXCL;
 pub(super) const O_CLOEXEC: u32 = linux_raw_sys::general::O_CLOEXEC;
+pub(super) const O_NONBLOCK: u32 = linux_raw_sys::general::O_NONBLOCK;
 pub(super) const O_NOFOLLOW: u32 = linux_raw_sys::general::O_NOFOLLOW;
 pub(super) const O_PATH: u32 = linux_raw_sys::general::O_PATH;
 pub(super) const AT_REMOVEDIR: u32 = linux_raw_sys::general::AT_REMOVEDIR;
@@ -92,7 +93,10 @@ pub(super) fn fstat(fd: BorrowedFd<'_>) -> Result<Stat> {
         .map_err(Error::from)?;
     // SAFETY: a successful `fstat` initialized the complete structure.
     let raw = unsafe { raw.assume_init() };
-    Ok(Stat { st_size: raw.st_size })
+    Ok(Stat {
+        st_size: raw.st_size,
+        is_file: raw.st_mode & linux_raw_sys::general::S_IFMT == linux_raw_sys::general::S_IFREG,
+    })
 }
 
 pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
@@ -100,6 +104,26 @@ pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
     // by value and validates whether it is representable for the file.
     unsafe { syscalls::syscall!(syscalls::Sysno::ftruncate, fd.as_raw_fd(), len) }
         .map_err(Error::from)?;
+    Ok(())
+}
+
+/// Keeps `fd` open across `execve` by clearing its close-on-exec flag.
+///
+/// # Errors
+///
+/// Returns the error reported by `fcntl`.
+pub fn clear_close_on_exec(fd: BorrowedFd<'_>) -> Result<()> {
+    // SAFETY: `fd` remains borrowed, and `F_SETFD` takes the new descriptor
+    // flags by value.
+    unsafe {
+        syscalls::syscall!(
+            syscalls::Sysno::fcntl,
+            fd.as_raw_fd(),
+            linux_raw_sys::general::F_SETFD,
+            0
+        )
+    }
+    .map_err(Error::from)?;
     Ok(())
 }
 

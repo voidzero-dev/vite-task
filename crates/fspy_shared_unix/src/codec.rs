@@ -1,6 +1,8 @@
 //! The base64 form in which values travel between processes.
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
+use alloc::vec::Vec;
+use core::alloc::Allocator;
+
 use base64::{Engine as _, prelude::BASE64_STANDARD_NO_PAD};
 use wincode::{SchemaRead, SchemaWrite, config::DefaultConfig};
 

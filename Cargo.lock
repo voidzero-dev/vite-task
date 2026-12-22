@@ -423,41 +423,21 @@ dependencies = [
 
 [[package]]
 name = "bump-scope"
-version = "2.3.3"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4747cadbe8ffeff2a58cb86bcb35f9ec490f2329e12a88a696bccfd3dc97bf4d"
-dependencies = [
- "allocator-api2",
-]
+checksum = "62a5e265e88c8446c6dbb4ffae9e7466cd3bf2867c94a844323d792dabcde2ea"
 
 [[package]]
 name = "bumpalo"
 version = "3.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5dd9dc738b7a8311c7ade152424974d8115f2cdad61e8dab8dac9f2362298510"
-dependencies = [
- "allocator-api2",
-]
 
 [[package]]
 name = "bytemuck"
 version = "1.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec"
-dependencies = [
- "bytemuck_derive",
-]
-
-[[package]]
-name = "bytemuck_derive"
-version = "1.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
 
 [[package]]
 name = "bytes"
@@ -1251,12 +1231,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "env_home"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f84e12ccf0a7ddc17a6c41c93326024c42920d7ee630d04950e6926645c0fe"
-
-[[package]]
 name = "env_logger"
 version = "0.11.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1465,9 +1439,8 @@ dependencies = [
 name = "fspy"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
- "bumpalo",
+ "bump-scope",
  "csv-async",
  "ctor",
  "flate2",
@@ -1488,6 +1461,7 @@ dependencies = [
  "nix 0.32.0",
  "ntapi",
  "ntest",
+ "omnipath",
  "sha2 0.11.0",
  "syscalls",
  "tar",
@@ -1498,7 +1472,7 @@ dependencies = [
  "which",
  "winapi",
  "wincode",
- "winsafe 0.0.29",
+ "winsafe",
 ]
 
 [[package]]
@@ -1534,7 +1508,6 @@ version = "0.0.0"
 name = "fspy_client_unix"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
  "bstr",
  "fspy_exec",
@@ -1561,6 +1534,7 @@ name = "fspy_e2e"
 version = "0.0.0"
 dependencies = [
  "fspy",
+ "omnipath",
  "rustc-hash",
  "serde",
  "tokio",
@@ -1571,7 +1545,6 @@ dependencies = [
 name = "fspy_elf_loader"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "elf",
  "fspy_nostd",
  "linux-raw-sys 0.12.1",
@@ -1604,11 +1577,12 @@ dependencies = [
 name = "fspy_exec"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "bstr",
  "elf",
+ "fspy_elf_loader",
  "fspy_nostd",
  "fspy_nostd_alloc",
+ "itoa",
  "libc",
  "tempfile",
 ]
@@ -1617,11 +1591,10 @@ dependencies = [
 name = "fspy_ipc_str"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "bstr",
- "bytemuck",
  "fspy_nostd",
  "fspy_nostd_alloc",
+ "ref-cast",
  "wincode",
 ]
 
@@ -1644,7 +1617,6 @@ dependencies = [
 name = "fspy_nostd_alloc"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "bump-scope",
  "fspy_nostd",
  "tempfile",
@@ -1654,7 +1626,6 @@ dependencies = [
 name = "fspy_preload_linux"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "fspy_elf_loader",
  "fspy_exec",
  "fspy_nostd",
@@ -1670,7 +1641,6 @@ dependencies = [
 name = "fspy_preload_macos"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "ctor",
  "fspy_client_unix",
  "fspy_exec",
@@ -1686,7 +1656,6 @@ dependencies = [
 name = "fspy_preload_windows"
 version = "0.1.0"
 dependencies = [
- "allocator-api2",
  "constcat",
  "fspy_detours_sys",
  "fspy_nostd",
@@ -1697,14 +1666,13 @@ dependencies = [
  "winapi",
  "wincode",
  "windows-sys 0.101.0",
- "winsafe 0.0.29",
+ "winsafe",
 ]
 
 [[package]]
 name = "fspy_shared"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "assert2",
  "bstr",
  "bytemuck",
@@ -1715,11 +1683,11 @@ dependencies = [
  "fspy_shm",
  "fspy_subprocess_test",
  "omnipath",
+ "ref-cast",
  "rustc-hash",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
- "vt_path",
  "winapi",
  "wincode",
 ]
@@ -1728,7 +1696,6 @@ dependencies = [
 name = "fspy_shared_unix"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
  "anyhow",
  "base64 0.23.1",
  "bstr",
@@ -3166,15 +3133,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bb71e1b3fa6ca1c61f383464aaf2bb0e2f8e772a1f01d486832464de363b951"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "os_str_bytes"
-version = "7.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63eceb7b5d757011a87d08eb2123db15d87fb0c281f65d101ce30a1e96c3ad5c"
-dependencies = [
- "memchr",
 ]
 
 [[package]]
@@ -5385,7 +5343,7 @@ version = "0.1.0"
 dependencies = [
  "assert2",
  "diff-struct",
- "os_str_bytes",
+ "omnipath",
  "path-clean",
  "ref-cast",
  "serde",
@@ -5900,14 +5858,12 @@ dependencies = [
 
 [[package]]
 name = "which"
-version = "8.0.0"
+version = "8.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fabb953106c3c8eea8306e4393700d7657561cb43122571b172bbfb7c7ba1d"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
 dependencies = [
- "env_home",
- "rustix",
+ "libc",
  "tracing",
- "winsafe 0.0.19",
 ]
 
 [[package]]
@@ -6201,12 +6157,6 @@ checksum = "80d0f4e272c85def139476380b12f9ac60926689dd2e01d4923222f40580869d"
 dependencies = [
  "winapi",
 ]
-
-[[package]]
-name = "winsafe"
-version = "0.0.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d135d17ab770252ad95e9a872d365cf3090e3be864a34ab46f48555993efc904"
 
 [[package]]
 name = "winsafe"

@@ -4,12 +4,12 @@ mod os_specific;
 mod env;
 
 use std::{
+    alloc::Allocator,
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Component, Path},
 };
 
-use allocator_api2::{alloc::Allocator, vec::Vec};
 use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;
@@ -88,18 +88,19 @@ pub fn handle_exec<A: Allocator + Clone>(
         }
     };
 
-    command
-        .resolve(|path| on_path_read(Path::new(OsStr::from_bytes(path))), config)
-        .map_err(to_nix)?;
+    // The real exec that follows opens the program itself.
+    drop(
+        command
+            .resolve(|path| on_path_read(Path::new(OsStr::from_bytes(path))), config)
+            .map_err(to_nix)?,
+    );
 
     os_specific::handle_exec(command, encoded_payload)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::ffi::OsStrExt, path::Path};
-
-    use allocator_api2::alloc::Global;
+    use std::{alloc::Global, os::unix::ffi::OsStrExt, path::Path};
 
     use super::absolute;
 

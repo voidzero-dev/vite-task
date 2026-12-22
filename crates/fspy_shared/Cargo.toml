@@ -6,18 +6,17 @@ license.workspace = true
 publish = false
 
 [dependencies]
-allocator-api2 = { workspace = true, features = ["alloc"] }
-bytemuck = { workspace = true, features = ["must_cast", "derive"] }
+bytemuck = { workspace = true, features = ["must_cast"] }
 fspy_ipc_str = { workspace = true, features = ["fspy_nostd"] }
 fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
 fspy_shm = { workspace = true }
+ref-cast = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true, features = ["derive"] }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 uuid = { workspace = true, features = ["v4"] }
-vt_path = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 bytemuck = { workspace = true }

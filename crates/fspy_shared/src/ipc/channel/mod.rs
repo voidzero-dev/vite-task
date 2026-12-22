@@ -10,11 +10,10 @@
 
 mod shm_io;
 
-use core::{fmt, marker::PhantomData, mem::MaybeUninit, num::NonZeroUsize};
+use core::{alloc::Allocator, fmt, marker::PhantomData, mem::MaybeUninit, num::NonZeroUsize};
 #[cfg(not(target_os = "none"))]
 use std::{env::temp_dir, ffi::OsStr, io, iter::FusedIterator, path::PathBuf};
 
-use allocator_api2::alloc::Allocator;
 #[cfg(not(target_os = "none"))]
 use fspy_nostd::Fat;
 #[cfg(not(target_os = "none"))]
@@ -61,7 +60,7 @@ pub trait ChannelProtocol {
 /// would belong to whichever user created it first and block everyone else;
 /// uniquely named `0o600` files in the sticky-bit temp directory avoid that.
 #[cfg(not(target_os = "none"))]
-const SHM_BACKING_PREFIX: &str = "vite-task-fspy-";
+const SHM_BACKING_PREFIX: &str = "fspy-";
 
 /// Descriptor slots in every channel, one per record.
 ///
@@ -134,7 +133,9 @@ pub fn channel<P: ChannelProtocol, A: Allocator>(
     capacity: usize,
     allocator: A,
 ) -> io::Result<Receiver<P, A>> {
-    let shm_c_path = os_c_string(shm_backing_path()?.as_os_str(), allocator)?;
+    let shm_path = shm_backing_path()?;
+    let shm_id = Box::<IpcStr>::from(shm_path.as_os_str());
+    let shm_c_path = os_c_string(shm_path.as_os_str(), allocator)?;
     let handle =
         fspy_shm::create(shm_c_path.as_c_str().as_thin(), capacity).map_err(shm_error_to_io)?;
     // The keeper exists from here on, so every error path below cleans up.
@@ -153,7 +154,7 @@ pub fn channel<P: ChannelProtocol, A: Allocator>(
         ));
     }
 
-    Ok(Receiver { keeper, handle, mapping, _protocol: PhantomData })
+    Ok(Receiver { keeper, shm_id, handle, mapping, _protocol: PhantomData })
 }
 
 /// Encodes `path` as an owned NUL-terminated platform C string.
@@ -166,19 +167,19 @@ fn os_c_string<A: Allocator>(path: &OsStr, allocator: A) -> io::Result<OsCString
 }
 
 #[cfg(unix)]
-fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> allocator_api2::vec::Vec<u8, A> {
+fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u8, A> {
     use std::os::unix::ffi::OsStrExt as _;
 
-    let mut units = allocator_api2::vec::Vec::with_capacity_in(path.len() + 1, allocator);
+    let mut units = Vec::with_capacity_in(path.len() + 1, allocator);
     units.extend_from_slice(path.as_bytes());
     units
 }
 
 #[cfg(windows)]
-fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> allocator_api2::vec::Vec<u16, A> {
+fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u16, A> {
     use std::os::windows::ffi::OsStrExt as _;
 
-    let mut units = allocator_api2::vec::Vec::with_capacity_in(path.len() + 1, allocator);
+    let mut units = Vec::with_capacity_in(path.len() + 1, allocator);
     for unit in path.encode_wide() {
         units.push(unit);
     }
@@ -444,6 +445,8 @@ pub struct Receiver<P, A: Allocator> {
     /// Keeps the shared memory's backing file alive for as long as senders
     /// may attach.
     keeper: ShmKeeper<A>,
+    /// The backing file's path as [`ChannelConf::shm_id`] carries it.
+    shm_id: Box<IpcStr>,
     /// Maps the region again for senders in this process.
     handle: ShmHandle,
     mapping: Mapping,
@@ -467,10 +470,7 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
     /// [`ChannelConf::sender`], borrowing this receiver's storage.
     #[must_use]
     pub fn conf(&self) -> ChannelConf<'_, P> {
-        ChannelConf {
-            shm_id: IpcStr::from_os_c_str(self.keeper.path.as_c_str()),
-            _protocol: PhantomData,
-        }
+        ChannelConf { shm_id: &self.shm_id, _protocol: PhantomData }
     }
 
     /// Creates a sender in this process.
@@ -521,7 +521,7 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
     /// When the region cannot hold the protocol, which [`channel`] proved
     /// it could before any sender saw it.
     pub fn close(self) -> Result<RecordReader<P>, CloseError<P>> {
-        let Self { keeper, handle, mapping, _protocol } = self;
+        let Self { keeper, shm_id: _, handle, mapping, _protocol } = self;
         drop(handle);
         // SAFETY: `mapping` was created zero-initialized by `channel`, its
         // address is stable and independently owned, and all attached
@@ -608,15 +608,14 @@ impl<P> fmt::Debug for CloseError<P> {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, fs, num::NonZeroUsize};
+    use std::{alloc::Global, ffi::OsString, fs, num::NonZeroUsize};
 
-    use allocator_api2::alloc::Global;
     use assert2::assert;
     use bstr::B;
     use fspy_subprocess_test::command_for_fn;
 
     use super::*;
-    use crate::ipc::{AccessProtocol, IpcPath, PathAccess};
+    use crate::ipc::{AccessProtocol, Path, PathAccess};
 
     /// Simple protocol carrying `u16` records and `&str` loss reasons for
     /// channel-level unit tests.
@@ -685,17 +684,12 @@ mod tests {
     async fn sender_round_trips_records() {
         let receiver = channel::<AccessProtocol, _>(CAPACITY, Global).unwrap();
         let sender = receiver.conf().sender(Global).unwrap();
-        // A record path carries the platform's own string form: bytes on
-        // unix, UTF-16 on Windows.
         #[cfg(unix)]
         let owned = ["/tmp/one", "/tmp/two/three"];
         #[cfg(windows)]
-        let owned = [r"C:\tmp\one", r"C:\tmp\two\three"]
-            .map(|path| path.encode_utf16().collect::<Vec<_>>());
-        #[cfg(unix)]
-        let paths = owned.map(<&IpcPath>::from);
-        #[cfg(windows)]
-        let paths = [IpcPath::from_wide(&owned[0]), IpcPath::from_wide(&owned[1])];
+        let owned = [r"C:\tmp\one", r"C:\tmp\two\three"];
+        let owned = owned.map(Box::<IpcStr>::from);
+        let paths = [Path::from_ipc_str(&owned[0]), Path::from_ipc_str(&owned[1])];
 
         for path in paths {
             sender.send(&PathAccess::Read(path));

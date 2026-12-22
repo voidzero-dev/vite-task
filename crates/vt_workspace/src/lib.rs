@@ -9,6 +9,7 @@ use std::{collections::hash_map::Entry, fs, io, sync::Arc};
 use petgraph::graph::{DefaultIx, DiGraph, EdgeIndex, IndexType, NodeIndex};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Deserialize;
+use serde_norway::Value as YamlValue;
 use vec1::smallvec_v1::SmallVec1;
 use vt_glob::{path::PathGlobSet, walk::PathGlobWalk};
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePath, RelativePathBuf};
@@ -40,6 +41,82 @@ struct PnpmWorkspace {
     /// <https://pnpm.io/pnpm-workspace_yaml>
     #[serde(default)]
     packages: Vec<Str>,
+}
+
+/// The default catalog name used when `catalog:` has no explicit name.
+const DEFAULT_CATALOG_NAME: &str = "default";
+
+/// Raw catalog fields from `pnpm-workspace.yaml`.
+#[derive(Default, Deserialize)]
+struct PnpmCatalogs {
+    #[serde(default)]
+    catalog: YamlValue,
+    #[serde(default)]
+    catalogs: YamlValue,
+}
+
+/// Normalized workspace dependency catalogs, keyed by catalog name
+/// (`"default"` for the default catalog) and then by package name.
+#[derive(Debug, Default)]
+pub(crate) struct WorkspaceCatalogs {
+    catalogs: HashMap<Str, HashMap<Str, Str>>,
+}
+
+impl WorkspaceCatalogs {
+    fn from_pnpm_workspace_yaml(file_with_path: &FileWithPath) -> Self {
+        // pnpm accepts repeated `<<` keys, which serde_norway rejects in catalog mappings.
+        let raw: PnpmCatalogs = match serde_norway::from_slice(strip_bom(file_with_path.content()))
+        {
+            Ok(raw) => raw,
+            Err(err) => {
+                tracing::debug!(
+                    path = %file_with_path.path().as_path().display(),
+                    %err,
+                    "Ignoring unreadable pnpm catalogs",
+                );
+                return Self::default();
+            }
+        };
+
+        let mut catalogs = HashMap::default();
+        if let Some(default_catalog) = parse_yaml_catalog(raw.catalog) {
+            catalogs.insert(Str::from(DEFAULT_CATALOG_NAME), default_catalog);
+        }
+        let mut raw_catalogs = raw.catalogs;
+        let _ = raw_catalogs.apply_merge();
+        if let YamlValue::Mapping(named_catalogs) = raw_catalogs {
+            for (name, entries) in named_catalogs {
+                if let YamlValue::String(name) = name
+                    && let Some(catalog) = parse_yaml_catalog(entries)
+                {
+                    catalogs.insert(Str::from(name), catalog);
+                }
+            }
+        }
+        Self { catalogs }
+    }
+
+    pub(crate) fn resolve(&self, package: &str, specifier: &str) -> Option<&str> {
+        let name = specifier.strip_prefix("catalog:")?.trim();
+        let name = if name.is_empty() { DEFAULT_CATALOG_NAME } else { name };
+        self.catalogs.get(name)?.get(package).map(Str::as_str)
+    }
+}
+
+fn parse_yaml_catalog(mut value: YamlValue) -> Option<HashMap<Str, Str>> {
+    let _ = value.apply_merge();
+    let YamlValue::Mapping(mapping) = value else {
+        return None;
+    };
+    Some(
+        mapping
+            .into_iter()
+            .filter_map(|(k, v)| match (k, v) {
+                (YamlValue::String(k), YamlValue::String(v)) => Some((Str::from(k), Str::from(v))),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// The `workspaces` field in package.json can be either an array of glob patterns
@@ -202,6 +279,7 @@ struct PackageGraphBuilder {
     id_and_deps_by_path: HashMap<RelativePathBuf, (PackageNodeIndex, Vec<(Str, DependencyType)>)>,
     name_to_path: HashMap<Str, SmallVec1<[RelativePathBuf; 1]>>,
     graph: DiGraph<PackageInfo, DependencyType, PackageIx>,
+    catalogs: WorkspaceCatalogs,
 }
 
 impl PackageGraphBuilder {
@@ -211,7 +289,7 @@ impl PackageGraphBuilder {
         absolute_path: Arc<AbsolutePath>,
         package_json: PackageJson,
     ) {
-        let deps = package_json.get_workspace_dependencies().collect::<Vec<_>>();
+        let deps = package_json.get_workspace_dependencies(&self.catalogs).collect();
         let package_name = package_json.name.clone();
         let id = self.graph.add_node(PackageInfo {
             package_json,
@@ -313,7 +391,9 @@ pub fn load_package_graph(
     let mut graph_builder = PackageGraphBuilder::default();
     let member_globs = match &workspace_root.workspace_file {
         WorkspaceFile::PnpmWorkspaceYaml(file_with_path) => {
-            WorkspaceMemberGlobs::from_pnpm_workspace_yaml(file_with_path)?
+            let member_globs = WorkspaceMemberGlobs::from_pnpm_workspace_yaml(file_with_path)?;
+            graph_builder.catalogs = WorkspaceCatalogs::from_pnpm_workspace_yaml(file_with_path);
+            member_globs
         }
         WorkspaceFile::NpmWorkspaceJson(file_with_path) => {
             WorkspaceMemberGlobs::from_npm_workspace_json(file_with_path)?
@@ -877,6 +957,161 @@ mod tests {
             }
         }
         assert!(found_edge, "Should have found edge from pkg-b to @scope/pkg-a");
+    }
+
+    fn pnpm_catalog_test_graph(catalogs: &str) -> DiGraph<PackageInfo, DependencyType, PackageIx> {
+        let temp_dir = TempDir::new().unwrap();
+        let root = AbsolutePath::new(temp_dir.path()).unwrap();
+        fs::write(
+            root.join("pnpm-workspace.yaml"),
+            vt_str::format!("packages: [\"packages/*\"]\n{catalogs}").as_bytes(),
+        )
+        .unwrap();
+        let app = root.join("packages/app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("package.json"),
+            serde_json::json!({
+                "name": "app",
+                "dependencies": {
+                    "direct-lib": "workspace:*",
+                    "lib": "catalog:",
+                    "named-lib": "catalog:local",
+                    "registry-lib": "catalog:registry"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for name in ["lib", "direct-lib", "named-lib", "registry-lib"] {
+            let package = root.join(vt_str::format!("packages/{name}"));
+            fs::create_dir_all(&package).unwrap();
+            fs::write(
+                package.join("package.json"),
+                serde_json::json!({ "name": name }).to_string(),
+            )
+            .unwrap();
+        }
+        discover_package_graph(&app).unwrap()
+    }
+
+    #[test]
+    fn test_get_package_graph_pnpm_catalogs() {
+        for catalogs in [
+            r#"catalog: { lib: "workspace:*" }
+catalogs:
+  local: { named-lib: "workspace:*" }
+  registry: { registry-lib: "^1.0.0" }
+"#,
+            r#"catalogs:
+  default: { lib: "workspace:*", registry-lib: "workspace:*" }
+  local: { named-lib: "workspace:*" }
+  registry: { registry-lib: "^1.0.0" }
+"#,
+            r#"shared: &shared { lib: "workspace:*" }
+extra: &extra { named-lib: "workspace:*" }
+catalog:
+  <<: *shared
+catalogs:
+  local:
+    <<: [*extra]
+  registry: { registry-lib: "^1.0.0" }
+"#,
+        ] {
+            let graph = pnpm_catalog_test_graph(catalogs);
+            let mut targets = graph
+                .edge_references()
+                .map(|edge| graph[edge.target()].package_json.name.as_str())
+                .collect::<Vec<_>>();
+            targets.sort_unstable();
+            assert_eq!(targets, ["direct-lib", "lib", "named-lib"]);
+        }
+    }
+
+    #[test]
+    fn test_get_package_graph_pnpm_catalog_default_alias_and_dep_types() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = AbsolutePath::new(temp_dir.path()).unwrap();
+        fs::write(
+            root.join("pnpm-workspace.yaml"),
+            r#"packages: ["packages/*"]
+catalog:
+  aliased-lib: "workspace:lib@*"
+  dev-lib: "workspace:*"
+  peer-lib: "workspace:*"
+"#,
+        )
+        .unwrap();
+        let app = root.join("packages/app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("package.json"),
+            serde_json::json!({
+                "name": "app",
+                "dependencies": {
+                    "aliased-lib": "catalog:default"
+                },
+                "devDependencies": {
+                    "dev-lib": "catalog:"
+                },
+                "peerDependencies": {
+                    "peer-lib": "catalog: default "
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for name in ["lib", "dev-lib", "peer-lib"] {
+            let package = root.join(vt_str::format!("packages/{name}"));
+            fs::create_dir_all(&package).unwrap();
+            fs::write(
+                package.join("package.json"),
+                serde_json::json!({ "name": name }).to_string(),
+            )
+            .unwrap();
+        }
+
+        let graph = discover_package_graph(&app).unwrap();
+        let mut edges = graph
+            .edge_references()
+            .map(|edge| (graph[edge.target()].package_json.name.as_str(), *edge.weight()))
+            .collect::<Vec<_>>();
+        edges.sort_unstable_by_key(|(name, _)| *name);
+        assert_eq!(
+            edges,
+            [
+                ("dev-lib", DependencyType::Dev),
+                ("lib", DependencyType::Normal),
+                ("peer-lib", DependencyType::Peer),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_get_package_graph_ignores_unreadable_pnpm_catalogs() {
+        for catalogs in [
+            r#"a: &a { lib: "workspace:*" }
+b: &b { registry-lib: "^1.0.0" }
+catalog:
+  <<: *a
+  <<: *b
+catalogs:
+  local: { named-lib: "workspace:*" }
+"#,
+            r#"a: &a { named-lib: "workspace:*" }
+b: &b { registry-lib: "^1.0.0" }
+catalog: { lib: "workspace:*" }
+catalogs:
+  local:
+    <<: *a
+    <<: *b
+"#,
+        ] {
+            let graph = pnpm_catalog_test_graph(catalogs);
+            assert_eq!(graph.edge_count(), 1);
+            let edge = graph.edge_references().next().unwrap();
+            assert_eq!(graph[edge.target()].package_json.name, "direct-lib");
+        }
     }
 
     #[test]

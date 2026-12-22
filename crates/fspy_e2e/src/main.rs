@@ -7,7 +7,7 @@ use std::{
     process::{self, Stdio},
 };
 
-use fspy::{IpcPath, PathAccess};
+use fspy::PathAccess;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -38,10 +38,8 @@ impl AccessCollector {
     }
 
     pub fn add(&mut self, access: PathAccess) {
-        let relative = |path: &IpcPath| {
-            path.strip_path_prefix(&self.dir, |result| {
-                result.ok().and_then(|p| p.to_str().map(str::to_owned))
-            })
+        let relative = |path: &fspy::Path| {
+            path.to_path().strip_prefix(&self.dir).ok().and_then(|p| p.to_str().map(str::to_owned))
         };
         let line = match access {
             PathAccess::Read(path) => relative(path).map(|path| format!("{path}: Read")),
@@ -103,6 +101,9 @@ async fn main() {
 
         let accesses =
             tracker.finish().expect("the tracking region holds every record this run makes");
+        // fspy reports verbatim paths on Windows.
+        #[cfg(windows)]
+        let dir = omnipath::windows::WinPathExt::to_verbatim(dir.as_path()).unwrap();
         let mut collector = AccessCollector::new(dir);
         for access in accesses.iter() {
             collector.add(access);

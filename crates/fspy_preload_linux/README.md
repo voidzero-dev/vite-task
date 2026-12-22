@@ -3,8 +3,11 @@
 The freestanding launcher that runs each program `vp run` tracks on Linux.
 
 fspy spawns it in place of the program, with the program's own `argv` and,
-in an environment variable, its resolved ELF path (see
-`fspy_shared_unix::linux`). The launcher installs the
+in an environment variable, how to launch it (see `fspy_shared_unix::linux`).
+A launcher that a tracked exec started also inherits the program's resolved
+ELF file open, the one the exec was checked against, and loads the program
+from it rather than from its path; the launcher fspy spawns first opens the
+program's path. The launcher installs the
 seccomp `SIGSYS` runtime from [`fspy_elf_loader`](../fspy_elf_loader/README.md),
 loads the program in-process, and reports the paths of the file-system
 syscalls it traps. A trapped `execve` re-enters the launcher, which keeps

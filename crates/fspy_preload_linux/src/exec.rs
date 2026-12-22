@@ -1,13 +1,13 @@
 //! Runs a trapped exec through a nested launcher, so the new program is
 //! loaded and traced like the first.
 
-use core::{mem::MaybeUninit, ptr::with_exposed_provenance};
+use alloc::vec::Vec;
+use core::{alloc::Allocator, mem::MaybeUninit, ptr::with_exposed_provenance};
 
-use allocator_api2::{SliceExt, alloc::Allocator, vec::Vec};
 use fspy_elf_loader::sigsys::{self, Scratch, SyscallAction};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_nostd::{BorrowedFd, CStr, CWD, Error, Fat, Thin, fs::readlinkat};
-use fspy_nostd_alloc::{CString, pooled_bump};
+use fspy_nostd_alloc::{CString, pooled_bump, to_vec_in};
 use fspy_shared::ipc::AccessMode;
 use fspy_shared_unix::linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode};
 use linux_raw_sys::{
@@ -86,7 +86,7 @@ pub unsafe fn handle(
         }
         report::fd_path(&bump, dirfd)
     } else if path.starts_with(b"/") || dirfd == AT_FDCWD {
-        Some(SliceExt::to_vec_in(path, &bump))
+        Some(to_vec_in(path, &bump))
     } else {
         report::join_at(&bump, dirfd, path)
     }) else {
@@ -123,30 +123,29 @@ pub unsafe fn handle(
     exec.program = program;
     // Fails as the kernel's exec would, while the program can still handle
     // the error: after the launcher is exec'd it no longer can.
-    if let Err(errno) = exec.resolve(
+    let file = match exec.resolve(
         |path| report::path_bytes_at(AT_FDCWD, path, AccessMode::Read),
         ExecResolveConfig::search_path_disabled(),
     ) {
-        return error(errno);
-    }
+        Ok(file) => file,
+        Err(errno) => return error(errno),
+    };
+    let program_fd = u32::try_from(file.as_raw_fd()).expect("a negative descriptor");
     let Some(c_program) = CString::<Fat, _>::new_in(&exec.program, &bump) else {
         return error(Error::NOENT);
     };
 
     let runtime = runtime();
     let launch = Launch {
-        mode: LaunchMode::Nested { sigmask, target_filter: sigsys::target_filter() },
+        mode: LaunchMode::Nested { program_fd, sigmask, target_filter: sigsys::target_filter() },
         channel: runtime.channel,
         program: c_program.as_c_str().as_thin(),
         exec_name,
     }
     .encode_in(&bump);
     drop(c_program);
-    exec.envs.push((
-        SliceExt::to_vec_in(LAUNCH_ENV_NAME, &bump),
-        Some(SliceExt::to_vec_in(launch, &bump)),
-    ));
-    exec.program = SliceExt::to_vec_in(runtime.launcher, &bump);
+    exec.envs.push((to_vec_in(LAUNCH_ENV_NAME, &bump), Some(to_vec_in(launch, &bump))));
+    exec.program = to_vec_in(runtime.launcher, &bump);
     let raw = RawExec::from_exec(exec);
     // `from_exec` built a C string and NULL-terminated arrays of C strings in
     // `bump`, which the handler keeps until the exec no longer needs them.
@@ -154,6 +153,8 @@ pub unsafe fn handle(
         prog: raw.prog.expose_provenance(),
         argv: raw.argv.expose_provenance(),
         envp: raw.envp.expose_provenance(),
+        // The launcher loads the program from the file `resolve` checked.
+        fd: file,
         // SAFETY: the bump's chunks go back to the process-wide pool, which
         // any thread may free into from a signal handler.
         scratch: unsafe { Scratch::new(bump) },

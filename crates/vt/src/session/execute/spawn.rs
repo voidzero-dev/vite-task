@@ -236,6 +236,19 @@ impl TaskProcess {
     }
 }
 
+/// Overrides fspy's access buffer capacity with a byte count. Internal: it
+/// exists so a test can shrink the buffer until a run overruns it, and
+/// nothing outside this repository should set it.
+#[cfg(fspy)]
+const FSPY_SHM_CAPACITY_ENV: &str = "VP_RUN_INTERNAL_FSPY_SHM_CAPACITY";
+
+/// Builds the tracked command that runs `cmd`.
+///
+/// # Panics
+///
+/// When [`FSPY_SHM_CAPACITY_ENV`] is set to something that is not a byte
+/// count. It is ours to set, so a value we cannot read is a mistake worth
+/// stopping for rather than quietly ignoring.
 #[cfg(fspy)]
 fn build_fspy_command(cmd: &SpawnCommand, extra_envs: &[(&OsStr, &OsStr)]) -> fspy::Command {
     let mut fspy_cmd = fspy::Command::new(cmd.program_path.as_path());
@@ -243,6 +256,12 @@ fn build_fspy_command(cmd: &SpawnCommand, extra_envs: &[(&OsStr, &OsStr)]) -> fs
     fspy_cmd.envs(cmd.spawn_envs.iter());
     fspy_cmd.envs(extra_envs.iter().copied());
     fspy_cmd.current_dir(&*cmd.cwd);
+    if let Some(value) = std::env::var_os(FSPY_SHM_CAPACITY_ENV) {
+        let capacity = value.to_str().and_then(|value| value.parse().ok()).unwrap_or_else(|| {
+            panic!("{FSPY_SHM_CAPACITY_ENV} is not a byte count: {}", value.display())
+        });
+        fspy_cmd.access_buffer_capacity(capacity);
+    }
     fspy_cmd
 }
 

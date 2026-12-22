@@ -1,11 +1,10 @@
 //! Page-granularity allocator backed by anonymous memory mappings.
 
 use core::{
-    alloc::Layout,
+    alloc::{AllocError, Allocator, Layout},
     ptr::{self, NonNull},
 };
 
-use allocator_api2::alloc::{AllocError, Allocator};
 use fspy_nostd::{
     mm::{MapFlags, ProtFlags, mmap_anonymous, munmap},
     param::page_size,
@@ -28,8 +27,8 @@ use fspy_nostd::{
 /// The only intended caller is `bump_scope::Bump`, and `Bump` only ever
 /// asks its base allocator for chunks ([single call site][site]). Chunks
 /// are never zero-sized (a chunk always contains its own header), and
-/// their alignment is [`max(MIN_CHUNK_ALIGN, header alignment)`][chunk-align],
-/// [where `MIN_CHUNK_ALIGN` is 16][mca] — so 16 bytes in practice.
+/// their alignment is the [chunk header's alignment][chunk-align]
+/// (`#[repr(C, align(16))]`, so 16 bytes).
 ///
 /// This allocator accepts more than that, because mapped memory gives the
 /// extra range away for free: any non-zero size, and any alignment up to
@@ -50,10 +49,9 @@ use fspy_nostd::{
 /// `allocate` returns the whole page-rounded block, and `bump_scope` [uses
 /// the full returned length][fit], so none of the page is wasted.
 ///
-/// [mca]: https://docs.rs/bump-scope/2.3.3/src/bump_scope/chunk/size_config.rs.html#8
-/// [chunk-align]: https://docs.rs/bump-scope/2.3.3/src/bump_scope/chunk/size_config.rs.html#56-58
-/// [site]: https://docs.rs/bump-scope/2.3.3/src/bump_scope/raw_bump.rs.html#865
-/// [fit]: https://docs.rs/bump-scope/2.3.3/src/bump_scope/raw_bump.rs.html#873-884
+/// [chunk-align]: https://docs.rs/bump-scope/3.0.1/src/bump_scope/chunk_types/allocated_chunk.rs.html#17-24
+/// [site]: https://docs.rs/bump-scope/3.0.1/src/bump_scope/chunk_types/allocated_chunk.rs.html#225
+/// [fit]: https://docs.rs/bump-scope/3.0.1/src/bump_scope/chunk_types/allocated_chunk.rs.html#230-245
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MmapAllocator;
 

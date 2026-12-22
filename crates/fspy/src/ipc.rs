@@ -1,6 +1,5 @@
-use std::io;
+use std::{alloc::Global, io};
 
-use allocator_api2::alloc::Global;
 use fspy_shared::ipc::{
     AccessChannelConf, AccessCloseError, AccessReader, AccessReceiver, AccessSender, PathAccess,
     access_channel,
@@ -8,32 +7,14 @@ use fspy_shared::ipc::{
 
 use crate::error::TrackingIncomplete;
 
-/// Shared memory for one tracked run's file-access records.
+/// Shared memory for one tracked run's file-access records, unless
+/// [`Command::access_buffer_capacity`](crate::Command::access_buffer_capacity)
+/// sets another size.
 ///
 /// 4 GiB of sparse address space: none of it becomes real memory until
 /// records land in it, and it leaves room for tens of millions of
 /// accesses.
-const DEFAULT_SHM_CAPACITY: usize = 4 * 1024 * 1024 * 1024;
-
-/// Overrides [`DEFAULT_SHM_CAPACITY`] with a byte count. Internal: it
-/// exists so a test can shrink the region until a run overruns it, and
-/// nothing outside this repository should set it.
-const SHM_CAPACITY_ENV: &str = "VP_RUN_INTERNAL_FSPY_SHM_CAPACITY";
-
-/// How much shared memory to give the next tracked run.
-///
-/// # Panics
-///
-/// When the override is set to something that is not a byte count. It is
-/// ours to set, so a value we cannot read is a mistake worth stopping for
-/// rather than quietly ignoring.
-pub fn shm_capacity() -> usize {
-    std::env::var_os(SHM_CAPACITY_ENV).map_or(DEFAULT_SHM_CAPACITY, |value| {
-        value.to_str().and_then(|value| value.parse().ok()).unwrap_or_else(|| {
-            panic!("{SHM_CAPACITY_ENV} is not a byte count: {}", value.display())
-        })
-    })
-}
+pub const DEFAULT_ACCESS_BUFFER_CAPACITY: usize = 4 * 1024 * 1024 * 1024;
 
 /// Collects the file accesses of a tracked child and its descendants.
 ///
@@ -45,9 +26,10 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// Creates the shared-memory channel a tracked run reports into.
-    pub(crate) fn new() -> io::Result<Self> {
-        Ok(Self { receiver: access_channel(shm_capacity(), Global)? })
+    /// Creates the shared-memory channel of `capacity` bytes a tracked run
+    /// reports into.
+    pub(crate) fn new(capacity: usize) -> io::Result<Self> {
+        Ok(Self { receiver: access_channel(capacity, Global)? })
     }
 
     /// The configuration the tracked processes attach to the channel with.
@@ -105,9 +87,8 @@ impl PathAccessIterable {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{alloc::Global, path::PathBuf};
 
-    use allocator_api2::alloc::Global;
     use fspy_shared::ipc::{IpcStr, TrackingLoss, access_channel};
 
     use super::Tracker;
@@ -118,14 +99,12 @@ mod tests {
         let receiver = access_channel(1 << 30, Global).unwrap();
         let sender = receiver.sender().unwrap();
 
-        #[cfg(unix)]
-        let raw = b"/usr/bin/esbuild";
-        #[cfg(unix)]
-        let program = IpcStr::from_bytes(raw);
-        #[cfg(windows)]
-        let raw: Vec<u16> = r"C:\tools\esbuild.exe".encode_utf16().collect();
-        #[cfg(windows)]
-        let program = IpcStr::from_wide(&raw);
+        let program = Box::<IpcStr>::from(if cfg!(windows) {
+            r"C:\tools\esbuild.exe"
+        } else {
+            "/usr/bin/esbuild"
+        });
+        let program = &*program;
 
         sender.report_loss(&TrackingLoss::SeccompInstallFailed { program, errno: 1 });
         drop(sender);
@@ -146,14 +125,12 @@ mod tests {
         let receiver = access_channel(1 << 30, Global).unwrap();
         let sender = receiver.sender().unwrap();
 
-        #[cfg(unix)]
-        let raw = b"/windows/syswow64/cmd.exe";
-        #[cfg(unix)]
-        let program = IpcStr::from_bytes(raw);
-        #[cfg(windows)]
-        let raw: Vec<u16> = r"C:\Windows\SysWOW64\cmd.exe".encode_utf16().collect();
-        #[cfg(windows)]
-        let program = IpcStr::from_wide(&raw);
+        let program = Box::<IpcStr>::from(if cfg!(windows) {
+            r"C:\Windows\SysWOW64\cmd.exe"
+        } else {
+            "/windows/syswow64/cmd.exe"
+        });
+        let program = &*program;
 
         sender.report_loss(&TrackingLoss::UnsupportedProcessArchitecture {
             program: Some(program),

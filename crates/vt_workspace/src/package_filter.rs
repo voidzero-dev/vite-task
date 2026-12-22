@@ -567,9 +567,11 @@ fn resolve_directory_pattern(
 ///
 /// Uses lexical normalization (no filesystem access), which can produce incorrect
 /// results when symlinks are involved (e.g. `/a/symlink/../b` → `/a/b`). This
-/// matches pnpm's behaviour.
+/// matches pnpm's behaviour. A malformed Windows path that cleaning would
+/// make relative, like `C:\a\C:\b`, is kept as it is and matches no package.
 fn resolve_filter_path(path_str: &str, cwd: &AbsolutePath) -> Arc<AbsolutePath> {
-    cwd.join(path_str).clean().into()
+    let joined = cwd.join(path_str);
+    joined.clean().unwrap_or(joined).into()
 }
 
 /// Build a [`PackageNamePattern`] from a name or glob string.
