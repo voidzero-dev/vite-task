@@ -48,6 +48,7 @@ use super::{
     event::RunKind,
     execute::{
         fingerprint::{PathFingerprint, PostRunFingerprint},
+        fingerprint_reader::FingerprintReader,
         ignored_paths::relative_cache_root,
         pipe::StdOutput,
     },
@@ -133,6 +134,7 @@ pub struct ExecutionCache {
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
     finish_order: Arc<FinishOrder>,
+    fingerprint_reader: Arc<FingerprintReader>,
 }
 
 /// What `vp run -vv` shows of a cached run: everything it depends on, changed
@@ -664,6 +666,7 @@ impl<T> Drop for Finished<T> {
 /// them, so that entries can be checked off the scheduler's thread.
 #[derive(Clone)]
 struct Validation {
+    reader: Arc<FingerprintReader>,
     /// The execution's `CacheMetadata::unfiltered_envs`.
     unfiltered_envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
     globbed_inputs: Arc<BTreeMap<RelativePathBuf, u64>>,
@@ -679,6 +682,7 @@ impl Validation {
     /// Validate `cache_value` as [`CacheEntryValue::validate`] does.
     fn validate(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
         cache_value.validate(
+            &self.reader,
             &self.unfiltered_envs,
             &self.globbed_inputs,
             &self.input_negative_globs,
@@ -733,7 +737,14 @@ impl ExecutionCache {
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
+            fingerprint_reader: Arc::default(),
         })
+    }
+
+    /// Reads the fingerprints of every task's inputs, both to look entries up
+    /// and to save them.
+    pub const fn fingerprint_reader(&self) -> &Arc<FingerprintReader> {
+        &self.fingerprint_reader
     }
 
     #[tracing::instrument]
@@ -776,6 +787,7 @@ impl ExecutionCache {
     ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
         let cache_key = CacheEntryKey::from_metadata(cache_metadata);
         let validation = Validation {
+            reader: Arc::clone(&self.fingerprint_reader),
             unfiltered_envs: Arc::clone(&cache_metadata.unfiltered_envs),
             globbed_inputs: Arc::clone(globbed_inputs),
             // Part of the key, so the same as when the entry was created.
