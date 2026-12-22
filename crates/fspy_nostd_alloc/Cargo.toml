@@ -4,7 +4,7 @@ edition = "2024"
 license.workspace = true
 publish = false
 readme.workspace = true
-exclude = ["README.md"]
+exclude = ["/README.md"]
 
 [lib]
 doctest = false
