@@ -1,17 +1,6 @@
-//! Allocation that never touches libc malloc.
-//!
-//! Taking malloc's lock is the classic way for interposed code to deadlock a
-//! traced program (see the crate docs), so the preload library allocates
-//! through this crate instead. It stacks three layers: a stateless page
-//! allocator at the bottom, where every allocation is fresh pages from
-//! [`fspy_nostd::mm`] — an anonymous mapping on Unix, a `VirtualAlloc`
-//! region on Windows; a process-wide `ChunkPool` above it that caches
-//! fixed-size chunks; and `bump_scope::Bump`s on top. [`pooled_bump`]
-//! creates a bump that draws its chunks from the pool and returns them on
-//! drop, so frequent short-lived bumps reuse memory instead of paying two
-//! syscalls each. [`page_bump`] bypasses the pool for bumps whose chunks
-//! must never be recycled into other bumps.
-
+//! Internal to [`fspy`](https://docs.rs/fspy). Its API can change in any
+//! release, so don't depend on it directly.
+#![doc(hidden)]
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;

@@ -3,6 +3,8 @@ name = "fspy_nostd_alloc"
 edition = "2024"
 license.workspace = true
 publish = false
+readme.workspace = true
+exclude = ["README.md"]
 
 [lib]
 doctest = false

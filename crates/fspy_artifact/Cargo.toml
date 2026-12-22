@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 publish = false
 rust-version.workspace = true
+readme.workspace = true
+exclude = ["README.md"]
 
 [dependencies]
 xxhash-rust = { workspace = true, features = ["xxh3"] }
