@@ -1,4 +1,5 @@
 {
   "name": "codex-sandbox-in-task",
-  "private": true
+  "private": true,
+  "type": "module"
 }
