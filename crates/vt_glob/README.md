@@ -13,8 +13,9 @@ Each use case has its own module and error type:
   Use `EnvGlob` for one literal pattern, or `EnvGlobSet` for a set with
   negation: a `!`-prefixed pattern excludes (e.g. `["VITE_*", "!VITE_SECRET"]`).
 - **`path`** — filesystem **path** matching, backed by `globstar`. Use
-  `PathGlobSet` for a list, where a `!`-prefixed pattern excludes and the last
-  pattern that matches decides, as in gitignore, or `PathGlob` for one pattern.
+  `PathGlobSet` for a list, which matches what any of its patterns matches, or
+  `PathGlob` for one pattern. A leading `!` is a literal character: a config that
+  excludes with `!` is split into two lists first.
   `is_match` tests a file and `is_match_dir` a folder, which also matches a
   pattern that names it: `dist/**` matches the folder `dist`. `split_prefix` and
   `escape` split a pattern at its literal head and quote a path for use in one.

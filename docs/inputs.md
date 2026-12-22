@@ -60,7 +60,7 @@ Exclude files from tracking using `!` prefix:
 }
 ```
 
-Negative patterns filter out files that would otherwise be matched by positive patterns or auto-inference.
+Negative patterns filter out files that would otherwise be matched by positive patterns or auto-inference. Their position in the list doesn't matter: a file that a negative pattern matches is left out, even when a later positive pattern matches it too.
 
 With auto-inference, they also keep matching entries out of the folders the command lists. When a command lists a folder, like a linter looking for files to check, the folder's entries are tracked, and an entry whose path a negative pattern matches is left out, so it can appear or disappear without invalidating the cache. A folder entry is left out when the pattern matches the folder itself: `!build/**` matches `build` as well as everything in it, while `!build/*` matches only what is in it and keeps the `build` entry tracked. A file or symlink is matched as a file, wherever the symlink leads: `!build/**` keeps an entry named `build` that is one, and `!build` leaves it out.
 

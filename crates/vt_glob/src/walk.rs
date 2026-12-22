@@ -3,12 +3,8 @@
 //! [`PathGlobWalk`] yields the files and symlinks under a root that match an
 //! include pattern and no exclude pattern. It wraps `globstar-walk`.
 //!
-//! Patterns are read as `globstar-walk` reads them, which differs from
-//! [`crate::path`] in two ways:
-//!
-//! - `.`, `..` and empty components are resolved: `./src/*` is `src/*`, and
-//!   `src/` is `src/**`.
-//! - An include pattern that starts with an odd number of `!`s excludes.
+//! Patterns are read as in [`crate::path`], except that `.`, `..` and empty
+//! components are resolved: `./src/*` is `src/*`, and `src/` is `src/**`.
 //!
 //! An exclude pattern leaves out only the paths it matches, not what is below
 //! them: `src/.hidden` keeps `src/.hidden/a.ts`. When it matches everything in
@@ -24,7 +20,7 @@ use globstar_walk::{Walk, WalkError as WalkerError, WalkOptions};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
-use crate::path::PathGlobError;
+use crate::path::{PathGlobError, literal_bang};
 
 /// An entry a [`PathGlobWalk`] yielded.
 #[derive(Debug)]
@@ -77,9 +73,10 @@ impl PathGlobWalk {
         let options = WalkOptions {
             dot: true,
             follow_symlinks: false,
-            ignore: exclude.into_iter().map(str::to_owned).collect(),
+            ignore: exclude.into_iter().map(|pattern| literal_bang(pattern).into_owned()).collect(),
             ..WalkOptions::new(root.as_path())
         };
+        let include = include.into_iter().map(literal_bang);
         let walk = Walk::from_patterns(include, options).map_err(|error| match error {
             WalkerError::InvalidPattern { pattern, reason, .. } => {
                 PathGlobError { pattern: Str::from(pattern), source: reason.into() }
