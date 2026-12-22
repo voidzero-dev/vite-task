@@ -1,3 +1,9 @@
-# Empty in source checkouts, which build these files through artifact
-# dependencies. The commits that `prebuilt-*` tags point at list each prebuilt
-# file here as `<key> <sha256> <url>`; see build.rs.
+# <key> <sha256> <url> of each prebuilt file; see build.rs.
+x86_64-unknown-linux-gnu c294f4b671df9f182abd7c7827524bdbd45ee53ce77902c8a38260016d53aed8 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-e551e4071492ff8558eed5aa3e86c9b61c64a0dc/vt-client-napi-x86_64-linux-gnu.node
+aarch64-unknown-linux-gnu a1e769f419080c2df18c8a0b44e932ffed855e7b6c2fbcaa51c9996927849f04 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-e551e4071492ff8558eed5aa3e86c9b61c64a0dc/vt-client-napi-aarch64-linux-gnu.node
+x86_64-unknown-linux-musl 57819bebe450a427ca7abf4c0a5b3413756e8ef652533e26cb5cb2b3a4e7e6b5 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-e551e4071492ff8558eed5aa3e86c9b61c64a0dc/vt-client-napi-x86_64-linux-musl.node
+aarch64-unknown-linux-musl 4f20f666b70409b96e18cf026d411baeaae80ec2d37cc866babbb385e5165783 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-e551e4071492ff8558eed5aa3e86c9b61c64a0dc/vt-client-napi-aarch64-linux-musl.node
+aarch64-apple-darwin ddb041c7181e03ec7c439629b81f07938f09855f8d2c0bac54dc7e9457bf8643 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-e551e4071492ff8558eed5aa3e86c9b61c64a0dc/vt-client-napi-aarch64-macos.node
+x86_64-apple-darwin 7316cdbb678c20563f91506a2d3bcb61b47d5b8c23155a7c7c3fdd5b735551e3 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-e551e4071492ff8558eed5aa3e86c9b61c64a0dc/vt-client-napi-x86_64-macos.node
+x86_64-pc-windows-msvc 88283c9c3ef54ad091e550867b732354349c38cfb714ae7cf86d4867595abc48 https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-e551e4071492ff8558eed5aa3e86c9b61c64a0dc/vt-client-napi-x86_64-windows.node
+aarch64-pc-windows-msvc dc73df8ddf656f7b9b54691fe48ad9d61fecf9bb452f6b9381c9345459b95cce https://github.com/voidzero-dev/vite-task/releases/download/prebuilt-e551e4071492ff8558eed5aa3e86c9b61c64a0dc/vt-client-napi-aarch64-windows.node
