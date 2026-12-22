@@ -201,6 +201,15 @@ impl WorkspaceMemberGlobs {
             };
             let is_negated = exclusion_count % 2 == 1;
 
+            // A glob such as `../shared/*` leads out of the workspace root, where no package can
+            // be in the graph. The walk would fail on it.
+            if RelativePathBuf::new(path)
+                .and_then(|path| path.clean())
+                .is_ok_and(|path| path.as_str().split('/').next() == Some(".."))
+            {
+                continue;
+            }
+
             // This covers every `package.json` that `<path>/package.json` does, and the walk can
             // skip the whole folder.
             if is_negated && (path == "**" || path.ends_with("/**")) {
@@ -741,6 +750,34 @@ mod tests {
                 FxHashSet::from_iter(["", "packages/included", "!kept"]),
                 "{globs:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_get_package_graph_workspace_skips_globs_outside_the_root() {
+        let temp_dir = TempDir::new().unwrap();
+        let temp_dir_path = AbsolutePath::new(temp_dir.path()).unwrap();
+        for name in ["root/packages/a", "shared"] {
+            fs::create_dir_all(temp_dir_path.join(name)).unwrap();
+            fs::write(
+                temp_dir_path.join(name).join("package.json"),
+                serde_json::json!({ "name": name }).to_string(),
+            )
+            .unwrap();
+        }
+        let root = temp_dir_path.join("root");
+
+        for outside in ["../shared", "./../*", "packages/../../shared", "!../shared", "!../**"] {
+            fs::write(
+                root.join("pnpm-workspace.yaml"),
+                serde_json::json!({ "packages": ["packages/*", outside] }).to_string(),
+            )
+            .unwrap();
+
+            let graph = discover_package_graph(&root).unwrap();
+            let names: FxHashSet<_> =
+                graph.node_weights().map(|node| node.package_json.name.as_str()).collect();
+            assert_eq!(names, FxHashSet::from_iter(["", "root/packages/a"]), "{outside}");
         }
     }
 
