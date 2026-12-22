@@ -24,13 +24,18 @@ use super::{
     hash::hash_file_content,
 };
 
+/// How many shards the map of reads has. A shard stays locked while a file is
+/// read, which takes long for a big one, so there are enough of them that other
+/// paths rarely wait for it. `DashMap`'s default is four per CPU.
+const SHARD_COUNT: usize = 1024;
+
 /// Reads the path fingerprints of one `vp run`.
 ///
 /// The tasks of a workspace mostly share their inputs, so the same paths are
 /// asked for over and over. A path is read again only if its version changed
 /// since its last read: a task can rewrite a file that another one's lookup
 /// has read.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FingerprintReader {
     /// The last read of each path that can be reused. The entry is locked while
     /// the path is read, so tasks that ask for it meanwhile wait for the result
@@ -54,6 +59,12 @@ pub enum ReadError {
     Open(io::Error),
     #[error(transparent)]
     Read(anyhow::Error),
+}
+
+impl Default for FingerprintReader {
+    fn default() -> Self {
+        Self { reads: DashMap::with_hasher_and_shard_amount(FxBuildHasher, SHARD_COUNT) }
+    }
 }
 
 impl FingerprintReader {
