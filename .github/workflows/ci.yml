@@ -173,10 +173,9 @@ jobs:
             pnpm --filter vite-task-tools rebuild --pending
           fi
 
-      - name: Install browser system dependencies
-        if: env.TEST_TARGET == 'x86_64-unknown-linux-gnu'
-        run: pnpm --filter vite-task-tools exec playwright install-deps chromium firefox
-
+      # The Linux runner image already has every library Playwright's Chromium and
+      # Firefox need, so don't run `playwright install-deps` here: it downloads
+      # 97 MB from an Ubuntu mirror that is often slow, taking up to 17 minutes.
       - name: Run ignored tests
         run: $TEST_CARGO_CMD test --target $TEST_BUILD_TARGET -- --ignored
 
