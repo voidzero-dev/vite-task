@@ -5,9 +5,17 @@
 //! negative globs filter them out. The input path adds per-file content
 //! hashing on top; the output path only needs the paths.
 
-use std::{collections::BTreeMap, fs::File, io, ops::ControlFlow};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io,
+    ops::ControlFlow,
+};
 
-use vt_glob::walk::PathGlobWalk;
+use vt_glob::{
+    path::{PathGlob, PathGlobSet},
+    walk::PathGlobWalk,
+};
 use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
 
@@ -92,7 +100,25 @@ pub fn collect_glob_paths(
         result.push(relative);
         Ok(ControlFlow::Continue(()))
     })?;
+    // The walk follows a link that a pattern spells out in full, such as
+    // `dist/current`. The output is the link itself, not what it leads to.
+    let negatives = PathGlobSet::new(negative_globs)?;
+    let mut links = Vec::new();
+    for pattern in positive_globs {
+        for path in PathGlob::new(pattern)?.literal_paths() {
+            if !negatives.is_match(path.as_str())
+                && fs::symlink_metadata(root.join(&path)).is_ok_and(|meta| meta.is_symlink())
+            {
+                links.push(
+                    RelativePathBuf::new(&path).map_err(|err| anyhow::anyhow!("{path}: {err}"))?,
+                );
+            }
+        }
+    }
+    result.retain(|path| !links.iter().any(|link| path.strip_prefix(link).is_some()));
+    result.append(&mut links);
     result.sort();
+    result.dedup();
     Ok(result)
 }
 
@@ -102,8 +128,6 @@ fn hash_file_content(path: &AbsolutePath) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use tempfile::TempDir;
     use vt_path::AbsolutePathBuf;
 
@@ -402,6 +426,42 @@ mod tests {
         assert_eq!(
             inputs.keys().map(|path| path.as_str()).collect::<Vec<_>>(),
             ["dist/regular.js"]
+        );
+    }
+
+    #[test]
+    fn output_paths_include_links_a_pattern_spells_out() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = AbsolutePathBuf::new(temp_dir.path().to_path_buf()).unwrap();
+        fs::create_dir_all(workspace.join("dist/v1")).unwrap();
+        fs::write(workspace.join("dist/v1/index.js"), "").unwrap();
+        symlink("v1", &workspace.join("dist/folder"), true);
+        symlink("missing", &workspace.join("dist/dangling"), false);
+        symlink("v1/index.js", &workspace.join("dist/file"), false);
+        let globs = |globs: &[&str]| globs.iter().copied().map(Str::from).collect();
+
+        for positive in
+            [&["dist/folder", "dist/dangling", "dist/file"][..], &["dist/{folder,dangling,file}"]]
+        {
+            let outputs =
+                collect_glob_paths(&workspace, &globs(positive), &globs(&["dist/none"])).unwrap();
+            assert_eq!(
+                outputs.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
+                ["dist/dangling", "dist/file", "dist/folder"]
+            );
+            let outputs =
+                collect_glob_paths(&workspace, &globs(positive), &globs(&["dist/*"])).unwrap();
+            assert!(outputs.is_empty(), "{outputs:?}");
+        }
+
+        // Nothing below the link is an output of its own: a restore can make
+        // the link before the folder it leads to.
+        let outputs =
+            collect_glob_paths(&workspace, &globs(&["dist/**", "dist/folder"]), &globs(&[]))
+                .unwrap();
+        assert_eq!(
+            outputs.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
+            ["dist/dangling", "dist/file", "dist/folder", "dist/v1/index.js"]
         );
     }
 
