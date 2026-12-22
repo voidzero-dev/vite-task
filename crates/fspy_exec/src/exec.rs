@@ -2,9 +2,9 @@ use alloc::vec::Vec;
 use core::{alloc::Allocator, mem::replace};
 
 use fspy_nostd::{
-    BorrowedFd, CWD, Error, Fat, Result,
+    BorrowedFd, CWD, Error, Fat, OwnedFd, Result,
     fs::{AccessFlags, Mode, OFlags, faccessat, fstat, openat},
-    io::read,
+    io::pread,
 };
 use fspy_nostd_alloc::CString;
 
@@ -92,14 +92,12 @@ pub fn c_path<A: Allocator>(path: &[u8], allocator: A) -> Result<CString<Fat, A>
     CString::new_in(path, allocator).ok_or(Error::INVAL)
 }
 
-/// Checks `path` as exec checks the program, then reads its first bytes
-/// into `buf`.
-fn peek_executable<A: Allocator>(
+/// Opens `path`, a file an exec runs, after checking it as exec does.
+fn open_executable<A: Allocator>(
     cwd: BorrowedFd<'_>,
     path: &[u8],
-    buf: &mut [u8],
     allocator: A,
-) -> Result<usize> {
+) -> Result<OwnedFd> {
     let path = c_path(path, allocator)?;
     faccessat(cwd, path.as_c_str(), AccessFlags::X_OK)?;
     // `NONBLOCK` keeps a FIFO from blocking the open until a writer comes.
@@ -114,15 +112,54 @@ fn peek_executable<A: Allocator>(
     if !fstat(fd.as_fd())?.is_file {
         return Err(Error::ACCES);
     }
+    Ok(fd)
+}
+
+/// Fills `buf` from the start of the file open at `fd`, or reads the whole
+/// file if it is shorter, and returns how many bytes it read.
+fn read_start(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<usize> {
     let mut total_read_size = 0;
-    loop {
-        let read_size = read(fd.as_fd(), &mut buf[total_read_size..])?;
+    while total_read_size < buf.len() {
+        let read_size = pread(fd, &mut buf[total_read_size..], total_read_size as u64)?;
         if read_size == 0 {
             break;
         }
         total_read_size += read_size;
     }
     Ok(total_read_size)
+}
+
+/// What exec makes of a file it runs.
+enum Executable<A: Allocator> {
+    /// A `#!` script, whose interpreter runs in its place.
+    Script(Shebang<A>),
+    /// A file that runs itself. On Linux, an ELF image the launcher loads.
+    Binary,
+}
+
+/// Reads the file open at `fd`, which an exec runs, as the exec reads it,
+/// and fails as the exec would because of its contents.
+///
+/// On Linux, a file that is not a script must be an ELF image that the
+/// kernel's ELF loader would accept and the launcher loads, with an ELF
+/// interpreter that exists and is executable. On macOS, any file that is not
+/// a script passes.
+fn parse_executable<A: Allocator + Clone>(
+    fd: BorrowedFd<'_>,
+    config: &ExecResolveConfig<'_>,
+    allocator: &A,
+) -> Result<Executable<A>> {
+    let mut buf = Vec::new_in(allocator.clone());
+    buf.resize(config.shebang_options.max_line_len, 0);
+    let len = read_start(fd, &mut buf)?;
+    if let Some(shebang) = parse_shebang(&buf[..len], config.shebang_options, allocator.clone())? {
+        return Ok(Executable::Script(shebang));
+    }
+    // fspy's launcher, not the kernel, loads the program, so the kernel
+    // never checks it. Fail here as the kernel's ELF loader would.
+    #[cfg(any(target_os = "linux", target_os = "none"))]
+    crate::elf::check(config.cwd, fd, allocator.clone())?;
+    Ok(Executable::Binary)
 }
 
 /// How many `#!` interpreters one exec follows on Linux: `exec_binprm`
@@ -137,7 +174,8 @@ const MAX_INTERPRETERS: usize = 5;
 ///
 /// Like the kernel, it checks every file the exec runs the same way:
 /// `program`, then the interpreter of each script it meets, until a file
-/// is not a script.
+/// is not a script. It opens each file once, and reads both its `#!` line
+/// and, on Linux, its ELF headers from that one descriptor.
 ///
 /// `on_path_read` receives every path read, ending with the file that runs.
 fn resolve_program<A: Allocator + Clone>(
@@ -149,24 +187,15 @@ fn resolve_program<A: Allocator + Clone>(
     let mut shebangs: Vec<Shebang<A>, A> = Vec::new_in(allocator.clone());
     loop {
         let file = shebangs.last().map_or(program, |shebang| &shebang.interpreter);
+        on_path_read(file);
+        let fd = open_executable(config.cwd, file, allocator.clone())?;
         // The kernel opens the interpreter before it fails with `ELOOP`.
         #[cfg(any(target_os = "linux", target_os = "none"))]
         if shebangs.len() > MAX_INTERPRETERS {
-            on_path_read(file);
-            peek_executable(config.cwd, file, &mut [], allocator.clone())?;
             return Err(Error::LOOP);
         }
-        let Some(shebang) = parse_shebang(
-            |path, buf| {
-                on_path_read(path);
-                peek_executable(config.cwd, path, buf, allocator.clone())
-            },
-            file,
-            config.shebang_options,
-            allocator.clone(),
-        )?
-        else {
-            break;
+        let Executable::Script(shebang) = parse_executable(fd.as_fd(), config, allocator)? else {
+            return Ok(shebangs);
         };
         // XNU runs no interpreter that is itself a script: its `#!` handler
         // refuses a second script (`exec_shell_imgact`), and no other
@@ -177,17 +206,6 @@ fn resolve_program<A: Allocator + Clone>(
         }
         shebangs.push(shebang);
     }
-
-    // fspy's launcher, not the kernel, loads the program, so the kernel
-    // never checks it. Fail here as the kernel's ELF loader would.
-    #[cfg(any(target_os = "linux", target_os = "none"))]
-    crate::elf::check(
-        config.cwd,
-        shebangs.last().map_or(program, |shebang| &shebang.interpreter),
-        allocator.clone(),
-    )?;
-
-    Ok(shebangs)
 }
 
 impl<A: Allocator + Clone> Exec<A> {

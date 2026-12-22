@@ -294,6 +294,7 @@ mod launcher {
         unsafe {
             fspy_elf_loader::exec_elf(
                 file,
+                bump,
                 execfn,
                 args.iter().copied(),
                 envs.iter().copied(),

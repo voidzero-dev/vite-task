@@ -9,10 +9,9 @@ The task runs an executable ELF file without program headers. The kernel's exec 
 
 ## `vt run program`
 
-**Exit code:** 101
+**Exit code:** 1
 
 ```
 $ ./program
-panicked at crates/fspy_elf_loader/src/image.rs:105:9:
-unsupported program-header count
+✗ Failed to spawn process: underlying os error: <os error>
 ```

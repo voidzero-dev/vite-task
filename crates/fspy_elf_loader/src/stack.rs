@@ -27,7 +27,8 @@ use fspy_nostd::{
 use linux_raw_sys::auxvec as abi;
 
 use crate::{
-    image::{Image, PHDR_SIZE},
+    headers::PHDR_SIZE,
+    image::Image,
     mapping::{Mapping, add, sub},
 };
 
