@@ -1,6 +1,8 @@
 mod cache_update;
 pub mod cancel;
+mod file_version;
 pub mod fingerprint;
+pub mod fingerprint_reader;
 pub mod glob;
 mod hash;
 pub mod ignored_paths;
@@ -646,10 +648,12 @@ async fn lookup_cache<'a>(
     // Compute globbed inputs from positive globs at execution time.
     // Globs are already workspace-root-relative (resolved at task graph stage).
     let (root, input_config) = (Arc::clone(workspace_root), cache_metadata.input_config.clone());
+    let reader = Arc::clone(cache.fingerprint_reader());
     let hashed = cache
         .run_off_thread(stop_token, move || {
             let start = Instant::now();
             let globbed_inputs = compute_globbed_inputs(
+                &reader,
                 &root,
                 &input_config.positive_globs,
                 &input_config.negative_globs,

@@ -12,11 +12,13 @@ use super::{
     CacheEntryKey, CacheEntryValue, Change, Checked, EnvMismatch, EnvSource, FileCheck,
     InputChangeKind,
 };
+use crate::session::execute::fingerprint_reader::FingerprintReader;
 
 impl CacheEntryValue {
     /// Compare the entry with the current execution: explicit inputs, then
     /// inferred inputs, and tracked environment values against
     /// `unfiltered_envs`, the execution's `CacheMetadata::unfiltered_envs`.
+    /// `reader` reads what the inferred inputs are now.
     /// `input_negative_globs`, compiled from the entry key's input config,
     /// leave entries out of listings. Returns every env change and, with
     /// [`FileCheck::First`], the first changed file found, or otherwise every
@@ -29,8 +31,10 @@ impl CacheEntryValue {
     /// Propagates errors from post-run fingerprint validation. Once a file
     /// changed, the entry misses whatever else changed, so an error checking
     /// the other files or the envs only leaves their changes out.
+    #[expect(clippy::too_many_arguments, reason = "each argument is part of the current execution")]
     pub(crate) fn validate(
         &self,
+        reader: &FingerprintReader,
         unfiltered_envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
         globbed_inputs: &BTreeMap<RelativePathBuf, u64>,
         input_negative_globs: &PathGlobSet<'_>,
@@ -44,6 +48,7 @@ impl CacheEntryValue {
         let mut partial = false;
         if changes.is_empty() || file_check != FileCheck::First {
             let input_changes = self.post_run_fingerprint.input_changes(
+                reader,
                 workspace_root,
                 input_negative_globs,
                 cache_root,
@@ -230,6 +235,7 @@ mod tests {
         let workspace_root = vt_path::current_dir().unwrap();
         let validate = |inputs| {
             value.validate(
+                &FingerprintReader::default(),
                 &unfiltered_envs,
                 &inputs,
                 &PathGlobSet::default(),
@@ -275,6 +281,7 @@ mod tests {
         let workspace_root = vt_path::current_dir().unwrap();
         let changes = value
             .validate(
+                &FingerprintReader::default(),
                 &unfiltered_envs,
                 &BTreeMap::new(),
                 &PathGlobSet::default(),
@@ -310,6 +317,7 @@ mod tests {
         let validate = |file_check| {
             value
                 .validate(
+                    &FingerprintReader::default(),
                     &FxHashMap::default(),
                     &current,
                     &PathGlobSet::default(),
@@ -372,6 +380,7 @@ mod tests {
         };
         let validate = |file_check| {
             value.validate(
+                &FingerprintReader::default(),
                 &FxHashMap::default(),
                 &BTreeMap::new(),
                 &PathGlobSet::default(),

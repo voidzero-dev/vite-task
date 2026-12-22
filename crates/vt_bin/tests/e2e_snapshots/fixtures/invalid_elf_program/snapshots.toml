@@ -1,0 +1,9 @@
+[[e2e]]
+name = "invalid_elf_program"
+comment = """
+The task runs an executable ELF file without program headers. The kernel's exec fails such a file with `ENOEXEC`, so the task fails to start.
+"""
+# Linux only: macOS and Windows don't run ELF files.
+cfg = 'target_os = "linux"'
+ignore = true
+steps = [["node", "write-program.mjs"], ["vt", "run", "program"]]

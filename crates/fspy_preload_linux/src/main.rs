@@ -19,7 +19,7 @@ mod launcher {
 
     use fspy_elf_loader::sigsys::{self, Syscall, SyscallAction, SyscallInterceptor};
     use fspy_nostd::{
-        CStr, CWD, Fat, Thin,
+        CStr, CWD, Fat, OwnedFd, Thin,
         env::InitialStack,
         fs::{Mode, OFlags, openat},
     };
@@ -226,8 +226,18 @@ mod launcher {
         // SAFETY: single-threaded, before the filter traps anything.
         unsafe { *RUNTIME.0.get() = Some(Runtime { channel, launcher, sender }) };
 
-        let file = openat(CWD, program, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
-            .expect("cannot open the program");
+        let file = match mode {
+            LaunchMode::Root => {
+                openat(CWD, program, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                    .expect("cannot open the program")
+            }
+            LaunchMode::Nested { program_fd, .. } => {
+                let program_fd = i32::try_from(program_fd).expect("invalid program descriptor");
+                // SAFETY: the process that exec'd this launcher left it the
+                // program's file open at `program_fd` for this launcher alone.
+                unsafe { OwnedFd::from_raw_fd(program_fd) }
+            }
+        };
         // `/proc/self/exe` names the program by its resolved path.
         let exe_path = report::fd_path(bump, file.as_raw_fd()).expect("cannot resolve the program");
         if let LaunchMode::Nested { target_filter: true, .. } = mode {
@@ -252,6 +262,8 @@ mod launcher {
                     errno: error.raw_os_error(),
                 });
             }
+            // The program runs from its path; it doesn't inherit the file.
+            drop(file);
             let mut env_pointers = Vec::with_capacity_in(envs.len() + 1, bump);
             env_pointers
                 .extend(envs.iter().map(|env| env.as_ptr().expose_provenance()).chain(once(0)));
@@ -294,6 +306,7 @@ mod launcher {
         unsafe {
             fspy_elf_loader::exec_elf(
                 file,
+                bump,
                 execfn,
                 args.iter().copied(),
                 envs.iter().copied(),

@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "sandboxed": {
+      "command": "codex sandbox -P :workspace vtt print sandboxed",
+      "cache": true
+    }
+  }
+}

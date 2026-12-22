@@ -10,10 +10,14 @@ fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
-elf = { workspace = true }
+fspy_elf_loader = { workspace = true }
+itoa = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+elf = { workspace = true }
 libc = { workspace = true }
+
+[dev-dependencies]
 tempfile = { workspace = true }
 
 [lints]

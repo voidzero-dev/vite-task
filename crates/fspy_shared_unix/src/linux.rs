@@ -4,6 +4,7 @@
 //! The launcher's own `argv` is the program's, so `/proc/<pid>/cmdline` reads
 //! as it would untracked. The [`LAUNCH_ENV_NAME`] environment variable holds
 //! a [`Launch`], which the launcher removes from the program's environment.
+//! A nested launcher also inherits the program's file open.
 
 use core::alloc::Allocator;
 
@@ -23,7 +24,9 @@ pub struct Launch<'a> {
     pub mode: LaunchMode,
     /// The access channel the launcher reports to.
     pub channel: AccessChannelConf<'a>,
-    /// The ELF file to load, with `#!` already resolved.
+    /// The path of the ELF file to load, with `#!` already resolved. A root
+    /// launcher opens it; a nested one only reports it and execs it
+    /// untracked when it cannot track.
     pub program: CStr<'a, Thin>,
     /// What the exec named, from which the launcher names the process as
     /// the kernel's exec would have.
@@ -51,6 +54,10 @@ pub enum LaunchMode {
     Root,
     /// A tracked process exec'd the launcher, which inherits the filter.
     Nested {
+        /// The ELF file to load, open for reading without close-on-exec. It
+        /// is the file the exec was checked against, which `program` may no
+        /// longer name. The launcher loads the program from it and closes it.
+        program_fd: u32,
         /// The signal mask to run the program with. A nested launcher starts
         /// with the mask of the `SIGSYS` handler that exec'd it.
         sigmask: u64,
@@ -99,8 +106,8 @@ mod tests {
         let channel: AccessChannelConf<'_> = wincode::deserialize(&shm_id).unwrap();
         for mode in [
             LaunchMode::Root,
-            LaunchMode::Nested { sigmask: 0, target_filter: false },
-            LaunchMode::Nested { sigmask: u64::MAX, target_filter: true },
+            LaunchMode::Nested { program_fd: 3, sigmask: 0, target_filter: false },
+            LaunchMode::Nested { program_fd: u32::MAX, sigmask: u64::MAX, target_filter: true },
         ] {
             for (program, exec_name) in [
                 (c"/a:b/c", ExecName::Path(CStr::<Thin>::from(c"./a:b/c"))),

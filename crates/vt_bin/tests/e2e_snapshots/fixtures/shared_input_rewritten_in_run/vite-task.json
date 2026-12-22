@@ -1,0 +1,36 @@
+{
+  "tasks": {
+    "tracked-first": {
+      "command": "vtt print-file shared.txt",
+      "cache": true
+    },
+    "tracked-second": {
+      "command": "vtt print-file shared.txt other.txt",
+      "cache": true
+    },
+    "tracked": {
+      "command": "vt run tracked-first && vtt replace-file-content shared.txt one two && vt run tracked-second",
+      "cache": false
+    },
+    "explicit-first": {
+      "command": "vtt print-file shared.txt",
+      "cache": { "input": ["shared.txt"] }
+    },
+    "explicit-second": {
+      "command": "vtt print-file shared.txt other.txt",
+      "cache": { "input": ["shared.txt"] }
+    },
+    "explicit": {
+      "command": "vt run explicit-first && vtt replace-file-content shared.txt one two && vt run explicit-second",
+      "cache": false
+    },
+    "rewrite": {
+      "command": "vtt replace-file-content shared.txt one two",
+      "cache": true
+    },
+    "rewrite-after-first": {
+      "command": "vt run tracked-first && vt run rewrite",
+      "cache": false
+    }
+  }
+}
