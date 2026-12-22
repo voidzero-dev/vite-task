@@ -1,6 +1,6 @@
 # Changelog
 
-- **Perf** When cached tasks share input files, `vp run` now reads each shared file once, and again only if it changed, instead of once per task. Cache hits replay much faster in workspaces whose tasks share most of their inputs ([#1203](https://github.com/voidzero-dev/vite-task/pull/1203)).
+- **Perf** When cached tasks share input files, `vp run` now reads each shared file once, and again only if it changed, instead of once per task. Cache hits replay much faster in workspaces whose tasks share most of their inputs ([#1203](https://github.com/voidzero-dev/vite-task/pull/1203), [#1209](https://github.com/voidzero-dev/vite-task/pull/1209)).
 - **Fixed** On Linux, a program that a task runs through `/proc/self/fd/<n>` now runs under `vp run` as it does outside it, instead of crashing ([#1195](https://github.com/voidzero-dev/vite-task/pull/1195)).
 - **Fixed** On Windows, a cached task now misses the cache when the program it runs changes, if that program is in the workspace, such as `tools\gen.exe`. Before, `vp run` didn't count the program as one of the task's inputs on Windows, as it does on Linux and macOS, so the task could replay a stale result ([#1188](https://github.com/voidzero-dev/vite-task/pull/1188)).
 - **Fixed** A script whose `#!` interpreter is itself a script now runs or fails under `vp run` as it does outside it. On Linux, where such a chain of scripts runs, `vp run` failed it with `Exec format error`; on macOS, where it fails, `vp run` ran it ([#1190](https://github.com/voidzero-dev/vite-task/pull/1190)).
