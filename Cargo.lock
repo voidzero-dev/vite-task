@@ -1602,6 +1602,7 @@ dependencies = [
  "fspy_elf_loader",
  "fspy_nostd",
  "fspy_nostd_alloc",
+ "itoa",
  "libc",
  "tempfile",
 ]
