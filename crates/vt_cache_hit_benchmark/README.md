@@ -21,7 +21,7 @@ It needs about 1 GB in the temporary folder.
 
 Results from different machines aren't comparable, as the [fspy benchmark](../fspy_benchmark/README.md#how-regressions-are-caught) explains. So CI builds `vp run` twice, from the pull request and from its base, and one job runs both by turns. Each iteration gives one ratio between the two builds. The reported change is the median of these ratios, with its quartiles in brackets. The time next to it is the median of the pull request's build.
 
-A row takes 4 to 100 iterations, and stops after a minute, or two on Windows, if it has enough. With the same code in both builds, the reported changes in CI stayed within about 1% on Linux and macOS, and 3% on Windows. When a run takes many seconds, the row has few iterations and varies more.
+A row takes 4 to 100 iterations, and stops after a minute, or two on Windows, if it has enough. With the same code in both builds, most reported changes in CI stayed within about 2%. The largest was 4%, in a row whose quartiles were 22 points apart, so a change means little if its quartiles are far apart. When a run takes many seconds, the row has few iterations and varies more.
 
 To compare two builds locally, pass the other build's `vt` binary with `just benchmark-cache-hit --base PATH`.
 
