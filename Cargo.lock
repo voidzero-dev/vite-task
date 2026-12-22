@@ -5282,6 +5282,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vt_cache_hit_benchmark"
+version = "0.0.0"
+dependencies = [
+ "dunce",
+ "serde_json",
+ "tempfile",
+ "vt_path",
+ "vt_str",
+]
+
+[[package]]
 name = "vt_casefold"
 version = "0.0.0"
 dependencies = [
