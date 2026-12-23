@@ -21,6 +21,3 @@ fspy_nostd = ["dep:fspy_nostd", "dep:fspy_nostd_alloc"]
 
 [lints]
 workspace = true
-
-[lib]
-doctest = false

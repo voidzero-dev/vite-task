@@ -4,19 +4,17 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-/// Installs a Linux panic handler in a freestanding executable.
+/// Defines the panic handler of a Linux executable that doesn't use `std`.
 ///
-/// Invoke once as `fspy_nostd::panic_handler!()`. Do not combine it with `std`
-/// or another panic handler. [`crate::main`] already installs this handler.
-/// The executable must keep stderr open and unreplaced until termination.
+/// Invoke it once, as `fspy_nostd::panic_handler!()`, unless the executable
+/// uses [`main!`](crate::main), which already does.
 ///
-/// Prints the panic to descriptor 2, then calls `exit_group(101)` without
-/// unwinding or running destructors. Output errors are ignored. Recursive or
-/// concurrent panics skip printing and terminate immediately.
+/// A panic prints its message to stderr and ends the process with status 101,
+/// without running destructors. Errors from printing are ignored. A panic
+/// while another one is being printed ends the process at once.
 ///
-/// This uses no libc, allocation, or locks. Formatting the panic message may
-/// invoke user code, and writing may block or raise `SIGPIPE`. The process's
-/// syscall policy must allow the writes and process termination.
+/// Stderr (descriptor 2) must stay open and must not be replaced. If the
+/// process has a seccomp filter, it must allow `write` and `exit_group`.
 #[macro_export]
 macro_rules! panic_handler {
     () => {
@@ -29,6 +27,7 @@ macro_rules! panic_handler {
     };
 }
 
+/// The body of the handler that `panic_handler!` defines.
 pub fn handle(info: &PanicInfo<'_>) -> ! {
     static PANICKING: AtomicBool = AtomicBool::new(false);
     // This only elects the first printer; there is no shared payload to order.

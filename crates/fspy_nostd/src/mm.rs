@@ -1,4 +1,7 @@
-//! Memory mappings with no process-runtime dependency.
+//! Memory mappings and page allocation.
+//!
+//! Linux and macOS share the functions named after `mmap(2)` and related system
+//! calls. Windows has its own set, named after the Win32 functions they call.
 
 #[cfg(any(target_os = "linux", target_os = "none"))]
 mod linux;
@@ -24,7 +27,7 @@ mod unix {
     use crate::{BorrowedFd, Result};
 
     bitflags! {
-        /// Access permitted for mapped pages.
+        /// What a new mapping's pages may be used for.
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub struct ProtFlags: u32 {
             /// Pages may be read.
@@ -35,7 +38,7 @@ mod unix {
             const EXEC = imp::PROT_EXEC;
         }
 
-        /// Access permitted after changing a mapping's protection.
+        /// What [`mprotect`] permits a mapping's pages to be used for.
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub struct MprotectFlags: u32 {
             /// Pages may be read.
@@ -46,34 +49,42 @@ mod unix {
             const EXEC = imp::PROT_EXEC;
         }
 
-        /// Sharing behavior for a mapping.
+        /// Who sees changes to a mapping, and where it is placed.
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub struct MapFlags: u32 {
-            /// Changes are shared with mappings of the same object.
+            /// Changes go to the file and are visible in other mappings of it.
             const SHARED = imp::MAP_SHARED;
-            /// Changes are private to this mapping.
+            /// Changes are only visible in this mapping.
             const PRIVATE = imp::MAP_PRIVATE;
-            /// Replace mappings at the requested address instead of using it as a hint.
+            /// Map at exactly the requested address, replacing what is mapped
+            /// there. Available on Linux.
             #[cfg(any(target_os = "linux", target_os = "none"))]
             const FIXED = linux_raw_sys::general::MAP_FIXED;
-            /// Request an exact address without replacing existing mappings.
-            /// Kernels before Linux 4.17 may treat the address as a hint;
-            /// callers must check the returned address.
+            /// Map at exactly the requested address, or fail if something is
+            /// mapped there. Linux before 4.17 ignores this flag and may
+            /// return another address, so check the result. Available on
+            /// Linux.
             #[cfg(any(target_os = "linux", target_os = "none"))]
             const FIXED_NOREPLACE = linux_raw_sys::general::MAP_FIXED_NOREPLACE;
         }
     }
 
-    /// Maps bytes from `fd`.
+    /// Maps `length` bytes of the file open at `fd`, starting at `offset`, and
+    /// returns the address.
+    ///
+    /// `address` is a hint unless `flags` say otherwise. Pass null to let the
+    /// system choose.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the operating system.
+    /// Returns the error from `mmap(2)`. On macOS, an `offset` larger than
+    /// `i64::MAX` fails with [`Error::OVERFLOW`](crate::Error::OVERFLOW).
     ///
     /// # Safety
     ///
-    /// The caller must uphold the kernel's address, length, offset, and
-    /// aliasing requirements for the requested mapping.
+    /// The mapping must not replace memory that is in use, which `FIXED` can
+    /// do. Code that uses the mapping has to allow for other processes changing
+    /// the file, and must not access pages past its end.
     pub unsafe fn mmap(
         address: *mut c_void,
         length: usize,
@@ -86,16 +97,20 @@ mod unix {
         unsafe { imp::mmap(address, length, protection, flags, fd, offset) }
     }
 
-    /// Creates an anonymous mapping.
+    /// Maps `length` bytes of zeroed memory that isn't backed by a file, and
+    /// returns the address.
+    ///
+    /// `address` is a hint unless `flags` say otherwise. Pass null to let the
+    /// system choose.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the operating system.
+    /// Returns the error from `mmap(2)`.
     ///
     /// # Safety
     ///
-    /// The caller must uphold the kernel's address, length, and aliasing
-    /// requirements for the requested mapping.
+    /// The mapping must not replace memory that is in use, which `FIXED` can
+    /// do.
     pub unsafe fn mmap_anonymous(
         address: *mut c_void,
         length: usize,
@@ -106,16 +121,17 @@ mod unix {
         unsafe { imp::mmap_anonymous(address, length, protection, flags) }
     }
 
-    /// Changes protection on mapped pages.
+    /// Changes what the pages in `address..address + length` may be used for.
+    /// `address` must be aligned to the page size.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the operating system.
+    /// Returns the error from `mprotect(2)`.
     ///
     /// # Safety
     ///
-    /// `address..address + length` must be a mapped region on which changing
-    /// protection does not violate live-reference requirements.
+    /// The whole range must be mapped, and nothing may use it in a way that
+    /// `protection` doesn't permit. That includes holding a reference to it.
     pub unsafe fn mprotect(
         address: *mut c_void,
         length: usize,
@@ -125,39 +141,40 @@ mod unix {
         unsafe { imp::mprotect(address, length, protection) }
     }
 
-    /// How mapped pages are expected to be accessed.
+    /// How a program is going to access a mapping, for [`madvise`].
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum Advice {
-        /// Pages are accessed in no particular order, so a fault should not
-        /// read ahead the pages around it.
+        /// In no particular order, so the system shouldn't read the pages
+        /// around the one that is accessed (`MADV_RANDOM`).
         Random,
     }
 
-    /// Advises the kernel how `address..address + length` will be accessed.
+    /// Tells the system how the program is going to access
+    /// `address..address + length`. `address` must be aligned to the page size.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the operating system.
+    /// Returns the error from `madvise(2)`.
     ///
     /// # Safety
     ///
-    /// `address..address + length` must be a mapped region owned by the
-    /// caller.
+    /// The range must be mapped, and the mapping must belong to the caller.
     pub unsafe fn madvise(address: *mut c_void, length: usize, advice: Advice) -> Result<()> {
         // SAFETY: forwarded from this function's contract.
         unsafe { imp::madvise(address, length, advice) }
     }
 
-    /// Releases a mapping.
+    /// Unmaps `address..address + length`. `address` must be aligned to the page
+    /// size.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the operating system.
+    /// Returns the error from `munmap(2)`.
     ///
     /// # Safety
     ///
-    /// `address..address + length` must be a mapping owned by the caller with
-    /// no remaining live references.
+    /// The mapping must belong to the caller, and nothing may use the range
+    /// afterwards.
     pub unsafe fn munmap(address: *mut c_void, length: usize) -> Result<()> {
         // SAFETY: forwarded from this function's contract.
         unsafe { imp::munmap(address, length) }

@@ -15,81 +15,94 @@ use crate::{BorrowedFd, CStr, Fat, OwnedFd, Result};
 type ModeBits = imp::ModeBits;
 
 bitflags! {
-    /// Options accepted by file-opening operations.
+    /// How [`openat`] opens a file.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct OFlags: u32 {
-        /// Open for reading.
+        /// Open for reading. This is 0, so it is the default.
         const RDONLY = imp::O_RDONLY;
         /// Open for reading and writing.
         const RDWR = imp::O_RDWR;
-        /// Create the file when it does not exist.
+        /// Create the file if it does not exist.
         const CREATE = imp::O_CREAT;
-        /// Fail when creating a file that already exists.
+        /// With `CREATE`, fail if the file already exists.
         const EXCL = imp::O_EXCL;
-        /// Close the descriptor across `exec`.
+        /// Close the descriptor when the process calls `exec`.
         const CLOEXEC = imp::O_CLOEXEC;
-        /// Return at once instead of waiting, as opening a FIFO waits for
-        /// the other end.
+        /// Don't wait. Without it, opening a FIFO waits for the other end to
+        /// be opened.
         const NONBLOCK = imp::O_NONBLOCK;
-        /// Fail with `ELOOP` instead of following a symlink at the end of
-        /// the path. With `PATH` on Linux, open the symlink itself.
+        /// If the path is a symbolic link, fail with `ELOOP` instead of
+        /// following it. With `PATH` on Linux, open the link itself.
         const NOFOLLOW = imp::O_NOFOLLOW;
-        /// Open a location in the file tree without opening the file for
-        /// reading or writing.
+        /// Get a descriptor that refers to the file, but can't read or write
+        /// it. Available on Linux.
         #[cfg(any(target_os = "linux", target_os = "none"))]
         const PATH = imp::O_PATH;
     }
 
-    /// Permission bits used when creating a file.
+    /// Permissions of a file that [`openat`] creates, less those in the
+    /// process's umask.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct Mode: ModeBits {
-        /// Owner read permission.
+        /// The owner may read.
         const RUSR = imp::S_IRUSR;
-        /// Owner write permission.
+        /// The owner may write.
         const WUSR = imp::S_IWUSR;
     }
 
-    /// Options accepted by `*at` filesystem operations.
+    /// Options for [`unlinkat`].
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct AtFlags: u32 {
-        /// Remove a directory rather than a non-directory entry.
+        /// Remove an empty directory. Without it, only other kinds of file can
+        /// be removed.
         const REMOVEDIR = imp::AT_REMOVEDIR;
     }
 
-    /// Permissions checked by [`faccessat`]. The empty set checks that the
+    /// Permissions to check with [`faccessat`]. The empty set checks that the
     /// file exists.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct AccessFlags: u32 {
-        /// Execute permission.
+        /// Permission to execute the file, or to search the directory.
         const X_OK = imp::X_OK;
     }
 }
 
-/// Metadata of an open file.
+/// What [`fstat`] returns about a file.
 #[derive(Clone, Copy, Debug)]
 pub struct Stat {
+    /// The size in bytes.
     pub st_size: i64,
-    /// Whether the file is a regular file (`S_ISREG`).
+    /// Whether this is a regular file, so not a directory, device, FIFO or
+    /// socket.
     pub is_file: bool,
 }
 
-/// The platform's maximum pathname size, including the terminating NUL.
+/// The platform's `PATH_MAX`: the longest path that system calls take, including
+/// the terminating NUL. It is 4096 on Linux and 1024 on macOS.
 pub const PATH_MAX: usize = imp::PATH_MAX;
 
-/// Checks the permissions in `mode` for `path` relative to `dirfd`.
+/// Checks that the process has the permissions in `mode` for the file at `path`,
+/// using its real user and group IDs.
+///
+/// A relative `path` starts at `dirfd`, or at the current directory if that is
+/// [`CWD`](crate::CWD).
 ///
 /// # Errors
 ///
-/// Returns the error reported by `faccessat`.
+/// Returns the error from `faccessat(2)`, which is
+/// [`Error::ACCES`](crate::Error::ACCES) if a permission is missing.
 pub fn faccessat<R>(dirfd: BorrowedFd<'_>, path: CStr<'_, R>, mode: AccessFlags) -> Result<()> {
     imp::faccessat(dirfd, path, mode)
 }
 
-/// Opens `path` relative to `dirfd` and returns its owned descriptor.
+/// Opens the file at `path`.
+///
+/// A relative `path` starts at `dirfd`, or at the current directory if that is
+/// [`CWD`](crate::CWD). `mode` only matters if this creates a file.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `openat`.
+/// Returns the error from `openat(2)`.
 pub fn openat<R>(
     dirfd: BorrowedFd<'_>,
     path: CStr<'_, R>,
@@ -99,46 +112,54 @@ pub fn openat<R>(
     imp::openat(dirfd, path, flags, mode)
 }
 
-/// Removes `path` relative to `dirfd`.
+/// Removes the file at `path`. If it is a symbolic link, removes the link.
+///
+/// A relative `path` starts at `dirfd`, or at the current directory if that is
+/// [`CWD`](crate::CWD).
 ///
 /// # Errors
 ///
-/// Returns the error reported by `unlinkat`.
+/// Returns the error from `unlinkat(2)`.
 pub fn unlinkat<R>(dirfd: BorrowedFd<'_>, path: CStr<'_, R>, flags: AtFlags) -> Result<()> {
     imp::unlinkat(dirfd, path, flags)
 }
 
-/// Returns metadata for an open descriptor.
+/// Returns the size and kind of an open file.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `fstat`.
+/// Returns the error from `fstat(2)`.
 pub fn fstat(fd: BorrowedFd<'_>) -> Result<Stat> {
     imp::fstat(fd)
 }
 
-/// Sets the length of an open file.
+/// Sets the length of a file that is open for writing. If the file grows, the
+/// new part reads as zeros.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `ftruncate`.
+/// Returns the error from `ftruncate(2)`. If `len` is larger than `i64::MAX`,
+/// that is [`Error::INVAL`](crate::Error::INVAL) on Linux and
+/// [`Error::OVERFLOW`](crate::Error::OVERFLOW) on macOS.
 pub fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {
     imp::ftruncate(fd, len)
 }
 
-/// Writes the absolute pathname of the current working directory into `buf`.
+/// Writes the path of the current directory to the start of `buf` and returns
+/// it.
 ///
-/// The returned C string borrows `buf`, starts at the same address as `buf`,
-/// and includes a terminating NUL. Bytes after that terminator have an
-/// unspecified initialization state.
-///
-/// This function performs one resolution attempt and does not allocate, grow,
-/// or retry. No buffer size guarantees success, including one larger than
-/// [`PATH_MAX`].
+/// On Linux, the path starts with `(unreachable)` if the directory is outside
+/// the process's root directory. On macOS, it can be out of date, for example if
+/// the directory was removed.
 ///
 /// # Errors
 ///
-/// Returns the error reported while resolving the current working directory.
+/// Returns [`Error::RANGE`](crate::Error::RANGE) if `buf` is too small.
+/// [`PATH_MAX`] bytes are enough for most directories, but the path can be longer
+/// than that, and then this fails with any buffer.
+///
+/// On macOS, this opens the directory, so it fails if the process isn't allowed
+/// to read it.
 pub fn getcwd(buf: &mut [MaybeUninit<u8>]) -> Result<CStr<'_, Fat>> {
     imp::getcwd(buf)
 }

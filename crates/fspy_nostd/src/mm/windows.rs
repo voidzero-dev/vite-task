@@ -20,45 +20,43 @@ use windows_sys::Win32::{
 
 use crate::{BorrowedHandle, CStr, OwnedHandle, Result, SecurityAttributes, Thin};
 
-/// Page protection for a file mapping.
-///
-/// Protection values are mutually exclusive, so they are modeled as an enum
-/// rather than as flags.
+/// What pages may be used for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum PageProtection {
-    /// Permit pages to be read and written.
+    /// Reading and writing (`PAGE_READWRITE`).
     ReadWrite = PAGE_READWRITE,
 }
 
 bitflags! {
-    /// Access requested for a mapped view.
+    /// What the memory from [`map_view_of_file`] may be used for.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct MappingAccess: u32 {
-        /// Permit reads from the view.
+        /// Reading (`FILE_MAP_READ`).
         const READ = FILE_MAP_READ;
-        /// Permit writes to the view.
+        /// Reading and writing (`FILE_MAP_WRITE`).
         const WRITE = FILE_MAP_WRITE;
     }
 
-    /// How `VirtualAlloc` claims address space.
+    /// What [`virtual_alloc`] does. Use both flags to get memory that can be
+    /// accessed.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct AllocationType: u32 {
-        /// Reserve address space.
+        /// Reserve a range of addresses (`MEM_RESERVE`).
         const RESERVE = MEM_RESERVE;
-        /// Commit pages within reserved address space.
+        /// Back the range with memory (`MEM_COMMIT`).
         const COMMIT = MEM_COMMIT;
     }
 }
 
-/// Calls `VirtualAlloc` at a system-chosen address and returns the new
-/// region's base.
+/// Allocates pages with `VirtualAlloc`, at an address the system chooses, and
+/// returns the address.
 ///
-/// Committed pages read as zero until written.
+/// Committed memory starts out as zeros. Release it with [`virtual_free`].
 ///
 /// # Errors
 ///
-/// Returns the error reported by `VirtualAlloc`.
+/// Returns the error from `VirtualAlloc`.
 pub fn virtual_alloc(
     size: usize,
     allocation_type: AllocationType,
@@ -71,23 +69,26 @@ pub fn virtual_alloc(
     NonNull::new(address).ok_or_else(crate::Error::last_os_error)
 }
 
-/// Calls `VirtualFree` with `MEM_RELEASE`, releasing the whole region.
+/// Releases everything that a [`virtual_alloc`] call allocated.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `VirtualFree`.
+/// Returns the error from `VirtualFree`.
 ///
 /// # Safety
 ///
-/// `address` must be the base of a region returned by [`virtual_alloc`] that
-/// has not been released, with no live references into it.
+/// `address` must come from [`virtual_alloc`] and not have been released yet.
+/// Nothing may use the memory afterwards.
 pub unsafe fn virtual_free(address: NonNull<c_void>) -> Result<()> {
     // SAFETY: the caller guarantees that `address` is an unreleased region
     // base; releasing passes zero as the size.
     crate::windows::bool_result(unsafe { VirtualFree(address.as_ptr(), 0, MEM_RELEASE) })
 }
 
-/// An owned view of a file-mapping object.
+/// A file mapped into memory, which is unmapped on drop. Returned by
+/// [`map_view_of_file`] and [`MapViewOfFile3::call`].
+///
+/// Synchronizing access to the memory is up to the caller.
 pub struct MappingView {
     ptr: core::ptr::NonNull<u8>,
 }
@@ -99,7 +100,8 @@ unsafe impl Send for MappingView {}
 unsafe impl Sync for MappingView {}
 
 impl MappingView {
-    /// Returns a raw pointer to the first mapped byte.
+    /// Returns a pointer to the first byte. It is valid until the view is
+    /// dropped.
     #[must_use]
     pub const fn as_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
@@ -118,16 +120,17 @@ impl Drop for MappingView {
     }
 }
 
-/// Calls `CreateFileMappingW` and returns the new unnamed mapping object's
-/// handle.
+/// Creates a mapping object for a file with `CreateFileMappingW`, to pass to
+/// [`map_view_of_file`].
 ///
-/// Named mappings are unsupported: for a name that already exists,
-/// `CreateFileMappingW` reports the pre-existing object only through
-/// `GetLastError`, which this wrapper does not surface.
+/// `maximum_size_high` and `maximum_size_low` are the two halves of the size.
+/// If both are 0, the size is that of the file. The object has no name. With
+/// `None` for `mapping_attributes`, child processes don't inherit the handle.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `CreateFileMappingW`.
+/// Returns the error from `CreateFileMappingW`. An empty file can't be mapped
+/// with a size of 0.
 pub fn create_file_mapping(
     file: BorrowedHandle<'_>,
     mapping_attributes: Option<&SecurityAttributes>,
@@ -135,6 +138,9 @@ pub fn create_file_mapping(
     maximum_size_high: u32,
     maximum_size_low: u32,
 ) -> Result<OwnedHandle> {
+    // There is no name parameter: if the name already exists,
+    // `CreateFileMappingW` returns the existing object and only says so
+    // through `GetLastError`, which this function doesn't return.
     let mapping_attributes = mapping_attributes.map_or(ptr::null(), SecurityAttributes::as_raw);
 
     // SAFETY: `file` keeps the opaque handle open. The optional security
@@ -170,27 +176,27 @@ type MapViewOfFile3Fn = unsafe extern "system" fn(
     parameter_count: u32,
 ) -> MEMORY_MAPPED_VIEW_ADDRESS;
 
-/// `MapViewOfFile3`, which `kernelbase.dll` exports from Windows 10 1803 on.
+/// The Windows function `MapViewOfFile3`, which exists since Windows 10 1803.
 ///
-/// A value proves that this process has the function; only
-/// [`get_map_view_of_file3`] creates one. The value is `Copy`, so a caller
-/// that maps often can keep it instead of looking the function up again.
+/// Get it from [`get_map_view_of_file3`]. To avoid looking it up again, keep the
+/// value.
 #[derive(Clone, Copy)]
 pub struct MapViewOfFile3 {
     function: MapViewOfFile3Fn,
 }
 
-/// Looks [`MapViewOfFile3`] up at run time rather than importing it, so this
-/// crate still loads on Windows releases that predate it.
+/// Looks up [`MapViewOfFile3`], or returns `None` on Windows versions before
+/// Windows 10 1803.
 ///
-/// The lookup is safe under the loader lock: `kernelbase.dll` is loaded before
-/// any other DLL's `DllMain` runs, and neither `GetModuleHandleW` nor
-/// `GetProcAddress` loads a module, since `kernelbase.dll` implements
-/// `MapViewOfFile3` rather than forwarding it.
-///
-/// Returns `None` before Windows 10 1803.
+/// This can be called from `DllMain`.
 #[must_use]
 pub fn get_map_view_of_file3() -> Option<MapViewOfFile3> {
+    // Importing the function would keep the binary from loading on Windows
+    // versions without it.
+    //
+    // This is safe under the loader lock. `kernelbase.dll` is loaded before
+    // any other DLL's `DllMain` runs, and it implements the function instead
+    // of forwarding it, so `GetProcAddress` doesn't load a DLL.
     let kernelbase = crate::windows::get_module_handle(crate::wide_cstr!("kernelbase.dll")).ok()?;
     // SAFETY: `kernelbase.dll` remains loaded for the lifetime of the process.
     let symbol = unsafe {
@@ -203,14 +209,16 @@ pub fn get_map_view_of_file3() -> Option<MapViewOfFile3> {
 }
 
 impl MapViewOfFile3 {
-    /// Calls `MapViewOfFile3` to map `bytes_to_map` bytes of `mapping`,
-    /// starting at `offset`, into the current process at a system-chosen
-    /// address, no lower than `lowest_address` when one is given.
+    /// Maps `bytes_to_map` bytes of `mapping`, starting at `offset`, into the
+    /// current process.
+    ///
+    /// The system chooses the address. With `lowest_address`, it is that
+    /// address or a higher one.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by `MapViewOfFile3`, for example when no
-    /// free range of `bytes_to_map` bytes exists above `lowest_address`.
+    /// Returns the error from `MapViewOfFile3`, for example if there is no room
+    /// above `lowest_address`.
     pub fn call(
         self,
         mapping: BorrowedHandle<'_>,
@@ -262,11 +270,15 @@ impl MapViewOfFile3 {
     }
 }
 
-/// Calls `MapViewOfFile` and returns the new owned view.
+/// Maps `bytes_to_map` bytes of `mapping` into the current process with
+/// `MapViewOfFile`, or everything from the offset on if `bytes_to_map` is 0.
+///
+/// `file_offset_high` and `file_offset_low` are the two halves of the offset to
+/// start at.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `MapViewOfFile`.
+/// Returns the error from `MapViewOfFile`.
 pub fn map_view_of_file(
     mapping: BorrowedHandle<'_>,
     access: MappingAccess,

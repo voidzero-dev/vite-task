@@ -2,11 +2,13 @@ use core::slice;
 
 use crate::{CStr, Thin};
 
-/// A native-word entry in the Linux auxiliary vector.
+/// An entry of the Linux auxiliary vector. `getauxval(3)` describes the keys.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
 pub struct AuxEntry {
+    /// What the value is, one of the `AT_*` constants.
     pub key: usize,
+    /// The value: a number or an address, depending on the key.
     pub value: usize,
 }
 
@@ -18,11 +20,11 @@ const _: () = {
     assert!(offset_of!(AuxEntry, value) == size_of::<usize>());
 };
 
-/// An immutable view of the stack supplied at Linux executable entry.
+/// The arguments, environment and auxiliary vector that the Linux kernel puts on
+/// the stack for a new program.
 ///
-/// Locates argument pointers, environment pointers, and auxiliary entries
-/// without allocating or counting string lengths. The slices borrow the stack
-/// directly. Dropping the view does not release the stack or its contents.
+/// Everything is borrowed from the stack. [`main!`](crate::main) passes this to
+/// the program's main function.
 pub struct InitialStack<'a> {
     arguments: &'a [CStr<'a, Thin>],
     environment: &'a [CStr<'a, Thin>],
@@ -30,20 +32,23 @@ pub struct InitialStack<'a> {
 }
 
 impl<'a> InitialStack<'a> {
-    /// Borrows the original stack captured by the executable's entry trampoline.
+    /// Reads the stack at `sp`, the value of the stack pointer when the
+    /// program's entry point was called.
+    ///
+    /// The stack pointer inside a Rust function is a different one.
     ///
     /// # Safety
     ///
-    /// `sp` must be aligned and point to a readable Linux initial stack in one
-    /// allocation: argc, argc non-null argument pointers, a null pointer,
-    /// environment pointers ending in null, and auxiliary pairs ending in
-    /// `AT_NULL`. The complete region must fit in `isize::MAX` bytes.
+    /// `sp` must be aligned and point to the layout that Linux passes to a new
+    /// program: the argument count, that many non-null argument pointers, a
+    /// null pointer, the environment pointers, a null pointer, and auxiliary
+    /// entries up to and including `AT_NULL`. All of it must be one allocation
+    /// of at most `isize::MAX` bytes.
     ///
-    /// Every string pointer must name an immutable NUL-terminated string.
-    /// Stack storage, strings, and memory referenced by auxiliary entries must
-    /// remain valid and unchanged for `'a`. String pointers must carry valid
-    /// provenance for their strings.
-    /// This reads the entry stack, not the current stack of a Rust function.
+    /// Each argument and environment pointer must point to a NUL-terminated
+    /// string and be valid for reading all of it. The stack, the strings and
+    /// the memory that auxiliary entries point to must stay valid and unchanged
+    /// for `'a`.
     #[must_use]
     pub const unsafe fn from_ptr(sp: *const usize) -> Self {
         // SAFETY: the caller supplies argc followed by that many pointers and
@@ -78,23 +83,22 @@ impl<'a> InitialStack<'a> {
         Self { arguments, environment, auxiliary }
     }
 
-    /// Borrows arguments, including `argv[0]`, without the null terminator.
+    /// Returns the arguments, starting with `argv[0]`.
     #[must_use]
     pub const fn args(&self) -> &'a [CStr<'a, Thin>] {
         self.arguments
     }
 
-    /// Borrows complete environment strings without the null terminator.
-    ///
-    /// Entries are preserved verbatim, including entries without `=`.
+    /// Returns the environment strings, usually `NAME=value`. They are not
+    /// checked, so some may have no `=`.
     #[must_use]
     pub const fn envs(&self) -> &'a [CStr<'a, Thin>] {
         self.environment
     }
 
-    /// Borrows auxiliary key/value pairs, excluding `AT_NULL`.
+    /// Returns the auxiliary vector, without the `AT_NULL` entry at its end.
     ///
-    /// Values are unchanged and may contain pointers into the original stack.
+    /// Some values are addresses of data on the same stack.
     #[must_use]
     pub const fn auxv(&self) -> &'a [AuxEntry] {
         self.auxiliary

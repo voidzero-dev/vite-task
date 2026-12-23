@@ -1,4 +1,69 @@
-#![doc = include_str!("../README.md")]
+//! Memory shared between processes, backed by a sparse file.
+//!
+//! One process calls [`create`] with a path, and the others pass the same path
+//! to [`open`]. Both return a [`ShmHandle`], and [`ShmHandle::map`] returns a
+//! [`Mapping`], which is the memory. [`remove`] deletes the file.
+//!
+//! # Removing the file
+//!
+//! The file stays until something removes it, even if the process that created
+//! it is killed. [`remove`] can be called while the memory is in use: `open`
+//! fails from then on, but existing handles and mappings keep working and
+//! still share the same bytes. The memory and disk space are freed when the
+//! last of them is dropped. To tell other processes to stop, store a flag in
+//! the memory.
+//!
+//! # Synchronizing access
+//!
+//! The crate doesn't synchronize access to the bytes. Processes that use them
+//! at the same time need atomics or a protocol of their own:
+//!
+//! ```
+//! use std::sync::atomic::{AtomicU32, Ordering};
+//!
+//! fn counter(mapping: &fspy_shm::Mapping) -> &AtomicU32 {
+//!     assert!(mapping.len() >= size_of::<AtomicU32>());
+//!     // SAFETY: the mapping is page-aligned, is valid as long as the borrow,
+//!     // and every process only accesses these bytes through this function.
+//!     unsafe { AtomicU32::from_ptr(mapping.as_ptr().cast()) }
+//! }
+//!
+//! fn count_process(mapping: &fspy_shm::Mapping) -> u32 {
+//!     counter(mapping).fetch_add(1, Ordering::Relaxed)
+//! }
+//! ```
+//!
+//! # Paths and errors
+//!
+//! Paths are [`OsCStr`](fspy_nostd::OsCStr)s and errors are the operating
+//! system's error codes. Nothing here uses `std` or allocates, so the crate
+//! works in the places described in the [`fspy_nostd`] docs.
+
+// Why a sparse file that other processes open by path:
+//
+// - It works in the sandboxes that coding agents run commands in, no
+//   descriptor has to be passed to the other processes, and removing the file
+//   behaves the same on every platform.
+// - It costs what is written to it. fspy maps 4 GiB and writes about a hundred
+//   kilobytes in a run, so writing the dirty pages back to disk is cheap.
+//
+// What was rejected:
+//
+// - POSIX shared memory. Those sandboxes deny it on macOS
+//   (`ipc-posix-shm-write-create`). Linux keeps it in `/dev/shm`, whose mount
+//   has a size limit. The `shared_memory` crate uses it on Unix, and on
+//   Windows it extends a regular file before anyone can mark it sparse, so
+//   the whole size takes disk space.
+// - `memfd`. Passing the descriptor takes a Unix-domain socket, which those
+//   sandboxes block, and a process to serve it.
+// - System V shared memory. IPC namespaces limit it, and a segment has to be
+//   removed explicitly.
+// - A Windows section backed by the paging file. Its full size counts against
+//   the system's commit limit. Reserving it and committing pages as needed
+//   would make writers coordinate each commit.
+// - A Mach memory entry. Another process can only receive it through a Mach
+//   port, which takes a separate service.
+
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(any(unix, target_os = "none"))]

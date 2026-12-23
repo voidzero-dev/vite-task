@@ -23,59 +23,64 @@ use crate::{
 };
 
 bitflags! {
-    /// Access rights requested for a file handle.
+    /// What the handle from [`create_file`] may be used for.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct FileAccess: u32 {
-        /// Generic read access.
+        /// Reading (`GENERIC_READ`).
         const GENERIC_READ = GENERIC_READ;
-        /// Generic write access.
+        /// Writing (`GENERIC_WRITE`).
         const GENERIC_WRITE = GENERIC_WRITE;
-        /// Permission to delete the file.
+        /// Deleting the file, as [`set_posix_delete`] does.
         const DELETE = DELETE;
     }
 
-    /// Operations that other handles may perform while a file is open.
+    /// What others may open the file for while the handle from [`create_file`]
+    /// is open.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct FileShare: u32 {
-        /// Permit subsequent opens for reading.
+        /// Reading.
         const READ = FILE_SHARE_READ;
-        /// Permit subsequent opens for writing.
+        /// Writing.
         const WRITE = FILE_SHARE_WRITE;
-        /// Permit subsequent opens for deletion.
+        /// Deleting or renaming the file.
         const DELETE = FILE_SHARE_DELETE;
     }
 
-    /// File attributes and creation options accepted by `CreateFileW`.
+    /// Attributes and options for [`create_file`].
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct FileOptions: u32 {
-        /// Hint that the file should be kept in memory when possible.
+        /// Keep the contents in memory if possible, and avoid writing them to
+        /// disk (`FILE_ATTRIBUTE_TEMPORARY`).
         const TEMPORARY = FILE_ATTRIBUTE_TEMPORARY;
-        /// Open a reparse point rather than its target.
+        /// If the path is a reparse point, such as a symbolic link, open it
+        /// instead of its target.
         const OPEN_REPARSE_POINT = FILE_FLAG_OPEN_REPARSE_POINT;
     }
 }
 
-/// How `CreateFileW` handles an existing or missing file.
-///
-/// `CREATE_ALWAYS` and `OPEN_ALWAYS` are omitted: their success reports
-/// whether the file already existed only through `GetLastError`, which
-/// [`create_file`] does not surface.
+/// What [`create_file`] does if the file exists or doesn't.
+// `CREATE_ALWAYS` and `OPEN_ALWAYS` are left out: they only say whether the
+// file existed through `GetLastError`, which `create_file` doesn't return.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum CreationDisposition {
-    /// Create a new file and fail if it already exists.
+    /// Create the file, or fail if it exists.
     CreateNew = CREATE_NEW,
-    /// Open an existing file and fail if it does not exist.
+    /// Open the file, or fail if it doesn't exist.
     OpenExisting = OPEN_EXISTING,
-    /// Open and truncate an existing file.
+    /// Open the file and make it empty, or fail if it doesn't exist. This needs
+    /// [`FileAccess::GENERIC_WRITE`].
     TruncateExisting = TRUNCATE_EXISTING,
 }
 
-/// Calls `CreateFileW` and returns the new owned handle.
+/// Opens or creates a file with `CreateFileW`.
+///
+/// With `None` for `security_attributes`, child processes don't inherit the
+/// handle. `template_file` is a file whose attributes a new file gets.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `CreateFileW`.
+/// Returns the error from `CreateFileW`.
 #[expect(clippy::needless_pass_by_value, reason = "CStr is a borrowed value type")]
 pub fn create_file<R>(
     path: WideCStr<'_, R>,
@@ -111,11 +116,11 @@ pub fn create_file<R>(
     }
 }
 
-/// Calls `GetFileSizeEx`.
+/// Returns the size of a file in bytes.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `GetFileSizeEx`.
+/// Returns the error from `GetFileSizeEx`.
 pub fn get_file_size(file: BorrowedHandle<'_>) -> Result<i64> {
     let mut size = 0;
     // SAFETY: `file` keeps the opaque handle open and `size` is writable for
@@ -124,19 +129,14 @@ pub fn get_file_size(file: BorrowedHandle<'_>) -> Result<i64> {
     Ok(size)
 }
 
-/// Queries the normalized final path for `file` into `buf` via
-/// `GetFinalPathNameByHandleW`.
+/// Writes the path of an open file to the start of `buf` and returns it.
 ///
-/// The returned wide C string borrows the initialized prefix of `buf`,
-/// including its terminating NUL.
-///
-/// This function performs one `GetFinalPathNameByHandleW` call and does not
-/// retry when `buf` is too small.
+/// Links in the path are resolved, and it starts with `\\?\`.
 ///
 /// # Errors
 ///
-/// Returns [`Error::INSUFFICIENT_BUFFER`] when `buf` cannot hold the path and
-/// its terminating NUL, or the error reported by `GetFinalPathNameByHandleW`.
+/// Returns [`Error::INSUFFICIENT_BUFFER`] if the path and its terminating NUL
+/// don't fit in `buf`, or another error from `GetFinalPathNameByHandleW`.
 pub fn get_final_path_name<'buf>(
     file: BorrowedHandle<'_>,
     buf: &'buf mut [MaybeUninit<u16>],
@@ -176,16 +176,16 @@ pub fn get_final_path_name<'buf>(
         .ok_or_else(|| Error::from_raw_os_error(ERROR_INVALID_DATA))
 }
 
-/// Combines two Windows paths into `buf` via `PathCchCombineEx` with
-/// `PATHCCH_ALLOW_LONG_PATHS`.
+/// Joins `more` to the path `base`, writes the result to the start of `buf` and
+/// returns it.
 ///
-/// The returned wide C string borrows the initialized prefix of `buf`,
-/// including its terminating NUL.
+/// This calls `PathCchCombineEx` with `PATHCCH_ALLOW_LONG_PATHS`, which also
+/// resolves `.` and `..`.
 ///
 /// # Errors
 ///
-/// Returns [`Error::INSUFFICIENT_BUFFER`] when `buf` cannot hold the combined
-/// path and its terminating NUL, or the error reported by `PathCchCombineEx`.
+/// Returns [`Error::INSUFFICIENT_BUFFER`] if the path and its terminating NUL
+/// don't fit in `buf`, or another error from `PathCchCombineEx`.
 #[expect(clippy::needless_pass_by_value, reason = "CStr is a borrowed value type")]
 pub fn combine_paths<'buf, R1, R2>(
     base: WideCStr<'_, R1>,
@@ -246,14 +246,14 @@ pub fn combine_paths<'buf, R1, R2>(
     Err(Error::from_raw_os_error(ERROR_INVALID_DATA))
 }
 
-/// Marks `file` as sparse via `DeviceIoControl(FSCTL_SET_SPARSE)`.
+/// Makes a file sparse, so that parts that were never written take no disk space.
 ///
-/// Intended for synchronous (non-`FILE_FLAG_OVERLAPPED`) file handles.
+/// `file` must be open for writing, and not for overlapped I/O.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `DeviceIoControl`, for example on volumes
-/// without sparse-file support.
+/// Returns the error from `DeviceIoControl` with `FSCTL_SET_SPARSE`. It fails on
+/// volumes that don't support sparse files.
 pub fn set_sparse(file: BorrowedHandle<'_>) -> Result<()> {
     let mut bytes_returned = 0;
     // SAFETY: `file` keeps the opaque handle open. `FSCTL_SET_SPARSE` accepts
@@ -275,12 +275,12 @@ pub fn set_sparse(file: BorrowedHandle<'_>) -> Result<()> {
     })
 }
 
-/// Sets the logical end of file for `file` via
-/// `SetFileInformationByHandle(FileEndOfFileInfo)`.
+/// Sets the length of a file that is open for writing.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `SetFileInformationByHandle`.
+/// Returns the error from `SetFileInformationByHandle` with `FileEndOfFileInfo`.
+/// It fails if `len` is negative.
 pub fn set_end_of_file(file: BorrowedHandle<'_>, len: i64) -> Result<()> {
     const INFO_SIZE: u32 = 8;
     const _: [(); 8] = [(); size_of::<FILE_END_OF_FILE_INFO>()];
@@ -299,16 +299,18 @@ pub fn set_end_of_file(file: BorrowedHandle<'_>, len: i64) -> Result<()> {
     })
 }
 
-/// Marks `file` for immediate POSIX-semantics deletion when closed via
-/// `SetFileInformationByHandle(FileDispositionInfoEx)`.
+/// Deletes a file when `file` is closed, even if it is read-only.
 ///
-/// Requires NTFS on Windows 10 1809 or newer (for
-/// `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`) and a handle opened with
-/// `DELETE` access.
+/// The path is gone as soon as `file` is closed. Other handles to the file keep
+/// working, as on Unix.
+///
+/// `file` must have been opened with [`FileAccess::DELETE`]. This needs NTFS and
+/// Windows 10 1809 or later.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `SetFileInformationByHandle`.
+/// Returns the error from `SetFileInformationByHandle` with
+/// `FileDispositionInfoEx`.
 pub fn set_posix_delete(file: BorrowedHandle<'_>) -> Result<()> {
     const INFO_SIZE: u32 = 4;
     const _: [(); 4] = [(); size_of::<FILE_DISPOSITION_INFO_EX>()];
