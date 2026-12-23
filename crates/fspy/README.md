@@ -14,7 +14,7 @@ A tracked process's `/proc/<pid>/exe` link names the launcher. The launcher poin
 
 It uses `DYLD_INSERT_LIBRARIES` to inject a shared library that intercepts file system calls. The implementation is in `src/macos`.
 
-macOS doesn't load injected libraries into the programs it ships. In place of `sh`, `bash` and the coreutils in `/bin` and `/usr/bin`, `fspy` runs its own builds, which it can track. Every other program there, such as `zsh`, `grep`, `sed`, `find` or `git`, runs untracked, and so does every program it starts. `fspy` does not report this yet: `Tracker::finish` succeeds without their accesses. Homebrew's builds of these programs are tracked.
+macOS doesn't load injected libraries into the programs it ships. In place of `sh`, `bash` and the coreutils in `/bin` and `/usr/bin`, `fspy` runs its own builds, which it can track. Every other program that comes with macOS, such as `zsh`, `grep`, `sed`, `find` or `git`, runs untracked, and so does every program it starts. The same goes for programs from elsewhere that are signed to refuse injected libraries (hardened runtime without the `com.apple.security.cs.allow-dyld-environment-variables` entitlement). `fspy` does not report this yet: `Tracker::finish` succeeds without their accesses. Homebrew's builds of the tools above are tracked.
 
 ## Windows implementation
 
