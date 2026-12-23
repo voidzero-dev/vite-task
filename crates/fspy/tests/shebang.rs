@@ -134,6 +134,30 @@ async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The same for a program that a tracked process spawns in another directory.
+#[test(tokio::test)]
+async fn spawn_shebang_with_relative_interpreter_in_another_directory() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let dir = tmp_dir.path().canonicalize()?;
+    // This test binary, which lists its tests and exits successfully.
+    fs::copy(std::env::current_exe()?, dir.join("interpreter")).await?;
+    let script_path = dir.join("script");
+    fs::write(&script_path, "#!./interpreter --list\n").await?;
+    fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    let accesses = track_fn!(dir.to_str().unwrap().to_owned(), |dir: String| {
+        let script_path = Path::new(&dir).join("script");
+        let output = Command::new(script_path).current_dir(dir).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    })
+    .await?;
+
+    assert_contains(&accesses, &script_path, PathAccess::Read);
+    assert_contains(&accesses, &dir.join("interpreter"), PathAccess::Read);
+
+    Ok(())
+}
+
 /// macOS can't track the system's own shell, so fspy runs its own instead, by
 /// whichever path the `#!` line names it.
 #[test(tokio::test)]

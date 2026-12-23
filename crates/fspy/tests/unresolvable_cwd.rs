@@ -52,6 +52,38 @@ async fn unreadable_cwd() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Once in a directory, a program no longer needs permission to reach it by its
+/// path, which fspy can still get.
+#[test(tokio::test)]
+async fn unreachable_cwd() -> anyhow::Result<()> {
+    // Root bypasses directory search permission checks.
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let tmp_dir = tempfile::tempdir()?;
+    let parent = tmp_dir.path().join("parent");
+    let dir = parent.join("dir");
+    fs::create_dir_all(&dir)?;
+    // This test binary, which lists its tests and exits successfully.
+    fs::copy(std::env::current_exe()?, dir.join("tool"))?;
+    fs::write(dir.join("script"), "#!./tool --list\n")?;
+    fs::set_permissions(dir.join("script"), Permissions::from_mode(0o755))?;
+
+    let result = track_fn!(dir.to_str().unwrap().to_owned(), |dir: String| {
+        set_current_dir(&dir).unwrap();
+        let parent = std::path::Path::new(&dir).parent().unwrap();
+        fs::set_permissions(parent, Permissions::from_mode(0o000)).unwrap();
+        let output = std::process::Command::new("./script").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    })
+    .await;
+    // Let the temporary directory be deleted.
+    fs::set_permissions(&parent, Permissions::from_mode(0o755))?;
+    result?;
+    Ok(())
+}
+
 /// A directory reached one step at a time can be deeper than any path the
 /// kernel gives out.
 #[test(tokio::test)]

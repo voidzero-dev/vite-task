@@ -79,7 +79,12 @@ pub(super) fn fstat(fd: BorrowedFd<'_>) -> Result<Stat> {
     }
     // SAFETY: a successful `fstat` initialized the complete structure.
     let raw = unsafe { raw.assume_init() };
-    Ok(Stat { st_size: raw.st_size, is_file: raw.st_mode & libc::S_IFMT == libc::S_IFREG })
+    let file_type = raw.st_mode & libc::S_IFMT;
+    Ok(Stat {
+        st_size: raw.st_size,
+        is_file: file_type == libc::S_IFREG,
+        is_dir: file_type == libc::S_IFDIR,
+    })
 }
 
 pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {

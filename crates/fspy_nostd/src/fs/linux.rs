@@ -93,9 +93,11 @@ pub(super) fn fstat(fd: BorrowedFd<'_>) -> Result<Stat> {
         .map_err(Error::from)?;
     // SAFETY: a successful `fstat` initialized the complete structure.
     let raw = unsafe { raw.assume_init() };
+    let file_type = raw.st_mode & linux_raw_sys::general::S_IFMT;
     Ok(Stat {
         st_size: raw.st_size,
-        is_file: raw.st_mode & linux_raw_sys::general::S_IFMT == linux_raw_sys::general::S_IFREG,
+        is_file: file_type == linux_raw_sys::general::S_IFREG,
+        is_dir: file_type == linux_raw_sys::general::S_IFDIR,
     })
 }
 
