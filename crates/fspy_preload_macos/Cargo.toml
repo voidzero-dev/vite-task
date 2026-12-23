@@ -18,5 +18,8 @@ fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
 static_cell = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

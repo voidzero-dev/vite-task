@@ -1,7 +1,7 @@
 use fspy_exec::{ExecResolveConfig, RawExec};
 use libc::{c_char, c_int};
 
-use super::caller_path;
+use super::{caller_path, file_actions::open_directory};
 use crate::{
     client::{global_client, preserve_errno},
     macros::intercept,
@@ -41,11 +41,26 @@ unsafe fn handle_posix_spawn(
 
     let arena = fspy_nostd_alloc::pooled_bump();
     let raw_exec = RawExec { prog: file, argv: argv.cast(), envp: envp.cast() };
-    // SAFETY: file, argv, and envp are valid pointers forwarded from the interposed posix_spawn(p) function
-    let handled = preserve_errno(|| unsafe { client.handle_exec(config, raw_exec, &arena) });
+    let handled = preserve_errno(|| {
+        // The child changes its directory before it finds the program.
+        let directory = if client.spawn_file_actions_layout_verified() {
+            // SAFETY: `file_actions` is null or valid for this `posix_spawn`
+            // call, its layout was verified by `SpyImpl::init`, and any
+            // `PSFA_FCHDIR` descriptors stay open for the duration of this call.
+            unsafe { open_directory(file_actions.as_ref()) }
+                .map_err(fspy_nostd::Error::raw_os_error)?
+        } else {
+            None
+        };
+        let config =
+            directory.as_ref().map_or(config, |directory| config.with_cwd(directory.as_fd()));
+        // SAFETY: file, argv, and envp are valid pointers forwarded from the interposed posix_spawn(p) function
+        unsafe { client.handle_exec(config, raw_exec, &arena) }.map_err(|errno| errno as c_int)
+        // `directory` closes here, before spawning the child and while `errno` is preserved.
+    });
     let raw_command = match handled {
         Ok(raw_command) => raw_command,
-        Err(errno) => return errno as _,
+        Err(errno) => return errno,
     };
     // SAFETY: the caller's pointers are forwarded unchanged, and raw_command's
     // strings and arrays live in `arena`, which outlives the call

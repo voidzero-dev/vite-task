@@ -1683,6 +1683,7 @@ dependencies = [
  "fspy_shared_unix",
  "libc",
  "static_cell",
+ "tempfile",
 ]
 
 [[package]]
@@ -1737,8 +1738,10 @@ dependencies = [
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_shared",
+ "libc",
  "nix 0.32.0",
  "phf 0.14.0",
+ "tempfile",
  "wincode",
 ]
 

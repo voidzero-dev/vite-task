@@ -80,6 +80,8 @@ pub struct Stat {
     /// Whether this is a regular file, so not a directory, device, FIFO or
     /// socket.
     pub is_file: bool,
+    /// Whether this is a directory.
+    pub is_dir: bool,
 }
 
 /// The platform's `PATH_MAX`: the longest path that system calls take, including

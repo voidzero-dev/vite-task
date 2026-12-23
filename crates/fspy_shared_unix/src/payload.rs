@@ -16,6 +16,10 @@ pub struct Payload<'a> {
     pub ipc_channel_conf: AccessChannelConf<'a>,
     pub preload_path: &'a IpcStr,
     pub artifacts: Artifacts<'a>,
+    /// Whether this macOS version's `posix_spawn_file_actions_t` matches the
+    /// XNU `struct _posix_spawn_file_actions` layout verified once in the
+    /// supervisor.
+    pub spawn_file_actions_layout_verified: bool,
 }
 
 #[derive(Debug, SchemaWrite, SchemaRead, Clone, Copy)]

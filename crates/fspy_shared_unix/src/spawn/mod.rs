@@ -1,10 +1,11 @@
+mod env;
+mod file_actions;
 #[path = "./macos.rs"]
 mod os_specific;
 
-mod env;
-
 use std::{alloc::Allocator, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
+pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;
@@ -34,12 +35,9 @@ pub fn handle_exec<A: Allocator + Clone>(
     mut on_path_read: impl FnMut(&Path),
 ) -> nix::Result<()> {
     let cwd = config.cwd();
-    // The real exec that follows opens the program itself.
-    drop(
-        command
-            .resolve(|path| on_path_read(Path::new(OsStr::from_bytes(path))), config)
-            .map_err(to_nix)?,
-    );
+    let program_fd = command
+        .resolve(|path| on_path_read(Path::new(OsStr::from_bytes(path))), config)
+        .map_err(to_nix)?;
 
-    inject(command, cwd, encoded_payload)
+    inject(command, cwd, program_fd.as_fd(), encoded_payload)
 }

@@ -66,6 +66,14 @@ impl<'a> Client<'a> {
         Self { encoded_payload, ipc_sender }
     }
 
+    /// Whether the supervisor verified that this macOS version's
+    /// `posix_spawn_file_actions_t` matches the XNU layout read by
+    /// [`fspy_shared_unix::spawn::chdir_actions`].
+    #[must_use]
+    pub const fn spawn_file_actions_layout_verified(&self) -> bool {
+        self.encoded_payload.payload.spawn_file_actions_layout_verified
+    }
+
     fn send(&self, mode: AccessMode, path: &Path) {
         let Some(ipc_sender) = &self.ipc_sender else {
             return;
