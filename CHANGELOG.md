@@ -1,5 +1,6 @@
 # Changelog
 
+- **Fixed** On macOS, files and folders that a task copies with `clonefile` or `copyfile`, as Rust's `std::fs::copy` does, are now among the task's outputs, so a cache hit restores them. Automatic file-access tracking didn't see these copies ([#1107](https://github.com/voidzero-dev/vite-task/pull/1107)).
 - **Perf** When cached tasks share input files, `vp run` now reads each shared file once, and again only if it changed, instead of once per task. Cache hits replay much faster in workspaces whose tasks share most of their inputs ([#1203](https://github.com/voidzero-dev/vite-task/pull/1203), [#1209](https://github.com/voidzero-dev/vite-task/pull/1209)).
 - **Fixed** On Linux, a program that a task runs through `/proc/self/fd/<n>` now runs under `vp run` as it does outside it, instead of crashing ([#1195](https://github.com/voidzero-dev/vite-task/pull/1195)).
 - **Fixed** On Windows, a cached task now misses the cache when the program it runs changes, if that program is in the workspace, such as `tools\gen.exe`. Before, `vp run` didn't count the program as one of the task's inputs on Windows, as it does on Linux and macOS, so the task could replay a stale result ([#1188](https://github.com/voidzero-dev/vite-task/pull/1188)).
