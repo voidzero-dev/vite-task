@@ -216,8 +216,8 @@ pub struct Session<'a> {
 
     remote_cache_tls: Arc<dyn Fn() -> TlsConfig + Send + Sync>,
 
-    /// Cache is lazily initialized to avoid `SQLite` race conditions when multiple
-    /// processes (e.g., parallel `vt lib` commands) start simultaneously.
+    /// Loaded on first access, so commands that run no graph don't create the cache
+    /// folder. The database in it is opened later, by the first task that uses it.
     cache: OnceCell<ExecutionCache>,
     /// Per-schema-version cache directory (e.g. `node_modules/.vite/task-cache/v13`)
     /// that holds the database and output archives for this build.
@@ -292,7 +292,6 @@ impl<'a> Session<'a> {
         let glob_resolver = Rc::new(GlobResolver::default());
         let extra_untracked_env: Arc<[Str]> = config.extra_untracked_env.into();
 
-        // Cache is lazily initialized on first access to avoid SQLite race conditions
         Ok(Self {
             workspace_path: Arc::clone(&workspace_root.path),
             task_graph: TaskGraphCell {
@@ -658,13 +657,12 @@ impl<'a> Session<'a> {
         })
     }
 
-    /// Lazily initializes and returns the execution cache.
-    /// The cache is only created when first accessed to avoid `SQLite` race conditions
-    /// when multiple processes start simultaneously.
+    /// Returns the execution cache, loading it on first access. This creates the cache
+    /// folder, but doesn't open the database in it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the cache database cannot be loaded or created.
+    /// Returns an error if the cache folder cannot be created.
     pub fn cache(&self) -> anyhow::Result<&ExecutionCache> {
         let no_backoff =
             self.envs.contains_key(EnvName::from_ref(OsStr::new(REMOTE_CACHE_NO_BACKOFF_ENV)));
