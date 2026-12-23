@@ -5,13 +5,13 @@ use std::{
     ptr::{NonNull, null_mut},
 };
 
-use fspy_detours_sys::{DetourAttach, DetourDetach};
+use fspy_detours_sys::DetourAttach;
 use fspy_nostd::{Thin, get_module_handle, get_proc_address, wide_cstr};
 use winsafe::SysResult;
 
 use crate::windows::winapi_utils::ck_long;
 
-// SAFETY: Detour<T> is only mutated during DLL attach/detach (single-threaded DLL_PROCESS_ATTACH)
+// SAFETY: Detour<T> is only mutated during DLL attach (single-threaded DLL_PROCESS_ATTACH)
 unsafe impl<T: Sync> Sync for Detour<T> {}
 pub struct Detour<T> {
     symbol_name: &'static CStr,
@@ -69,7 +69,7 @@ impl AttachContext {
     }
 }
 
-// SAFETY: DetourAny is only used during DLL attach/detach (single-threaded DLL_PROCESS_ATTACH)
+// SAFETY: DetourAny is only used during DLL attach (single-threaded DLL_PROCESS_ATTACH)
 unsafe impl Sync for DetourAny {}
 impl DetourAny {
     pub unsafe fn attach(&self, ctx: &AttachContext) -> SysResult<()> {
@@ -106,15 +106,5 @@ impl DetourAny {
         // SAFETY: DetourAttach FFI call with valid target and detour function pointers
         ck_long(unsafe { DetourAttach(self.target, *self.new) })?;
         Ok(())
-    }
-
-    pub unsafe fn detach(&self) -> SysResult<()> {
-        // SAFETY: reading target pointer to check if symbol was resolved
-        if unsafe { *self.target }.is_null() {
-            // dynamic symbol not found, skip detaching
-            return Ok(());
-        }
-        // SAFETY: DetourDetach FFI call with valid target and detour function pointers
-        ck_long(unsafe { DetourDetach(self.target, *self.new) })
     }
 }

@@ -20,6 +20,8 @@ It uses [Detours](https://github.com/microsoft/Detours) to intercept file system
 
 Only same-architecture processes can be injected with the preload DLL. When a tracked run launches a cross-architecture process (such as a 32-bit x86 binary on 64-bit Windows, or an emulated x64 binary from a native ARM64 process), `fspy` lets it run untracked and reports `TrackingIncomplete::UnsupportedProcessArchitecture` so the task result is not cached.
 
+When the hooks can't be installed in a process, such as one that Windows forbids to generate code (Arbitrary Code Guard), the process runs untracked and `fspy` reports `TrackingIncomplete::HookInstallFailed`.
+
 ## Unified interface
 
 `Command`, in `src/command.rs`, is configured like `std::process::Command`, except that it inherits no environment variables. `Command::spawn` returns a `tokio::process::Child` and a `Tracker`. Wait for the child, or kill it to cancel the run, then call `Tracker::finish` for the accesses the child and its descendants made until then:

@@ -37,6 +37,15 @@ pub enum TrackingLoss<'a> {
         /// (for example `0x014c` for 32-bit x86).
         machine: u16,
     },
+    /// The preload DLL could not install its hooks in a Windows process, so
+    /// the process proceeded untracked.
+    HookInstallFailed {
+        /// Full executable image path of the untracked process, if it could be
+        /// queried.
+        program: Option<&'a IpcStr>,
+        /// Win32 error code of the step that failed.
+        error: u32,
+    },
 }
 
 /// Channel protocol for fspy file-access tracing.

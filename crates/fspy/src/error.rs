@@ -70,6 +70,15 @@ pub enum TrackingIncomplete {
     /// process), so it ran untracked.
     #[error("{}", UnsupportedArchDisplay(.program.as_deref(), *.machine))]
     UnsupportedProcessArchitecture { program: Option<PathBuf>, machine: u16 },
+
+    /// The hooks that record file accesses could not be installed in a
+    /// Windows process, so it ran untracked.
+    #[error(
+        "could not install tracking hooks in `{}`: {}",
+        .program.as_deref().unwrap_or_else(|| std::path::Path::new("<unknown>")).display(),
+        std::io::Error::from_raw_os_error(*.error)
+    )]
+    HookInstallFailed { program: Option<PathBuf>, error: i32 },
 }
 
 struct UnsupportedArchDisplay<'a>(Option<&'a std::path::Path>, u16);
@@ -109,6 +118,12 @@ impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {
                 Self::UnsupportedProcessArchitecture {
                     program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
                     machine,
+                }
+            }
+            fspy_shared::ipc::TrackingLoss::HookInstallFailed { program, error } => {
+                Self::HookInstallFailed {
+                    program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
+                    error: error.cast_signed(),
                 }
             }
         }

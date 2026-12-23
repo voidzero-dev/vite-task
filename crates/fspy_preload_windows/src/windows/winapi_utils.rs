@@ -21,7 +21,7 @@ pub fn ck(b: BOOL) -> winsafe::SysResult<()> {
 }
 
 pub const fn ck_long(val: c_long) -> winsafe::SysResult<()> {
-    if 0 == NO_ERROR {
+    if val.cast_unsigned() == NO_ERROR {
         Ok(())
     } else {
         // SAFETY: creating an ERROR from the raw c_long value for the Windows error code
