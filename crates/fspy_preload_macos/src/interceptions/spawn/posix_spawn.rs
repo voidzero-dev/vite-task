@@ -2,7 +2,10 @@ use fspy_exec::{ExecResolveConfig, RawExec};
 use libc::{c_char, c_int};
 
 use super::caller_path;
-use crate::{client::global_client, macros::intercept};
+use crate::{
+    client::{global_client, preserve_errno},
+    macros::intercept,
+};
 
 type PosixSpawnFn = unsafe extern "C" fn(
     pid: *mut libc::pid_t,
@@ -27,18 +30,19 @@ unsafe fn handle_posix_spawn(
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> c_int {
+    if file.is_null() {
+        // There is no program to resolve or report. The original deals with
+        // the null pointer.
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { original(pid, file, file_actions, attrp, argv, envp) };
+    }
     let client = global_client()
         .expect("posix_spawn(p) unexpectedly called before client initialized in ctor");
 
     let arena = fspy_nostd_alloc::pooled_bump();
+    let raw_exec = RawExec { prog: file, argv: argv.cast(), envp: envp.cast() };
     // SAFETY: file, argv, and envp are valid pointers forwarded from the interposed posix_spawn(p) function
-    let handled = unsafe {
-        client.handle_exec(
-            config,
-            RawExec { prog: file, argv: argv.cast(), envp: envp.cast() },
-            &arena,
-        )
-    };
+    let handled = preserve_errno(|| unsafe { client.handle_exec(config, raw_exec, &arena) });
     let raw_command = match handled {
         Ok(raw_command) => raw_command,
         Err(errno) => return errno as _,

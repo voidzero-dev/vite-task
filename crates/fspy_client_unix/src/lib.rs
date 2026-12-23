@@ -106,29 +106,19 @@ impl<'a> Client<'a> {
         Ok(RawExec::from_exec(exec))
     }
 
-    /// Resolves and reports one intercepted file access.
+    /// Reports one intercepted file access.
     ///
-    /// # Safety
-    ///
-    /// `path` and `mode` must satisfy their implementation-specific raw
-    /// pointer and descriptor contracts for the duration of this call.
-    ///
-    /// # Errors
-    ///
-    /// Returns errors from path resolution or shared-memory serialization.
-    pub unsafe fn try_handle_open(
+    /// A path that has no absolute form is not reported: a null one, a
+    /// relative one at an invalid descriptor, or one relative to a directory
+    /// whose own path can't be read. The caller forwards the call either way.
+    pub fn handle_open(
         &self,
         path: impl ToAbsolutePath,
         mode: impl ToAccessMode,
         allocator: impl Allocator,
-    ) -> anyhow::Result<()> {
-        // SAFETY: mode contains a valid pointer (if ModeStr) or a plain value,
-        // as provided by the caller.
-        let mode = unsafe { mode.to_access_mode() };
-        let Some(abs_path) = path.to_absolute_path(&allocator)? else {
-            return Ok(());
-        };
-        self.send(mode, Path::new(OsStr::from_bytes(abs_path.as_units())));
-        Ok(())
+    ) {
+        if let Ok(Some(path)) = path.to_absolute_path(&allocator) {
+            self.send(mode.to_access_mode(), Path::new(OsStr::from_bytes(path.as_units())));
+        }
     }
 }

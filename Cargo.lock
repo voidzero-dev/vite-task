@@ -1542,8 +1542,6 @@ version = "0.0.0"
 name = "fspy_client_unix"
 version = "0.0.0"
 dependencies = [
- "anyhow",
- "bstr",
  "fspy_exec",
  "fspy_nostd",
  "fspy_nostd_alloc",

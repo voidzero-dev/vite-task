@@ -177,6 +177,25 @@ impl<'a, U: CStrUnit> CStr<'a, Thin, U> {
         unsafe { Self::from_non_null(ptr) }
     }
 
+    /// Makes a string from a pointer, or returns `None` if it is null. This
+    /// doesn't read the string.
+    ///
+    /// Use this for a pointer that comes from other code, which may pass null
+    /// where a call takes a string.
+    ///
+    /// # Safety
+    ///
+    /// Unless `ptr` is null, it must point to a NUL-terminated string that
+    /// stays valid and unchanged for `'a`.
+    #[must_use]
+    pub const unsafe fn try_from_ptr(ptr: *const U) -> Option<Self> {
+        match NonNull::new(ptr.cast_mut()) {
+            // SAFETY: the caller upholds the C string invariants.
+            Some(ptr) => Some(unsafe { Self::from_non_null(ptr) }),
+            None => None,
+        }
+    }
+
     /// Iterates over the code units, without the terminating NUL.
     #[inline]
     #[must_use]

@@ -1,6 +1,5 @@
-use std::{alloc::Allocator, ffi::CStr};
+use std::alloc::Allocator;
 
-use bstr::ByteSlice;
 use fspy_nostd::{BorrowedFd, CWD};
 use fspy_shared::ipc::AccessMode;
 use libc::{c_char, c_int};
@@ -81,9 +80,12 @@ impl<T: ToAbsolutePath> ToAbsolutePath for Option<T> {
 ///
 /// The descriptor is `None` when the caller passed `-1`. The kernel ignores
 /// it for an absolute pathname and fails a relative one with `EBADF`.
+///
+/// The pathname is `None` when the caller passed a null pointer, which the
+/// kernel fails with `EFAULT`.
 pub struct PathAt<'fd, 'path>(
     pub Option<BorrowedFd<'fd>>,
-    pub fspy_nostd::CStr<'path, fspy_nostd::Thin>,
+    pub Option<fspy_nostd::CStr<'path, fspy_nostd::Thin>>,
 );
 
 impl PathAt<'_, '_> {
@@ -92,12 +94,12 @@ impl PathAt<'_, '_> {
     /// # Safety
     ///
     /// `fd` must be `-1` or remain valid while the returned value is used,
-    /// and `path` must point to a valid NUL-terminated string.
+    /// and `path` must be null or point to a valid NUL-terminated string.
     #[must_use]
     pub const unsafe fn borrow_raw(fd: c_int, path: *const c_char) -> Self {
         // SAFETY: both invariants are upheld by the caller.
         Self(unsafe { BorrowedFd::try_borrow_raw(fd) }, unsafe {
-            fspy_nostd::CStr::from_ptr(path.cast())
+            fspy_nostd::CStr::try_from_ptr(path.cast())
         })
     }
 }
@@ -110,7 +112,10 @@ impl ToAbsolutePath for PathAt<'_, '_> {
     where
         Self: 'a,
     {
-        let counted = self.1.count();
+        let Some(pathname) = self.1 else {
+            return Ok(None);
+        };
+        let counted = pathname.count();
         let pathname = counted.as_units();
 
         if pathname.starts_with(b"/") {
@@ -148,48 +153,27 @@ impl ToAbsolutePath for fspy_nostd::CStr<'_, fspy_nostd::Thin> {
     where
         Self: 'a,
     {
-        PathAt(Some(CWD), self).to_absolute_path(allocator)
+        PathAt(Some(CWD), Some(self)).to_absolute_path(allocator)
     }
 }
 
 pub trait ToAccessMode {
     /// Converts the intercepted operation's mode into an access mode.
-    ///
-    /// # Safety
-    ///
-    /// Implementations backed by raw process pointers require those pointers
-    /// to remain valid for the conversion.
-    unsafe fn to_access_mode(self) -> AccessMode;
+    fn to_access_mode(self) -> AccessMode;
 }
 
 impl ToAccessMode for AccessMode {
-    unsafe fn to_access_mode(self) -> AccessMode {
+    fn to_access_mode(self) -> AccessMode {
         self
     }
 }
 
 pub struct OpenFlags(pub c_int);
 impl ToAccessMode for OpenFlags {
-    unsafe fn to_access_mode(self) -> AccessMode {
+    fn to_access_mode(self) -> AccessMode {
         match self.0 & libc::O_ACCMODE {
             libc::O_RDWR => AccessMode::ReadWrite,
             libc::O_WRONLY => AccessMode::Write,
-            _ => AccessMode::Read,
-        }
-    }
-}
-
-pub struct ModeStr(pub *const c_char);
-impl ToAccessMode for ModeStr {
-    unsafe fn to_access_mode(self) -> AccessMode {
-        // SAFETY: self.0 is a non-null pointer to a valid null-terminated C
-        // string, as guaranteed by the libc calling convention.
-        let mode_str = unsafe { CStr::from_ptr(self.0) }.to_bytes().as_bstr();
-        let has_read = mode_str.contains(&b'r');
-        let has_write = mode_str.contains(&b'w') || mode_str.contains(&b'a');
-        match (has_read, has_write) {
-            (false, true) => AccessMode::Write,
-            (true, true) => AccessMode::ReadWrite,
             _ => AccessMode::Read,
         }
     }
