@@ -31,7 +31,6 @@ libc = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-bytemuck = { workspace = true }
 omnipath = { workspace = true }
 winapi = { workspace = true, features = ["std"] }
 

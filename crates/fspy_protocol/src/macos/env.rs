@@ -5,15 +5,12 @@ use std::alloc::Allocator;
 use fspy_exec::Env;
 use fspy_nostd_alloc::to_vec_in;
 
-/// Sets the environment variable `name` to `value`, replacing the value it has.
+/// Sets the environment variable `name` to `value`, replacing every value it
+/// has.
 pub fn set_env<A: Allocator + Clone>(envs: &mut Vec<Env<A>, A>, name: &[u8], value: &[u8]) {
     let allocator = envs.allocator().clone();
-    let value = Some(to_vec_in(value, allocator.clone()));
-    if let Some(entry) = envs.iter_mut().find(|(n, _)| n == name) {
-        entry.1 = value;
-    } else {
-        envs.push((to_vec_in(name, allocator), value));
-    }
+    envs.retain(|(n, _)| n != name);
+    envs.push((to_vec_in(name, allocator.clone()), Some(to_vec_in(value, allocator))));
 }
 
 /// Ensures `value` is the trailing colon-separated entry of env var `name`.
@@ -133,9 +130,9 @@ mod tests {
     }
 
     #[test]
-    fn set_env_replaces_the_value() {
-        let mut envs = Envs::new();
-        set_env(&mut envs, b"FSPY_PAYLOAD", b"old");
+    fn set_env_replaces_every_value() {
+        let old = (b"FSPY_PAYLOAD".to_vec(), Some(b"old".to_vec()));
+        let mut envs = vec![old.clone(), old];
         set_env(&mut envs, b"FSPY_PAYLOAD", b"new");
         assert_eq!(envs, [(b"FSPY_PAYLOAD".to_vec(), Some(b"new".to_vec()))]);
     }
