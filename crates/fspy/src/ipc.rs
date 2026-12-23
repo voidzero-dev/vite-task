@@ -47,9 +47,8 @@ impl Tracker {
     ///
     /// Call it once the child has exited: anything recorded after it, such
     /// as by descendants that outlive the child, is not collected. It never
-    /// waits for tracked processes: closing reads one counter and shuts the
-    /// channel's gate (see [`fspy_protocol::channel::Receiver::close`]),
-    /// so it runs inline however many records were reported.
+    /// waits for tracked processes, and takes the same short time however many
+    /// accesses were recorded.
     ///
     /// # Errors
     ///
@@ -63,7 +62,7 @@ impl Tracker {
             Err(AccessCloseError::Reported(report)) => {
                 // Decode into an owned `TrackingIncomplete`; `report` drops
                 // here, immediately releasing the shared-memory mapping.
-                Err(report.decode().into())
+                Err(TrackingIncomplete::from_loss(report.decode()))
             }
         }
     }

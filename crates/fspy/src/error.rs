@@ -1,6 +1,9 @@
 use std::{ffi::OsString, fmt, path::PathBuf};
 
+use fspy_protocol::access::{IpcStr, TrackingLoss};
+
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum SpawnError {
     /// No executable named by the command's program was found: on its
     /// `PATH`, or in its working directory when the name has a path
@@ -51,6 +54,7 @@ const fn process_architecture_name(machine: u16) -> Option<&'static str> {
 /// access, caching above all, which has to treat the run as untracked
 /// rather than as having touched only the paths that fit.
 #[derive(thiserror::Error, Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum TrackingIncomplete {
     /// The shared-memory tracking channel ran out of capacity (buffer space,
     /// descriptor slots, or the single-record length limit).
@@ -106,28 +110,21 @@ impl fmt::Display for UnsupportedArchDisplay<'_> {
     }
 }
 
-impl From<fspy_protocol::access::TrackingLoss<'_>> for TrackingIncomplete {
-    fn from(loss: fspy_protocol::access::TrackingLoss<'_>) -> Self {
+impl TrackingIncomplete {
+    /// What a traced process reported, for the caller of `fspy`.
+    pub(crate) fn from_loss(loss: TrackingLoss<'_>) -> Self {
+        let to_path = |path: &IpcStr| PathBuf::from(path.to_cow_os_str().into_owned());
         match loss {
-            fspy_protocol::access::TrackingLoss::SeccompInstallFailed { program, errno } => {
-                Self::SeccompInstallFailed {
-                    program: PathBuf::from(program.to_cow_os_str().into_owned()),
-                    errno,
-                }
+            TrackingLoss::SeccompInstallFailed { program, errno } => {
+                Self::SeccompInstallFailed { program: to_path(program), errno }
             }
-            fspy_protocol::access::TrackingLoss::UnsupportedProcessArchitecture {
-                program,
-                machine,
-            } => Self::UnsupportedProcessArchitecture {
-                program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
-                machine,
+            TrackingLoss::UnsupportedProcessArchitecture { program, machine } => {
+                Self::UnsupportedProcessArchitecture { program: program.map(to_path), machine }
+            }
+            TrackingLoss::HookInstallFailed { program, error } => Self::HookInstallFailed {
+                program: program.map(to_path),
+                error: error.cast_signed(),
             },
-            fspy_protocol::access::TrackingLoss::HookInstallFailed { program, error } => {
-                Self::HookInstallFailed {
-                    program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
-                    error: error.cast_signed(),
-                }
-            }
         }
     }
 }
