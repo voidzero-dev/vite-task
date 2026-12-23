@@ -3,7 +3,8 @@
 //! programs that process runs.
 //!
 //! macOS doesn't load the library into its own programs in `/bin` and
-//! `/usr/bin`. fspy runs its own build of the shells and coreutils instead.
+//! `/usr/bin`. fspy runs its own builds of `sh`, `bash` and the coreutils
+//! instead.
 
 mod env;
 mod file_actions;
@@ -13,7 +14,7 @@ use std::{alloc::Allocator, ffi::OsStr, mem::MaybeUninit, os::unix::ffi::OsStrEx
 use env::{append_path_env, set_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig, absolute};
-use fspy_nostd::{BorrowedFd, CStr, CWD, Thin, fs::PATH_MAX};
+use fspy_nostd::{BorrowedFd, CWD, fs::PATH_MAX};
 use fspy_nostd_alloc::{CString, to_vec_in};
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -29,11 +30,11 @@ pub struct Payload<'a> {
     /// The access channel the process reports to.
     pub channel: AccessChannelConf<'a>,
     /// The preload library.
-    pub preload_path: CStr<'a, Thin>,
+    pub preload_path: &'a [u8],
     /// Runs in place of the system's `sh` and `bash`.
-    pub bash_path: CStr<'a, Thin>,
+    pub bash_path: &'a [u8],
     /// Runs in place of the system's coreutils.
-    pub coreutils_path: CStr<'a, Thin>,
+    pub coreutils_path: &'a [u8],
     /// Whether this macOS version's `posix_spawn_file_actions_t` has the
     /// layout [`chdir_actions`] reads, which the supervisor checks once.
     pub spawn_file_actions_layout_verified: bool,
@@ -129,11 +130,7 @@ impl<'a> Injection<'a> {
             // keeps working. fspy's shim goes last so user preloads that
             // short-circuit a libc call stay invisible to fspy — what the OS
             // actually executed is what we want to record.
-            append_path_env(
-                &mut exec.envs,
-                DYLD_INSERT_LIBRARIES,
-                self.payload.preload_path.count().as_units(),
-            );
+            append_path_env(&mut exec.envs, DYLD_INSERT_LIBRARIES, self.payload.preload_path);
             // A program may pass on an environment it saved in an earlier run,
             // with that run's payload.
             set_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded);
@@ -145,7 +142,7 @@ impl<'a> Injection<'a> {
 
     /// Changes the program of `exec`, already resolved, to one that spawns and
     /// that the preload library can be loaded into: fspy's own build in place of
-    /// the system's shells and coreutils. Returns whether the library can be
+    /// the system's `sh`, `bash` and coreutils. Returns whether the library can be
     /// loaded into the program that runs.
     ///
     /// `cwd` is the open directory the program starts in, or [`CWD`] for the
@@ -201,7 +198,7 @@ impl<'a> Injection<'a> {
             name if COREUTILS_FUNCTIONS.contains(&name) => self.payload.coreutils_path,
             _ => return false,
         };
-        exec.program = to_vec_in(replacement.count().as_units(), exec.allocator().clone());
+        exec.program = to_vec_in(replacement, exec.allocator().clone());
         true
     }
 }
@@ -265,9 +262,9 @@ mod tests {
         Injection::new(
             Payload {
                 channel,
-                preload_path: c"/tmp/preload.dylib".into(),
-                bash_path: c"/tmp/oils".into(),
-                coreutils_path: c"/tmp/coreutils".into(),
+                preload_path: b"/tmp/preload.dylib",
+                bash_path: b"/tmp/oils",
+                coreutils_path: b"/tmp/coreutils",
                 spawn_file_actions_layout_verified: true,
             },
             Global,
@@ -276,6 +273,38 @@ mod tests {
 
     fn exec_with_program(program: &[u8]) -> Exec<Global> {
         Exec { program: program.to_vec(), args: vec![program.to_vec()], envs: Vec::new() }
+    }
+
+    #[test]
+    fn replaces_or_leaves_untracked_the_system_programs() {
+        for (program, runs) in [
+            (&b"/bin/sh"[..], Some(&b"/tmp/oils"[..])),
+            (b"/bin/bash", Some(b"/tmp/oils")),
+            (b"/bin/cat", Some(b"/tmp/coreutils")),
+            (b"/usr/bin/env", Some(b"/tmp/coreutils")),
+            (b"/bin/zsh", None),
+            (b"/usr/bin/grep", None),
+        ] {
+            let mut exec = exec_with_program(program);
+            exec.envs = vec![
+                (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
+                (b"FSPY_PAYLOAD".to_vec(), Some(b"stale".to_vec())),
+            ];
+            let injection = injection();
+            injection
+                .prepare_exec(&mut exec, ExecResolveConfig::search_path_disabled(), |_| {})
+                .unwrap();
+            assert_eq!(exec.program, runs.unwrap_or(program));
+            let envs = if runs.is_some() {
+                vec![
+                    (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
+                    (b"FSPY_PAYLOAD".to_vec(), Some(injection.encoded.to_vec())),
+                ]
+            } else {
+                vec![]
+            };
+            assert_eq!(exec.envs, envs);
+        }
     }
 
     #[test]
