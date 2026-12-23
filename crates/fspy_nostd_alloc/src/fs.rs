@@ -9,11 +9,13 @@ use core::alloc::Allocator;
 use core::alloc::Layout;
 
 #[cfg(any(unix, target_os = "none"))]
+use fspy_nostd::BorrowedFd;
+#[cfg(any(target_os = "linux", target_os = "none"))]
+use fspy_nostd::CStr;
+#[cfg(any(unix, target_os = "none"))]
 use fspy_nostd::Error;
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 use fspy_nostd::Thin;
-#[cfg(any(target_os = "linux", target_os = "none"))]
-use fspy_nostd::{BorrowedFd, CStr};
 #[cfg(windows)]
 use fspy_nostd::{BorrowedHandle, WideCStr};
 use fspy_nostd::{Fat, Result};
@@ -46,6 +48,35 @@ pub fn getcwd<A: Allocator>(allocator: A) -> Result<CString<Fat, A>> {
 
     // SAFETY: `getcwd` returned one C string including its terminating NUL.
     Ok(unsafe { CString::from_vec_with_nul_unchecked(bytes) })
+}
+
+/// Returns the path of the open file `fd`, or of the current directory if that
+/// is [`CWD`](fspy_nostd::CWD), without a NUL, allocated with `allocator`.
+///
+/// # Errors
+///
+/// Returns [`Error::NOMEM`] if storage cannot be allocated, or the error from
+/// getting the path.
+#[cfg(any(unix, target_os = "none"))]
+pub fn fd_path<A: Allocator>(allocator: A, fd: BorrowedFd<'_>) -> Result<Vec<u8, A>> {
+    if fd.as_raw_fd() == fspy_nostd::CWD.as_raw_fd() {
+        return getcwd(allocator).map(CString::into_units);
+    }
+    #[cfg(target_os = "macos")]
+    return Ok(fcntl_getpath(allocator, fd)?.count().into_units());
+    #[cfg(not(target_os = "macos"))]
+    {
+        const PREFIX: &[u8] = b"/proc/self/fd/";
+        let mut digits = itoa::Buffer::new();
+        let digits = digits.format(fd.as_raw_fd()).as_bytes();
+        let mut link = [0u8; PREFIX.len() + <i32 as itoa::Integer>::MAX_STR_LEN + 1];
+        link[..PREFIX.len()].copy_from_slice(PREFIX);
+        link[PREFIX.len()..][..digits.len()].copy_from_slice(digits);
+        // SAFETY: the zeroed buffer NUL-terminates the link path, and lives
+        // for the call.
+        let link = unsafe { CStr::<Thin>::from_ptr(link.as_ptr()) };
+        readlinkat(allocator, fspy_nostd::CWD, link)
+    }
 }
 
 /// Returns the target of `path` relative to `dirfd`, allocated with
@@ -93,10 +124,7 @@ pub fn readlinkat<A: Allocator>(
 /// Returns [`Error::NOMEM`] if storage cannot be allocated, or the error from
 /// [`fspy_nostd::fs::fcntl_getpath`].
 #[cfg(target_os = "macos")]
-pub fn fcntl_getpath<A: Allocator>(
-    allocator: A,
-    fd: fspy_nostd::BorrowedFd<'_>,
-) -> Result<CString<Thin, A>> {
+pub fn fcntl_getpath<A: Allocator>(allocator: A, fd: BorrowedFd<'_>) -> Result<CString<Thin, A>> {
     let mut bytes = path_buffer(allocator)?;
     fspy_nostd::fs::fcntl_getpath(fd, &mut bytes)?;
 

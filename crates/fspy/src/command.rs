@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::alloc::Global;
+use std::{alloc::Global, io};
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -62,28 +62,49 @@ impl Command {
         }
     }
 
-    /// The working directory the program runs in, or `None` for this
-    /// process's.
+    /// Opens the directory the program runs in, to resolve relative paths such
+    /// as a `#!` interpreter there. Returns `None` for this process's.
     #[cfg(unix)]
-    pub(crate) fn get_current_dir(&self) -> Option<&Path> {
-        self.cwd.as_deref()
+    pub(crate) fn open_current_dir(&self) -> io::Result<Option<fspy_nostd::OwnedFd>> {
+        use std::{
+            fs::OpenOptions,
+            os::{fd::IntoRawFd as _, unix::fs::OpenOptionsExt as _},
+        };
+
+        // `chdir` needs only search permission on the directory, and so do
+        // these opens. Neither blocks on a FIFO.
+        #[cfg(target_os = "linux")]
+        const OPEN_DIR: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+        #[cfg(target_os = "macos")]
+        const OPEN_DIR: libc::c_int = libc::O_SEARCH;
+
+        let Some(dir) = &self.cwd else {
+            return Ok(None);
+        };
+        let dir = OpenOptions::new().read(true).custom_flags(OPEN_DIR).open(dir)?;
+        // SAFETY: `into_raw_fd` gives up the ownership this takes.
+        Ok(Some(unsafe { fspy_nostd::OwnedFd::from_raw_fd(dir.into_raw_fd()) }))
     }
 
+    /// The exec of the program, which `resolve_program` must have found.
     #[cfg(unix)]
-    #[must_use]
-    pub(crate) fn get_exec(&self) -> Exec<Global> {
+    pub(crate) fn get_exec(&self) -> io::Result<Exec<Global>> {
         use std::{iter::once, os::unix::ffi::OsStrExt};
 
         let arg0 = self.arg0.as_ref().unwrap_or(&self.program);
-        Exec {
-            program: self.program.as_bytes().to_vec(),
+        // The program was found from this process's working directory. Make it
+        // absolute so the command's working directory, when relative, doesn't
+        // apply to it a second time.
+        let program = std::path::absolute(&self.program)?;
+        Ok(Exec {
+            program: program.as_os_str().as_bytes().to_vec(),
             args: once(arg0).chain(&self.args).map(|arg| arg.as_bytes().to_vec()).collect(),
             envs: self
                 .envs
                 .iter()
                 .map(|(name, value)| (name.as_bytes().to_vec(), Some(value.as_bytes().to_vec())))
                 .collect(),
-        }
+        })
     }
 
     #[cfg(unix)]

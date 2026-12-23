@@ -13,6 +13,9 @@ doctest = false
 bump-scope = { workspace = true }
 fspy_nostd = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
+itoa = { workspace = true }
+
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = { workspace = true }
 

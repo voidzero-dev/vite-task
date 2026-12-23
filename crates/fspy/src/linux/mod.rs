@@ -1,14 +1,16 @@
 use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use fspy_artifact::{Artifact, artifact};
-use fspy_shared::ipc::AccessSender;
+use fspy_exec::ExecResolveConfig;
+use fspy_nostd::{CWD, OwnedFd};
+use fspy_shared::ipc::{self, AccessSender, PathAccess};
 use fspy_shared_unix::{
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
 use tokio::process::Child;
 
-use crate::{Command, Tracker, error::SpawnError, resolve::resolve_exec};
+use crate::{Command, Tracker, error::SpawnError};
 
 /// Copies `path` into a C string, failing like `execve` for one with a NUL
 /// inside.
@@ -53,10 +55,25 @@ impl SpyImpl {
         tracker: Tracker,
         sender: AccessSender,
     ) -> Result<(Child, Tracker), SpawnError> {
-        let (program, mut exec) = resolve_exec(&command, &sender)?;
+        // Record what resolving the program reads in the run's channel, as
+        // the launcher does for the execs it traps.
+        let mut exec = command.get_exec().map_err(SpawnError::OsSpawn)?;
         // The kernel names the process after the path it execs, before
         // resolving `#!`.
-        let exec_path = c_string(program.as_os_str().as_bytes())?;
+        let exec_path = c_string(&exec.program)?;
+        let dir = command.open_current_dir().map_err(SpawnError::OsSpawn)?;
+        // Fails as `execve` would, since the kernel only execs the launcher:
+        // the launcher could no longer report an error to this spawn. The
+        // launcher opens the program by path again rather than inheriting
+        // this file: clearing its close-on-exec flag in the child only would
+        // take a `pre_exec`, which makes std `fork` instead of `posix_spawn`.
+        exec.resolve(
+            |path| sender.send(&PathAccess::Read(ipc::Path::from_bytes(path))),
+            // `Command::spawn` has already resolved the program against `PATH`.
+            ExecResolveConfig::search_path_disabled()
+                .with_cwd(dir.as_ref().map_or(CWD, OwnedFd::as_fd)),
+        )
+        .map_err(|error| SpawnError::OsSpawn(io::Error::from_raw_os_error(error.raw_os_error())))?;
         drop(sender);
 
         let bump: bump_scope::Bump = bump_scope::Bump::new();
