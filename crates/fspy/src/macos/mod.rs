@@ -1,17 +1,16 @@
 mod macos_artifacts;
 
-use std::{io, os::unix::ffi::OsStrExt as _};
+use std::io;
 
-use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::{self, AccessSender, IpcStr, PathAccess};
+use fspy_shared::ipc::{AccessSender, IpcStr};
 use fspy_shared_unix::{
     payload::{Payload, encode_payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
-    spawn::handle_exec,
+    spawn::inject,
 };
 use tokio::process::Child;
 
-use crate::{Command, Tracker, error::SpawnError};
+use crate::{Command, Tracker, error::SpawnError, resolve::resolve_exec};
 
 /// Returns whether the current process is already traced by an outer fspy
 /// session (via `DYLD_INSERT_LIBRARIES`).
@@ -83,19 +82,8 @@ impl SpyImpl {
         let payload_bump: bump_scope::Bump = bump_scope::Bump::new();
         let encoded_payload = encode_payload(payload, &payload_bump);
 
-        // Record what resolving the program reads in the run's channel, as
-        // the preload library does for the execs it intercepts.
-        let mut exec = command.get_exec();
-        handle_exec(
-            &mut exec,
-            // `Command::spawn` has already resolved the program against `PATH`.
-            ExecResolveConfig::search_path_disabled(),
-            &encoded_payload,
-            |path| {
-                sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
-            },
-        )
-        .map_err(|err| SpawnError::Injection(err.into()))?;
+        let (_, mut exec) = resolve_exec(&command, &sender)?;
+        inject(&mut exec, &encoded_payload).map_err(|err| SpawnError::Injection(err.into()))?;
         drop(sender);
         command.set_exec(exec);
         command.env("FSPY", "1");

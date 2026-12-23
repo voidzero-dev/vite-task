@@ -13,6 +13,7 @@ use std::{
 use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;
+pub use os_specific::inject;
 
 use crate::payload::EncodedPayload;
 
@@ -67,7 +68,7 @@ pub(crate) fn absolute<A: Allocator>(path: &Path, allocator: A) -> nix::Result<V
 /// Returns an error if:
 /// - Program resolution fails (see [`Exec::resolve`] error variants, such as `ENOENT` (file not found) or `EACCES` (permission denied))
 /// - Environment variable operations fail (e.g., `ensure_env` may return `EINVAL` if an existing value conflicts)
-/// - Platform-specific errors from `os_specific::handle_exec`
+/// - Platform-specific errors from [`inject`]
 pub fn handle_exec<A: Allocator + Clone>(
     command: &mut Exec<A>,
     config: ExecResolveConfig,
@@ -92,7 +93,7 @@ pub fn handle_exec<A: Allocator + Clone>(
             .map_err(to_nix)?,
     );
 
-    os_specific::handle_exec(command, encoded_payload)
+    inject(command, encoded_payload)
 }
 
 #[cfg(test)]

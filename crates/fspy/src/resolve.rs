@@ -1,5 +1,6 @@
 //! Finds the program a [`Command`](crate::Command) names, and records in
-//! the run's channel every path the search touches.
+//! the run's channel every path the search touches. On Unix, also resolves
+//! the `#!` lines the program starts with.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -112,4 +113,85 @@ impl Sys for ProgramSearch<'_> {
         self.record_read(path);
         RealSys.is_valid_executable(path)
     }
+}
+
+/// Resolves what the exec of `command` runs, as the kernel does in the
+/// directory the program runs in, and records through `sender` what that
+/// reads, as a tracked process does for its own execs.
+///
+/// `Command::spawn` must have resolved the program against `PATH`. Returns the
+/// program's absolute path, and the exec of the file that runs: the program,
+/// or the interpreter its `#!` line names.
+///
+/// Fails as the exec itself would.
+#[cfg(unix)]
+pub fn resolve_exec(
+    command: &crate::Command,
+    sender: &AccessSender,
+) -> Result<(PathBuf, fspy_exec::Exec<std::alloc::Global>), crate::error::SpawnError> {
+    use std::{
+        fs::{File, OpenOptions},
+        os::{
+            fd::AsRawFd as _,
+            unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+        },
+    };
+
+    use fspy_exec::ExecResolveConfig;
+
+    use crate::error::SpawnError;
+
+    // `chdir` needs only search permission on the directory, and so do these
+    // opens. Neither blocks on a FIFO.
+    #[cfg(target_os = "linux")]
+    const OPEN_DIR: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(target_os = "macos")]
+    const OPEN_DIR: libc::c_int = libc::O_SEARCH;
+
+    let mut exec = command.get_exec();
+    // `Command::spawn` resolved the program in this process's working
+    // directory. Make it absolute so the command's working directory, when
+    // relative, doesn't apply to it a second time.
+    let program = std::path::absolute(Path::new(OsStr::from_bytes(&exec.program)))
+        .map_err(SpawnError::OsSpawn)?;
+    exec.program = program.as_os_str().as_bytes().to_vec();
+    // Other relative paths, such as a `#!` interpreter, resolve in the
+    // directory the program runs in.
+    let cwd = command
+        .get_current_dir()
+        .map(|dir| OpenOptions::new().read(true).custom_flags(OPEN_DIR).open(dir))
+        .transpose()
+        .map_err(SpawnError::OsSpawn)?;
+    // Paths are reported absolute, joined onto the directory as `getcwd`
+    // names it, symlinks and `..` resolved, as tracked processes report them.
+    let report_dir = command
+        .get_current_dir()
+        .map_or_else(std::env::current_dir, std::fs::canonicalize)
+        .map_err(SpawnError::OsSpawn)?;
+    // SAFETY: `cwd` stays open until resolution returns, and `AT_FDCWD` is a
+    // reserved value the resolution's calls accept.
+    let cwd_fd = unsafe {
+        fspy_nostd::BorrowedFd::borrow_raw(cwd.as_ref().map_or(libc::AT_FDCWD, File::as_raw_fd))
+    };
+    // On Linux, the kernel only execs the launcher, which could no longer
+    // report an error to this spawn. The launcher opens the program by path
+    // again rather than inheriting this file: clearing its close-on-exec flag
+    // in the child only would take a `pre_exec`, which makes std `fork`
+    // instead of `posix_spawn`.
+    exec.resolve(
+        |path| {
+            let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
+            sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
+        },
+        ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),
+    )
+    .map_err(|errno| SpawnError::OsSpawn(io::Error::from_raw_os_error(errno.raw_os_error())))?;
+    // `inject` looks at the folder the file that runs is in, and would take a
+    // relative `#!` interpreter to be in this process's working directory.
+    #[cfg(target_os = "macos")]
+    {
+        let absolute = report_dir.join(OsStr::from_bytes(&exec.program));
+        exec.program = absolute.as_os_str().as_bytes().to_vec();
+    }
+    Ok((program, exec))
 }

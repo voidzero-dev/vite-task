@@ -64,7 +64,7 @@ impl Command {
 
     /// The working directory the program runs in, or `None` for this
     /// process's.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn get_current_dir(&self) -> Option<&Path> {
         self.cwd.as_deref()
     }

@@ -10,7 +10,17 @@ use super::{
 };
 use crate::payload::{EncodedPayload, PAYLOAD_ENV_NAME};
 
-pub fn handle_exec<A: Allocator + Clone>(
+/// Prepares a resolved exec to run tracked: swaps the program for fspy's own
+/// build where the system's can't be injected into, and sets the environment
+/// variables that inject the preload library.
+///
+/// A relative program is made absolute against this process's current
+/// directory, if that directory's path can be read.
+///
+/// # Errors
+///
+/// Returns `EINVAL` if the environment already holds a different payload.
+pub fn inject<A: Allocator + Clone>(
     command: &mut Exec<A>,
     encoded_payload: &EncodedPayload,
 ) -> nix::Result<()> {
