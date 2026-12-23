@@ -13,7 +13,6 @@ ctor = { workspace = true }
 fspy_shared = { workspace = true }
 fspy_shared_unix = { workspace = true }
 libc = { workspace = true }
-nix = { workspace = true, features = ["fs"] }
 fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
 static_cell = { workspace = true }

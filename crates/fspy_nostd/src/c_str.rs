@@ -74,6 +74,13 @@ pub struct CStr<'a, R, U: CStrUnit = u8> {
     lifetime: PhantomData<&'a U>,
 }
 
+// SAFETY: a C string is a shared borrow of its code units, like `&[U]`, and
+// `u8` and `u16` can be read from any thread.
+unsafe impl<R: Send, U: CStrUnit> Send for CStr<'_, R, U> {}
+
+// SAFETY: as above.
+unsafe impl<R: Sync, U: CStrUnit> Sync for CStr<'_, R, U> {}
+
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(size_of::<Thin>() == 0);

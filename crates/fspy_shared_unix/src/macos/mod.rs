@@ -1,0 +1,414 @@
+//! How fspy tracks each process on macOS: it adds the preload library to the
+//! program's environment, with what the library needs to do the same for the
+//! programs that process runs.
+//!
+//! macOS doesn't load the library into its own programs in `/bin` and
+//! `/usr/bin`. fspy runs its own build of the shells and coreutils instead.
+
+mod env;
+mod file_actions;
+
+use std::{alloc::Allocator, ffi::OsStr, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path};
+
+use env::{append_path_env, set_env};
+pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
+use fspy_exec::{Exec, ExecResolveConfig, absolute};
+use fspy_nostd::{BorrowedFd, CStr, CWD, Thin, fs::PATH_MAX};
+use fspy_nostd_alloc::{CString, to_vec_in};
+use fspy_shared::ipc::AccessChannelConf;
+use wincode::{SchemaRead, SchemaWrite};
+
+/// Holds the base64 form of an [`Injection`]'s [`Payload`].
+const PAYLOAD_ENV_NAME: &[u8] = b"FSPY_PAYLOAD";
+const DYLD_INSERT_LIBRARIES: &[u8] = b"DYLD_INSERT_LIBRARIES";
+
+/// What every tracked process needs to know.
+#[derive(SchemaWrite, SchemaRead, Clone, Copy)]
+pub struct Payload<'a> {
+    /// The access channel the process reports to.
+    pub channel: AccessChannelConf<'a>,
+    /// The preload library.
+    pub preload_path: CStr<'a, Thin>,
+    /// Runs in place of the system's `sh` and `bash`.
+    pub bash_path: CStr<'a, Thin>,
+    /// Runs in place of the system's coreutils.
+    pub coreutils_path: CStr<'a, Thin>,
+    /// Whether this macOS version's `posix_spawn_file_actions_t` has the
+    /// layout [`chdir_actions`] reads, which the supervisor checks once.
+    pub spawn_file_actions_layout_verified: bool,
+}
+
+/// Prepares the programs a process runs to be tracked. fspy makes one for the
+/// program it spawns, and every tracked process gets the same one from its
+/// environment for the programs it runs in turn.
+///
+/// It only borrows: whoever makes one owns the storage.
+pub struct Injection<'a> {
+    payload: Payload<'a>,
+    /// `payload` as [`PAYLOAD_ENV_NAME`] holds it.
+    encoded: &'a [u8],
+}
+
+// The preload library keeps one in a static. An allocator kept inside would
+// fail this.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Injection<'static>>();
+};
+
+/// Why [`Injection::from_env`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FromEnvError {
+    /// The environment has no payload.
+    Missing,
+    /// The environment's payload can't be decoded.
+    Invalid,
+}
+
+impl<'a> Injection<'a> {
+    /// Encodes `payload`, leaking the encoded form into `allocator`.
+    #[must_use]
+    pub fn new<A: Allocator + Clone + 'a>(payload: Payload<'a>, allocator: A) -> Self {
+        Self { payload, encoded: crate::codec::encode(&payload, allocator) }
+    }
+
+    /// Reads the injection this process was prepared with.
+    ///
+    /// The result borrows copies leaked into `allocator`, not the environment,
+    /// which any `setenv` may move or rewrite.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the environment has no valid payload.
+    pub fn from_env<A: Allocator + Clone + 'a>(
+        mut envs: impl Iterator<Item = fspy_nostd::env::Entry>,
+        allocator: A,
+    ) -> Result<Self, FromEnvError> {
+        let encoded = envs
+            .find(|(name, _)| AsRef::<[u8]>::as_ref(name) == PAYLOAD_ENV_NAME)
+            .and_then(|(_, value)| value)
+            .ok_or(FromEnvError::Missing)?;
+        let encoded = to_vec_in(encoded.as_units(), allocator.clone()).leak();
+        let payload =
+            crate::codec::decode(encoded, allocator).map_err(|_| FromEnvError::Invalid)?;
+        Ok(Self { payload, encoded })
+    }
+
+    /// The access channel this process reports to.
+    #[must_use]
+    pub const fn channel(&self) -> AccessChannelConf<'a> {
+        self.payload.channel
+    }
+
+    /// Whether [`chdir_actions`] can read this macOS version's
+    /// `posix_spawn_file_actions_t`.
+    #[must_use]
+    pub const fn spawn_file_actions_layout_verified(&self) -> bool {
+        self.payload.spawn_file_actions_layout_verified
+    }
+
+    /// Resolves `exec` and changes it to run tracked.
+    ///
+    /// `on_path_read` gets the absolute path of every file resolving reads.
+    ///
+    /// # Errors
+    ///
+    /// Fails as the exec would, if it can't run the program.
+    pub fn prepare_exec<A: Allocator + Clone>(
+        &self,
+        exec: &mut Exec<A>,
+        config: ExecResolveConfig<'_>,
+        on_path_read: impl FnMut(&[u8]),
+    ) -> fspy_nostd::Result<()> {
+        let cwd = config.cwd();
+        let program_fd = exec.resolve(on_path_read, config)?;
+
+        if self.replace_program(exec, cwd, program_fd.as_fd()) {
+            // Append (don't overwrite) so a user-provided DYLD_INSERT_LIBRARIES
+            // keeps working. fspy's shim goes last so user preloads that
+            // short-circuit a libc call stay invisible to fspy — what the OS
+            // actually executed is what we want to record.
+            append_path_env(
+                &mut exec.envs,
+                DYLD_INSERT_LIBRARIES,
+                self.payload.preload_path.count().as_units(),
+            );
+            // A program may pass on an environment it saved in an earlier run,
+            // with that run's payload.
+            set_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded);
+        } else {
+            exec.envs.retain(|(name, _)| name != DYLD_INSERT_LIBRARIES && name != PAYLOAD_ENV_NAME);
+        }
+        Ok(())
+    }
+
+    /// Changes the program of `exec`, already resolved, to one that spawns and
+    /// that the preload library can be loaded into: fspy's own build in place of
+    /// the system's shells and coreutils. Returns whether the library can be
+    /// loaded into the program that runs.
+    ///
+    /// `cwd` is the open directory the program starts in, or [`CWD`] for the
+    /// current one, and `program_fd` is the file [`Exec::resolve`] opened. The
+    /// system's programs are recognized by their absolute path.
+    fn replace_program<A: Allocator + Clone>(
+        &self,
+        exec: &mut Exec<A>,
+        cwd: BorrowedFd<'_>,
+        program_fd: BorrowedFd<'_>,
+    ) -> bool {
+        let absolute_program = absolute(&exec.program, cwd, exec.allocator().clone());
+        if !exec.program.starts_with(b"/") {
+            if cwd.as_raw_fd() != CWD.as_raw_fd()
+                && let Ok(absolute_program) = &absolute_program
+                && absolute_program.len() < PATH_MAX
+                && same_file(absolute_program, program_fd, exec.allocator().clone())
+            {
+                // Some versions of macOS fail a `posix_spawn` with `ENOENT` (even
+                // after spawning the child) when it changes the directory and the
+                // program is relative (`std::process` avoids this case too). Only
+                // rewrite when the absolute path fits in `PATH_MAX` and still
+                // reaches the same file; otherwise keep the relative path so a
+                // stale `F_GETPATH` (which could name a different file),
+                // unreachable parent, or path exceeding `PATH_MAX` doesn't break or
+                // misdirect the spawn. Keeping it relative still inherits macOS's
+                // relative-path bug on affected OS versions, which is preferable to
+                // executing the wrong file or failing with `ENAMETOOLONG`.
+                exec.program.clone_from(absolute_program);
+            }
+            // Otherwise, the exec gets the relative program as it is. Its absolute
+            // path may be too long, or lead through a directory this process can't
+            // search. Without a slash, though, `posix_spawnp` would look for it in
+            // `PATH` again.
+            if !exec.program.contains(&b'/') {
+                let mut program = to_vec_in(b"./", exec.allocator().clone());
+                program.extend_from_slice(&exec.program);
+                exec.program = program;
+            }
+        }
+        let program_path = absolute_program.unwrap_or_else(|_| exec.program.clone());
+        let program_path = Path::new(OsStr::from_bytes(&program_path));
+
+        let (Some(parent), Some(file_name)) = (program_path.parent(), program_path.file_name())
+        else {
+            return true;
+        };
+        if !matches!(parent.as_os_str().as_bytes(), b"/bin" | b"/usr/bin") {
+            return true;
+        }
+        let replacement = match file_name.as_bytes() {
+            b"sh" | b"bash" => self.payload.bash_path,
+            name if COREUTILS_FUNCTIONS.contains(&name) => self.payload.coreutils_path,
+            _ => return false,
+        };
+        exec.program = to_vec_in(replacement.count().as_units(), exec.allocator().clone());
+        true
+    }
+}
+
+/// Returns whether `path` resolves to the same file as the open descriptor `fd`.
+fn same_file<A: Allocator>(path: &[u8], fd: BorrowedFd<'_>, allocator: A) -> bool {
+    let Some(path) = CString::new_in(path, allocator) else {
+        return false;
+    };
+    let mut by_path = MaybeUninit::<libc::stat>::zeroed();
+    let mut by_fd = MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `path` is NUL-terminated, `fd` is open, and both `stat` buffers
+    // are writable for the duration of the calls.
+    unsafe {
+        if libc::stat(path.as_c_str().as_ptr().cast(), by_path.as_mut_ptr()) != 0
+            || libc::fstat(fd.as_raw_fd(), by_fd.as_mut_ptr()) != 0
+        {
+            return false;
+        }
+        let by_path = by_path.assume_init();
+        let by_fd = by_fd.assume_init();
+        by_path.st_dev == by_fd.st_dev && by_path.st_ino == by_fd.st_ino
+    }
+}
+
+/// The programs in fspy's coreutils build.
+#[rustfmt::skip]
+pub const COREUTILS_FUNCTIONS: &[&[u8]] = &[
+    b"[", b"arch", b"b2sum", b"base32", b"base64", b"basename", b"basenc", b"cat",
+    b"chgrp", b"chmod", b"chown", b"chroot", b"cksum", b"comm", b"cp", b"csplit",
+    b"cut", b"date", b"dd", b"df", b"dir", b"dircolors", b"dirname", b"du", b"echo",
+    b"env", b"expand", b"expr", b"factor", b"false", b"fmt", b"fold", b"groups",
+    b"hashsum", b"head", b"hostid", b"hostname", b"id", b"install", b"join", b"kill",
+    b"link", b"ln", b"logname", b"ls", b"md5sum", b"mkdir", b"mkfifo", b"mknod",
+    b"mktemp", b"more", b"mv", b"nice", b"nl", b"nohup", b"nproc", b"numfmt", b"od",
+    b"paste", b"pathchk", b"pinky", b"pr", b"printenv", b"printf", b"ptx", b"pwd",
+    b"readlink", b"realpath", b"rm", b"rmdir", b"seq", b"sha1sum", b"sha224sum",
+    b"sha256sum", b"sha384sum", b"sha512sum", b"shred", b"shuf", b"sleep", b"sort",
+    b"split", b"stat", b"stdbuf", b"stty", b"sum", b"sync", b"tac", b"tail", b"tee",
+    b"test", b"timeout", b"touch", b"tr", b"true", b"truncate", b"tsort", b"tty",
+    b"uname", b"unexpand", b"uniq", b"unlink", b"uptime", b"users", b"vdir", b"wc",
+    b"who", b"whoami", b"yes",
+];
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        alloc::Global,
+        fs::{self, File},
+        os::fd::AsRawFd as _,
+    };
+
+    use fspy_shared::ipc::{AccessChannelConf, IpcStr};
+
+    use super::*;
+
+    fn injection() -> Injection<'static> {
+        let shm_id: &'static [u8] = Box::leak(
+            wincode::serialize(&IpcStr::from_bytes(b"/tmp/fspy")).unwrap().into_boxed_slice(),
+        );
+        let channel: AccessChannelConf<'static> = wincode::deserialize(shm_id).unwrap();
+        Injection::new(
+            Payload {
+                channel,
+                preload_path: c"/tmp/preload.dylib".into(),
+                bash_path: c"/tmp/oils".into(),
+                coreutils_path: c"/tmp/coreutils".into(),
+                spawn_file_actions_layout_verified: true,
+            },
+            Global,
+        )
+    }
+
+    fn exec_with_program(program: &[u8]) -> Exec<Global> {
+        Exec { program: program.to_vec(), args: vec![program.to_vec()], envs: Vec::new() }
+    }
+
+    #[test]
+    fn rewrites_relative_program_when_cwd_changed_and_same_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_path = tmp.path().canonicalize().unwrap();
+        let prog_path = dir_path.join("tool");
+        fs::write(&prog_path, b"").unwrap();
+        let dir = File::open(&dir_path).unwrap();
+        let prog = File::open(&prog_path).unwrap();
+
+        let mut exec = exec_with_program(b"./tool");
+        // SAFETY: `dir` and `prog` stay open for the call.
+        let (cwd, prog_fd) = unsafe {
+            (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
+        };
+        assert!(injection().replace_program(&mut exec, cwd, prog_fd));
+        assert_eq!(exec.program, prog_path.as_os_str().as_bytes());
+    }
+
+    #[test]
+    fn keeps_relative_program_when_parent_is_unreachable() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+
+        // Root bypasses directory search permission checks.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let dir_path = parent.join("dir");
+        fs::create_dir_all(&dir_path).unwrap();
+        let prog_path = dir_path.join("tool");
+        fs::write(&prog_path, b"real").unwrap();
+        let dir = File::open(&dir_path).unwrap();
+        let prog = File::open(&prog_path).unwrap();
+
+        fs::set_permissions(&parent, Permissions::from_mode(0o000)).unwrap();
+        let mut exec = exec_with_program(b"./tool");
+        // SAFETY: `dir` and `prog` stay open for the call.
+        let (cwd, prog_fd) = unsafe {
+            (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
+        };
+        let injectable = injection().replace_program(&mut exec, cwd, prog_fd);
+        fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
+
+        assert!(injectable);
+        assert_eq!(exec.program, b"./tool");
+    }
+
+    #[test]
+    fn keeps_relative_program_when_path_points_to_different_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_path = tmp.path().canonicalize().unwrap();
+        let prog_path = dir_path.join("tool");
+        let other_path = dir_path.join("other");
+        fs::write(&prog_path, b"real").unwrap();
+        fs::write(&other_path, b"other").unwrap();
+        let dir = File::open(&dir_path).unwrap();
+        let prog = File::open(&other_path).unwrap();
+
+        let mut exec = exec_with_program(b"./tool");
+        // SAFETY: `dir` and `prog` stay open for the call.
+        let (cwd, prog_fd) = unsafe {
+            (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
+        };
+        assert!(injection().replace_program(&mut exec, cwd, prog_fd));
+        assert_eq!(exec.program, b"./tool");
+    }
+
+    #[test]
+    fn keeps_relative_program_when_absolute_would_exceed_path_max() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir_path = tmp.path().canonicalize().unwrap();
+        while dir_path.as_os_str().len() < PATH_MAX - 100 {
+            dir_path.push("d".repeat(80));
+        }
+        dir_path.push("sub");
+        fs::create_dir_all(&dir_path).unwrap();
+        let prog_path = dir_path.join("tool");
+        fs::write(&prog_path, b"").unwrap();
+        let dir = File::open(&dir_path).unwrap();
+        let prog = File::open(&prog_path).unwrap();
+        // SAFETY: `dir` and `prog` stay open for both checks below.
+        let (cwd, prog_fd) = unsafe {
+            (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
+        };
+
+        // `absolute` preserves `..` components, so `../sub/.../tool` resolves
+        // to the real `prog_path` while controlling the joined absolute length.
+        let short_rel = "../sub/tool";
+        let short_abs = absolute(short_rel.as_bytes(), cwd, Global).unwrap();
+        assert!(short_abs.len() < PATH_MAX);
+        let mut short_exec = exec_with_program(short_rel.as_bytes());
+        assert!(injection().replace_program(&mut short_exec, cwd, prog_fd));
+        assert_eq!(short_exec.program, short_abs);
+
+        let repeats = (PATH_MAX - dir_path.as_os_str().len()) / "../sub/".len() + 2;
+        let long_rel = format!("{}tool", "../sub/".repeat(repeats));
+        let long_abs = absolute(long_rel.as_bytes(), cwd, Global).unwrap();
+        assert!(long_abs.len() >= PATH_MAX);
+        // Verify the relative path itself resolves to the same file in `cwd`.
+        let long_rel_c = CString::new_in(long_rel.as_bytes(), Global).unwrap();
+        let mut rel_stat = MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `cwd` is open, `long_rel_c` is NUL-terminated, `rel_stat` is writable.
+        let stat_res = unsafe {
+            libc::fstatat(
+                cwd.as_raw_fd(),
+                long_rel_c.as_c_str().as_ptr().cast(),
+                rel_stat.as_mut_ptr(),
+                0,
+            )
+        };
+        assert_eq!(stat_res, 0);
+
+        let mut long_exec = exec_with_program(long_rel.as_bytes());
+        assert!(injection().replace_program(&mut long_exec, cwd, prog_fd));
+        assert_eq!(long_exec.program, long_rel.as_bytes());
+    }
+
+    #[test]
+    fn prepends_dot_slash_for_bare_program_when_not_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prog_path = tmp.path().join("tool");
+        fs::write(&prog_path, b"").unwrap();
+        let prog = File::open(&prog_path).unwrap();
+
+        let mut exec = exec_with_program(b"tool");
+        // SAFETY: `prog` stays open for the call.
+        let prog_fd = unsafe { BorrowedFd::borrow_raw(prog.as_raw_fd()) };
+        assert!(injection().replace_program(&mut exec, CWD, prog_fd));
+        assert_eq!(exec.program, b"./tool");
+    }
+}

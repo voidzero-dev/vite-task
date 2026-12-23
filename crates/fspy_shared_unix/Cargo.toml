@@ -14,13 +14,9 @@ fspy_shared = { workspace = true }
 wincode = { workspace = true, features = ["derive"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-anyhow = { workspace = true }
-bstr = { workspace = true, features = ["alloc", "std"] }
 fspy_exec = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
 libc = { workspace = true }
-nix = { workspace = true, features = ["fs"] }
-phf = { workspace = true, features = ["macros"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = { workspace = true }

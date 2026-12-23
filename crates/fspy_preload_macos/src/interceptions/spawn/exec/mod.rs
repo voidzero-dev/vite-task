@@ -56,8 +56,9 @@ fn handle_exec(
     let handled = unsafe { client.handle_exec(config, RawExec { prog, argv, envp }, &allocator) };
     let raw_command = match handled {
         Ok(raw_command) => raw_command,
-        Err(errno) => {
-            errno.set();
+        Err(error) => {
+            // SAFETY: `__error` returns a valid pointer to the calling thread's errno
+            unsafe { *libc::__error() = error.raw_os_error() };
             return -1;
         }
     };
