@@ -38,6 +38,11 @@ bitflags! {
         /// it. Available on Linux.
         #[cfg(any(target_os = "linux", target_os = "none"))]
         const PATH = imp::O_PATH;
+        /// Open a directory to start relative paths at. It needs permission to
+        /// search the directory, as `chdir` does, but not to read it. Available
+        /// on macOS.
+        #[cfg(target_os = "macos")]
+        const SEARCH = imp::O_SEARCH;
     }
 
     /// Permissions of a file that [`openat`] creates, less those in the

@@ -3,10 +3,12 @@
 use alloc::vec::Vec;
 use core::{alloc::Allocator, ptr::with_exposed_provenance};
 
-use fspy_nostd::{CStr, CWD, Thin};
-use fspy_nostd_alloc::{CString, pooled_bump};
+use fspy_nostd::{BorrowedFd, CStr, Thin};
+use fspy_nostd_alloc::pooled_bump;
 use fspy_shared::ipc::{AccessMode, Path};
-use linux_raw_sys::general::{AT_FDCWD, O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, open_how};
+#[cfg(target_arch = "x86_64")]
+use linux_raw_sys::general::AT_FDCWD;
+use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, open_how};
 use syscalls::Sysno;
 
 use crate::launcher::runtime;
@@ -28,20 +30,9 @@ pub const fn arg_u32(value: usize) -> u32 {
 /// Returns the path `fd` refers to, or the current directory for
 /// `AT_FDCWD`. `None` if `fd` is not open.
 pub fn fd_path<A: Allocator>(allocator: A, fd: i32) -> Option<Vec<u8, A>> {
-    const PREFIX: &[u8] = b"/proc/self/fd/";
-
-    if fd == AT_FDCWD {
-        return fspy_nostd_alloc::fs::getcwd(allocator).ok().map(CString::into_units);
-    }
-    let mut digits = itoa::Buffer::new();
-    let digits = digits.format(fd).as_bytes();
-    let mut link = [0u8; PREFIX.len() + <i32 as itoa::Integer>::MAX_STR_LEN + 1];
-    link[..PREFIX.len()].copy_from_slice(PREFIX);
-    link[PREFIX.len()..][..digits.len()].copy_from_slice(digits);
-    // SAFETY: the zeroed buffer NUL-terminates the link path, and lives for
-    // the call.
-    let link = unsafe { CStr::<Thin>::from_ptr(link.as_ptr()) };
-    fspy_nostd_alloc::fs::readlinkat(allocator, CWD, link).ok()
+    // SAFETY: a descriptor that isn't open only fails the lookup.
+    let fd = unsafe { BorrowedFd::try_borrow_raw(fd) }?;
+    fspy_nostd_alloc::fs::fd_path(allocator, fd).ok()
 }
 
 /// Joins `path` onto the path of `dirfd`, as the kernel resolves a relative
@@ -81,7 +72,8 @@ unsafe fn path_at(dirfd: i32, path: usize, mode: AccessMode) {
     path_bytes_at(dirfd, path.as_units(), mode);
 }
 
-fn send(mode: AccessMode, path: &[u8]) {
+/// Reports the absolute `path`.
+pub fn send(mode: AccessMode, path: &[u8]) {
     if path.starts_with(b"/dev/") || path.starts_with(b"/proc/") || path.starts_with(b"/sys/") {
         return;
     }

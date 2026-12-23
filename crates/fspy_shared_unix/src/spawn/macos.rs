@@ -1,27 +1,36 @@
 use std::{alloc::Allocator, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
-use fspy_exec::Exec;
+use fspy_exec::{Exec, absolute};
+use fspy_nostd::BorrowedFd;
 use fspy_nostd_alloc::to_vec_in;
 use phf::{Set, phf_set};
 
-use super::{
-    absolute,
-    env::{append_path_env, ensure_env},
-};
+use super::env::{append_path_env, ensure_env};
 use crate::payload::{EncodedPayload, PAYLOAD_ENV_NAME};
 
-pub fn handle_exec<A: Allocator + Clone>(
+/// Prepares a resolved exec to run tracked: swaps the program for fspy's own
+/// build where the system's can't be injected into, and sets the environment
+/// variables that inject the preload library.
+///
+/// A relative program is made absolute in the directory open at `cwd`, if that
+/// directory's path can be read.
+///
+/// # Errors
+///
+/// Returns `EINVAL` if the environment already holds a different payload.
+pub fn inject<A: Allocator + Clone>(
     command: &mut Exec<A>,
+    cwd: BorrowedFd<'_>,
     encoded_payload: &EncodedPayload,
 ) -> nix::Result<()> {
     const DYLD_INSERT_LIBRARIES: &[u8] = b"DYLD_INSERT_LIBRARIES";
 
-    if command.program.first() != Some(&b'/') {
-        let program = Path::new(OsStr::from_bytes(&command.program));
-        if let Ok(program) = absolute(program, command.allocator().clone()) {
-            command.program = program;
+    let absolute = absolute(&command.program, cwd, command.allocator().clone());
+    if !command.program.starts_with(b"/") {
+        if let Ok(absolute) = &absolute {
+            command.program.clone_from(absolute);
         } else if !command.program.contains(&b'/') {
-            // The current directory's path can't be read, so the program stays
+            // The directory's path can't be read, so the program stays
             // relative. Without a slash, `posix_spawnp` would look for it in
             // `PATH` again.
             let mut program = to_vec_in(b"./", command.allocator().clone());
@@ -30,7 +39,8 @@ pub fn handle_exec<A: Allocator + Clone>(
         }
     }
 
-    let program_path = Path::new(OsStr::from_bytes(&command.program));
+    let program_path = absolute.unwrap_or_else(|_| command.program.clone());
+    let program_path = Path::new(OsStr::from_bytes(&program_path));
 
     let injectable = if let (Some(parent), Some(file_name)) =
         (program_path.parent(), program_path.file_name())

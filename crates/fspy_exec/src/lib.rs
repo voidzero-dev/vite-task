@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+mod absolute;
 #[cfg(any(target_os = "linux", target_os = "none"))]
 mod elf;
 mod exec;
@@ -14,5 +15,6 @@ mod shebang;
 #[cfg(target_os = "macos")]
 mod which;
 
+pub use absolute::absolute;
 pub use exec::{Env, Exec, ExecResolveConfig};
 pub use raw_exec::RawExec;

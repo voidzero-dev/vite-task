@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use fspy::PathAccess;
+use fspy::{PathAccess, error::SpawnError};
 use test_log::test;
 use test_utils::{assert_contains, assert_includes, track};
 use tokio::fs;
@@ -108,7 +108,6 @@ async fn spawn_shebang_with_long_interpreter_path() -> anyhow::Result<()> {
 
 /// A relative `#!` interpreter resolves in the directory the program runs
 /// in, as under the kernel, and is recorded by its absolute path.
-#[cfg(target_os = "linux")]
 #[test(tokio::test)]
 async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
     let tmp_dir = tempfile::TempDir::new()?;
@@ -119,10 +118,10 @@ async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
     let link = tmp_dir.path().join("link");
     fs::symlink(&dir, &link).await?;
     let dir = dir.canonicalize()?;
-    // Named `sh` for BusyBox, which picks its applet by name.
-    fs::copy("/bin/sh", dir.join("sh")).await?;
-    let script_path = dir.join("script.sh");
-    fs::write(&script_path, "#!./sh\nexit 0\n").await?;
+    // This test binary, which lists its tests and exits successfully.
+    fs::copy(std::env::current_exe()?, dir.join("interpreter")).await?;
+    let script_path = dir.join("script");
+    fs::write(&script_path, "#!./interpreter --list\n").await?;
     fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
 
     let mut command = fspy::Command::new(&script_path);
@@ -130,7 +129,46 @@ async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
     let accesses = track(command).await?;
 
     assert_contains(&accesses, &script_path, PathAccess::Read);
-    assert_contains(&accesses, &dir.join("sh"), PathAccess::Read);
+    assert_contains(&accesses, &dir.join("interpreter"), PathAccess::Read);
 
+    Ok(())
+}
+
+/// macOS can't track the system's own shell, so fspy runs its own instead, by
+/// whichever path the `#!` line names it.
+#[test(tokio::test)]
+async fn spawn_root_shebang_with_relative_system_shell() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let input = tmp_dir.path().canonicalize()?.join("input");
+    fs::write(&input, "").await?;
+    let script_path = tmp_dir.path().join("script");
+    fs::write(&script_path, format!("#!./bin/sh\n: < '{}'\n", input.display())).await?;
+    fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    let mut command = fspy::Command::new(&script_path);
+    command.current_dir("/");
+    let accesses = track(command).await?;
+
+    assert_contains(&accesses, &input, PathAccess::Read);
+
+    Ok(())
+}
+
+/// A program whose exec fails fails the spawn with the exec's error.
+#[test(tokio::test)]
+async fn spawn_root_shebang_with_missing_interpreter() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let script_path = tmp_dir.path().join("script");
+    fs::write(&script_path, "#!./missing\n").await?;
+    fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    let mut command = fspy::Command::new(&script_path);
+    command.current_dir(tmp_dir.path());
+    let error = match command.spawn() {
+        Err(SpawnError::OsSpawn(error)) => error,
+        Err(error) => panic!("expected an OS spawn error, got {error:?}"),
+        Ok(_) => panic!("expected an OS spawn error, got a child"),
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
     Ok(())
 }

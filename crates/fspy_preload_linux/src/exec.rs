@@ -124,7 +124,7 @@ pub unsafe fn handle(
     // Fails as the kernel's exec would, while the program can still handle
     // the error: after the launcher is exec'd it no longer can.
     let file = match exec.resolve(
-        |path| report::path_bytes_at(AT_FDCWD, path, AccessMode::Read),
+        |path| report::send(AccessMode::Read, path),
         ExecResolveConfig::search_path_disabled(),
     ) {
         Ok(file) => file,

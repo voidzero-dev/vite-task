@@ -1651,6 +1651,7 @@ version = "0.0.0"
 dependencies = [
  "bump-scope",
  "fspy_nostd",
+ "itoa",
  "tempfile",
 ]
 

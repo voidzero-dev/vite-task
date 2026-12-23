@@ -10,9 +10,12 @@ use fspy_nostd::{
 };
 use fspy_nostd_alloc::CString;
 
-use crate::shebang::{ParseShebangOptions, Shebang, parse_shebang};
 #[cfg(target_os = "macos")]
 use crate::which::which;
+use crate::{
+    absolute,
+    shebang::{ParseShebangOptions, Shebang, parse_shebang},
+};
 
 #[cfg(test)]
 mod tests;
@@ -53,6 +56,12 @@ impl<'a> ExecResolveConfig<'a> {
     #[must_use]
     pub const fn with_cwd(self, cwd: BorrowedFd<'a>) -> Self {
         Self { cwd, ..self }
+    }
+
+    /// The directory relative paths resolve in.
+    #[must_use]
+    pub const fn cwd(&self) -> BorrowedFd<'a> {
+        self.cwd
     }
 }
 
@@ -264,9 +273,11 @@ impl<A: Allocator + Clone> Exec<A> {
     /// it rather than opening the path again, which may name another file
     /// by then.
     ///
-    /// `on_path_read` receives every path read, ending with the program that
-    /// runs, including when the exec then fails because of that program's
-    /// contents. A `PATH` search reports what each candidate it tries reads.
+    /// `on_path_read` receives every path read, made [`absolute`], ending with
+    /// the program that runs, including when the exec then fails because of
+    /// that program's contents. A `PATH` search reports what each candidate it
+    /// tries reads. The exec doesn't need the path of the directory it runs in,
+    /// so when that can't be read, relative paths are left out.
     ///
     /// # Errors
     ///
@@ -293,6 +304,13 @@ impl<A: Allocator + Clone> Exec<A> {
             return Err(Error::NOENT);
         }
         let allocator = self.allocator().clone();
+        let mut on_path_read = |path: &[u8]| {
+            if path.starts_with(b"/") {
+                on_path_read(path);
+            } else if let Ok(path) = absolute(path, config.cwd, allocator.clone()) {
+                on_path_read(&path);
+            }
+        };
         #[cfg(target_os = "macos")]
         if let Some(search_path) = config.search_path {
             // Each candidate gets the whole exec resolution, so the search

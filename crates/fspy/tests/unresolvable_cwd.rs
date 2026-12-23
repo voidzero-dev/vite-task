@@ -1,6 +1,6 @@
-//! A program can use relative paths in a directory whose own path fspy can't
-//! get. fspy then has no absolute path to report, but the program's calls must
-//! go through as they do untraced.
+//! A program can use relative paths in a directory whose own path is hard or
+//! impossible for fspy to get. Without it, fspy has no absolute path to report,
+//! but the program's calls must go through as they do untraced.
 //!
 //! On Windows, fspy asks for the path of the directory's open handle, which
 //! needs no such permission.
@@ -14,14 +14,16 @@ use std::{
     os::unix::fs::PermissionsExt as _,
 };
 
+use fspy::PathAccess;
 use test_log::test;
+use test_utils::assert_contains;
 
 /// Without read permission, a directory can be entered and its files used by
-/// name. On macOS, fspy opens the directory to get its path, which fails.
+/// name. fspy can still get its path.
 #[test(tokio::test)]
 async fn unreadable_cwd() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;
-    let dir = tmp_dir.path().join("dir");
+    let dir = tmp_dir.path().canonicalize()?.join("dir");
     fs::create_dir(&dir)?;
     // This test binary, which lists its tests and exits successfully.
     fs::copy(std::env::current_exe()?, dir.join("tool"))?;
@@ -33,7 +35,6 @@ async fn unreadable_cwd() -> anyhow::Result<()> {
 
     let result = track_fn!(dir.to_str().unwrap().to_owned(), |dir: String| {
         set_current_dir(dir).unwrap();
-        fs::metadata("script").unwrap();
         // Both the script and its interpreter are relative. An interpreter
         // without a slash is in the current directory too, not in `PATH`.
         for script in ["./script", "./bare_script"] {
@@ -44,7 +45,10 @@ async fn unreadable_cwd() -> anyhow::Result<()> {
     .await;
     // Let the temporary directory be deleted.
     fs::set_permissions(&dir, Permissions::from_mode(0o755))?;
-    result?;
+    let accesses = result?;
+    for name in ["script", "bare_script", "tool"] {
+        assert_contains(&accesses, &dir.join(name), PathAccess::Read);
+    }
     Ok(())
 }
 
