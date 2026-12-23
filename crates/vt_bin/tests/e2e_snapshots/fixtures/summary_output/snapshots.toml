@@ -132,3 +132,74 @@ steps = [
     "--last-details",
   ], comment = "display saved summary" },
 ]
+
+[[e2e]]
+name = "single_task_silent_suppresses_command_line_and_summary"
+comment = """
+`vt run --silent` on a cache hit should print only the task's own output — no command line, no cache-hit indicator, and no summary. The summary is still saved for `--last-details`.
+"""
+cwd = "packages/a"
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "first run, populate cache" },
+  { argv = [
+    "vt",
+    "run",
+    "--silent",
+    "build",
+  ], comment = "second run, cache hit → only task output" },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "summary of the silent run" },
+]
+
+[[e2e]]
+name = "silent_does_not_affect_dry_run"
+comment = """
+What `--dry-run` prints is the answer it was asked for, not noise around a task's output, so `--silent` leaves it alone, summary included.
+"""
+steps = [["vt", "run", "-s", "--dry-run", "-r", "build"]]
+
+[[e2e]]
+name = "multi_task_silent_suppresses_command_lines_and_summary"
+comment = """
+`vt run -r --silent` should suppress every per-task command line and the multi-task summary, leaving only the tasks' own output.
+"""
+steps = [["vt", "run", "-r", "--silent", "build"]]
+
+[[e2e]]
+name = "silent_conflicts_with_verbose"
+comment = """
+`--silent` and `--verbose` are mutually exclusive; combining them is a usage error.
+"""
+cwd = "packages/a"
+# clap names the binary in its usage line by the path it was run from, which is
+# `vt.exe` on Windows.
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "--silent",
+    "--verbose",
+    "build",
+  ], redact = { 'Usage: vt\.exe ' = 'Usage: vt ' } },
+]
+
+[[e2e]]
+name = "multi_task_silent_grouped_suppresses_block_headers"
+comment = """
+`vt run -r --silent --log grouped` should suppress the `── [pkg#task] ──` block headers that grouped mode normally prints, leaving only the tasks' own output.
+"""
+steps = [["vt", "run", "-r", "--silent", "--log", "grouped", "build"]]
+
+[[e2e]]
+name = "multi_task_silent_labeled_keeps_line_prefixes"
+comment = """
+`vt run -r --silent --log labeled` should suppress the command lines but keep each output line's `[pkg#task]` prefix, which was asked for with `--log labeled` and tells the tasks' output apart.
+"""
+steps = [["vt", "run", "-r", "--silent", "--log", "labeled", "build"]]

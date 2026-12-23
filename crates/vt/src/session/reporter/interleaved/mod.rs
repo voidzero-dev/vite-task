@@ -24,6 +24,7 @@ pub struct InterleavedReporterBuilder {
     writer: Box<dyn Write>,
     color_support: ColorSupport,
     run_kind: RunKind,
+    silent: bool,
 }
 
 impl InterleavedReporterBuilder {
@@ -32,13 +33,18 @@ impl InterleavedReporterBuilder {
     /// stored unwrapped. `color_support` is forwarded to the pipe writers
     /// in `LeafExecutionReporter::start`, where ANSI emitted by child tasks is stripped
     /// for non-terminal sinks.
+    ///
+    /// `silent` suppresses the per-task command line / cache indicator emitted
+    /// in `LeafExecutionReporter::start`; task output and error banners are
+    /// unaffected.
     pub fn new(
         workspace_path: Arc<AbsolutePath>,
         writer: Box<dyn Write>,
         color_support: ColorSupport,
         run_kind: RunKind,
+        silent: bool,
     ) -> Self {
-        Self { workspace_path, writer, color_support, run_kind }
+        Self { workspace_path, writer, color_support, run_kind, silent }
     }
 }
 
@@ -49,6 +55,7 @@ impl GraphExecutionReporterBuilder for InterleavedReporterBuilder {
             workspace_path: self.workspace_path,
             color_support: self.color_support,
             run_kind: self.run_kind,
+            silent: self.silent,
         })
     }
 }
@@ -58,6 +65,7 @@ struct InterleavedGraphReporter {
     workspace_path: Arc<AbsolutePath>,
     color_support: ColorSupport,
     run_kind: RunKind,
+    silent: bool,
 }
 
 impl GraphExecutionReporter for InterleavedGraphReporter {
@@ -80,6 +88,7 @@ impl GraphExecutionReporter for InterleavedGraphReporter {
             started: false,
             color_support: self.color_support,
             run_kind: self.run_kind,
+            silent: self.silent,
         })
     }
 
@@ -98,22 +107,26 @@ struct InterleavedLeafReporter {
     started: bool,
     color_support: ColorSupport,
     run_kind: RunKind,
+    silent: bool,
 }
 
 impl LeafExecutionReporter for InterleavedLeafReporter {
     fn start(&mut self, cache_status: &CacheStatus) -> StdioConfig {
-        let line = format_command_with_cache_status(
-            &self.display,
-            &self.workspace_path,
-            cache_status,
-            self.run_kind,
-        );
-
         self.started = true;
 
-        let mut writer = self.writer.borrow_mut();
-        let _ = writer.write_all(line.as_bytes());
-        let _ = writer.flush();
+        // `--silent` suppresses the command line / cache indicator; the task's
+        // own output still streams through the pipe writers below.
+        if !self.silent {
+            let line = format_command_with_cache_status(
+                &self.display,
+                &self.workspace_path,
+                cache_status,
+                self.run_kind,
+            );
+            let mut writer = self.writer.borrow_mut();
+            let _ = writer.write_all(line.as_bytes());
+            let _ = writer.flush();
+        }
 
         StdioConfig {
             suggestion: self.stdio_suggestion,
@@ -133,7 +146,7 @@ impl LeafExecutionReporter for InterleavedLeafReporter {
     fn finish(self: Box<Self>, outcome: LeafOutcome) {
         let error = outcome.into_error();
         let (command_line, blank_line) = match self.run_kind {
-            RunKind::Real => (Str::default(), self.started),
+            RunKind::Real => (Str::default(), self.started && !self.silent),
             // A dry run prints only the commands' lines. An error that comes
             // without `start()`, such as a failed cache lookup, is printed
             // under its command's line, so it reads as that command's.
@@ -180,6 +193,7 @@ mod tests {
             Box::new(std::io::sink()),
             ColorSupport::uniform(false),
             RunKind::Real,
+            false,
         ));
         let mut reporter = builder.build();
         let mut leaf = reporter.new_leaf_execution(&[], display, leaf_kind);
@@ -216,6 +230,7 @@ mod tests {
             Box::new(output.clone()),
             ColorSupport::uniform(false),
             RunKind::Dry,
+            false,
         ))
         .build();
         let mut leaf =

@@ -28,6 +28,16 @@ $ vtt write-file dist/output.txt built ◉ cache hit, replaying
 ✗ Cache restore failed. Run `vt cache clean` to clear the cache: failed to extract the output archive: <os error>
 ```
 
+## `vt run -s build`
+
+`--silent` still prints the error
+
+**Exit code:** 1
+
+```
+✗ Cache restore failed. Run `vt cache clean` to clear the cache: failed to extract the output archive: <os error>
+```
+
 ## `vt run --last-details`
 
 the task is reported as failed, with its error
@@ -62,7 +72,7 @@ clear the cache, as the error suggests
 
 ## `vt run build`
 
-third run — cache miss, so the task executes
+after clearing the cache — cache miss, so the task executes
 
 ```
 $ vtt write-file dist/output.txt built

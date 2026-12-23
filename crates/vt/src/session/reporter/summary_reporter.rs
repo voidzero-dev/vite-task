@@ -42,6 +42,7 @@ pub struct SummaryReporterBuilder {
     write_summary: Option<WriteSummaryFn>,
     program_name: Str,
     run_kind: RunKind,
+    silent: bool,
 }
 
 impl SummaryReporterBuilder {
@@ -52,6 +53,13 @@ impl SummaryReporterBuilder {
     ///
     /// A dry run (`RunKind::Dry`) passes no `write_summary`: its summary isn't
     /// saved, so `vp run --last-details` still shows the last real run.
+    ///
+    /// `silent` suppresses what this reporter prints. The summary is still
+    /// computed and passed to `write_summary`, so `--last-details` can show it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the mode reporter builders' constructors; the silent flag is one more knob"
+    )]
     pub fn new(
         inner: Box<dyn GraphExecutionReporterBuilder>,
         workspace_path: Arc<AbsolutePath>,
@@ -60,8 +68,18 @@ impl SummaryReporterBuilder {
         write_summary: Option<WriteSummaryFn>,
         program_name: Str,
         run_kind: RunKind,
+        silent: bool,
     ) -> Self {
-        Self { inner, workspace_path, writer, show_details, write_summary, program_name, run_kind }
+        Self {
+            inner,
+            workspace_path,
+            writer,
+            show_details,
+            write_summary,
+            program_name,
+            run_kind,
+            silent,
+        }
     }
 }
 
@@ -77,6 +95,7 @@ impl GraphExecutionReporterBuilder for SummaryReporterBuilder {
             write_summary: self.write_summary,
             program_name: self.program_name,
             run_kind: self.run_kind,
+            silent: self.silent,
         })
     }
 }
@@ -103,6 +122,7 @@ struct SummaryGraphReporter {
     write_summary: Option<WriteSummaryFn>,
     program_name: Str,
     run_kind: RunKind,
+    silent: bool,
 }
 
 impl GraphExecutionReporter for SummaryGraphReporter {
@@ -123,6 +143,9 @@ impl GraphExecutionReporter for SummaryGraphReporter {
     }
 
     fn uploads_pending(&mut self, count: NonZeroUsize) {
+        if self.silent {
+            return;
+        }
         let _ = self.writer.write_all(&format_uploads_pending(count));
         let _ = self.writer.flush();
     }
@@ -182,7 +205,9 @@ impl GraphExecutionReporter for SummaryGraphReporter {
         // only when there is a saved summary for it to show.
         let summary_saved = self.write_summary.is_some_and(|write_summary| write_summary(&summary));
 
-        let summary_buf = if self.show_details {
+        let summary_buf = if self.silent {
+            Vec::new()
+        } else if self.show_details {
             format_full_summary(&summary, self.run_kind)
         } else {
             format_compact_summary(&summary, &self.program_name, self.run_kind, summary_saved)
@@ -264,6 +289,7 @@ mod tests {
         },
     };
 
+    /// `--silent` prints nothing, but saves the same summary for `--last-details`.
     #[test]
     fn upload_error_set_after_the_task_finishes_is_in_the_summary() {
         let task = spawn_task("build");
@@ -271,55 +297,58 @@ mod tests {
         let ExecutionItemKind::Leaf(leaf_kind) = &item.kind else {
             panic!("test fixture item must be a Leaf");
         };
-        let output = SharedBuffer::default();
-        let saved = SharedBuffer::default();
-        let write_summary: WriteSummaryFn = Box::new({
-            let mut saved = saved.clone();
-            move |summary| {
-                saved
-                    .write_all(&format_compact_summary(summary, "vp", RunKind::Real, true))
-                    .unwrap();
-                true
-            }
-        });
-        let mut reporter = Box::new(SummaryReporterBuilder::new(
-            Box::new(InterleavedReporterBuilder::new(
-                test_path(),
-                Box::new(std::io::sink()),
-                ColorSupport::uniform(false),
-                RunKind::Real,
-            )),
-            test_path(),
-            Box::new(output.clone()),
-            false,
-            Some(write_summary),
-            Str::from("vp"),
-            RunKind::Real,
-        ))
-        .build();
-
-        let upload_error = Arc::new(OnceLock::new());
-        let mut leaf = reporter.new_leaf_execution(&[], &item.execution_item_display, leaf_kind);
-        leaf.start(&CacheStatus::Miss(CacheMiss::NotFound));
-        leaf.finish(LeafOutcome::Spawned {
-            cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
-            outcome: SpawnLeafOutcome::Success {
-                cache_update: CacheUpdateOutcome::Updated {
-                    upload_error: Arc::clone(&upload_error),
-                },
-            },
-        });
-        reporter.uploads_pending(NonZeroUsize::MIN);
-        upload_error.set(UploadError::Interrupted).unwrap();
-        reporter.finish().unwrap();
-
         let summary = "---\nvp run: pkg#build not uploaded to the remote cache: interrupted. \
                        (Run `vp run --last-details` for full details)\n";
-        assert_eq!(saved.text().as_str(), summary);
-        assert_eq!(
-            output.text().as_str(),
-            vt_str::format!("Waiting for 1 remote cache upload to finish...\n{summary}").as_str()
-        );
+        let printed = vt_str::format!("Waiting for 1 remote cache upload to finish...\n{summary}");
+        for (silent, expected_output) in [(false, printed.as_str()), (true, "")] {
+            let output = SharedBuffer::default();
+            let saved = SharedBuffer::default();
+            let write_summary: WriteSummaryFn = Box::new({
+                let mut saved = saved.clone();
+                move |summary| {
+                    saved
+                        .write_all(&format_compact_summary(summary, "vp", RunKind::Real, true))
+                        .unwrap();
+                    true
+                }
+            });
+            let mut reporter = Box::new(SummaryReporterBuilder::new(
+                Box::new(InterleavedReporterBuilder::new(
+                    test_path(),
+                    Box::new(std::io::sink()),
+                    ColorSupport::uniform(false),
+                    RunKind::Real,
+                    silent,
+                )),
+                test_path(),
+                Box::new(output.clone()),
+                false,
+                Some(write_summary),
+                Str::from("vp"),
+                RunKind::Real,
+                silent,
+            ))
+            .build();
+
+            let upload_error = Arc::new(OnceLock::new());
+            let mut leaf =
+                reporter.new_leaf_execution(&[], &item.execution_item_display, leaf_kind);
+            leaf.start(&CacheStatus::Miss(CacheMiss::NotFound));
+            leaf.finish(LeafOutcome::Spawned {
+                cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
+                outcome: SpawnLeafOutcome::Success {
+                    cache_update: CacheUpdateOutcome::Updated {
+                        upload_error: Arc::clone(&upload_error),
+                    },
+                },
+            });
+            reporter.uploads_pending(NonZeroUsize::MIN);
+            upload_error.set(UploadError::Interrupted).unwrap();
+            reporter.finish().unwrap();
+
+            assert_eq!(saved.text().as_str(), summary, "silent: {silent}");
+            assert_eq!(output.text().as_str(), expected_output, "silent: {silent}");
+        }
     }
 
     /// A task whose cache can't be checked fails before it starts, so it isn't
@@ -338,6 +367,7 @@ mod tests {
                     Box::new(std::io::sink()),
                     ColorSupport::uniform(false),
                     run_kind,
+                    false,
                 )),
                 test_path(),
                 Box::new(std::io::sink()),
@@ -345,6 +375,7 @@ mod tests {
                 None,
                 Str::from("vp"),
                 run_kind,
+                false,
             ))
             .build();
             let leaf = reporter.new_leaf_execution(&[], &item.execution_item_display, leaf_kind);
