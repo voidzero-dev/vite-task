@@ -55,8 +55,7 @@ mod launcher {
         pub channel: AccessChannelConf<'static>,
         /// The path this launcher was exec'd by, which nested execs reuse.
         pub launcher: &'static [u8],
-        /// `None` when the channel is already closed.
-        pub sender: Option<AccessSender>,
+        pub sender: AccessSender,
     }
 
     static STARTUP_BUMP: SyncCell<PageBump> = SyncCell(UnsafeCell::new(page_bump()));
@@ -256,12 +255,10 @@ mod launcher {
         };
         if let Err(error) = installed {
             // Run untracked, and say so, so the run is not cached.
-            if let Some(sender) = &runtime().sender {
-                sender.report_loss(&TrackingLoss::SeccompInstallFailed {
-                    program: IpcStr::from_bytes(program.count().as_units()),
-                    errno: error.raw_os_error(),
-                });
-            }
+            runtime().sender.report_loss(&TrackingLoss::SeccompInstallFailed {
+                program: IpcStr::from_bytes(program.count().as_units()),
+                errno: error.raw_os_error(),
+            });
             // The program runs from its path; it doesn't inherit the file.
             drop(file);
             let mut env_pointers = Vec::with_capacity_in(envs.len() + 1, bump);
