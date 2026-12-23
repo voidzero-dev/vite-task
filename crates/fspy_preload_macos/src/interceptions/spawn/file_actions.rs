@@ -8,7 +8,7 @@ use fspy_nostd::{
     BorrowedFd, CWD, Error, OwnedFd, Result,
     fs::{AccessFlags, Mode, OFlags, fgetattrlist_user_access, fstat, openat},
 };
-use fspy_shared::macos::{ChdirAction, chdir_actions};
+use fspy_protocol::macos::{ChdirAction, chdir_actions};
 
 /// Checks that `fd` is a searchable directory, matching XNU's `fchdir` error
 /// codes (`EBADF` for closed descriptors, `EINVAL` for non-vnode descriptors

@@ -7,7 +7,7 @@ pub const OILS_BINARY: Artifact = artifact!("oils_for_unix", "FSPY_MACOS_ARTIFAC
 mod tests {
     use std::{process::Command, str::from_utf8};
 
-    use fspy_shared::macos::COREUTILS_FUNCTIONS;
+    use fspy_protocol::macos::COREUTILS_FUNCTIONS;
 
     use super::*;
 

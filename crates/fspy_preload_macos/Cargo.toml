@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 [target.'cfg(target_os = "macos")'.dependencies]
 fspy_exec = { workspace = true }
 ctor = { workspace = true }
-fspy_shared = { workspace = true }
+fspy_protocol = { workspace = true }
 libc = { workspace = true }
 fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }

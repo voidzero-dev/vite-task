@@ -1,8 +1,8 @@
 use std::{alloc::Allocator, cell::UnsafeCell, ffi::CStr, mem::MaybeUninit};
 
 use fspy_detours_sys::DetourCopyPayloadToProcess;
-use fspy_shared::{
-    ipc::{AccessSender, PathAccess, TrackingLoss},
+use fspy_protocol::{
+    access::{AccessSender, PathAccess, TrackingLoss},
     windows::{PAYLOAD_ID, Payload},
 };
 use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};

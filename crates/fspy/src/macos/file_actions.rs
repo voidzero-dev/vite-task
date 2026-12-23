@@ -5,7 +5,7 @@ use std::{
     mem::MaybeUninit,
 };
 
-use fspy_shared::macos::{ChdirAction, chdir_actions};
+use fspy_protocol::macos::{ChdirAction, chdir_actions};
 
 /// Verifies at runtime that libSystem's opaque `posix_spawn_file_actions_t`
 /// matches the XNU `struct _posix_spawn_file_actions` layout parsed by

@@ -1,5 +1,5 @@
 use fspy_nostd::BorrowedFd;
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use libc::{DIR, c_char, c_int, c_long, c_void};
 
 use crate::{client::handle_open, macros::intercept};

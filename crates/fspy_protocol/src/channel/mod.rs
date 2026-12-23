@@ -33,7 +33,7 @@ use wincode::{
     io::{Reader as WincodeReader, Writer as WincodeWriter},
 };
 
-use super::IpcStr;
+use crate::access::IpcStr;
 
 /// Wire schema for a typed IPC channel.
 ///
@@ -621,7 +621,7 @@ mod tests {
     use fspy_subprocess_test::command_for_fn;
 
     use super::*;
-    use crate::ipc::{AccessProtocol, Path, PathAccess};
+    use crate::access::{AccessProtocol, Path, PathAccess};
 
     /// Simple protocol carrying `u16` records and `&str` loss reasons for
     /// channel-level unit tests.

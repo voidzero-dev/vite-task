@@ -106,22 +106,23 @@ impl fmt::Display for UnsupportedArchDisplay<'_> {
     }
 }
 
-impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {
-    fn from(loss: fspy_shared::ipc::TrackingLoss<'_>) -> Self {
+impl From<fspy_protocol::access::TrackingLoss<'_>> for TrackingIncomplete {
+    fn from(loss: fspy_protocol::access::TrackingLoss<'_>) -> Self {
         match loss {
-            fspy_shared::ipc::TrackingLoss::SeccompInstallFailed { program, errno } => {
+            fspy_protocol::access::TrackingLoss::SeccompInstallFailed { program, errno } => {
                 Self::SeccompInstallFailed {
                     program: PathBuf::from(program.to_cow_os_str().into_owned()),
                     errno,
                 }
             }
-            fspy_shared::ipc::TrackingLoss::UnsupportedProcessArchitecture { program, machine } => {
-                Self::UnsupportedProcessArchitecture {
-                    program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
-                    machine,
-                }
-            }
-            fspy_shared::ipc::TrackingLoss::HookInstallFailed { program, error } => {
+            fspy_protocol::access::TrackingLoss::UnsupportedProcessArchitecture {
+                program,
+                machine,
+            } => Self::UnsupportedProcessArchitecture {
+                program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
+                machine,
+            },
+            fspy_protocol::access::TrackingLoss::HookInstallFailed { program, error } => {
                 Self::HookInstallFailed {
                     program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
                     error: error.cast_signed(),

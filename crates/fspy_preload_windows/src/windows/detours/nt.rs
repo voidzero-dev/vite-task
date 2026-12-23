@@ -2,7 +2,7 @@ use std::mem::{offset_of, size_of, size_of_val};
 
 use fspy_nostd::BorrowedHandle;
 use fspy_nostd_alloc::{fs::get_final_path_name_in, pooled_bump};
-use fspy_shared::ipc::{AccessMode, IpcStr, Path, PathAccess};
+use fspy_protocol::access::{AccessMode, IpcStr, Path, PathAccess};
 use ntapi::{
     ntioapi::{
         FILE_CREATE, FILE_DIRECTORY_FILE, FILE_INFORMATION_CLASS, FILE_OPEN_IF,

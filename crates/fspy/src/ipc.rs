@@ -1,6 +1,6 @@
 use std::{alloc::Global, io};
 
-use fspy_shared::ipc::{
+use fspy_protocol::access::{
     AccessChannelConf, AccessCloseError, AccessReader, AccessReceiver, AccessSender, PathAccess,
     access_channel,
 };
@@ -48,7 +48,7 @@ impl Tracker {
     /// Call it once the child has exited: anything recorded after it, such
     /// as by descendants that outlive the child, is not collected. It never
     /// waits for tracked processes: closing reads one counter and shuts the
-    /// channel's gate (see [`fspy_shared::ipc::channel::Receiver::close`]),
+    /// channel's gate (see [`fspy_protocol::channel::Receiver::close`]),
     /// so it runs inline however many records were reported.
     ///
     /// # Errors
@@ -89,7 +89,7 @@ impl PathAccessIterable {
 mod tests {
     use std::{alloc::Global, path::PathBuf};
 
-    use fspy_shared::ipc::{IpcStr, TrackingLoss, access_channel};
+    use fspy_protocol::access::{IpcStr, TrackingLoss, access_channel};
 
     use super::Tracker;
     use crate::error::TrackingIncomplete;

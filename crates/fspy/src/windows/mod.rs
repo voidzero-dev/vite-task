@@ -11,8 +11,8 @@ use fspy_detours_sys::{
     DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,
 };
 use fspy_nostd_alloc::query_process_image_name_in;
-use fspy_shared::{
-    ipc::{AccessSender, IpcStr, TrackingLoss},
+use fspy_protocol::{
+    access::{AccessSender, IpcStr, TrackingLoss},
     windows::{PAYLOAD_ID, Payload, unsupported_process_machine},
 };
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};

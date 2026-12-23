@@ -5,7 +5,7 @@ use fspy_nostd_alloc::{
     fs::{combine_paths_in, get_final_path_name_in},
     pooled_bump,
 };
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use widestring::U16Str;
 use winapi::{
     shared::ntdef::{HANDLE, POBJECT_ATTRIBUTES},

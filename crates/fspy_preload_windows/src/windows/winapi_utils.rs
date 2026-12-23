@@ -1,6 +1,6 @@
 use std::slice;
 
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use widestring::{U16CStr, U16Str};
 use winapi::{
     ctypes::c_long,
@@ -79,7 +79,7 @@ pub const fn access_mask_to_mode(desired_access: ACCESS_MASK) -> Option<AccessMo
 mod tests {
     #[test]
     fn generic_all_reads_and_writes() {
-        use fspy_shared::ipc::AccessMode;
+        use fspy_protocol::access::AccessMode;
         use winapi::um::winnt::{GENERIC_ALL, SYNCHRONIZE};
 
         use super::access_mask_to_mode;
@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn delete_only_opens_are_not_recorded() {
-        use fspy_shared::ipc::AccessMode;
+        use fspy_protocol::access::AccessMode;
         use winapi::um::winnt::{
             DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, GENERIC_READ,
             GENERIC_WRITE, SYNCHRONIZE,

@@ -14,7 +14,7 @@ constcat = { workspace = true }
 fspy_detours_sys = { workspace = true }
 fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
-fspy_shared = { workspace = true }
+fspy_protocol = { workspace = true }
 ntapi = { workspace = true }
 widestring = { workspace = true }
 winapi = { workspace = true, features = [

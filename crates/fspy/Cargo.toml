@@ -8,7 +8,7 @@ exclude = ["/INTERNAL_CRATES_README.md"]
 
 [dependencies]
 fspy_artifact = { workspace = true }
-fspy_shared = { workspace = true }
+fspy_protocol = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

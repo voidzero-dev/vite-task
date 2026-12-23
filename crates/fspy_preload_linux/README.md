@@ -3,7 +3,7 @@
 The freestanding launcher that runs each program `vp run` tracks on Linux.
 
 fspy spawns it in place of the program, with the program's own `argv` and,
-in an environment variable, how to launch it (see `fspy_shared::linux`).
+in an environment variable, how to launch it (see `fspy_protocol::linux`).
 A launcher that a tracked exec started also inherits the program's resolved
 ELF file open, the one the exec was checked against, and loads the program
 from it rather than from its path; the launcher fspy spawns first opens the
