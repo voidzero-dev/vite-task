@@ -55,7 +55,8 @@ fn split_fat(entry: CStr<'static, Fat>) -> Entry {
     (BStr::new(name), Some(value))
 }
 
-/// A snapshot of the process argument and environment string ranges.
+/// Where the process's arguments and environment are in memory. Returned by
+/// [`current`].
 pub struct Current {
     args: &'static [u8],
     envs: &'static [u8],
@@ -82,13 +83,13 @@ impl Current {
         Ok(Self { args, envs })
     }
 
-    /// Returns a fresh iterator over the process arguments.
+    /// Iterates over the arguments, starting with `argv[0]`.
     #[must_use]
     pub const fn args(&self) -> FatArgs {
         FatArgs { inner: RangeIter::new(self.args) }
     }
 
-    /// Returns a fresh iterator over the process environment.
+    /// Iterates over the environment variables.
     #[must_use]
     pub const fn envs(&self) -> FatEnvs {
         FatEnvs { inner: RangeIter::new(self.envs) }
@@ -119,7 +120,7 @@ const unsafe fn slice_from_range<'a>(start: usize, end: usize) -> Result<&'a [u8
     Ok(unsafe { slice::from_raw_parts(start, len.get()) })
 }
 
-/// An iterator over process arguments as counted C strings.
+/// An iterator over the process's arguments. Returned by [`Current::args`].
 pub struct FatArgs {
     inner: RangeIter<'static>,
 }
@@ -132,7 +133,8 @@ impl Iterator for FatArgs {
     }
 }
 
-/// An iterator over process environment entries as counted C strings.
+/// An iterator over the process's environment variables. Returned by
+/// [`Current::envs`].
 pub struct FatEnvs {
     inner: RangeIter<'static>,
 }
@@ -145,25 +147,21 @@ impl Iterator for FatEnvs {
     }
 }
 
-/// Snapshots the process argument and environment ranges.
+/// Finds the process's arguments and environment.
 ///
-/// This opens and reads `/proc/self/stat` once into fixed stack storage and
-/// parses `arg_start`, `arg_end`, `env_start`, and `env_end` together. It does
-/// not allocate, and the file operations are direct syscalls. Iterators
-/// subsequently created from the snapshot perform no syscalls.
+/// This reads their addresses from `/proc/self/stat`. The environment is the one
+/// the process started with: later `setenv` calls don't change it.
 ///
 /// # Errors
 ///
-/// Returns [`crate::Error`] if `/proc/self/stat` cannot be opened or read, does
-/// not fit in the fixed buffer, or does not contain valid string bounds.
+/// Returns an error if `/proc/self/stat` can't be opened, read or parsed.
 ///
 /// # Safety
 ///
-/// Until the snapshot and every view yielded from it are discarded, the
-/// caller must ensure that its published argument and environment ranges
-/// remain mapped, readable, and immutable. In particular, no thread may
-/// rewrite the process title or original environment strings, change the
-/// bounds with `PR_SET_MM`, or execute a new image.
+/// As long as the result or any string from it is in use, the memory that holds
+/// the original arguments and environment must stay mapped and unchanged.
+/// Programs that set their process title by overwriting `argv` change it, and so
+/// can `prctl(PR_SET_MM)`.
 pub unsafe fn current() -> Result<Current> {
     let bounds = read_bounds()?;
     // SAFETY: the caller guarantees that both published address ranges remain

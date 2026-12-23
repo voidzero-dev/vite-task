@@ -33,18 +33,17 @@ unsafe impl GlobalAlloc for ForbiddenGlobalAllocator {
     }
 }
 
-/// Registers a global allocator that fails to link if used.
+/// Makes linking fail if the program uses the global allocator.
 ///
-/// Invoke once in the final binary as `fspy_nostd::no_global_alloc!()`.
-/// This satisfies `alloc`'s allocator requirement while allowing collections
-/// backed by explicit allocators. Every global allocation, deallocation,
-/// zeroed allocation, or reallocation calls an intentionally undefined symbol.
+/// Invoke it once in the final binary, as `fspy_nostd::no_global_alloc!()`. A
+/// program that links `alloc` has to define a global allocator, even if it only
+/// uses collections with their own allocators. This defines one that calls a
+/// function that doesn't exist, `__fspy_global_allocator_must_not_be_used`, so
+/// the linker reports it as undefined.
 ///
-/// The final linker must discard unused code and reject unresolved symbols.
-/// This checks code retained after optimization, not every source-level call.
-/// Shared libraries that allow unresolved symbols need stricter linker flags.
-/// Do not define `__fspy_global_allocator_must_not_be_used` or register another
-/// global allocator alongside this one.
+/// Calls that the compiler or linker removes as unused are not reported. The
+/// linker must be set to reject undefined symbols, which is not the default for
+/// shared libraries on Linux.
 #[macro_export]
 macro_rules! no_global_alloc {
     () => {

@@ -1,4 +1,8 @@
-//! Filesystem calls with caller-owned storage.
+//! File system calls.
+//!
+//! Linux and macOS share most functions, which are named after their system
+//! calls. Windows has its own set, named after the Win32 functions they call.
+//! Functions that return a path write it to a buffer the caller passes in.
 
 #[cfg(any(target_os = "linux", target_os = "none"))]
 mod linux;

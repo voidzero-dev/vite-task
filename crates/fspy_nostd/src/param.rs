@@ -1,16 +1,4 @@
-//! Process parameters.
-//!
-//! On Linux, `page_size` asks the kernel itself — this crate stands in for
-//! libc, so it cannot lean on libc's startup knowledge. The kernel hands a
-//! process its auxiliary vector exactly once, above the stack pointer at
-//! entry, and only the code owning the entry point (a libc, or ld.so) sees
-//! it; the retroactive interfaces (`prctl(PR_GET_AUXV)`, `/proc/self/auxv`)
-//! need a 6.4 kernel or a mounted `/proc`. So instead of the auxiliary
-//! vector, the value is learned from syscall behavior that any kernel
-//! version guarantees: see the `linux::page_size` implementation below.
-//!
-//! On macOS, where every syscall goes through libSystem by platform contract
-//! anyway, it calls `sysconf` directly.
+//! The memory page size, on Linux and macOS.
 
 #[cfg(any(target_os = "linux", target_os = "none"))]
 pub use linux::page_size;
@@ -33,17 +21,11 @@ mod linux {
     /// larger pages.
     const MAX_PROBE_PAGE: usize = 1 << 20;
 
-    /// Returns the size of a memory page, or 0 if it cannot be determined.
+    /// Returns the size of a memory page, or 0 if it can't be determined.
     ///
-    /// Discovered from the kernel with a handful of raw syscalls, once per
-    /// process, and cached in an atomic: no libc, no auxiliary vector, no
-    /// `/proc`, no minimum kernel version, no allocation, and no init to
-    /// call first — safe from the first instruction on, in signal handlers,
-    /// and in the child of `fork()`.
-    ///
-    /// Zero — the kernel refusing a scratch mapping, i.e. out of memory —
-    /// is not cached, so a later call retries; callers treat it as "fail
-    /// this operation" (an allocator refuses the allocation).
+    /// The first call finds the size by mapping some memory. It returns 0 if
+    /// that fails, for example when out of memory, and the next call tries
+    /// again. Once found, the size is cached.
     #[must_use]
     pub fn page_size() -> usize {
         static CACHE: AtomicUsize = AtomicUsize::new(0);
@@ -60,21 +42,18 @@ mod linux {
         page
     }
 
-    /// Discovers the page size by probing, using nothing but raw syscalls.
+    /// Finds the page size by trying `mprotect` at different addresses.
     ///
-    /// `mprotect` fails with `EINVAL` unless its address is a multiple of
-    /// the page size, and `mmap` returns page-aligned bases — both
-    /// kernel-guaranteed on every version. So re-protecting a scratch
-    /// mapping at increasing power-of-two offsets identifies the page size
-    /// as the first offset the kernel accepts: for a power-of-two page
-    /// size P, the first power of two P divides is P itself.
+    /// `mmap` returns a page-aligned address, and `mprotect` fails with
+    /// `EINVAL` unless its address is page-aligned, on every kernel version.
+    /// So the first power-of-two offset into a mapping that `mprotect`
+    /// accepts is the page size.
     ///
-    /// Why not an auxiliary-vector helper? Its Linux sources are exactly the
-    /// ones this crate must not assume: libc startup state,
-    /// `prctl(PR_GET_AUXV)` (kernel 6.4+), `/proc/self/auxv`, or an initial
-    /// stack pointer retained from process entry. The probe has none of those
-    /// requirements: no allocation, no panic, no minimum kernel, and its worst
-    /// case is 0.
+    /// The kernel also puts the page size in the auxiliary vector, but this
+    /// crate has no way to read it that always works. Only the code at the
+    /// program's entry point, a libc or ld.so, sees the vector on the initial
+    /// stack. `prctl(PR_GET_AUXV)` needs Linux 6.4, and `/proc/self/auxv`
+    /// needs `/proc` to be mounted.
     #[cold]
     fn probe_page_size() -> usize {
         // Large enough that every probe below stays inside the mapping
@@ -136,7 +115,7 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    /// Returns the process page size, or zero if libSystem cannot report it.
+    /// Returns the size of a memory page, or 0 if it can't be determined.
     #[must_use]
     pub fn page_size() -> usize {
         // SAFETY: `sysconf` accepts this constant by value and accesses no

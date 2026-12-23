@@ -8,8 +8,12 @@ mod tests;
 /// A raw Unix file descriptor.
 pub type RawFd = i32;
 
-/// A borrowed file descriptor or a reserved descriptor value accepted by the
-/// receiving system call, such as [`CWD`].
+/// A borrowed file descriptor, or a special value such as [`CWD`] that system
+/// calls accept in place of one.
+///
+/// Implements [`fmt::Write`], which writes the text with [`io::write`].
+///
+/// [`io::write`]: crate::io::write
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct BorrowedFd<'fd> {
@@ -24,33 +28,31 @@ pub struct OwnedFd {
 }
 
 impl BorrowedFd<'_> {
-    /// Borrows a raw descriptor or reserved descriptor value.
+    /// Borrows a raw descriptor.
     ///
     /// # Safety
     ///
-    /// A real descriptor must remain open for the returned lifetime. A
-    /// reserved value must be valid for every operation receiving the borrow.
-    /// The value `-1` is never permitted.
+    /// `fd` must stay open for the returned lifetime, or be a special value
+    /// that every call it is passed to accepts.
     ///
     /// # Panics
     ///
-    /// Panics when `fd` is `-1`.
+    /// Panics if `fd` is `-1`.
     #[must_use]
     pub const unsafe fn borrow_raw(fd: RawFd) -> Self {
         assert!(fd != -1, "-1 is not a borrowed file descriptor");
         Self { fd, lifetime: PhantomData }
     }
 
-    /// Borrows a descriptor argument passed by a caller, or returns `None`
-    /// when it is `-1`.
+    /// Borrows a raw descriptor, or returns `None` if it is `-1`.
     ///
-    /// Callers can pass `-1` unchecked from a failed call such as `open`.
-    /// The kernel rejects it with `EBADF` wherever it uses the descriptor,
-    /// so it is not a caller error to report here.
+    /// Use this for a descriptor that comes from other code, which may be the
+    /// `-1` of a failed `open`.
     ///
     /// # Safety
     ///
-    /// Any value other than `-1` must satisfy [`Self::borrow_raw`].
+    /// Unless `fd` is `-1`, it must meet the requirements of
+    /// [`borrow_raw`](Self::borrow_raw).
     #[must_use]
     pub const unsafe fn try_borrow_raw(fd: RawFd) -> Option<Self> {
         if fd == -1 {
@@ -62,7 +64,7 @@ impl BorrowedFd<'_> {
         }
     }
 
-    /// Returns the raw descriptor without transferring ownership.
+    /// Returns the raw descriptor.
     #[must_use]
     pub const fn as_raw_fd(self) -> RawFd {
         self.fd
@@ -75,13 +77,11 @@ impl fmt::Debug for BorrowedFd<'_> {
     }
 }
 
-/// Writes UTF-8 directly, retrying interrupted and partial writes.
+/// Writes text without buffering. Interrupted and partial writes are continued.
 ///
-/// Zero progress and other write errors return [`fmt::Error`]. Output may
-/// already have been written when an error is returned. Writes may block,
-/// interleave with other writers, or raise `SIGPIPE` on a broken pipe.
-/// This implementation adds no locks or allocation; formatting arguments
-/// may have their own runtime requirements.
+/// Any other error becomes [`fmt::Error`], and part of the text may have been
+/// written by then. Output can mix with that of other writers. As with any
+/// `write` call, this can block, or raise `SIGPIPE` on a broken pipe.
 impl fmt::Write for BorrowedFd<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         write_all(text.as_bytes(), |bytes| crate::io::write(*self, bytes))
@@ -101,26 +101,25 @@ fn write_all(mut bytes: &[u8], mut write: impl FnMut(&[u8]) -> Result<usize>) ->
 }
 
 impl OwnedFd {
-    /// Takes ownership of a raw descriptor, such as one returned by the
-    /// operating system or inherited across `execve`.
+    /// Takes ownership of a raw descriptor.
     ///
     /// # Safety
     ///
-    /// `fd` must be a valid, uniquely owned descriptor that may be closed.
+    /// `fd` must be open, and nothing else may own or close it.
     #[must_use]
     pub const unsafe fn from_raw_fd(fd: RawFd) -> Self {
         debug_assert!(fd >= 0);
         Self { fd }
     }
 
-    /// Borrows this descriptor.
+    /// Borrows the descriptor.
     #[must_use]
     pub const fn as_fd(&self) -> BorrowedFd<'_> {
         // SAFETY: `self` keeps the descriptor open for the returned lifetime.
         unsafe { BorrowedFd::borrow_raw(self.fd) }
     }
 
-    /// Returns the raw descriptor without transferring ownership.
+    /// Returns the raw descriptor, which `self` still closes on drop.
     #[must_use]
     pub const fn as_raw_fd(&self) -> RawFd {
         self.fd
@@ -149,6 +148,7 @@ const CWD_RAW: RawFd = linux_raw_sys::general::AT_FDCWD;
 #[cfg(target_os = "macos")]
 const CWD_RAW: RawFd = libc::AT_FDCWD;
 
-/// The reserved directory descriptor representing the current directory.
+/// The current directory (`AT_FDCWD`), for functions that resolve a path
+/// relative to a directory descriptor.
 // SAFETY: `AT_FDCWD` is a permanent reserved value accepted by `*at` calls.
 pub const CWD: BorrowedFd<'static> = unsafe { BorrowedFd::borrow_raw(CWD_RAW) };

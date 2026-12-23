@@ -11,7 +11,7 @@ Like the kernel's exec, `Exec::resolve` checks every file an exec runs the same 
 
 When an exec under fspy resolves or fails differently from the same exec untracked, fix it here. Launch sites (`fspy`'s spawn, the Linux launcher's `SIGSYS` exec handler, the macOS preload) call `Exec::resolve` and must not add their own checks.
 
-`Exec::resolve` returns the program that runs, open: on Linux the launcher loads the program from that file rather than opening its path again, which could name another file by then. `Exec::resolve` reports every path it reads through `on_path_read`, ending with the program that runs. It never reports the ELF interpreter, which the kernel reads inside the exec. Loading the program belongs to [`fspy_elf_loader`](../fspy_elf_loader/README.md), and encoding the launch belongs to `fspy_shared_unix`.
+`Exec::resolve` returns the program that runs, open: on Linux a launcher started by a tracked exec loads the program from that file rather than opening its path again, which could name another file by then. `Exec::resolve` reports every path it reads through `on_path_read`, ending with the program that runs. It never reports the ELF interpreter, which the kernel reads inside the exec. Loading the program belongs to [`fspy_elf_loader`](../fspy_elf_loader/README.md), and encoding the launch belongs to `fspy_shared_unix`.
 
 ## Limitations
 

@@ -1,13 +1,16 @@
-//! I/O calls with caller-owned buffers.
+//! Reading and writing file descriptors, on Linux and macOS.
+//!
+//! Each function makes one system call. It can transfer fewer bytes than asked
+//! for, and fails with [`Error::INTR`] if a signal interrupts it.
 
 use crate::{BorrowedFd, Error, Result};
 
-/// Reads into `buf` with a single `read(2)` and returns the initialized byte
-/// count.
+/// Reads into `buf` and returns the number of bytes read, which is 0 at the end
+/// of the file.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `read`.
+/// Returns the error from `read(2)`.
 pub fn read(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<usize> {
     #[cfg(any(target_os = "linux", target_os = "none"))]
     {
@@ -25,12 +28,14 @@ pub fn read(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<usize> {
     }
 }
 
-/// Reads into `buf` from `offset` with a single `pread(2)`, leaving the file
-/// offset unchanged, and returns the initialized byte count.
+/// Reads into `buf` from `offset` in the file and returns the number of bytes
+/// read, which is 0 at the end of the file. The descriptor's own offset is
+/// neither used nor changed.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `pread`.
+/// Returns the error from `pread(2)`, or [`Error::INVAL`] if `offset` is larger
+/// than `i64::MAX`.
 pub fn pread(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize> {
     #[cfg(any(target_os = "linux", target_os = "none"))]
     {
@@ -56,15 +61,12 @@ pub fn pread(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize> {
     }
 }
 
-/// Writes `buf` to `fd` with a single `write(2)` and returns the number of
-/// bytes the kernel accepted.
-///
-/// A short write is reported as-is, exactly like the syscall; the caller
-/// decides whether to write the remainder.
+/// Writes `buf` and returns the number of bytes written, which can be less than
+/// its length.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `write`.
+/// Returns the error from `write(2)`.
 pub fn write(fd: BorrowedFd<'_>, buf: &[u8]) -> Result<usize> {
     #[cfg(any(target_os = "linux", target_os = "none"))]
     {

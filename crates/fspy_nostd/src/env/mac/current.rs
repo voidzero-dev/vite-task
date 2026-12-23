@@ -1,27 +1,28 @@
 use super::thin::{ThinArgs, ThinEnvs, args as thin_args, envs as thin_envs};
 use crate::{CStr, Fat, Result, env::Entry};
 
-/// A snapshot of the macOS thin argument and environment iterators.
+/// Where the process's arguments and environment are in memory. Returned by
+/// [`current`].
 pub struct Current {
     args: ThinArgs,
     envs: ThinEnvs,
 }
 
 impl Current {
-    /// Returns a fresh fat C-string iterator over the process arguments.
+    /// Iterates over the arguments, starting with `argv[0]`.
     #[must_use]
     pub fn args(&self) -> FatArgs {
         FatArgs { inner: self.args.clone() }
     }
 
-    /// Returns a fresh fat C-string iterator over the process environment.
+    /// Iterates over the environment variables.
     #[must_use]
     pub fn envs(&self) -> FatEnvs {
         FatEnvs { inner: self.envs.clone() }
     }
 }
 
-/// An iterator over process arguments as counted C strings.
+/// An iterator over the process's arguments. Returned by [`Current::args`].
 pub struct FatArgs {
     inner: ThinArgs,
 }
@@ -34,7 +35,8 @@ impl Iterator for FatArgs {
     }
 }
 
-/// An iterator over process environment entries as counted C strings.
+/// An iterator over the process's environment variables. Returned by
+/// [`Current::envs`].
 pub struct FatEnvs {
     inner: ThinEnvs,
 }
@@ -47,22 +49,18 @@ impl Iterator for FatEnvs {
     }
 }
 
-/// Snapshots both macOS thin iterators for portable fat iteration.
-///
-/// [`Current::args`] and [`Current::envs`] have the same item and error types
-/// as their Linux counterparts. Construction is currently infallible on
-/// macOS; the result preserves that portable signature.
+/// Finds the process's arguments and environment.
 ///
 /// # Errors
 ///
-/// This function does not currently return an error on macOS.
+/// This never fails on macOS. It returns a [`Result`] to have the same signature
+/// as on Linux.
 ///
 /// # Safety
 ///
-/// Until the snapshot and every view yielded from it are discarded, the
-/// caller must ensure that the argument and environment pointer arrays and
-/// their strings remain mapped, readable, and immutable and that no new image
-/// is executed.
+/// As long as the result or any string from it is in use, the arguments and
+/// environment must not change. In particular, nothing may call `setenv`,
+/// `putenv` or `unsetenv`.
 #[expect(
     clippy::unnecessary_wraps,
     reason = "the return type deliberately matches Linux's fallible current() API"

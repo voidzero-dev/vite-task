@@ -1,6 +1,6 @@
-//! Borrowed standard output and standard error descriptors.
+//! Standard output and standard error, on Linux and macOS.
 //!
-//! These do not buffer output or coordinate with other writers.
+//! Writes are not buffered, and can mix with those of other writers.
 
 use crate::BorrowedFd;
 
@@ -11,12 +11,12 @@ const STDERR_FILENO: crate::RawFd = linux_raw_sys::general::STDERR_FILENO.cast_s
 #[cfg(target_os = "macos")]
 use libc::{STDERR_FILENO, STDOUT_FILENO};
 
-/// Borrows the standard output descriptor without taking ownership.
+/// Borrows the standard output descriptor.
 ///
 /// # Safety
 ///
-/// The descriptor must remain open for the returned borrow's lifetime; no
-/// thread may close or replace it during that time.
+/// Descriptor 1 must be open, and nothing may close or replace it while the
+/// returned value is in use.
 #[inline]
 #[must_use]
 pub const unsafe fn stdout() -> BorrowedFd<'static> {
@@ -24,12 +24,12 @@ pub const unsafe fn stdout() -> BorrowedFd<'static> {
     unsafe { BorrowedFd::borrow_raw(STDOUT_FILENO) }
 }
 
-/// Borrows the standard error descriptor without taking ownership.
+/// Borrows the standard error descriptor.
 ///
 /// # Safety
 ///
-/// The descriptor must remain open for the returned borrow's lifetime; no
-/// thread may close or replace it during that time.
+/// Descriptor 2 must be open, and nothing may close or replace it while the
+/// returned value is in use.
 #[inline]
 #[must_use]
 pub const unsafe fn stderr() -> BorrowedFd<'static> {

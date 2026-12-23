@@ -216,8 +216,8 @@ pub struct Session<'a> {
 
     remote_cache_tls: Arc<dyn Fn() -> TlsConfig + Send + Sync>,
 
-    /// Cache is lazily initialized to avoid `SQLite` race conditions when multiple
-    /// processes (e.g., parallel `vt lib` commands) start simultaneously.
+    /// Loaded on first access, so commands that run no graph don't create the cache
+    /// folder. The database in it is opened later, by the first task that uses it.
     cache: OnceCell<ExecutionCache>,
     /// Per-schema-version cache directory (e.g. `node_modules/.vite/task-cache/v13`)
     /// that holds the database and output archives for this build.
@@ -292,7 +292,6 @@ impl<'a> Session<'a> {
         let glob_resolver = Rc::new(GlobResolver::default());
         let extra_untracked_env: Arc<[Str]> = config.extra_untracked_env.into();
 
-        // Cache is lazily initialized on first access to avoid SQLite race conditions
         Ok(Self {
             workspace_path: Arc::clone(&workspace_root.path),
             task_graph: TaskGraphCell {
@@ -658,13 +657,12 @@ impl<'a> Session<'a> {
         })
     }
 
-    /// Lazily initializes and returns the execution cache.
-    /// The cache is only created when first accessed to avoid `SQLite` race conditions
-    /// when multiple processes start simultaneously.
+    /// Returns the execution cache, loading it on first access. This creates the cache
+    /// folder, but doesn't open the database in it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the cache database cannot be loaded or created.
+    /// Returns an error if the cache folder cannot be created.
     pub fn cache(&self) -> anyhow::Result<&ExecutionCache> {
         let no_backoff =
             self.envs.contains_key(EnvName::from_ref(OsStr::new(REMOTE_CACHE_NO_BACKOFF_ENV)));
@@ -686,12 +684,16 @@ impl<'a> Session<'a> {
     /// Create a callback that persists the summary to `last-summary.json`.
     ///
     /// The returned closure captures the file path and handles errors internally
-    /// (logging failures without propagating).
-    fn make_summary_writer(&self) -> Box<dyn FnOnce(&LastRunSummary)> {
+    /// (logging failures without propagating). It returns whether it saved the
+    /// summary: it doesn't when the cache directory doesn't exist, such as
+    /// after a task deleted it.
+    fn make_summary_writer(&self) -> Box<dyn FnOnce(&LastRunSummary) -> bool> {
         let path = self.summary_file_path();
-        Box::new(move |summary: &LastRunSummary| {
-            if let Err(err) = summary.write_atomic(&path) {
+        Box::new(move |summary: &LastRunSummary| match summary.write_atomic(&path) {
+            Ok(()) => true,
+            Err(err) => {
                 tracing::warn!("Failed to write summary to {}: {err}", path.as_path().display());
+                false
             }
         })
     }

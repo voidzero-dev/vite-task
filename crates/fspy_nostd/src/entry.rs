@@ -1,9 +1,29 @@
-/// Defines the entry point for a freestanding Linux executable.
+/// Defines the entry point (`_start`) of a Linux executable that doesn't use
+/// libc or `std`.
 ///
-/// Invoke once as `fspy_nostd::main!(run)`, where `run` has signature
-/// `fn(fspy_nostd::env::InitialStack<'_>) -> !`. The macro parses the original
-/// Linux stack before calling this safe Rust function. The callback must
-/// accept any stack lifetime; it cannot require `InitialStack<'static>`.
+/// Invoke it once, as `fspy_nostd::main!(run)`. `run` is called with the
+/// arguments and environment, and must not return:
+///
+/// ```text
+/// #![no_std]
+/// #![no_main]
+///
+/// fspy_nostd::main!(run);
+///
+/// fn run(stack: fspy_nostd::env::InitialStack<'_>) -> ! {
+///     // ...
+/// }
+/// ```
+///
+/// The executable must use `#![no_main]` and can't link `std`. This also
+/// invokes [`panic_handler!`](crate::panic_handler), so there can't be another
+/// panic handler, and stderr must stay open.
+///
+/// Supports x86-64 and `AArch64`. libc and thread-local storage are not
+/// initialized. Relocations are not applied, so link the executable at a fixed
+/// address.
+///
+/// `run` can't require `InitialStack<'static>`:
 ///
 /// ```compile_fail,E0308
 /// fn run(_: fspy_nostd::env::InitialStack<'static>) -> ! {
@@ -11,14 +31,6 @@
 /// }
 /// const _: for<'a> fn(fspy_nostd::env::InitialStack<'a>) -> ! = run;
 /// ```
-///
-/// Supports `AArch64` and x86-64. The executable must use `#![no_main]` and
-/// must not link `std`, another entry point, or another panic handler.
-/// This installs [`crate::panic_handler`], which prints panics and terminates
-/// with status 101. Stderr must remain open and unreplaced until termination.
-/// This does not initialize libc, TLS, or Rust's standard runtime.
-/// It does not apply dynamic relocations; link a fixed-address executable
-/// unless relocation has already been handled before entering `_start`.
 #[macro_export]
 macro_rules! main {
     ($run:path $(,)?) => {

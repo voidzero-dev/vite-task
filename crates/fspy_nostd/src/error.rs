@@ -6,13 +6,20 @@ use windows_sys::Win32::Foundation::{
     GetLastError,
 };
 
-/// An operating-system error code.
+/// An error code from the operating system: an `errno` value.
+///
+/// The constants are the codes fspy checks for. For any other, compare
+/// [`raw_os_error`](Self::raw_os_error).
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct Error(i32);
 
-/// An operating-system error code.
+/// An error code from the operating system: a Win32 error code, as
+/// `GetLastError` returns.
+///
+/// The constants are the codes fspy checks for. For any other, compare
+/// [`raw_os_error`](Self::raw_os_error).
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
@@ -20,37 +27,53 @@ pub struct Error(u32);
 
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 impl Error {
+    /// Permission denied (`EACCES`).
     pub const ACCES: Self = Self(errno::ACCES);
+    /// Bad file descriptor (`EBADF`).
     pub const BADF: Self = Self(errno::BADF);
+    /// A signal interrupted the call (`EINTR`).
     pub const INTR: Self = Self(errno::INTR);
+    /// Invalid argument (`EINVAL`).
     pub const INVAL: Self = Self(errno::INVAL);
+    /// Too many symbolic links, or one where none may be followed (`ELOOP`).
     pub const LOOP: Self = Self(errno::LOOP);
+    /// The path or a part of it is too long (`ENAMETOOLONG`).
     pub const NAMETOOLONG: Self = Self(errno::NAMETOOLONG);
+    /// No such file or directory (`ENOENT`).
     pub const NOENT: Self = Self(errno::NOENT);
+    /// Not a program the system can run (`ENOEXEC`).
     pub const NOEXEC: Self = Self(errno::NOEXEC);
+    /// Out of memory (`ENOMEM`).
     pub const NOMEM: Self = Self(errno::NOMEM);
+    /// A part of the path is not a directory (`ENOTDIR`).
     pub const NOTDIR: Self = Self(errno::NOTDIR);
+    /// A value is too large for its type (`EOVERFLOW`).
     pub const OVERFLOW: Self = Self(errno::OVERFLOW);
+    /// The result doesn't fit in the buffer (`ERANGE`).
     pub const RANGE: Self = Self(errno::RANGE);
+    /// The argument list is too long (`E2BIG`).
     pub const TOOBIG: Self = Self(errno::TOOBIG);
+    /// The program is open for writing (`ETXTBSY`).
     pub const TXTBSY: Self = Self(errno::TXTBSY);
 
-    /// Creates an error from a raw errno value.
+    /// Makes an error from an `errno` value.
     #[must_use]
     pub const fn from_raw_os_error(code: i32) -> Self {
         Self(code)
     }
 
-    /// Returns the raw errno value.
+    /// Returns the `errno` value.
     #[must_use]
     pub const fn raw_os_error(self) -> i32 {
         self.0
     }
 
-    /// Returns the calling thread's last operating-system error.
+    /// Returns the calling thread's `errno`.
     ///
-    /// Call this immediately after the failing libc call: anything in between,
-    /// including drops, can overwrite the thread-local error code.
+    /// Call this right after the libc call that failed. Any other call in
+    /// between, such as one made by a destructor, can change `errno`.
+    ///
+    /// Available on macOS. Linux system calls return their error directly.
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn last_os_error() -> Self {
@@ -62,31 +85,32 @@ impl Error {
 
 #[cfg(windows)]
 impl Error {
-    /// The buffer supplied to the call was too small.
+    /// The buffer is too small (`ERROR_INSUFFICIENT_BUFFER`).
     pub const INSUFFICIENT_BUFFER: Self = Self(ERROR_INSUFFICIENT_BUFFER);
-    /// The returned data did not satisfy the expected format.
+    /// The data is not in the expected format (`ERROR_INVALID_DATA`).
     pub const INVALID_DATA: Self = Self(ERROR_INVALID_DATA);
-    /// The requested file does not exist.
+    /// The file does not exist (`ERROR_FILE_NOT_FOUND`). When a directory in
+    /// the path is missing, Windows reports `ERROR_PATH_NOT_FOUND` instead.
     pub const NOENT: Self = Self(ERROR_FILE_NOT_FOUND);
-    /// Storage could not be allocated.
+    /// Out of memory (`ERROR_NOT_ENOUGH_MEMORY`).
     pub const NOMEM: Self = Self(ERROR_NOT_ENOUGH_MEMORY);
 
-    /// Creates an error from a raw Windows error code.
+    /// Makes an error from a Win32 error code.
     #[must_use]
     pub const fn from_raw_os_error(code: u32) -> Self {
         Self(code)
     }
 
-    /// Returns the raw Windows error code.
+    /// Returns the Win32 error code.
     #[must_use]
     pub const fn raw_os_error(self) -> u32 {
         self.0
     }
 
-    /// Returns the calling thread's last operating-system error.
+    /// Returns the calling thread's last error, from `GetLastError`.
     ///
-    /// Call this immediately after the failing Win32 call: anything in
-    /// between, including drops, can overwrite the thread-local error code.
+    /// Call this right after the Win32 call that failed. Any other call in
+    /// between, such as one made by a destructor, can change it.
     #[must_use]
     pub fn last_os_error() -> Self {
         // SAFETY: `GetLastError` reads thread-local error state.
@@ -137,4 +161,5 @@ mod errno {
     pub const TXTBSY: i32 = libc::ETXTBSY;
 }
 
+/// A [`Result`](core::result::Result) with the operating system's [`Error`].
 pub type Result<T> = core::result::Result<T, Error>;

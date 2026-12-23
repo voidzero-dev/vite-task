@@ -1,16 +1,15 @@
-//! Allocation-free process argument and environment iteration.
+//! The process's arguments and environment, on Linux and macOS.
 //!
-//! [`current`] snapshots both collections at once. Linux obtains their string
-//! bounds from one read of `/proc/self/stat`; macOS snapshots the pointer
-//! arrays exposed by `_NSGetArgv` and `_NSGetEnviron`.
+//! [`current`] works on both. The strings are borrowed from the process's own
+//! memory, and get the lifetime `'static` because nothing in the program owns
+//! them. That is why it is unsafe: the caller has to make sure that they don't
+//! change.
 //!
-//! macOS additionally exposes `args` and `envs` as direct thin C-string
-//! views. Neither platform's `current` interface can attach a lifetime to its
-//! process-global storage, so construction is unsafe and yielded views
-//! deliberately carry a `'static` lifetime.
+//! On macOS, `args` and `envs` return the same strings without their lengths.
 //!
-//! On Linux, `InitialStack` instead borrows the original entry stack supplied
-//! by the caller, without querying `/proc`. Its views retain that lifetime.
+//! On Linux, `current` needs `/proc`. A program that defines its own entry
+//! point can use `InitialStack` instead, which reads the stack that the kernel
+//! passes to it.
 
 use bstr::BStr;
 
@@ -31,8 +30,8 @@ pub use linux::{Current, FatArgs, FatEnvs, current};
 #[cfg(target_os = "macos")]
 pub use mac::{Current, FatArgs, FatEnvs, ThinArgs, ThinEnvs, args, current, envs};
 
-/// One process environment entry, split at its first `=` byte.
+/// The name and value of an environment variable, split at the first `=`.
 ///
-/// Entries without `=` retain their complete bytes as the name and have no
-/// value. An entry ending in `=` has a present, empty C string value.
+/// The value of `NAME=` is an empty string. An entry without `=` is all name,
+/// and its value is `None`.
 pub type Entry<R = Fat> = (&'static BStr, Option<CStr<'static, R>>);

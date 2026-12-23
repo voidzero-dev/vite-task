@@ -97,7 +97,7 @@ impl SpyImpl {
             } else {
                 let payload = Payload {
                     channel_conf: tracker.conf(),
-                    ansi_dll_path_with_nul: ansi_dll_path_with_nul.to_bytes(),
+                    ansi_dll_path_with_nul: ansi_dll_path_with_nul.to_bytes_with_nul(),
                 };
                 let payload_bytes = wincode::serialize(&payload).unwrap();
                 let payload_len = payload_bytes.len().try_into().unwrap();
