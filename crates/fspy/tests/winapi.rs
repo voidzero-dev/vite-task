@@ -209,10 +209,9 @@ fn syswow64_cmd_exe() -> std::path::PathBuf {
     std::path::PathBuf::from(system_root).join("SysWOW64").join("cmd.exe")
 }
 
-/// Asserts that `program` ends with `\SysWOW64\cmd.exe` (case-insensitively).
-fn assert_is_syswow64_cmd(program: &Path) {
+/// Asserts that `program` ends with `suffix`, whatever the case.
+fn assert_ends_with(program: &Path, suffix: &str) {
     let text = program.to_string_lossy();
-    let suffix = r"\syswow64\cmd.exe";
     let matches = text
         .len()
         .checked_sub(suffix.len())
@@ -248,7 +247,7 @@ async fn spawn_32bit_child_via_create_process_w_reports_loss() -> anyhow::Result
     };
     assert_eq!(machine, 0x014c);
     let program = program.expect("expected 32-bit child executable path");
-    assert_is_syswow64_cmd(&program);
+    assert_ends_with(&program, r"\SysWOW64\cmd.exe");
 
     Ok(())
 }
@@ -314,7 +313,7 @@ async fn spawn_32bit_child_via_create_process_a_reports_loss() -> anyhow::Result
     };
     assert_eq!(machine, 0x014c);
     let program = program.expect("expected 32-bit child executable path");
-    assert_is_syswow64_cmd(&program);
+    assert_ends_with(&program, r"\SysWOW64\cmd.exe");
 
     Ok(())
 }
@@ -333,7 +332,7 @@ async fn spawn_32bit_root_process_directly_reports_loss() -> anyhow::Result<()> 
     };
     assert_eq!(machine, 0x014c);
     let program = program.expect("expected 32-bit root executable path");
-    assert_is_syswow64_cmd(&program);
+    assert_ends_with(&program, r"\SysWOW64\cmd.exe");
 
     Ok(())
 }
@@ -479,7 +478,7 @@ async fn create_process_w_suspended_32bit_child_stays_suspended_and_reports_loss
     };
     assert_eq!(machine, 0x014c);
     let program = program.expect("expected 32-bit child executable path");
-    assert_is_syswow64_cmd(&program);
+    assert_ends_with(&program, r"\SysWOW64\cmd.exe");
 
     Ok(())
 }
@@ -578,8 +577,7 @@ async fn process_that_forbids_dynamic_code_reports_loss() -> anyhow::Result<()> 
     else {
         panic!("expected HookInstallFailed tracking loss");
     };
-    let program = program.expect("expected the executable path");
-    assert!(program.ends_with(r"System32\cmd.exe"), "{}", program.display());
+    assert_ends_with(&program.expect("expected the executable path"), r"\System32\cmd.exe");
 
     Ok(())
 }
