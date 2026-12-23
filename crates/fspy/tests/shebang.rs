@@ -134,6 +134,26 @@ async fn spawn_root_shebang_with_relative_interpreter() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// macOS can't track the system's own shell, so fspy runs its own instead, by
+/// whichever path the `#!` line names it.
+#[test(tokio::test)]
+async fn spawn_root_shebang_with_relative_system_shell() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let input = tmp_dir.path().canonicalize()?.join("input");
+    fs::write(&input, "").await?;
+    let script_path = tmp_dir.path().join("script");
+    fs::write(&script_path, format!("#!./bin/sh\n: < '{}'\n", input.display())).await?;
+    fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    let mut command = fspy::Command::new(&script_path);
+    command.current_dir("/");
+    let accesses = track(command).await?;
+
+    assert_contains(&accesses, &input, PathAccess::Read);
+
+    Ok(())
+}
+
 /// A program whose exec fails fails the spawn with the exec's error.
 #[test(tokio::test)]
 async fn spawn_root_shebang_with_missing_interpreter() -> anyhow::Result<()> {

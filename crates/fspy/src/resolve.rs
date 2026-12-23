@@ -190,7 +190,10 @@ pub fn resolve_exec(
     // relative `#!` interpreter to be in this process's working directory.
     #[cfg(target_os = "macos")]
     {
-        let absolute = report_dir.join(OsStr::from_bytes(&exec.program));
+        // `inject` compares the folder as text. `absolute` drops the `.` that
+        // would make `/./bin` differ from `/bin`.
+        let absolute = std::path::absolute(report_dir.join(OsStr::from_bytes(&exec.program)))
+            .map_err(SpawnError::OsSpawn)?;
         exec.program = absolute.as_os_str().as_bytes().to_vec();
     }
     Ok((program, exec))
