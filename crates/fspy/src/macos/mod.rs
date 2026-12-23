@@ -1,7 +1,7 @@
 mod file_actions;
 mod macos_artifacts;
 
-use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::Path};
+use std::{io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use file_actions::verify_file_actions_layout;
 use fspy_artifact::{Artifact, artifact};
@@ -28,9 +28,9 @@ pub fn is_traced_by_outer_fspy() -> bool {
 
 #[derive(Debug)]
 pub struct SpyImpl {
-    bash_path: CString,
-    coreutils_path: CString,
-    preload_path: CString,
+    bash_path: PathBuf,
+    coreutils_path: PathBuf,
+    preload_path: PathBuf,
     spawn_file_actions_layout_verified: bool,
 }
 
@@ -50,9 +50,9 @@ impl SpyImpl {
             .executable()
             .at_user_temp_dir("fspy")?;
         Ok(Self {
-            preload_path: c_string(preload_path.as_path())?,
-            bash_path: c_string(bash_path.as_path())?,
-            coreutils_path: c_string(coreutils_path.as_path())?,
+            preload_path,
+            bash_path,
+            coreutils_path,
             spawn_file_actions_layout_verified: verify_file_actions_layout(),
         })
     }
@@ -68,9 +68,9 @@ impl SpyImpl {
         let bump: bump_scope::Bump = bump_scope::Bump::new();
         let payload = Payload {
             channel: tracker.conf(),
-            preload_path: self.preload_path.as_c_str().into(),
-            bash_path: self.bash_path.as_c_str().into(),
-            coreutils_path: self.coreutils_path.as_c_str().into(),
+            preload_path: self.preload_path.as_os_str().as_bytes(),
+            bash_path: self.bash_path.as_os_str().as_bytes(),
+            coreutils_path: self.coreutils_path.as_os_str().as_bytes(),
             spawn_file_actions_layout_verified: self.spawn_file_actions_layout_verified,
         };
         let injection = Injection::new(payload, &bump);
@@ -97,8 +97,4 @@ impl SpyImpl {
         let child = command.into_tokio_command().spawn().map_err(SpawnError::OsSpawn)?;
         Ok((child, tracker))
     }
-}
-
-fn c_string(path: &Path) -> io::Result<CString> {
-    Ok(CString::new(path.as_os_str().as_bytes())?)
 }

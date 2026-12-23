@@ -9,12 +9,6 @@ pub trait ToAbsolutePath {
     /// Resolves this argument to an absolute path allocated in `allocator`,
     /// or borrowed from the argument itself when it is already absolute.
     /// `None` if it has no absolute path that can be read.
-    ///
-    /// The result is a C string so that callers forwarding it to an exec —
-    /// which needs a terminator — cannot be handed unterminated bytes;
-    /// [`as_units`] gives the path without the NUL.
-    ///
-    /// [`as_units`]: fspy_nostd::CStr::as_units
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
