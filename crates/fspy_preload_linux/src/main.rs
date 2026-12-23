@@ -24,8 +24,8 @@ mod launcher {
         fs::{Mode, OFlags, openat},
     };
     use fspy_nostd_alloc::{PageBump, page_bump, to_vec_in};
-    use fspy_shared::ipc::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss};
-    use fspy_shared_unix::{
+    use fspy_shared::{
+        ipc::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss},
         linux::{ExecName, Launch, LaunchMode},
         probe::{PROBE_REPLY, is_probe_call},
     };

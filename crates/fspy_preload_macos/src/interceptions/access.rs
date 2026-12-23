@@ -1,5 +1,7 @@
-use fspy_shared::ipc::AccessMode;
-use fspy_shared_unix::probe::{PROBE_REPLY, is_probe_call};
+use fspy_shared::{
+    ipc::AccessMode,
+    probe::{PROBE_REPLY, is_probe_call},
+};
 use libc::{c_char, c_int};
 
 use crate::{

@@ -15,8 +15,9 @@ pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig, absolute};
 use fspy_nostd::{BorrowedFd, CStr, CWD, Thin, fs::PATH_MAX};
 use fspy_nostd_alloc::{CString, to_vec_in};
-use fspy_shared::ipc::AccessChannelConf;
 use wincode::{SchemaRead, SchemaWrite};
+
+use crate::ipc::AccessChannelConf;
 
 /// Holds the base64 form of an [`Injection`]'s [`Payload`].
 const PAYLOAD_ENV_NAME: &[u8] = b"FSPY_PAYLOAD";
@@ -253,9 +254,8 @@ mod tests {
         os::fd::AsRawFd as _,
     };
 
-    use fspy_shared::ipc::{AccessChannelConf, IpcStr};
-
     use super::*;
+    use crate::ipc::{AccessChannelConf, IpcStr};
 
     fn injection() -> Injection<'static> {
         let shm_id: &'static [u8] = Box::leak(

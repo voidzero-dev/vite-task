@@ -3,8 +3,8 @@ use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
 use fspy_nostd::{CWD, OwnedFd};
-use fspy_shared::ipc::{self, AccessSender, PathAccess};
-use fspy_shared_unix::{
+use fspy_shared::{
+    ipc::{self, AccessSender, PathAccess},
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
