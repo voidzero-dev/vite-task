@@ -45,6 +45,11 @@ fn handle_exec(
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
 ) -> libc::c_int {
+    if prog.is_null() {
+        // There is no program to resolve or report: the kernel fails the call.
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { execve::original()(prog, argv, envp) };
+    }
     let client =
         global_client().expect("exec unexpectedly called before client initialized in ctor");
     // SAFETY: prog, argv, and envp are valid pointers to C strings/arrays forwarded from the interposed exec function

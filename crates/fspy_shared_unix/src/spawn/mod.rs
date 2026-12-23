@@ -68,10 +68,6 @@ pub(crate) fn absolute<A: Allocator>(path: &Path, allocator: A) -> nix::Result<V
 /// - Program resolution fails (see [`Exec::resolve`] error variants, such as `ENOENT` (file not found) or `EACCES` (permission denied))
 /// - Environment variable operations fail (e.g., `ensure_env` may return `EINVAL` if an existing value conflicts)
 /// - Platform-specific errors from `os_specific::handle_exec`
-///
-/// # Panics
-///
-/// Panics if the current working directory cannot be determined when converting a relative path to absolute.
 pub fn handle_exec<A: Allocator + Clone>(
     command: &mut Exec<A>,
     config: ExecResolveConfig,
@@ -82,8 +78,9 @@ pub fn handle_exec<A: Allocator + Clone>(
     let mut on_path_read = |path: &Path| {
         if path.is_absolute() {
             on_path_read(path);
-        } else {
-            let path = absolute(path, &allocator).expect("Failed to get cwd");
+        } else if let Ok(path) = absolute(path, &allocator) {
+            // The exec doesn't need the current directory's path, so when
+            // that can't be read, only the report is skipped.
             on_path_read(Path::new(OsStr::from_bytes(&path)));
         }
     };

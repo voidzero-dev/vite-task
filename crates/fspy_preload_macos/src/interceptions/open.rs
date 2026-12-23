@@ -1,8 +1,6 @@
-use libc::FILE;
-
 use crate::{
     client::{
-        convert::{ModeStr, OpenFlags, PathAt},
+        convert::{OpenFlags, PathAt},
         handle_open,
     },
     libc::{c_char, c_int},
@@ -18,8 +16,8 @@ type Mode = c_int;
 
 intercept!(open(64): unsafe extern "C" fn(*const c_char, c_int, args: ...) -> c_int);
 unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
-    // SAFETY: path is a valid C string pointer provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(path.cast()), OpenFlags(flags)) };
+    // SAFETY: path is null or a valid C string pointer provided by the caller of the interposed function
+    unsafe { handle_open(fspy_nostd::CStr::try_from_ptr(path.cast()), OpenFlags(flags)) };
     if has_mode_arg(flags) {
         // SAFETY: when O_CREAT is set, a mode_t argument is required by the open() contract
         let mode: Mode = unsafe { args.next_arg() };
@@ -38,7 +36,7 @@ unsafe extern "C" fn openat(
     flags: c_int,
     mut args: ...
 ) -> c_int {
-    // SAFETY: dirfd is -1 or a valid file descriptor, and path is a valid C string, provided by the caller of the interposed function
+    // SAFETY: dirfd is -1 or a valid file descriptor, and path is null or a valid C string, provided by the caller of the interposed function
     unsafe { handle_open(PathAt::borrow_raw(dirfd, path), OpenFlags(flags)) };
 
     if has_mode_arg(flags) {
@@ -57,8 +55,8 @@ unsafe extern "C" fn openat(
 intercept!(open_nocancel: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int);
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn open_nocancel(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
-    // SAFETY: path is a valid C string pointer provided by the caller of open$NOCANCEL
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(path.cast()), OpenFlags(flags)) };
+    // SAFETY: path is null or a valid C string pointer provided by the caller of open$NOCANCEL
+    unsafe { handle_open(fspy_nostd::CStr::try_from_ptr(path.cast()), OpenFlags(flags)) };
     if has_mode_arg(flags) {
         // SAFETY: O_CREAT requires a mode argument, matching the open$NOCANCEL contract
         let mode: Mode = unsafe { args.next_arg() };
@@ -79,7 +77,7 @@ unsafe extern "C" fn openat_nocancel(
     flags: c_int,
     mut args: ...
 ) -> c_int {
-    // SAFETY: dirfd is -1 or a valid file descriptor, and path is a valid C string, provided by the caller of openat$NOCANCEL
+    // SAFETY: dirfd is -1 or a valid file descriptor, and path is null or a valid C string, provided by the caller of openat$NOCANCEL
     unsafe { handle_open(PathAt::borrow_raw(dirfd, path), OpenFlags(flags)) };
     if has_mode_arg(flags) {
         // SAFETY: O_CREAT requires a mode argument, matching the openat$NOCANCEL contract
@@ -90,24 +88,4 @@ unsafe extern "C" fn openat_nocancel(
         // SAFETY: calling the original libc openat$NOCANCEL() with the same arguments forwarded from the interposed function
         unsafe { openat_nocancel::original()(dirfd, path, flags) }
     }
-}
-
-intercept!(fopen(64): unsafe extern "C" fn(path: *const c_char, mode: *const c_char) -> *mut FILE);
-unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
-    // SAFETY: path and mode are valid C string pointers provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(path.cast()), ModeStr(mode)) };
-    // SAFETY: calling the original libc fopen() with the same arguments forwarded from the interposed function
-    unsafe { fopen::original()(path, mode) }
-}
-
-intercept!(freopen(64): unsafe extern "C" fn(path: *const c_char, mode: *const c_char, stream: *mut FILE) -> *mut FILE);
-unsafe extern "C" fn freopen(
-    path: *const c_char,
-    mode: *const c_char,
-    stream: *mut FILE,
-) -> *mut FILE {
-    // SAFETY: path and mode are valid C string pointers provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(path.cast()), ModeStr(mode)) };
-    // SAFETY: calling the original libc freopen() with the same arguments forwarded from the interposed function
-    unsafe { freopen::original()(path, mode, stream) }
 }

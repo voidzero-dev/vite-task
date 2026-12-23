@@ -8,9 +8,9 @@ use crate::{
 
 intercept!(stat(64): unsafe extern "C" fn(path: *const c_char, buf: *mut stat_struct) -> c_int);
 unsafe extern "C" fn stat(path: *const c_char, buf: *mut stat_struct) -> c_int {
-    // SAFETY: path is a valid C string pointer provided by the caller of the interposed function
+    // SAFETY: path is null or a valid C string pointer provided by the caller of the interposed function
     unsafe {
-        handle_open(fspy_nostd::CStr::from_ptr(path.cast()), AccessMode::Read);
+        handle_open(fspy_nostd::CStr::try_from_ptr(path.cast()), AccessMode::Read);
     }
     // SAFETY: calling the original libc stat() with the same arguments forwarded from the interposed function
     unsafe { stat::original()(path, buf) }
@@ -19,9 +19,9 @@ unsafe extern "C" fn stat(path: *const c_char, buf: *mut stat_struct) -> c_int {
 intercept!(lstat(64): unsafe extern "C" fn(path: *const c_char, buf: *mut stat_struct) -> c_int);
 unsafe extern "C" fn lstat(path: *const c_char, buf: *mut stat_struct) -> c_int {
     // TODO: add accessmode ReadNoFollow
-    // SAFETY: path is a valid C string pointer provided by the caller of the interposed function
+    // SAFETY: path is null or a valid C string pointer provided by the caller of the interposed function
     unsafe {
-        handle_open(fspy_nostd::CStr::from_ptr(path.cast()), AccessMode::Read);
+        handle_open(fspy_nostd::CStr::try_from_ptr(path.cast()), AccessMode::Read);
     }
     // SAFETY: calling the original libc lstat() with the same arguments forwarded from the interposed function
     unsafe { lstat::original()(path, buf) }
@@ -34,7 +34,7 @@ unsafe extern "C" fn fstatat(
     buf: *mut stat_struct,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: dirfd is -1 or a valid file descriptor, and pathname is a valid C string, provided by the caller of the interposed function
+    // SAFETY: dirfd is -1 or a valid file descriptor, and pathname is null or a valid C string, provided by the caller of the interposed function
     unsafe {
         handle_open(PathAt::borrow_raw(dirfd, pathname), AccessMode::Read);
     }

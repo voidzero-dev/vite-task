@@ -12,12 +12,9 @@ pub fn global_client() -> Option<&'static Client<'static>> {
 // The handler needs no re-entry guard: dyld never applies `__interpose`
 // tuples to the interposing image's own bindings, the same exemption every
 // `original()` forward relies on.
-pub unsafe fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
+pub fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
     if let Some(client) = global_client() {
-        let allocator = fspy_nostd_alloc::pooled_bump();
-        // SAFETY: path and mode contain valid pointers/values forwarded
-        // from the interposed function's caller.
-        unsafe { client.try_handle_open(path, mode, allocator) }.unwrap();
+        client.handle_open(path, mode, fspy_nostd_alloc::pooled_bump());
     }
 }
 

@@ -27,6 +27,11 @@ unsafe fn handle_posix_spawn(
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> c_int {
+    if file.is_null() {
+        // There is no program to resolve or report: the kernel fails the call.
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { original(pid, file, file_actions, attrp, argv, envp) };
+    }
     let client = global_client()
         .expect("posix_spawn(p) unexpectedly called before client initialized in ctor");
 

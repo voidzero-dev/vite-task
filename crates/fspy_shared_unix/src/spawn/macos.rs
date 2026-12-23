@@ -16,10 +16,14 @@ pub fn handle_exec<A: Allocator + Clone>(
 ) -> nix::Result<()> {
     const DYLD_INSERT_LIBRARIES: &[u8] = b"DYLD_INSERT_LIBRARIES";
 
-    if command.program.first() != Some(&b'/') {
-        command.program =
+    // When the current directory's path can't be read, the program stays
+    // relative, as the kernel resolves it. `/bin` and `/usr/bin` are readable,
+    // so it is in neither.
+    if command.program.first() != Some(&b'/')
+        && let Ok(program) =
             absolute(Path::new(OsStr::from_bytes(&command.program)), command.allocator().clone())
-                .expect("Failed to get absolute path");
+    {
+        command.program = program;
     }
 
     let program_path = Path::new(OsStr::from_bytes(&command.program));
