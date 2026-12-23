@@ -127,7 +127,6 @@ unsafe impl<'de, C: Config, P> SchemaRead<'de, C> for ChannelConf<'de, P> {
 /// Creates a typed mpsc IPC channel and returns its receiver. [`Receiver::conf`]
 /// derives the serializable configuration that other processes use to create
 /// senders.
-#[expect(clippy::missing_errors_doc, reason = "non-vt crate: cannot use vt_str/vt_path types")]
 #[cfg(not(target_os = "none"))]
 pub fn channel<P: ChannelProtocol, A: Allocator>(
     capacity: usize,

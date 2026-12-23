@@ -66,7 +66,6 @@ pub type AccessReader = channel::RecordReader<AccessProtocol>;
 pub type AccessCloseError = channel::CloseError<AccessProtocol>;
 
 /// Creates an IPC channel carrying [`PathAccess`] records.
-#[expect(clippy::missing_errors_doc, reason = "non-vt crate: cannot use vt_str/vt_path types")]
 #[cfg(not(target_os = "none"))]
 pub fn access_channel<A: Allocator>(
     capacity: usize,

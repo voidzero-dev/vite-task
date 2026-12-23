@@ -4,6 +4,8 @@ version = "0.0.0"
 edition = "2024"
 license.workspace = true
 publish = false
+readme.workspace = true
+exclude = ["/README.md"]
 
 [dependencies]
 bytemuck = { workspace = true, features = ["must_cast"] }
