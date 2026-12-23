@@ -163,4 +163,31 @@ mod tests {
         };
         assert_eq!(incomplete_no_path.to_string(), "cannot track 32-bit x86 process");
     }
+
+    #[test]
+    fn finish_decodes_hook_install_failure() {
+        let program = Box::<IpcStr>::from("tool.exe");
+        for (program, expected_program, expected_message) in [
+            (
+                Some(&*program),
+                Some(PathBuf::from("tool.exe")),
+                "could not install tracking hooks in `tool.exe`: ",
+            ),
+            (None, None, "could not install tracking hooks in `<unknown>`: "),
+        ] {
+            let receiver = access_channel(1 << 30, Global).unwrap();
+            let sender = receiver.sender().unwrap();
+            sender.report_loss(&TrackingLoss::HookInstallFailed { program, error: 8 });
+            drop(sender);
+
+            let Err(incomplete) = Tracker { receiver }.finish() else {
+                panic!("expected TrackingIncomplete");
+            };
+            assert_eq!(
+                incomplete,
+                TrackingIncomplete::HookInstallFailed { program: expected_program, error: 8 }
+            );
+            assert!(incomplete.to_string().starts_with(expected_message), "{incomplete}");
+        }
+    }
 }

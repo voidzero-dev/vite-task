@@ -483,3 +483,103 @@ async fn create_process_w_suspended_32bit_child_stays_suspended_and_reports_loss
 
     Ok(())
 }
+
+/// Arbitrary Code Guard forbids a process to generate code, which installing
+/// hooks takes. The program must run on untracked, and the run must say so.
+#[test(tokio::test)]
+async fn process_that_forbids_dynamic_code_reports_loss() -> anyhow::Result<()> {
+    let system_root = std::env::var("SystemRoot")?;
+    let cmd_exe = std::path::PathBuf::from(system_root).join("System32").join("cmd.exe");
+
+    let cmd =
+        test_utils::command_for_fn!(cmd_exe.to_str().unwrap().to_owned(), |cmd_exe: String| {
+            use winapi::um::{
+                handleapi::CloseHandle,
+                processthreadsapi::{
+                    DeleteProcThreadAttributeList, GetExitCodeProcess,
+                    InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
+                },
+                synchapi::WaitForSingleObject,
+                winbase::{EXTENDED_STARTUPINFO_PRESENT, INFINITE, STARTUPINFOEXW, WAIT_OBJECT_0},
+            };
+
+            // From `WinBase.h`; winapi doesn't define them.
+            const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x0002_0007;
+            const PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON: u64 = 1 << 36;
+
+            let app = OsStr::new(&cmd_exe).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+            let mut cmdline =
+                OsStr::new("cmd.exe /c exit 7").encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+            let mut policy = PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON;
+            let mut attributes_size = 0;
+            // SAFETY: a null list asks for the size a list of one attribute takes.
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut attributes_size)
+            };
+            let mut attributes = vec![0_u64; attributes_size.div_ceil(size_of::<u64>())];
+            // SAFETY: zeroing STARTUPINFOEXW is valid for Win32.
+            let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+            si.StartupInfo.cb = size_of::<STARTUPINFOEXW>().try_into().unwrap();
+            si.lpAttributeList = attributes.as_mut_ptr().cast();
+            // SAFETY: zeroing PROCESS_INFORMATION is valid for Win32.
+            let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+            // SAFETY: the list has the size asked for, and it and the policy
+            // outlive the call that creates the process. The strings are
+            // NUL-terminated, and the handles valid once the process exists.
+            unsafe {
+                assert_ne!(
+                    InitializeProcThreadAttributeList(
+                        si.lpAttributeList,
+                        1,
+                        0,
+                        &raw mut attributes_size
+                    ),
+                    0
+                );
+                assert_ne!(
+                    UpdateProcThreadAttribute(
+                        si.lpAttributeList,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                        (&raw mut policy).cast(),
+                        size_of_val(&policy),
+                        null_mut(),
+                        null_mut(),
+                    ),
+                    0
+                );
+                let ok = CreateProcessW(
+                    app.as_ptr(),
+                    cmdline.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT,
+                    null_mut(),
+                    null_mut(),
+                    &raw mut si.StartupInfo,
+                    &raw mut pi,
+                );
+                assert_ne!(ok, 0, "CreateProcessW failed: {}", std::io::Error::last_os_error());
+                DeleteProcThreadAttributeList(si.lpAttributeList);
+
+                assert_eq!(WaitForSingleObject(pi.hProcess, INFINITE), WAIT_OBJECT_0);
+                let mut exit_code = u32::MAX;
+                assert_ne!(GetExitCodeProcess(pi.hProcess, &raw mut exit_code), 0);
+                assert_eq!(exit_code, 7);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+        });
+
+    let Err(fspy::TrackingIncomplete::HookInstallFailed { program, .. }) =
+        test_utils::run_tracked(fspy::Command::from(cmd)).await?
+    else {
+        panic!("expected HookInstallFailed tracking loss");
+    };
+    let program = program.expect("expected the executable path");
+    assert!(program.ends_with(r"System32\cmd.exe"), "{}", program.display());
+
+    Ok(())
+}
