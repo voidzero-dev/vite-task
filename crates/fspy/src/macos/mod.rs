@@ -1,14 +1,16 @@
+mod file_actions;
 mod macos_artifacts;
 
 use std::io;
 
+use file_actions::verify_file_actions_layout;
 use fspy_exec::ExecResolveConfig;
 use fspy_nostd::{CWD, OwnedFd};
 use fspy_shared::ipc::{self, AccessSender, IpcStr, PathAccess};
 use fspy_shared_unix::{
     payload::{Payload, encode_payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
-    spawn::{inject, verify_file_actions_layout},
+    spawn::inject,
 };
 use tokio::process::Child;
 

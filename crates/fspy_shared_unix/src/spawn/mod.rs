@@ -5,7 +5,7 @@ mod os_specific;
 
 use std::{alloc::Allocator, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
-pub use file_actions::{Directory, open_directory, verify_file_actions_layout};
+pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig};
 #[doc(hidden)]
 pub use os_specific::COREUTILS_FUNCTIONS as COREUTILS_FUNCTIONS_FOR_TEST;

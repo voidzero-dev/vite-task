@@ -68,7 +68,7 @@ impl<'a> Client<'a> {
 
     /// Whether the supervisor verified that this macOS version's
     /// `posix_spawn_file_actions_t` matches the XNU layout read by
-    /// [`fspy_shared_unix::spawn::open_directory`].
+    /// [`fspy_shared_unix::spawn::chdir_actions`].
     #[must_use]
     pub const fn spawn_file_actions_layout_verified(&self) -> bool {
         self.encoded_payload.payload.spawn_file_actions_layout_verified

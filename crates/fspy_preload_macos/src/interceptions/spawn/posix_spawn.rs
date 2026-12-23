@@ -1,8 +1,7 @@
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_shared_unix::spawn::open_directory;
 use libc::{c_char, c_int};
 
-use super::caller_path;
+use super::{caller_path, file_actions::open_directory};
 use crate::{
     client::{global_client, preserve_errno},
     macros::intercept,
