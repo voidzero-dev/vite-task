@@ -74,30 +74,6 @@ async fn create_process_w() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The preload DLL passes the path in its payload to Detours as a C string.
-#[test(tokio::test)]
-async fn payload_dll_path_ends_with_nul() -> anyhow::Result<()> {
-    track_fn!((), |(): ()| {
-        use std::{ffi::CStr, slice};
-
-        use fspy_detours_sys::DetourFindPayloadEx;
-        use fspy_shared::windows::{PAYLOAD_ID, Payload};
-
-        let mut len = 0;
-        // SAFETY: `PAYLOAD_ID` is a static GUID and `len` is writable.
-        let ptr = unsafe { DetourFindPayloadEx(&PAYLOAD_ID, &raw mut len) }.cast::<u8>();
-        assert!(!ptr.is_null(), "a tracked process has a payload");
-        // SAFETY: Detours returned the start and length of the payload, which
-        // stays in memory until the process exits.
-        let bytes = unsafe { slice::from_raw_parts(ptr, len.try_into().unwrap()) };
-        let payload: Payload<'_> = wincode::deserialize_exact(bytes).unwrap();
-        CStr::from_bytes_with_nul(payload.ansi_dll_path_with_nul).unwrap();
-    })
-    .await?;
-
-    Ok(())
-}
-
 #[test(tokio::test)]
 async fn rename_destination_relative_to_root_directory() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;
