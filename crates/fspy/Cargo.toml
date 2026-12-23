@@ -62,6 +62,7 @@ winapi = { workspace = true, features = ["synchapi"] }
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+elf = { workspace = true }
 linux-raw-sys = { workspace = true, features = ["errno", "general", "prctl", "ptrace"] }
 syscalls = { workspace = true }
 
