@@ -13,6 +13,7 @@ pub(super) const O_RDWR: u32 = libc::O_RDWR.cast_unsigned();
 pub(super) const O_CREAT: u32 = libc::O_CREAT.cast_unsigned();
 pub(super) const O_EXCL: u32 = libc::O_EXCL.cast_unsigned();
 pub(super) const O_CLOEXEC: u32 = libc::O_CLOEXEC.cast_unsigned();
+pub(super) const O_SEARCH: u32 = libc::O_SEARCH.cast_unsigned();
 pub(super) const O_NONBLOCK: u32 = libc::O_NONBLOCK.cast_unsigned();
 pub(super) const O_NOFOLLOW: u32 = libc::O_NOFOLLOW.cast_unsigned();
 pub(super) const AT_REMOVEDIR: u32 = libc::AT_REMOVEDIR.cast_unsigned();
@@ -201,11 +202,14 @@ fn getcwd_small(buf: &mut [MaybeUninit<u8>]) -> Result<CStr<'_, Fat>> {
 /// error. fspy uses the result to record which files a process accessed, and an
 /// old path loses less than no path.
 ///
+/// libSystem opens `.` for reading, and walks up if that isn't permitted. This
+/// opens it for searching, which relative paths need anyway.
+///
 /// [`getcwd`]: https://github.com/apple-oss-distributions/Libc/blob/Libc-1752.120.2/gen/FreeBSD/getcwd.c#L62-L138
 fn getcwd_full(buf: &mut [MaybeUninit<u8>; PATH_MAX]) -> Result<CStr<'_, Fat>> {
     // SAFETY: the byte string contains one trailing NUL.
     let dot_path = unsafe { CStr::<Fat>::from_units_with_nul_unchecked(b".\0") };
-    let fd = openat(CWD, dot_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    let fd = openat(CWD, dot_path, OFlags::SEARCH | OFlags::CLOEXEC, Mode::empty())?;
 
     let path = fcntl_getpath(fd.as_fd(), buf)?;
     drop(fd);
