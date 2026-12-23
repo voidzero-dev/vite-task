@@ -1,6 +1,6 @@
-//! A program can use relative paths in a directory whose own path it can't
-//! read. fspy then has no absolute path to report, but the program's calls
-//! must go through as they do untraced.
+//! A program can use relative paths in a directory whose own path fspy can't
+//! get. fspy then has no absolute path to report, but the program's calls must
+//! go through as they do untraced.
 //!
 //! On Windows, fspy asks for the path of the directory's open handle, which
 //! needs no such permission.
@@ -17,7 +17,7 @@ use std::{
 use test_log::test;
 
 /// Without read permission, a directory can be entered and its files used by
-/// name, but on macOS its path can't be read.
+/// name. On macOS, fspy opens the directory to get its path, which fails.
 #[test(tokio::test)]
 async fn unreadable_cwd() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;
@@ -27,14 +27,19 @@ async fn unreadable_cwd() -> anyhow::Result<()> {
     fs::copy(std::env::current_exe()?, dir.join("tool"))?;
     fs::write(dir.join("script"), "#!./tool --list\n")?;
     fs::set_permissions(dir.join("script"), Permissions::from_mode(0o755))?;
+    fs::write(dir.join("bare_script"), "#!tool --list\n")?;
+    fs::set_permissions(dir.join("bare_script"), Permissions::from_mode(0o755))?;
     fs::set_permissions(&dir, Permissions::from_mode(0o311))?;
 
     let result = track_fn!(dir.to_str().unwrap().to_owned(), |dir: String| {
         set_current_dir(dir).unwrap();
         fs::metadata("script").unwrap();
-        // Both the script and its interpreter are relative.
-        let output = std::process::Command::new("./script").output().unwrap();
-        assert!(output.status.success(), "{output:?}");
+        // Both the script and its interpreter are relative. An interpreter
+        // without a slash is in the current directory too, not in `PATH`.
+        for script in ["./script", "./bare_script"] {
+            let output = std::process::Command::new(script).output().unwrap();
+            assert!(output.status.success(), "{script}: {output:?}");
+        }
     })
     .await;
     // Let the temporary directory be deleted.
@@ -57,6 +62,17 @@ async fn cwd_longer_than_path_max() -> anyhow::Result<()> {
         }
         fs::write("file", "").unwrap();
         fs::metadata("file").unwrap();
+        // A caller of `readdir` tells the end of the directory from an error
+        // by whether `errno` changed.
+        // SAFETY: the path is a valid C string
+        let dir = unsafe { libc::opendir(c".".as_ptr()) };
+        assert!(!dir.is_null());
+        nix::errno::Errno::clear();
+        // SAFETY: `dir` is an open directory stream
+        while !unsafe { libc::readdir(dir) }.is_null() {}
+        assert_eq!(nix::errno::Errno::last_raw(), 0);
+        // SAFETY: `dir` is open and not used again
+        unsafe { libc::closedir(dir) };
     })
     .await?;
     Ok(())

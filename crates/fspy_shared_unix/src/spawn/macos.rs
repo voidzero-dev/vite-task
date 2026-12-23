@@ -16,14 +16,18 @@ pub fn handle_exec<A: Allocator + Clone>(
 ) -> nix::Result<()> {
     const DYLD_INSERT_LIBRARIES: &[u8] = b"DYLD_INSERT_LIBRARIES";
 
-    // When the current directory's path can't be read, the program stays
-    // relative, as the kernel resolves it. `/bin` and `/usr/bin` are readable,
-    // so it is in neither.
-    if command.program.first() != Some(&b'/')
-        && let Ok(program) =
-            absolute(Path::new(OsStr::from_bytes(&command.program)), command.allocator().clone())
-    {
-        command.program = program;
+    if command.program.first() != Some(&b'/') {
+        let program = Path::new(OsStr::from_bytes(&command.program));
+        if let Ok(program) = absolute(program, command.allocator().clone()) {
+            command.program = program;
+        } else if !command.program.contains(&b'/') {
+            // The current directory's path can't be read, so the program stays
+            // relative. Without a slash, `posix_spawnp` would look for it in
+            // `PATH` again.
+            let mut program = to_vec_in(b"./", command.allocator().clone());
+            program.extend_from_slice(&command.program);
+            command.program = program;
+        }
     }
 
     let program_path = Path::new(OsStr::from_bytes(&command.program));

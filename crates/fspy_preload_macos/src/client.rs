@@ -14,8 +14,24 @@ pub fn global_client() -> Option<&'static Client<'static>> {
 // `original()` forward relies on.
 pub fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
     if let Some(client) = global_client() {
-        client.handle_open(path, mode, fspy_nostd_alloc::pooled_bump());
+        preserve_errno(|| client.handle_open(path, mode, fspy_nostd_alloc::pooled_bump()));
     }
+}
+
+/// Runs `f` and puts `errno` back to what it was.
+///
+/// A successful call leaves `errno` alone, and some callers rely on it: after
+/// `readdir` returns null, a changed `errno` means an error rather than the
+/// end of the directory.
+pub fn preserve_errno<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: `__error` returns a valid pointer to the calling thread's errno
+    let errno = unsafe { libc::__error() };
+    // SAFETY: as above
+    let saved = unsafe { errno.read() };
+    let result = f();
+    // SAFETY: as above, and `f` ran on this same thread
+    unsafe { errno.write(saved) };
+    result
 }
 
 #[cfg(not(test))]
