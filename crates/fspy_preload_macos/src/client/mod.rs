@@ -86,7 +86,7 @@ impl<'a> Client<'a> {
     ///
     /// # Errors
     ///
-    /// Fails as the exec would, if it can't run the program.
+    /// See [`Injection::prepare_exec`].
     pub unsafe fn handle_exec<A: Allocator>(
         &self,
         config: ExecResolveConfig,

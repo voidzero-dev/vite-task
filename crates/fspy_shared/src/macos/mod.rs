@@ -11,7 +11,7 @@ mod file_actions;
 
 use std::{alloc::Allocator, ffi::OsStr, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path};
 
-use env::{append_path_env, set_env};
+use env::{append_path_env, ensure_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig, absolute};
 use fspy_nostd::{BorrowedFd, CWD, fs::PATH_MAX};
@@ -86,9 +86,10 @@ impl<'a> Injection<'a> {
         mut envs: impl Iterator<Item = fspy_nostd::env::Entry>,
         allocator: A,
     ) -> Result<Self, FromEnvError> {
-        let encoded = envs
-            .find(|(name, _)| AsRef::<[u8]>::as_ref(name) == PAYLOAD_ENV_NAME)
-            .and_then(|(_, value)| value)
+        let encoded =
+            envs.find_map(|(name, value)| {
+                if AsRef::<[u8]>::as_ref(&name) == PAYLOAD_ENV_NAME { value } else { None }
+            })
             .ok_or(FromEnvError::Missing)?;
         let encoded = to_vec_in(encoded.as_units(), allocator.clone()).leak();
         let payload =
@@ -115,7 +116,9 @@ impl<'a> Injection<'a> {
     ///
     /// # Errors
     ///
-    /// Fails as the exec would, if it can't run the program.
+    /// Fails as the exec would, if it can't run the program, and with
+    /// [`Error::INVAL`](fspy_nostd::Error::INVAL) if the environment already
+    /// holds a different payload.
     pub fn prepare_exec<A: Allocator + Clone>(
         &self,
         exec: &mut Exec<A>,
@@ -131,9 +134,7 @@ impl<'a> Injection<'a> {
             // short-circuit a libc call stay invisible to fspy — what the OS
             // actually executed is what we want to record.
             append_path_env(&mut exec.envs, DYLD_INSERT_LIBRARIES, self.payload.preload_path);
-            // A program may pass on an environment it saved in an earlier run,
-            // with that run's payload.
-            set_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded);
+            ensure_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded)?;
         } else {
             exec.envs.retain(|(name, _)| name != DYLD_INSERT_LIBRARIES && name != PAYLOAD_ENV_NAME);
         }
@@ -285,25 +286,18 @@ mod tests {
             (b"/bin/zsh", None),
             (b"/usr/bin/grep", None),
         ] {
-            let mut exec = exec_with_program(program);
-            exec.envs = vec![
-                (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
-                (b"FSPY_PAYLOAD".to_vec(), Some(b"stale".to_vec())),
-            ];
             let injection = injection();
+            let injected = vec![
+                (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
+                (b"FSPY_PAYLOAD".to_vec(), Some(injection.encoded.to_vec())),
+            ];
+            let mut exec = exec_with_program(program);
+            exec.envs.clone_from(&injected);
             injection
                 .prepare_exec(&mut exec, ExecResolveConfig::search_path_disabled(), |_| {})
                 .unwrap();
             assert_eq!(exec.program, runs.unwrap_or(program));
-            let envs = if runs.is_some() {
-                vec![
-                    (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
-                    (b"FSPY_PAYLOAD".to_vec(), Some(injection.encoded.to_vec())),
-                ]
-            } else {
-                vec![]
-            };
-            assert_eq!(exec.envs, envs);
+            assert_eq!(exec.envs, if runs.is_some() { injected } else { vec![] });
         }
     }
 
