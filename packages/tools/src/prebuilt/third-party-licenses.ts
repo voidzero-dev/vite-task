@@ -8,9 +8,17 @@
  *
  * Run at the root of a checkout with submodules, with the repository's
  * toolchain. CI fails if this changes the file, so run it after a change to
- * the preloads' dependencies or to `MACOS_BINARY_DOWNLOADS`.
+ * the preloads' dependencies, the toolchain or `MACOS_BINARY_DOWNLOADS`.
  */
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { artifactDeps } from './artifact-deps.ts';
@@ -21,7 +29,7 @@ interface Package {
   name: string;
   version: string;
   license: string | null;
-  authors: string[];
+  repository: string | null;
   source: string | null;
   manifest_path: string;
 }
@@ -31,7 +39,22 @@ const noticeFile = 'crates/fspy/THIRD-PARTY-LICENSES';
 // coreutils has modified copies of these crates in its own source: `utf-8` in
 // `wc` and `shell-words` in `env`. Search the source for others when updating
 // coreutils. It also copies from `rand`, which it links too.
-const cratesCopiedByCoreutils = ['utf-8 0.7.6', 'shell-words 1.1.0'];
+const cratesCopiedByCoreutils = ['utf-8-0.7.6', 'shell-words-1.1.0'];
+
+// The toolchain that built coreutils' release binaries.
+const coreutilsToolchain = '1.85.0';
+
+// The license and copyright lines of crates that have no license text, in the
+// crate or in its repository.
+const reviewedNotices: Readonly<Record<string, readonly [license: string, copyright: string]>> = {
+  // From the header of src/lib.rs.
+  'file_diff 1.0.0': ['BSD-3-Clause', 'Copyright (c) 2014, Ethan Pailes\nAll Rights Reserved'],
+  // From COPYING.
+  'siphasher 1.0.1': [
+    'MIT',
+    'Copyright 2012-2016 The Rust Project Developers.\nCopyright 2016-2024 Frank Denis.',
+  ],
+};
 
 const temporaryDir = mkdtempSync(join(tmpdir(), 'third-party-licenses-'));
 process.on('exit', () => rmSync(temporaryDir, { recursive: true, force: true }));
@@ -43,6 +66,9 @@ function download(url: string): string {
 /** Unpacks the `.tar.gz` file at `url` and returns the folder it is in. */
 function downloadArchive(url: string): string {
   const dir = join(temporaryDir, basename(url));
+  if (existsSync(dir)) {
+    return dir;
+  }
   mkdirSync(dir);
   const archive = join(dir, 'archive.tar.gz');
   run('curl', ['-fsSL', '--retry', '3', '--output', archive, url]);
@@ -55,70 +81,133 @@ function cargoMetadata(args: readonly string[]): Package[] {
   return (JSON.parse(metadata) as { packages: Package[] }).packages;
 }
 
-/** The crates, as `<name> <version>`, that Cargo links for any of `targets`. */
-function linkedCrates(targets: readonly string[], args: readonly string[]): string[] {
-  return targets.flatMap((target) =>
-    output('cargo', [
-      'tree',
-      '--locked',
-      '--target',
-      target,
-      '--edges',
-      'normal,no-proc-macro',
-      '--prefix',
-      'none',
-      '--format',
-      '{p}',
-      ...args,
-    ])
-      .split('\n')
-      .filter((line) => line !== '')
-      .map((line) => line.split(' ', 2).join(' ').replace(' v', ' ')),
+/** The published crates that Cargo links for any of `targets`. */
+function linkedCrates(
+  manifest: string,
+  targets: readonly string[],
+  args: readonly string[],
+): Package[] {
+  const linked = new Set(
+    targets.flatMap((target) =>
+      output('cargo', [
+        'tree',
+        '--locked',
+        '--manifest-path',
+        manifest,
+        '--target',
+        target,
+        '--edges',
+        'normal,no-proc-macro',
+        '--prefix',
+        'none',
+        '--format',
+        '{p}',
+        ...args,
+      ])
+        .split('\n')
+        // `<name> v<version> (<source>)`
+        .map((line) => line.split(' ', 2).join(' ')),
+    ),
+  );
+  return cargoMetadata(['--locked', '--all-features', '--manifest-path', manifest]).filter(
+    ({ name, version, source }) => source !== null && linked.has(`${name} v${version}`),
   );
 }
 
-/** Finds a crate's license files, and those of C sources bundled with it. */
+/** Downloads the `rust-src` component of `toolchain` and returns its folder. */
+function rustSource(toolchain: string): string {
+  const nightly = /^nightly-(.+)$/.exec(toolchain)?.[1];
+  const name = `rust-src-${nightly === undefined ? toolchain : 'nightly'}`;
+  const path = nightly === undefined ? name : `${nightly}/${name}`;
+  return join(downloadArchive(`https://static.rust-lang.org/dist/${path}.tar.gz`), name);
+}
+
+/** The folder of the standard library's crates in the `rust-src` component. */
+function rustLibrary(source: string): string {
+  return join(source, 'rust-src/lib/rustlib/src/rust/library');
+}
+
+function isLicenseFile(name: string): boolean {
+  return (
+    /^(licen[sc]e|copying|copyright|notice|unlicense)/i.test(name) && !/\.(c|h|rs)$/.test(name)
+  );
+}
+
+/** Finds the license files in `dir`, such as those of C sources in a crate. */
 function licenseFiles(dir: string): string[] {
   return readdirSync(dir, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile() && !/\.(c|h|rs)$/.test(entry.name))
-    .map((entry) => join(entry.parentPath, entry.name))
-    .filter((path) =>
-      /[/\\](licen[sc]es?|copying|copyright|notice|unlicense)[^/\\]*([/\\][^/\\]+)?$/i.test(path),
+    .filter((entry) => entry.isFile())
+    .filter(
+      (entry) =>
+        isLicenseFile(entry.name) || basename(entry.parentPath).toLowerCase() === 'licenses',
     )
+    .map((entry) => join(entry.parentPath, entry.name))
     .sort();
 }
 
-function isMit(text: string): boolean {
-  return text.includes('Permission is hereby granted, free of charge');
+/** The license files of a crate at the revision it was published from. */
+function upstreamLicenseFiles({ repository, manifest_path: manifest }: Package): string[] {
+  const vcsInfo = join(dirname(manifest), '.cargo_vcs_info.json');
+  if (repository === null || !existsSync(vcsInfo)) {
+    return [];
+  }
+  const { git, path_in_vcs: path } = JSON.parse(readFileSync(vcsInfo, 'utf8')) as {
+    git: { sha1: string };
+    path_in_vcs?: string;
+  };
+  const archive = downloadArchive(`${repository}/archive/${git.sha1}.tar.gz`);
+  const root = readdirSync(archive).find((name) => name.endsWith(git.sha1)) ?? '';
+  // The crates of a workspace can share the license files in its root.
+  for (let dir = join(root, path ?? ''); dir !== '.'; dir = dirname(dir)) {
+    const names = readdirSync(join(archive, dir)).filter(isLicenseFile).sort();
+    if (names.length > 0) {
+      return names.map((name) => join(archive, dir, name));
+    }
+  }
+  return [];
 }
 
 function isLicenseText(text: string): boolean {
-  return (
-    isMit(text) ||
-    /TERMS AND CONDITIONS|Redistribution and use|CC0 1\.0 Universal|unencumbered|'as-is'/.test(text)
+  return /Permission is hereby granted|TERMS AND CONDITIONS|Redistribution and use|CC0 1\.0 Universal|unencumbered|'as-is'/.test(
+    text,
   );
 }
 
-const standardTexts = new Map<string, string>();
-
-/** The text of `license` for a crate that has no license file. */
-function standardText(license: string, copyright: string): string {
-  const id = ['MIT', 'Apache-2.0', 'BSD-3-Clause'].find((name) =>
-    license.split(/[ /()]+/).includes(name),
+/** Reads the license files whose terms the notices use. */
+function readLicenses(paths: readonly string[], license: string): string[] {
+  const contents = paths.map((path) => readFileSync(path, 'utf8'));
+  // Where MIT is one of the choices, the Apache license isn't needed.
+  const usesMit =
+    /\bMIT\b/.test(license) &&
+    !license.includes(' AND ') &&
+    contents.some((text) => text.includes('Permission is hereby granted, free of charge'));
+  return contents.filter(
+    (text) =>
+      !/^\s*GNU GENERAL PUBLIC LICENSE/i.test(text) &&
+      !(usesMit && /^\s*Apache License/i.test(text)),
   );
-  if (id === undefined) {
-    fail(`no standard text for the license '${license}' of ${copyright}`);
+}
+
+function crateLicenses(crate: Package, license: string): string[] {
+  const files = licenseFiles(dirname(crate.manifest_path));
+  const contents = readLicenses(files, license);
+  if (contents.some(isLicenseText)) {
+    return contents;
   }
-  let text = standardTexts.get(id);
-  if (text === undefined) {
-    text = download(
-      `https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/${id}.txt`,
-    );
-    standardTexts.set(id, text);
+  const upstream = readLicenses(upstreamLicenseFiles(crate), license);
+  if (upstream.some(isLicenseText)) {
+    return upstream;
   }
-  return id === 'Apache-2.0'
-    ? `Copyright ${copyright}\n\n${text}`
-    : text.replace(/<year> <(copyright holders|owner)>/, () => copyright);
+  const label = `${crate.name} ${crate.version}`;
+  const notice = reviewedNotices[label];
+  if (notice === undefined) {
+    fail(`${label} has no license text; review its copyright and add it to reviewedNotices`);
+  }
+  const [id, copyright] = notice;
+  const template = download(
+    `https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/${id}.txt`,
+  );
+  return [template.replace(/^Copyright \(c\) <year> .*$/m, () => copyright)];
 }
 
 const texts = new Map<string, { text: string; usedBy: Set<string> }>();
@@ -143,21 +232,11 @@ function addSection(title: string, components: readonly string[], crates: readon
   // Sorted, so that a changed dependency doesn't move the others.
   const entries = [...byLabel].sort(([a], [b]) => (a < b ? -1 : 1));
   const crateLines = entries.map(([label, crate]) => {
-    const { name, version, license, authors, manifest_path: manifest } = crate;
+    const { name, version, license } = crate;
     if (license === null) {
       fail(`${label} has no license field`);
     }
-    let contents = licenseFiles(dirname(manifest)).map((path) => readFileSync(path, 'utf8'));
-    // Where MIT is one of the choices, the Apache license isn't needed.
-    if (/\bMIT\b/.test(license) && !license.includes(' AND ') && contents.some(isMit)) {
-      contents = contents.filter((text) => !/^\s*Apache License/i.test(text));
-    }
-    // Some crates have no license file, or one that only names the licenses.
-    if (!contents.some(isLicenseText)) {
-      const names = authors.map((author) => author.replace(/ *<.*>/, ''));
-      contents.push(standardText(license, names.join(', ') || `The ${name} authors`));
-    }
-    for (const text of contents) {
+    for (const text of crateLicenses(crate, license)) {
       addText(text, label);
     }
     return `${label} (${license}) https://crates.io/crates/${name}/${version}`;
@@ -166,9 +245,23 @@ function addSection(title: string, components: readonly string[], crates: readon
   sections.push(`${title}:\n\n${lines.map((line) => `- ${line}\n`).join('')}`);
 }
 
-const rust = 'Rust standard library';
-const rustLine = `${rust} (MIT OR Apache-2.0) https://github.com/rust-lang/rust/blob/main/COPYRIGHT`;
-addText(standardText('MIT', 'The Rust Project Contributors'), rust);
+/** Adds the license texts of the standard library, and returns its line. */
+function addRust(toolchain: string, source: string): string {
+  // Without a nightly's date, so that only a change to its crates shows up.
+  const label = `Rust standard library ${toolchain.replace(/-.*/, '')}`;
+  const files = [
+    join(source, 'LICENSE-MIT'),
+    // `vendor` has the published crates, of which this links only some.
+    ...licenseFiles(rustLibrary(source)).filter((path) => !/[/\\]vendor[/\\]/.test(path)),
+  ];
+  for (const text of readLicenses(files, 'MIT OR Apache-2.0')) {
+    addText(text, label);
+  }
+  return `${label} (MIT OR Apache-2.0) https://github.com/rust-lang/rust`;
+}
+
+// Distributed toolchains have this feature.
+const stdFeatures = ['--features', 'backtrace'];
 
 // The macOS binaries.
 const buildScript = readFileSync('crates/fspy/build.rs', 'utf8');
@@ -196,54 +289,35 @@ const coreutilsDir = join(
   ),
   `coreutils-${coreutilsVersion}`,
 );
-// The features of the release build: see its .github/workflows/CICD.yml.
-const coreutilsArgs = [
-  '--manifest-path',
-  join(coreutilsDir, 'Cargo.toml'),
-  '--features',
-  'feat_os_macos',
-];
-const coreutilsTargets = ['aarch64-apple-darwin', 'x86_64-apple-darwin'];
-const coreutilsCrates = new Set([
-  ...linkedCrates(coreutilsTargets, coreutilsArgs),
-  ...cratesCopiedByCoreutils,
-]);
-// The paths in the binaries also show the crates that the standard library
-// links, which aren't in coreutils' lockfile.
+const coreutilsRust = rustSource(coreutilsToolchain);
+const coreutilsRustCommit = readFileSync(join(coreutilsRust, 'git-commit-hash'), 'utf8').trim();
 for (const url of coreutilsUrls) {
   const path = join(downloadArchive(url), basename(url, '.tar.gz'), 'coreutils');
-  const binary = readFileSync(path, 'latin1');
-  for (const [, name, version] of binary.matchAll(
-    /(?:registry\/src\/[^/]+|rust\/deps)\/([\w-]+?)-(\d+\.\d+\.\d+[^/]*)\//g,
-  )) {
-    coreutilsCrates.add(`${name} ${version}`);
+  if (!readFileSync(path).includes(`/rustc/${coreutilsRustCommit}/`)) {
+    fail(`Rust ${coreutilsToolchain} did not build ${url}; update coreutilsToolchain`);
   }
 }
-const coreutilsPackages = new Map(
-  cargoMetadata([
-    '--locked',
-    ...coreutilsArgs,
-    ...coreutilsTargets.flatMap((target) => ['--filter-platform', target]),
-  ]).map((crate) => [`${crate.name} ${crate.version}`, crate]),
-);
+const macosTargets = ['aarch64-apple-darwin', 'x86_64-apple-darwin'];
 addText(readFileSync(join(coreutilsDir, 'LICENSE'), 'utf8'), 'uutils coreutils');
 addSection(
   `coreutils ${coreutilsVersion}, embedded on macOS`,
   [
     `uutils coreutils ${coreutilsVersion} (MIT) https://github.com/uutils/coreutils/tree/${coreutilsVersion}`,
-    rustLine,
+    addRust(coreutilsToolchain, coreutilsRust),
   ],
-  [...coreutilsCrates].flatMap((label) => {
-    const crate = coreutilsPackages.get(label);
-    if (crate !== undefined) {
-      // coreutils' license covers the crates of its own workspace.
-      return crate.source === null ? [] : [crate];
-    }
-    const [name, version] = label.split(' ');
-    const id = `${name}-${version}`;
-    const dir = downloadArchive(`https://static.crates.io/crates/${name}/${id}.crate`);
-    return cargoMetadata(['--no-deps', '--manifest-path', join(dir, id, 'Cargo.toml')]);
-  }),
+  [
+    // The features of the release build: see its .github/workflows/CICD.yml.
+    ...linkedCrates(join(coreutilsDir, 'Cargo.toml'), macosTargets, [
+      '--features',
+      'feat_os_macos',
+    ]),
+    ...linkedCrates(join(rustLibrary(coreutilsRust), 'std/Cargo.toml'), macosTargets, stdFeatures),
+    ...cratesCopiedByCoreutils.flatMap((id) => {
+      const name = id.replace(/-[^-]+$/, '');
+      const dir = downloadArchive(`https://static.crates.io/crates/${name}/${id}.crate`);
+      return cargoMetadata(['--no-deps', '--manifest-path', join(dir, id, 'Cargo.toml')]);
+    }),
+  ],
 );
 
 // Oils' own license also names yajl, which only its Python build uses. The
@@ -263,26 +337,29 @@ addSection(
 );
 
 // The preloads.
-const packages = cargoMetadata(['--locked']);
+const toolchain = /^channel = "(.+)"$/m.exec(readFileSync('rust-toolchain.toml', 'utf8'))?.[1];
+if (toolchain === undefined) {
+  fail('rust-toolchain.toml has no channel');
+}
+const rust = rustSource(toolchain);
+const rustLine = addRust(toolchain, rust);
 const preloadDeps = Object.values(artifactDeps)
   .flat()
   .filter((dep) => dep.crate === 'fspy');
 for (const preload of new Set(preloadDeps.map((dep) => dep.package))) {
   const targets = preloadDeps.filter((dep) => dep.package === preload).map((dep) => dep.target);
-  const crates = new Set(linkedCrates(targets, ['--package', preload]));
   const components = [rustLine];
-  if (crates.has('fspy_detours_sys 0.0.0')) {
+  if (preload === 'fspy_preload_windows') {
     components.unshift('Microsoft Detours (MIT) https://github.com/microsoft/Detours');
     addText(readFileSync('crates/fspy_detours_sys/detours/LICENSE', 'utf8'), 'Microsoft Detours');
   }
-  addSection(
-    preload,
-    components,
-    packages.filter(
-      // This repository's license covers its own crates.
-      ({ name, version, source }) => source !== null && crates.has(`${name} ${version}`),
-    ),
-  );
+  addSection(preload, components, [
+    ...linkedCrates('Cargo.toml', targets, ['--package', preload]),
+    // The Linux preload uses `alloc` without `std`.
+    ...(preload === 'fspy_preload_linux'
+      ? linkedCrates(join(rustLibrary(rust), 'alloc/Cargo.toml'), targets, [])
+      : linkedCrates(join(rustLibrary(rust), 'std/Cargo.toml'), targets, stdFeatures)),
+  ]);
 }
 
 writeFileSync(
@@ -291,8 +368,7 @@ writeFileSync(
 packages/tools/src/prebuilt/third-party-licenses.ts; do not edit.
 
 ${sections.join('\n')}
-License texts. A crate without a license file has the standard text, with the
-authors from its manifest.
+License texts:
 ${Array.from(
   texts.values(),
   ({ text, usedBy }) => `
