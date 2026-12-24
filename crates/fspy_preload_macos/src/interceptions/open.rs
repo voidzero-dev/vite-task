@@ -17,7 +17,7 @@ type Mode = c_int;
 intercept!(open(64): unsafe extern "C" fn(*const c_char, c_int, args: ...) -> c_int);
 unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
     // SAFETY: path is null or a valid C string pointer provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::try_from_ptr(path.cast()), OpenFlags(flags)) };
+    unsafe { handle_open(fspy_os::CStr::try_from_ptr(path.cast()), OpenFlags(flags)) };
     if has_mode_arg(flags) {
         // SAFETY: when O_CREAT is set, a mode_t argument is required by the open() contract
         let mode: Mode = unsafe { args.next_arg() };
@@ -56,7 +56,7 @@ intercept!(open_nocancel: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_i
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn open_nocancel(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
     // SAFETY: path is null or a valid C string pointer provided by the caller of open$NOCANCEL
-    unsafe { handle_open(fspy_nostd::CStr::try_from_ptr(path.cast()), OpenFlags(flags)) };
+    unsafe { handle_open(fspy_os::CStr::try_from_ptr(path.cast()), OpenFlags(flags)) };
     if has_mode_arg(flags) {
         // SAFETY: O_CREAT requires a mode argument, matching the open$NOCANCEL contract
         let mode: Mode = unsafe { args.next_arg() };

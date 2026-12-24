@@ -115,7 +115,7 @@ pub use windows_sys::w as __wide_cstr_literal;
 ///
 /// ```
 /// # #[cfg(windows)] {
-/// let name = fspy_nostd::wide_cstr!("kernel32.dll");
+/// let name = fspy_os::wide_cstr!("kernel32.dll");
 /// assert_eq!(name.count().len_with_nul(), 13);
 /// # }
 /// ```

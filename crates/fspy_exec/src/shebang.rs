@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use bstr::ByteSlice;
-use fspy_nostd::{Error, Result, to_vec_in};
+use fspy_os::{Error, Result, to_vec_in};
 
 #[derive(Debug, Clone)]
 pub struct Shebang<A: Allocator> {

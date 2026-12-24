@@ -4,7 +4,7 @@
 #[cfg(test)]
 use std::{fs::File, io, os::windows::io::AsRawHandle as _};
 
-use fspy_nostd::{
+use fspy_os::{
     BorrowedHandle, OsCStr, Result, Thin,
     fs::{
         CreationDisposition, FileAccess, FileOptions, FileShare, set_end_of_file, set_posix_delete,
@@ -30,7 +30,7 @@ const SHARE_ALL: FileShare = FileShare::READ.union(FileShare::WRITE).union(FileS
 /// Call [`map`](Self::map) to access the bytes. Mappings don't need the handle,
 /// so it can be dropped once they exist.
 pub struct ShmHandle {
-    file: fspy_nostd::OwnedHandle,
+    file: fspy_os::OwnedHandle,
     size: usize,
 }
 
@@ -41,7 +41,7 @@ pub struct ShmHandle {
 /// dropped and the file is removed. Synchronizing access to them is up to the
 /// caller.
 pub struct Mapping {
-    view: fspy_nostd::mm::MappingView,
+    view: fspy_os::mm::MappingView,
     len: usize,
 }
 
@@ -104,7 +104,7 @@ fn size_backing_file(file: BorrowedHandle<'_>, len: i64) -> Result<()> {
 /// # Errors
 ///
 /// Returns the error from opening the file or reading its size. After
-/// [`remove`], that is [`Error::NOENT`](fspy_nostd::Error::NOENT).
+/// [`remove`], that is [`Error::NOENT`](fspy_os::Error::NOENT).
 pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
     let file = open_file(
         path,
@@ -117,7 +117,7 @@ pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
     //
     // A regular file's size is never negative.
     let size =
-        crate::file_size_to_len(fspy_nostd::fs::get_file_size(file.as_handle())?.cast_unsigned());
+        crate::file_size_to_len(fspy_os::fs::get_file_size(file.as_handle())?.cast_unsigned());
     Ok(ShmHandle { file, size })
 }
 
@@ -126,8 +126,8 @@ fn open_file(
     access: FileAccess,
     disposition: CreationDisposition,
     options: FileOptions,
-) -> Result<fspy_nostd::OwnedHandle> {
-    fspy_nostd::fs::create_file(path, access, SHARE_ALL, None, disposition, options, None)
+) -> Result<fspy_os::OwnedHandle> {
+    fspy_os::fs::create_file(path, access, SHARE_ALL, None, disposition, options, None)
 }
 
 /// Removes the file at `path`, so that [`open`] fails from now on.
@@ -170,7 +170,7 @@ impl ShmHandle {
         // Default security attributes create a non-inheritable mapping object.
         // Both maximum-size halves are zero, so Windows uses the current file
         // size and rejects an empty file with its own error.
-        let mapping = fspy_nostd::mm::create_file_mapping(
+        let mapping = fspy_os::mm::create_file_mapping(
             self.file.as_handle(),
             None,
             PageProtection::ReadWrite,
@@ -181,7 +181,7 @@ impl ShmHandle {
         // fixed address. The injected DLL maps it before msys-2.0.dll starts,
         // and a 4 GiB view placed by the system lands on Cygwin's shared
         // regions, so `sh.exe` dies with Win32 error 487 (vite-task#830).
-        let above_cygwin = fspy_nostd::mm::get_map_view_of_file3().and_then(|map_view_of_file3| {
+        let above_cygwin = fspy_os::mm::get_map_view_of_file3().and_then(|map_view_of_file3| {
             map_view_of_file3
                 .call(
                     mapping.as_handle(),
@@ -199,7 +199,7 @@ impl ShmHandle {
             // `/LARGEADDRESSAWARE`, rarely leaves room lower down either, but
             // letting the system choose costs nothing and keeps the old
             // behavior.
-            None => fspy_nostd::mm::map_view_of_file(
+            None => fspy_os::mm::map_view_of_file(
                 mapping.as_handle(),
                 MappingAccess::READ | MappingAccess::WRITE,
                 0,

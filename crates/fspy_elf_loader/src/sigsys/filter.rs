@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 use core::{alloc::Allocator, mem::offset_of, ops::Range};
 
-use fspy_nostd::{Error, Result};
+use fspy_os::{Error, Result};
 use linux_raw_sys::{
     errno::{EINVAL, ENOSYS},
     prctl::{PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP},

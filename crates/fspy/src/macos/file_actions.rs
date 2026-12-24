@@ -71,7 +71,7 @@ pub(super) fn verify_file_actions_layout() -> bool {
             let Ok(mut acts) = chdir_actions(&*fa_ptr) else {
                 return false;
             };
-            let matches_path_chdir = |act: Option<fspy_nostd::Result<ChdirAction<'_>>>,
+            let matches_path_chdir = |act: Option<fspy_os::Result<ChdirAction<'_>>>,
                                       expected: &CStr| {
                 matches!(
                     act,
@@ -79,7 +79,7 @@ pub(super) fn verify_file_actions_layout() -> bool {
                         if path.as_units_with_nul() == expected.to_bytes_with_nul()
                 )
             };
-            let matches_fd_chdir = |act: Option<fspy_nostd::Result<ChdirAction<'_>>>,
+            let matches_fd_chdir = |act: Option<fspy_os::Result<ChdirAction<'_>>>,
                                     expected: c_int| {
                 matches!(act, Some(Ok(ChdirAction::Fchdir(fd))) if fd == expected)
             };

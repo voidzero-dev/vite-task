@@ -35,7 +35,7 @@ unsafe impl GlobalAlloc for ForbiddenGlobalAllocator {
 
 /// Makes linking fail if the program uses the global allocator.
 ///
-/// Invoke it once in the final binary, as `fspy_nostd::no_global_alloc!()`. A
+/// Invoke it once in the final binary, as `fspy_os::no_global_alloc!()`. A
 /// program that links `alloc` has to define a global allocator, even if it only
 /// uses collections with their own allocators. This defines one that calls a
 /// function that doesn't exist, `__fspy_global_allocator_must_not_be_used`, so

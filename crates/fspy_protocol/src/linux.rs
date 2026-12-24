@@ -8,7 +8,7 @@
 
 use core::alloc::Allocator;
 
-use fspy_nostd::{CStr, Thin};
+use fspy_os::{CStr, Thin};
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::access::AccessChannelConf;
@@ -91,7 +91,7 @@ impl<'a> Launch<'a> {
 mod tests {
     use alloc::alloc::Global;
 
-    use fspy_nostd::{CStr, Thin};
+    use fspy_os::{CStr, Thin};
 
     use super::{ExecName, Launch, LaunchMode};
     use crate::access::{AccessChannelConf, IpcStr};

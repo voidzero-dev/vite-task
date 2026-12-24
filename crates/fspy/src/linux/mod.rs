@@ -2,7 +2,7 @@ use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
-use fspy_nostd::{CWD, OwnedFd};
+use fspy_os::{CWD, OwnedFd};
 use fspy_protocol::{
     access::{self, AccessSender, PathAccess},
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},

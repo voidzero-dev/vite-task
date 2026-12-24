@@ -19,7 +19,7 @@ use core::{
     slice,
 };
 
-use fspy_nostd::{CStr, Error, Fat, Result, fs::PATH_MAX};
+use fspy_os::{CStr, Error, Fat, Result, fs::PATH_MAX};
 
 /// `PSFA_CHDIR` from XNU `bsd/sys/spawn_internal.h`.
 const PSFA_CHDIR: c_int = 5;

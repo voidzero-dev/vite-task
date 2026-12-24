@@ -8,7 +8,7 @@ exclude = ["/README.md"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "none"))'.dependencies]
 bstr = { workspace = true }
-fspy_nostd = { workspace = true, features = ["alloc"] }
+fspy_os = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
 fspy_elf_loader = { workspace = true }

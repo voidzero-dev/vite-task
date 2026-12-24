@@ -1,6 +1,6 @@
 use std::alloc::Allocator;
 
-use fspy_nostd::{BorrowedFd, CWD, fs::fd_path_in};
+use fspy_os::{BorrowedFd, CWD, fs::fd_path_in};
 use fspy_protocol::access::AccessMode;
 use libc::{c_char, c_int};
 
@@ -11,7 +11,7 @@ pub trait ToAbsolutePath {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
+    ) -> Option<fspy_os::CStr<'a, fspy_os::Fat>>
     where
         Self: 'a;
 }
@@ -20,7 +20,7 @@ impl ToAbsolutePath for BorrowedFd<'_> {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
+    ) -> Option<fspy_os::CStr<'a, fspy_os::Fat>>
     where
         Self: 'a,
     {
@@ -29,7 +29,7 @@ impl ToAbsolutePath for BorrowedFd<'_> {
         // SAFETY: a resolved descriptor path carries no interior NUL, and
         // exactly one was appended above. The storage stays in `allocator`
         // until it is dropped, which for a per-call arena ends the call.
-        Some(unsafe { fspy_nostd::CStr::from_units_with_nul_unchecked(path.leak()) })
+        Some(unsafe { fspy_os::CStr::from_units_with_nul_unchecked(path.leak()) })
     }
 }
 
@@ -37,7 +37,7 @@ impl<T: ToAbsolutePath> ToAbsolutePath for Option<T> {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
+    ) -> Option<fspy_os::CStr<'a, fspy_os::Fat>>
     where
         Self: 'a,
     {
@@ -54,7 +54,7 @@ impl<T: ToAbsolutePath> ToAbsolutePath for Option<T> {
 /// kernel fails with `EFAULT`.
 pub struct PathAt<'fd, 'path>(
     pub Option<BorrowedFd<'fd>>,
-    pub Option<fspy_nostd::CStr<'path, fspy_nostd::Thin>>,
+    pub Option<fspy_os::CStr<'path, fspy_os::Thin>>,
 );
 
 impl PathAt<'_, '_> {
@@ -68,7 +68,7 @@ impl PathAt<'_, '_> {
     pub const unsafe fn borrow_raw(fd: c_int, path: *const c_char) -> Self {
         // SAFETY: both invariants are upheld by the caller.
         Self(unsafe { BorrowedFd::try_borrow_raw(fd) }, unsafe {
-            fspy_nostd::CStr::try_from_ptr(path.cast())
+            fspy_os::CStr::try_from_ptr(path.cast())
         })
     }
 }
@@ -77,7 +77,7 @@ impl ToAbsolutePath for PathAt<'_, '_> {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
+    ) -> Option<fspy_os::CStr<'a, fspy_os::Fat>>
     where
         Self: 'a,
     {
@@ -101,16 +101,16 @@ impl ToAbsolutePath for PathAt<'_, '_> {
             // interior NUL — both come from C strings or the kernel — and
             // exactly one was appended above. The storage stays in
             // `allocator` until it is dropped.
-            Some(unsafe { fspy_nostd::CStr::from_units_with_nul_unchecked(base.leak()) })
+            Some(unsafe { fspy_os::CStr::from_units_with_nul_unchecked(base.leak()) })
         }
     }
 }
 
-impl ToAbsolutePath for fspy_nostd::CStr<'_, fspy_nostd::Thin> {
+impl ToAbsolutePath for fspy_os::CStr<'_, fspy_os::Thin> {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
+    ) -> Option<fspy_os::CStr<'a, fspy_os::Fat>>
     where
         Self: 'a,
     {

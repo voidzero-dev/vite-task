@@ -6,9 +6,9 @@ The file is sparse: it takes disk space only for the parts that are written, so 
 
 ```rust
 #[cfg(unix)]
-let path = fspy_nostd::CStr::<fspy_nostd::Thin>::from(c"/tmp/example.shm");
+let path = fspy_os::CStr::<fspy_os::Thin>::from(c"/tmp/example.shm");
 #[cfg(windows)]
-let path = fspy_nostd::wide_cstr!(r"C:\Temp\example.shm");
+let path = fspy_os::wide_cstr!(r"C:\Temp\example.shm");
 
 let memory = fspy_shm::create(path, 1024 * 1024)?.map()?;
 unsafe { memory.as_ptr().write(17) };

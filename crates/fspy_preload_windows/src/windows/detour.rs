@@ -6,7 +6,7 @@ use std::{
 };
 
 use fspy_detours_sys::DetourAttach;
-use fspy_nostd::{Thin, get_module_handle, get_proc_address, wide_cstr};
+use fspy_os::{Thin, get_module_handle, get_proc_address, wide_cstr};
 use winsafe::SysResult;
 
 use crate::windows::winapi_utils::ck_long;
@@ -61,7 +61,7 @@ pub struct AttachContext {
 }
 
 impl AttachContext {
-    pub fn new() -> fspy_nostd::Result<Self> {
+    pub fn new() -> fspy_os::Result<Self> {
         let kernelbase = get_module_handle(wide_cstr!("kernelbase.dll")).ok();
         let kernel32 = get_module_handle(wide_cstr!("kernel32.dll"))?;
         let ntdll = get_module_handle(wide_cstr!("ntdll.dll"))?;
@@ -74,7 +74,7 @@ unsafe impl Sync for DetourAny {}
 impl DetourAny {
     pub unsafe fn attach(&self, ctx: &AttachContext) -> SysResult<()> {
         // SAFETY: dereferencing pointer to static `&'static CStr` symbol name.
-        let symbol_name = fspy_nostd::CStr::<Thin>::from(unsafe { *self.symbol_name });
+        let symbol_name = fspy_os::CStr::<Thin>::from(unsafe { *self.symbol_name });
         if let Some(kernelbase) = ctx.kernelbase {
             // SAFETY: `kernelbase.dll` remains loaded for the process lifetime.
             if let Some(symbol_in_kernelbase) = unsafe { get_proc_address(kernelbase, symbol_name) }

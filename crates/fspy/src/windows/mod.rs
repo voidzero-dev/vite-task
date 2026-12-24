@@ -10,7 +10,7 @@ use fspy_artifact::{Artifact, artifact};
 use fspy_detours_sys::{
     DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,
 };
-use fspy_nostd::query_process_image_name_in;
+use fspy_os::query_process_image_name_in;
 use fspy_protocol::{
     access::{AccessSender, IpcStr, TrackingLoss},
     windows::{PAYLOAD_ID, Payload, unsupported_process_machine},
@@ -77,7 +77,7 @@ impl SpyImpl {
                 child.raw_handle().expect("a child that was just spawned has a process handle");
             // SAFETY: the child owns this valid process handle, and nothing
             // waits on the child while it is borrowed here.
-            let borrowed_process = unsafe { fspy_nostd::BorrowedHandle::borrow_raw(raw_process) };
+            let borrowed_process = unsafe { fspy_os::BorrowedHandle::borrow_raw(raw_process) };
             let raw_process = raw_process.cast::<winapi::ctypes::c_void>();
 
             // Skip DLL injection when the spawned process uses a different

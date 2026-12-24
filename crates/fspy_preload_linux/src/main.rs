@@ -18,7 +18,7 @@ mod launcher {
     use core::{cell::UnsafeCell, iter::once, ptr::with_exposed_provenance};
 
     use fspy_elf_loader::sigsys::{self, Syscall, SyscallAction, SyscallInterceptor};
-    use fspy_nostd::{
+    use fspy_os::{
         CStr, CWD, Fat, OwnedFd, PageBump, Thin,
         env::InitialStack,
         fs::{Mode, OFlags, openat},
@@ -40,8 +40,8 @@ mod launcher {
         report::{self, arg_i32, arg_u32},
     };
 
-    fspy_nostd::main!(run);
-    fspy_nostd::no_global_alloc!();
+    fspy_os::main!(run);
+    fspy_os::no_global_alloc!();
 
     struct SyncCell<T>(UnsafeCell<T>);
 
@@ -282,7 +282,7 @@ mod launcher {
         // program's exec would have. Under a filter that traps `prctl`, the
         // installed handler fails the call instead of the trap killing the
         // process.
-        let _ = fspy_nostd::thread::set_name(comm);
+        let _ = fspy_os::thread::set_name(comm);
         if let LaunchMode::Nested { sigmask, .. } = mode {
             // `SIGSYS` stays unblocked: a trap with it blocked kills the thread.
             let sigmask = kernel_sigset_t { sig: [sigmask & !(1 << (SIGSYS - 1))] };

@@ -11,7 +11,7 @@ extern crate std;
 
 use core::alloc::Allocator;
 
-use fspy_nostd::{CStr, OwnedFd, Thin, env::AuxEntry};
+use fspy_os::{CStr, OwnedFd, Thin, env::AuxEntry};
 use linux_raw_sys::auxvec::AT_PAGESZ;
 
 mod headers;
@@ -110,11 +110,11 @@ pub unsafe fn exec_elf<'a, A: Allocator + Clone>(
     // dynamic linking and libc startup to the program's own interpreter.
     // Static and static-PIE images omit it; the executable is the startup image.
     let interpreter = executable.interpreter().map(|path| {
-        let fd = fspy_nostd::fs::openat(
-            fspy_nostd::CWD,
+        let fd = fspy_os::fs::openat(
+            fspy_os::CWD,
             path,
-            fspy_nostd::fs::OFlags::RDONLY | fspy_nostd::fs::OFlags::CLOEXEC,
-            fspy_nostd::fs::Mode::empty(),
+            fspy_os::fs::OFlags::RDONLY | fspy_os::fs::OFlags::CLOEXEC,
+            fspy_os::fs::Mode::empty(),
         )
         .expect("cannot open ELF interpreter");
         let file = image::File::new(fd, allocator);

@@ -8,7 +8,7 @@ publish = false
 rust-version.workspace = true
 
 [target.'cfg(any(unix, windows, target_os = "none"))'.dependencies]
-fspy_nostd = { workspace = true }
+fspy_os = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }

@@ -53,7 +53,7 @@ pub struct Fat {
 /// be read directly from a C structure or array.
 ///
 /// ```
-/// use fspy_nostd::{CStr, Fat, Thin};
+/// use fspy_os::{CStr, Fat, Thin};
 ///
 /// let thin = CStr::<Thin>::from(c"abc");
 /// let fat = thin.count();

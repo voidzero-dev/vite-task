@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use fspy_nostd::{
+use fspy_os::{
     BorrowedHandle, Error, Fat, WideCStr,
     fs::{combine_paths_in, get_final_path_name_in},
     pooled_bump,

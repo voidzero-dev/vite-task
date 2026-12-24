@@ -6,7 +6,7 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering},
 };
 
-use fspy_nostd::{
+use fspy_os::{
     BorrowedHandle, IsWow64Process2, current_process, get_is_wow64_process2, get_process_machine,
     is_wow64_process,
 };
@@ -189,7 +189,7 @@ mod tests {
         process::{Child, Command},
     };
 
-    use fspy_nostd::{BorrowedHandle, current_process, query_process_image_name_in};
+    use fspy_os::{BorrowedHandle, current_process, query_process_image_name_in};
     use winapi::um::winbase::CREATE_SUSPENDED;
 
     use super::{
@@ -257,7 +257,7 @@ mod tests {
             query_process_image_name_in(process, Global).expect("expected image name (Global)");
         assert_ends_with_syswow64_cmd(image_global.as_units());
 
-        let image_pooled = query_process_image_name_in(process, fspy_nostd::pooled_bump())
+        let image_pooled = query_process_image_name_in(process, fspy_os::pooled_bump())
             .expect("expected image name (pooled_bump)");
         assert_eq!(image_pooled.as_units_with_nul(), image_global.as_units_with_nul());
     }

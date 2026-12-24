@@ -14,7 +14,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use fspy_nostd::mm::{self, MapFlags, ProtFlags};
+use fspy_os::mm::{self, MapFlags, ProtFlags};
 
 /// Unoptimized builds of an exec callback, which resolves the program and
 /// rebuilds its arguments, need more than 128 KiB.

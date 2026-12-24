@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use fspy_nostd::{Error, Result, to_vec_in};
+use fspy_os::{Error, Result, to_vec_in};
 
 /// Searches `path` for `file` the way Apple libc's `execvp` and
 /// `posix_spawnp` do, returning the candidate that runs and what `exec`

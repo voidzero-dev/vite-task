@@ -35,9 +35,9 @@
 //!
 //! # Paths and errors
 //!
-//! Paths are [`OsCStr`](fspy_nostd::OsCStr)s and errors are the operating
+//! Paths are [`OsCStr`](fspy_os::OsCStr)s and errors are the operating
 //! system's error codes. Nothing here uses `std` or allocates, so the crate
-//! works in the places described in the [`fspy_nostd`] docs.
+//! works in the places described in the [`fspy_os`] docs.
 
 // Why a sparse file that other processes open by path:
 //
@@ -94,7 +94,7 @@ mod tests {
     use std::fs::File;
     use std::{ffi::OsStr, mem::align_of, path::PathBuf, process::Command};
 
-    use fspy_nostd::{OsCStr, Thin};
+    use fspy_os::{OsCStr, Thin};
     use fspy_subprocess_test::command_for_fn;
 
     use super::{Mapping, create, open, remove};
@@ -143,7 +143,7 @@ mod tests {
         }
 
         fn as_c_str(&self) -> OsCStr<'_, Thin> {
-            fspy_nostd::OsCStr::from_units_with_nul(&self.units).unwrap().as_thin()
+            fspy_os::OsCStr::from_units_with_nul(&self.units).unwrap().as_thin()
         }
 
         fn exists(&self) -> bool {
@@ -211,7 +211,7 @@ mod tests {
 
         let command = command_for_fn!(path.to_str(), |path: String| {
             let units = encode(OsStr::new(&path));
-            let path = fspy_nostd::OsCStr::from_units_with_nul(&units).unwrap().as_thin();
+            let path = fspy_os::OsCStr::from_units_with_nul(&units).unwrap().as_thin();
             let opened = open(path).unwrap().map().unwrap();
             assert_eq!(read_byte(&opened, 0), 17);
             write_byte(&opened, SIZE - 1, 29);
