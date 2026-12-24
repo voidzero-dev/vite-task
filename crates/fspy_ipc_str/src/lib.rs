@@ -32,9 +32,7 @@ use std::{borrow::Cow, ffi::OsStr};
 #[cfg(any(unix, target_os = "none"))]
 use bstr::BStr;
 #[cfg(feature = "fspy_nostd")]
-use fspy_nostd::Fat;
-#[cfg(feature = "fspy_nostd")]
-use fspy_nostd_alloc::OsCString;
+use fspy_nostd::{Fat, OsCString};
 use ref_cast::{RefCastCustom, ref_cast_custom};
 use wincode::{
     SchemaRead, SchemaWrite,
@@ -269,9 +267,6 @@ impl IpcStr {
     /// UTF-16 code units on Windows.
     ///
     /// Returns [`None`] if the string contains a NUL or the allocation fails.
-    // Hidden because the type it returns comes from `fspy_nostd_alloc`, which
-    // is internal to fspy.
-    #[doc(hidden)]
     #[must_use]
     pub fn to_os_c_string_in<A: Allocator>(&self, allocator: A) -> Option<OsCString<Fat, A>> {
         #[cfg(any(unix, target_os = "none"))]

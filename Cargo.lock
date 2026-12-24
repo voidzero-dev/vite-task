@@ -1483,7 +1483,6 @@ dependencies = [
  "fspy_detours_sys",
  "fspy_exec",
  "fspy_nostd",
- "fspy_nostd_alloc",
  "fspy_preload_linux",
  "fspy_preload_macos",
  "fspy_preload_windows",
@@ -1577,7 +1576,6 @@ version = "0.0.0"
 dependencies = [
  "fspy_elf_loader",
  "fspy_nostd",
- "fspy_nostd_alloc",
  "syscalls",
 ]
 
@@ -1600,7 +1598,6 @@ dependencies = [
  "elf",
  "fspy_elf_loader",
  "fspy_nostd",
- "fspy_nostd_alloc",
  "itoa",
  "libc",
  "tempfile",
@@ -1612,7 +1609,6 @@ version = "0.0.0"
 dependencies = [
  "bstr",
  "fspy_nostd",
- "fspy_nostd_alloc",
  "ref-cast",
  "wincode",
 ]
@@ -1624,6 +1620,8 @@ dependencies = [
  "atoi",
  "bitflags 2.13.2",
  "bstr",
+ "bump-scope",
+ "itoa",
  "libc",
  "linux-raw-sys 0.12.1",
  "syscalls",
@@ -1633,23 +1631,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "fspy_nostd_alloc"
-version = "0.0.0"
-dependencies = [
- "bump-scope",
- "fspy_nostd",
- "itoa",
- "tempfile",
-]
-
-[[package]]
 name = "fspy_preload_linux"
 version = "0.0.0"
 dependencies = [
  "fspy_elf_loader",
  "fspy_exec",
  "fspy_nostd",
- "fspy_nostd_alloc",
  "fspy_protocol",
  "itoa",
  "linux-raw-sys 0.12.1",
@@ -1663,7 +1650,6 @@ dependencies = [
  "ctor",
  "fspy_exec",
  "fspy_nostd",
- "fspy_nostd_alloc",
  "fspy_protocol",
  "libc",
  "static_cell",
@@ -1677,7 +1663,6 @@ dependencies = [
  "constcat",
  "fspy_detours_sys",
  "fspy_nostd",
- "fspy_nostd_alloc",
  "fspy_protocol",
  "ntapi",
  "widestring",
@@ -1699,7 +1684,6 @@ dependencies = [
  "fspy_exec",
  "fspy_ipc_str",
  "fspy_nostd",
- "fspy_nostd_alloc",
  "fspy_shm",
  "fspy_subprocess_test",
  "libc",

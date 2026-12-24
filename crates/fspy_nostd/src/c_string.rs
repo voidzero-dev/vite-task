@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::{alloc::Allocator, mem::MaybeUninit, ptr, slice};
 
-use fspy_nostd::{CStr, CStrUnit, Fat, Thin};
+use crate::{CStr, CStrUnit, Fat, Thin};
 
 /// An allocator-backed owned C string.
 pub struct CString<R, A: Allocator, U: CStrUnit = u8> {
@@ -11,7 +11,7 @@ pub struct CString<R, A: Allocator, U: CStrUnit = u8> {
 
 /// An allocator-backed owned C string of the platform's native path code
 /// units: bytes on Unix and wide (`u16`) code units on Windows.
-#[cfg(any(unix, target_os = "none"))]
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 pub type OsCString<R, A> = CString<R, A>;
 /// An allocator-backed owned C string of the platform's native path code
 /// units: bytes on Unix and wide (`u16`) code units on Windows.
@@ -152,9 +152,8 @@ impl<A: Allocator, U: CStrUnit> CString<Fat, A, U> {
 mod tests {
     use alloc::alloc::Global;
 
-    use fspy_nostd::Fat;
-
     use super::CString;
+    use crate::Fat;
 
     #[test]
     fn new_in_appends_a_nul() {

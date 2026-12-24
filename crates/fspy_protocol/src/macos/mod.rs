@@ -16,8 +16,7 @@ use std::{
 use env::{append_path_env, ensure_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig, absolute};
-use fspy_nostd::{BorrowedFd, CWD, fs::PATH_MAX};
-use fspy_nostd_alloc::{CString, to_vec_in};
+use fspy_nostd::{BorrowedFd, CString, CWD, fs::PATH_MAX, to_vec_in};
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::access::AccessChannelConf;

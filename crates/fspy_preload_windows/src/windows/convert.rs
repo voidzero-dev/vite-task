@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 
-use fspy_nostd::{BorrowedHandle, Error, Fat, WideCStr};
-use fspy_nostd_alloc::{
+use fspy_nostd::{
+    BorrowedHandle, Error, Fat, WideCStr,
     fs::{combine_paths_in, get_final_path_name_in},
     pooled_bump,
 };

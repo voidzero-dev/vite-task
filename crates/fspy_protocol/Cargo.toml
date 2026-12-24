@@ -10,8 +10,7 @@ exclude = ["/README.md"]
 [dependencies]
 bytemuck = { workspace = true, features = ["must_cast"] }
 fspy_ipc_str = { workspace = true, features = ["fspy_nostd"] }
-fspy_nostd = { workspace = true }
-fspy_nostd_alloc = { workspace = true }
+fspy_nostd = { workspace = true, features = ["alloc"] }
 fspy_shm = { workspace = true }
 ref-cast = { workspace = true }
 thiserror = { workspace = true }

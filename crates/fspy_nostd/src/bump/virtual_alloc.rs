@@ -5,7 +5,7 @@ use core::{
     ptr::NonNull,
 };
 
-use fspy_nostd::mm::{AllocationType, PageProtection, virtual_alloc, virtual_free};
+use crate::mm::{AllocationType, PageProtection, virtual_alloc, virtual_free};
 
 /// The Windows page size on every supported architecture.
 const PAGE_SIZE: usize = 4096;

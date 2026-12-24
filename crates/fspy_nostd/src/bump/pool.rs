@@ -6,6 +6,7 @@ use core::{
     sync::atomic::{AtomicPtr, Ordering},
 };
 
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 use super::PageAllocator;
 
 /// A fixed-size cache of memory chunks.
@@ -57,6 +58,7 @@ pub struct ChunkPool<
     allocator: A,
 }
 
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 impl<const CHUNK_SIZE: usize, const CHUNK_ALIGN: usize, const SLOTS: usize>
     ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOTS>
 {
@@ -341,7 +343,10 @@ mod tests {
     /// The one test against the real kernel-backed default; everything else
     /// runs against `Global` so Miri can check it.
     #[test]
-    #[cfg(not(miri))]
+    #[cfg(all(
+        not(miri),
+        any(target_os = "linux", target_os = "none", target_os = "macos", windows)
+    ))]
     fn kernel_backed_pool_smoke() {
         let pool = ChunkPool::<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, 64>::new();
         let block = pool.allocate(layout(100)).unwrap();

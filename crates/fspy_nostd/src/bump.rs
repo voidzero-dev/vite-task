@@ -1,45 +1,35 @@
-//! Internal to [`fspy`](https://docs.rs/fspy). Its API can change in any
-//! release, so don't depend on it directly.
-#![doc(hidden)]
-#![cfg_attr(not(test), no_std)]
+//! OS-backed page and bump allocators that never touch the global allocator.
 
-extern crate alloc;
-
-mod c_string;
-#[cfg(any(unix, windows, target_os = "none"))]
-pub mod fs;
-#[cfg(any(unix, target_os = "none"))]
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 mod mmap;
 mod pool;
 #[cfg(windows)]
 mod virtual_alloc;
-#[cfg(windows)]
-mod windows;
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-/// The bump interface [`pooled_bump`] returns, re-exported so callers can
-/// name the bound and call its methods without a direct bump-scope
+/// The bump interface `pooled_bump` returns, re-exported so callers can
+/// name the bound and call its methods without a direct `bump-scope`
 /// dependency.
 pub use bump_scope::traits::BumpAllocator;
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 use bump_scope::{
     Bump,
     config::{BumpConfig, BumpConfigBuilder, DEFAULT_BUMP_CONFIG},
 };
-pub use c_string::{CString, OsCString};
-#[cfg(any(unix, target_os = "none"))]
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 pub use mmap::MmapAllocator as PageAllocator;
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 use pool::ChunkPool;
 #[cfg(windows)]
 pub use virtual_alloc::VirtualAllocator as PageAllocator;
-#[cfg(windows)]
-pub use windows::query_process_image_name_in;
 
 /// Every cached chunk is 64 KiB: a whole multiple of the page size on all
 /// supported targets, and big enough that most intercepted calls fit their
 /// allocations into a single chunk. [`POOLED_BUMP_CONFIG`] pins the bumps'
 /// own chunk sizing to this same value.
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 const CHUNK_SIZE: usize = 64 * 1024;
 /// The alignment chunks are allocated with. Must be at least the alignment
 /// `bump_scope::Bump` uses for its chunk requests — 16 (see
@@ -47,13 +37,16 @@ const CHUNK_SIZE: usize = 64 * 1024;
 /// constant, so the `bump_chunk_requests_fit_the_pool_gates` test pins the
 /// fit instead: it fails if a bump-scope upgrade ever requests chunks the
 /// pool would refuse.
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 const CHUNK_ALIGN: usize = 16;
 /// At most this many chunks stay cached, capping retained memory at
 /// `SLOTS * CHUNK_SIZE` = 4 MiB.
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 const SLOTS: usize = 64;
 
 /// The process-wide chunk pool. `const`-initialized, so it works from the
 /// first allocation on — even before any constructor has run.
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 static CHUNK_POOL: ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOTS> = ChunkPool::new();
 
 /// The `Bump` config [`pooled_bump`] uses — the defaults, with
@@ -66,6 +59,7 @@ static CHUNK_POOL: ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOTS> = Ch
 /// request comes out at exactly `CHUNK_SIZE`, within the pool's
 /// `size <= CHUNK_SIZE` gate; the `bump_chunk_requests_fit_the_pool_gates`
 /// test pins that fit.
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 const POOLED_BUMP_CONFIG: BumpConfig = BumpConfigBuilder::new().min_chunk_size(CHUNK_SIZE).build();
 
 /// Copies `slice` into a new [`Vec`] backed by `allocator`.
@@ -85,6 +79,7 @@ pub fn to_vec_in<T: Clone, A: Allocator>(slice: &[T], allocator: A) -> Vec<T, A>
 /// storage; note that a bump is not [`Sync`], so a `static` needs a cell
 /// that hands out access, and no safe code can retain a leaked handle
 /// globally.
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 pub type PageBump = Bump<'static, DEFAULT_BUMP_CONFIG, PageAllocator>;
 
 /// Creates an empty [`PageBump`].
@@ -93,6 +88,7 @@ pub type PageBump = Bump<'static, DEFAULT_BUMP_CONFIG, PageAllocator>;
 /// further chunks are mapped only if the data outgrows it. Dropping the
 /// bump frees its chunks; leaking it instead makes its allocations
 /// permanent.
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 #[must_use]
 pub const fn page_bump() -> PageBump {
     Bump::new_in(PageAllocator)
@@ -111,12 +107,13 @@ pub const fn page_bump() -> PageBump {
 /// handlers, in the child of `fork()`, and under the Windows loader lock
 /// (see `ChunkPool` and the platform page allocators in this crate's source
 /// for why).
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 #[must_use]
 pub const fn pooled_bump() -> impl BumpAllocator {
     Bump::<POOLED_BUMP_CONFIG, &'static ChunkPool<PageAllocator, CHUNK_SIZE, CHUNK_ALIGN, SLOTS>>::new_in(&CHUNK_POOL)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "none", target_os = "macos", windows)))]
 mod tests {
     use alloc::alloc::Global;
     use core::alloc::Layout;

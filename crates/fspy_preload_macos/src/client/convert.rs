@@ -1,7 +1,6 @@
 use std::alloc::Allocator;
 
-use fspy_nostd::{BorrowedFd, CWD};
-use fspy_nostd_alloc::fs::fd_path;
+use fspy_nostd::{BorrowedFd, CWD, fs::fd_path_in};
 use fspy_protocol::access::AccessMode;
 use libc::{c_char, c_int};
 
@@ -25,7 +24,7 @@ impl ToAbsolutePath for BorrowedFd<'_> {
     where
         Self: 'a,
     {
-        let mut path = fd_path(allocator, self).ok()?;
+        let mut path = fd_path_in(self, allocator).ok()?;
         path.push(0);
         // SAFETY: a resolved descriptor path carries no interior NUL, and
         // exactly one was appended above. The storage stays in `allocator`
@@ -90,7 +89,7 @@ impl ToAbsolutePath for PathAt<'_, '_> {
             Some(counted)
         } else {
             // A relative pathname at `-1` accesses nothing: the call fails.
-            let mut base = fd_path(allocator, self.0?).ok()?;
+            let mut base = fd_path_in(self.0?, allocator).ok()?;
             if !pathname.is_empty() {
                 if !base.ends_with(b"/") {
                     base.push(b'/');

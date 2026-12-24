@@ -15,9 +15,7 @@ use core::{alloc::Allocator, fmt, marker::PhantomData, mem::MaybeUninit, num::No
 use std::{env::temp_dir, ffi::OsStr, io, iter::FusedIterator, path::PathBuf};
 
 #[cfg(not(target_os = "none"))]
-use fspy_nostd::Fat;
-#[cfg(not(target_os = "none"))]
-use fspy_nostd_alloc::OsCString;
+use fspy_nostd::{Fat, OsCString};
 use fspy_shm::Mapping;
 #[cfg(not(target_os = "none"))]
 use fspy_shm::ShmHandle;

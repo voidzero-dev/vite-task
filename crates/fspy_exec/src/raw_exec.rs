@@ -5,7 +5,7 @@ use core::{
     ptr::null,
 };
 
-use fspy_nostd_alloc::to_vec_in;
+use fspy_nostd::to_vec_in;
 
 use crate::exec::Exec;
 
