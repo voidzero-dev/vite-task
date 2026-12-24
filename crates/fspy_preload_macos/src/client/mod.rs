@@ -51,8 +51,8 @@ impl<'a> Client<'a> {
         envs: impl Iterator<Item = fspy_nostd::env::Entry>,
         allocator: impl Allocator + Clone + 'a,
     ) -> Self {
-        let injection = Injection::from_env(envs, allocator.clone())
-            .expect("fspy's library was loaded without its payload");
+        let injection =
+            Injection::from_env(envs, allocator.clone()).unwrap_or_else(|error| panic!("{error}"));
         let sender = injection.channel().sender(allocator);
 
         Self { injection, sender }
