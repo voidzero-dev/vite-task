@@ -2,8 +2,8 @@ use alloc::vec::Vec;
 use core::{alloc::Allocator, mem::replace};
 
 #[cfg(target_os = "macos")]
-use fspy_nostd::fs::fgetattrlist_user_access;
-use fspy_nostd::{
+use fspy_os::fs::fgetattrlist_user_access;
+use fspy_os::{
     BorrowedFd, CString, CWD, Error, Fat, OwnedFd, Result,
     fs::{AccessFlags, Mode, OFlags, faccessat, fstat, openat},
     io::pread,

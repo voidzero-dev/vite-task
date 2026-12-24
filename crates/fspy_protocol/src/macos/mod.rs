@@ -16,7 +16,7 @@ use std::{
 use env::{append_path_env, ensure_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig, absolute};
-use fspy_nostd::{BorrowedFd, CString, CWD, fs::PATH_MAX, to_vec_in};
+use fspy_os::{BorrowedFd, CString, CWD, fs::PATH_MAX, to_vec_in};
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::access::AccessChannelConf;
@@ -93,7 +93,7 @@ impl<'a> Injection<'a> {
     ///
     /// Fails if the environment has no valid payload.
     pub fn from_env<A: Allocator + Clone + 'a>(
-        mut envs: impl Iterator<Item = fspy_nostd::env::Entry>,
+        mut envs: impl Iterator<Item = fspy_os::env::Entry>,
         allocator: A,
     ) -> Result<Self, FromEnvError> {
         let encoded =
@@ -127,14 +127,14 @@ impl<'a> Injection<'a> {
     /// # Errors
     ///
     /// Fails as the exec would, if it can't run the program, and with
-    /// [`Error::INVAL`](fspy_nostd::Error::INVAL) if the environment already
+    /// [`Error::INVAL`](fspy_os::Error::INVAL) if the environment already
     /// holds a different payload.
     pub fn prepare_exec<A: Allocator + Clone>(
         &self,
         exec: &mut Exec<A>,
         config: ExecResolveConfig<'_>,
         on_path_read: impl FnMut(&[u8]),
-    ) -> fspy_nostd::Result<()> {
+    ) -> fspy_os::Result<()> {
         let cwd = config.cwd();
         let program_fd = exec.resolve(on_path_read, config)?;
 

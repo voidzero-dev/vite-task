@@ -8,14 +8,14 @@
 
 #![cfg_attr(target_os = "none", no_std)]
 
-#[cfg(any(windows, feature = "fspy_nostd"))]
+#[cfg(any(windows, feature = "fspy_os"))]
 extern crate alloc;
 
-#[cfg(any(windows, feature = "fspy_nostd"))]
+#[cfg(any(windows, feature = "fspy_os"))]
 use alloc::vec::Vec;
 #[cfg(windows)]
 use core::alloc::AllocError;
-#[cfg(any(unix, windows, feature = "fspy_nostd"))]
+#[cfg(any(unix, windows, feature = "fspy_os"))]
 use core::alloc::Allocator;
 use core::{fmt::Debug, mem::MaybeUninit};
 #[cfg(windows)]
@@ -31,8 +31,8 @@ use std::{borrow::Cow, ffi::OsStr};
 
 #[cfg(any(unix, target_os = "none"))]
 use bstr::BStr;
-#[cfg(feature = "fspy_nostd")]
-use fspy_nostd::{Fat, OsCString};
+#[cfg(feature = "fspy_os")]
+use fspy_os::{Fat, OsCString};
 use ref_cast::{RefCastCustom, ref_cast_custom};
 use wincode::{
     SchemaRead, SchemaWrite,
@@ -260,7 +260,7 @@ impl IpcStr {
     }
 }
 
-#[cfg(feature = "fspy_nostd")]
+#[cfg(feature = "fspy_os")]
 impl IpcStr {
     /// Copies the string into a NUL-terminated string allocated in
     /// `allocator`, to pass to system calls. It is made of bytes on Unix and
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(*Box::<IpcStr>::from(OsString::from_wide(&units)), *ipc_str);
     }
 
-    #[cfg(feature = "fspy_nostd")]
+    #[cfg(feature = "fspy_os")]
     #[test]
     fn decodes_to_c_strings() {
         for units in [wide(r"C:\foo"), vec![0xDC00, u16::from(b'x')]] {

@@ -15,7 +15,7 @@ use core::{alloc::Allocator, fmt, marker::PhantomData, mem::MaybeUninit, num::No
 use std::{env::temp_dir, ffi::OsStr, io, iter::FusedIterator, path::PathBuf};
 
 #[cfg(not(target_os = "none"))]
-use fspy_nostd::{Fat, OsCString};
+use fspy_os::{Fat, OsCString};
 use fspy_shm::Mapping;
 #[cfg(not(target_os = "none"))]
 use fspy_shm::ShmHandle;
@@ -184,12 +184,12 @@ fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u16, A> {
 }
 
 #[cfg(unix)]
-fn shm_error_to_io(error: fspy_nostd::Error) -> io::Error {
+fn shm_error_to_io(error: fspy_os::Error) -> io::Error {
     io::Error::from_raw_os_error(error.raw_os_error())
 }
 
 #[cfg(windows)]
-fn shm_error_to_io(error: fspy_nostd::Error) -> io::Error {
+fn shm_error_to_io(error: fspy_os::Error) -> io::Error {
     io::Error::from_raw_os_error(error.raw_os_error().cast_signed())
 }
 
@@ -274,7 +274,7 @@ impl<P: ChannelProtocol> ChannelConf<'_, P> {
             Err(error) => {
                 // The receiver removed the backing file, so it has already
                 // stopped collecting.
-                if error == fspy_nostd::Error::NOENT {
+                if error == fspy_os::Error::NOENT {
                     return Sender { writer: None, _protocol: PhantomData };
                 }
                 panic!("cannot open the shared-memory channel: {error:?}");

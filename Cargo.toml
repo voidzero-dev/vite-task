@@ -87,6 +87,7 @@ fspy_detours_sys = { path = "crates/fspy_detours_sys" }
 fspy_elf_loader = { path = "crates/fspy_elf_loader" }
 fspy_exec = { path = "crates/fspy_exec" }
 fspy_ipc_str = { path = "crates/fspy_ipc_str" }
+fspy_os = { path = "crates/fspy_os" }
 fspy_preload_macos = { path = "crates/fspy_preload_macos", artifact = "cdylib" }
 fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdylib" }
 fspy_protocol = { path = "crates/fspy_protocol" }
@@ -135,7 +136,6 @@ serde_json = "1.0.140"
 serde_norway = "0.9.42"
 sha2 = "0.11.0"
 shell-escape = "0.1.5"
-fspy_nostd = { path = "crates/fspy_nostd" }
 similar = "3.0.0"
 static_cell = "2"
 supports-color = "3.0.1"

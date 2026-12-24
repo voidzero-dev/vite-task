@@ -1,6 +1,6 @@
 use std::{alloc::Global, vec::Vec};
 
-use fspy_nostd::{
+use fspy_os::{
     CWD,
     fs::{Mode, OFlags, openat},
 };

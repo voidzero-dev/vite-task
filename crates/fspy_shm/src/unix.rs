@@ -3,14 +3,14 @@
 
 use core::ptr::{self, NonNull};
 
-use fspy_nostd::{OsCStr, Result, Thin};
+use fspy_os::{OsCStr, Result, Thin};
 
 /// Shared memory that was created or opened, but isn't mapped by itself.
 ///
 /// Call [`map`](Self::map) to access the bytes. Mappings don't need the handle,
 /// so it can be dropped once they exist.
 pub struct ShmHandle {
-    file: fspy_nostd::OwnedFd,
+    file: fspy_os::OwnedFd,
     size: usize,
 }
 
@@ -52,19 +52,19 @@ unsafe impl Sync for Mapping {}
 /// Returns the error from creating the file or setting its size. If setting the
 /// size fails, the file is removed again.
 pub fn create(path: OsCStr<'_, Thin>, size: usize) -> Result<ShmHandle> {
-    let file = fspy_nostd::fs::openat(
-        fspy_nostd::CWD,
+    let file = fspy_os::fs::openat(
+        fspy_os::CWD,
         path,
-        fspy_nostd::fs::OFlags::RDWR
-            | fspy_nostd::fs::OFlags::CREATE
-            | fspy_nostd::fs::OFlags::EXCL
-            | fspy_nostd::fs::OFlags::CLOEXEC,
+        fspy_os::fs::OFlags::RDWR
+            | fspy_os::fs::OFlags::CREATE
+            | fspy_os::fs::OFlags::EXCL
+            | fspy_os::fs::OFlags::CLOEXEC,
         // Only the creating user may open the mapping.
-        fspy_nostd::fs::Mode::RUSR | fspy_nostd::fs::Mode::WUSR,
+        fspy_os::fs::Mode::RUSR | fspy_os::fs::Mode::WUSR,
     )?;
 
     // Every byte reads as zero because the file is all holes.
-    if let Err(error) = fspy_nostd::fs::ftruncate(file.as_fd(), size as u64) {
+    if let Err(error) = fspy_os::fs::ftruncate(file.as_fd(), size as u64) {
         // Do not hand the caller an unusable partial file to clean up.
         let _ = remove(path);
         return Err(error);
@@ -81,21 +81,20 @@ pub fn create(path: OsCStr<'_, Thin>, size: usize) -> Result<ShmHandle> {
 /// # Errors
 ///
 /// Returns the error from opening the file or reading its size. After
-/// [`remove`], that is [`Error::NOENT`](fspy_nostd::Error::NOENT).
+/// [`remove`], that is [`Error::NOENT`](fspy_os::Error::NOENT).
 pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
-    let file = fspy_nostd::fs::openat(
-        fspy_nostd::CWD,
+    let file = fspy_os::fs::openat(
+        fspy_os::CWD,
         path,
-        fspy_nostd::fs::OFlags::RDWR | fspy_nostd::fs::OFlags::CLOEXEC,
-        fspy_nostd::fs::Mode::empty(),
+        fspy_os::fs::OFlags::RDWR | fspy_os::fs::OFlags::CLOEXEC,
+        fspy_os::fs::Mode::empty(),
     )?;
     // Nothing in this crate resizes the file after `create`. If something else
     // shrinks it, `map` still succeeds, and accessing a page past the new end
     // raises SIGBUS.
     //
     // A regular file's size is never negative.
-    let size =
-        crate::file_size_to_len(fspy_nostd::fs::fstat(file.as_fd())?.st_size.cast_unsigned());
+    let size = crate::file_size_to_len(fspy_os::fs::fstat(file.as_fd())?.st_size.cast_unsigned());
     Ok(ShmHandle { file, size })
 }
 
@@ -108,7 +107,7 @@ pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
 ///
 /// Returns the error from removing the file.
 pub fn remove(path: OsCStr<'_, Thin>) -> Result<()> {
-    fspy_nostd::fs::unlinkat(fspy_nostd::CWD, path, fspy_nostd::fs::AtFlags::empty())
+    fspy_os::fs::unlinkat(fspy_os::CWD, path, fspy_os::fs::AtFlags::empty())
 }
 
 impl ShmHandle {
@@ -126,11 +125,11 @@ impl ShmHandle {
         // borrowed, and the resulting shared mapping is owned by `Mapping`.
         // The kernel rejects zero and address-space-exceeding lengths.
         let mapped = unsafe {
-            fspy_nostd::mm::mmap(
+            fspy_os::mm::mmap(
                 ptr::null_mut(),
                 len,
-                fspy_nostd::mm::ProtFlags::READ | fspy_nostd::mm::ProtFlags::WRITE,
-                fspy_nostd::mm::MapFlags::SHARED,
+                fspy_os::mm::ProtFlags::READ | fspy_os::mm::ProtFlags::WRITE,
+                fspy_os::mm::MapFlags::SHARED,
                 self.file.as_fd(),
                 0,
             )
@@ -140,8 +139,8 @@ impl ShmHandle {
             // successful mapping at address zero. Rust references cannot
             // represent it.
             // SAFETY: release that complete mapping before returning an error.
-            let _ = unsafe { fspy_nostd::mm::munmap(mapped, len) };
-            return Err(fspy_nostd::Error::INVAL);
+            let _ = unsafe { fspy_os::mm::munmap(mapped, len) };
+            return Err(fspy_os::Error::INVAL);
         };
         // A fault in a shared file mapping reads ahead the pages around it.
         // In this sparse file those are holes, which the fault fills with
@@ -149,7 +148,7 @@ impl ShmHandle {
         // Linux, so turn read-ahead off. It is only advice: the mapping
         // works the same without it, so a refusal is ignored.
         // SAFETY: this is the complete mapping just established above.
-        let _ = unsafe { fspy_nostd::mm::madvise(mapped, len, fspy_nostd::mm::Advice::Random) };
+        let _ = unsafe { fspy_os::mm::madvise(mapped, len, fspy_os::mm::Advice::Random) };
         Ok(Mapping { ptr, len })
     }
 }
@@ -158,7 +157,7 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: this is the complete mapping owned by `self`, and dropping
         // it proves that no safe borrow through `self` remains.
-        let _ = unsafe { fspy_nostd::mm::munmap(self.ptr.as_ptr().cast(), self.len) };
+        let _ = unsafe { fspy_os::mm::munmap(self.ptr.as_ptr().cast(), self.len) };
     }
 }
 

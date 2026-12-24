@@ -1,4 +1,4 @@
-# fspy_nostd
+# fspy_os
 
 System calls, C strings, and OS-backed allocators for code that can't use `std` or the global allocator. That includes signal handlers, the child of `fork()` in a multithreaded process, `DllMain`, code that runs before `main`, and Linux programs that don't link libc.
 
@@ -7,13 +7,13 @@ It has wrappers for opening, reading and inspecting files, memory mappings, and 
 This reads a file on Linux or macOS:
 
 ```rust
-use fspy_nostd::{
+use fspy_os::{
     CStr, CWD, Thin,
     fs::{Mode, OFlags, openat},
     io::read,
 };
 
-fn read_hosts(buffer: &mut [u8]) -> fspy_nostd::Result<usize> {
+fn read_hosts(buffer: &mut [u8]) -> fspy_os::Result<usize> {
     let path = CStr::<Thin>::from(c"/etc/hosts");
     let file = openat(CWD, path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     read(file.as_fd(), buffer)

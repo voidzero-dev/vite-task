@@ -6,7 +6,7 @@ use core::{
 
 /// Defines the panic handler of a Linux executable that doesn't use `std`.
 ///
-/// Invoke it once, as `fspy_nostd::panic_handler!()`, unless the executable
+/// Invoke it once, as `fspy_os::panic_handler!()`, unless the executable
 /// uses [`main!`](crate::main), which already does.
 ///
 /// A panic prints its message to stderr and ends the process with status 101,

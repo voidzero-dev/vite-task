@@ -8,7 +8,7 @@
 
 use core::{mem::size_of, ops::Range, ptr};
 
-use fspy_nostd::{
+use fspy_os::{
     BorrowedFd, CStr, CWD, Thin,
     env::{AuxEntry, InitialStack},
     fs::{Mode, OFlags, openat},

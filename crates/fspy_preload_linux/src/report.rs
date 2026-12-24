@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::{alloc::Allocator, ptr::with_exposed_provenance};
 
-use fspy_nostd::{BorrowedFd, CStr, Thin, pooled_bump};
+use fspy_os::{BorrowedFd, CStr, Thin, pooled_bump};
 use fspy_protocol::access::{AccessMode, Path};
 #[cfg(target_arch = "x86_64")]
 use linux_raw_sys::general::AT_FDCWD;
@@ -31,7 +31,7 @@ pub const fn arg_u32(value: usize) -> u32 {
 pub fn fd_path<A: Allocator>(allocator: A, fd: i32) -> Option<Vec<u8, A>> {
     // SAFETY: a descriptor that isn't open only fails the lookup.
     let fd = unsafe { BorrowedFd::try_borrow_raw(fd) }?;
-    fspy_nostd::fs::fd_path_in(fd, allocator).ok()
+    fspy_os::fs::fd_path_in(fd, allocator).ok()
 }
 
 /// Joins `path` onto the path of `dirfd`, as the kernel resolves a relative

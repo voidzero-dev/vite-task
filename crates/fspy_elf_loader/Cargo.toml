@@ -11,7 +11,7 @@ exclude = ["/README.md"]
 
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
 elf = { workspace = true }
-fspy_nostd = { workspace = true }
+fspy_os = { workspace = true }
 linux-raw-sys = { workspace = true, features = [
   "auxvec",
   "errno",

@@ -1,5 +1,5 @@
 [package]
-name = "fspy_nostd"
+name = "fspy_os"
 edition = "2024"
 license.workspace = true
 publish = false

@@ -4,7 +4,7 @@
 //! inspected, so program lookup always uses the caller's effective credentials,
 //! matching how `fspy_exec` resolves execs elsewhere on macOS.
 
-use fspy_nostd::{
+use fspy_os::{
     BorrowedFd, CWD, Error, OwnedFd, Result,
     fs::{AccessFlags, Mode, OFlags, fgetattrlist_user_access, fstat, openat},
 };
@@ -108,7 +108,7 @@ mod tests {
         path::Path,
     };
 
-    use fspy_nostd::fs::{PATH_MAX, fcntl_getpath};
+    use fspy_os::fs::{PATH_MAX, fcntl_getpath};
 
     use super::*;
 

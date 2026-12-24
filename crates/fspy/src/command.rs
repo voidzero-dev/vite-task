@@ -65,7 +65,7 @@ impl Command {
     /// Opens the directory the program runs in, to resolve relative paths such
     /// as a `#!` interpreter there. Returns `None` for this process's.
     #[cfg(unix)]
-    pub(crate) fn open_current_dir(&self) -> io::Result<Option<fspy_nostd::OwnedFd>> {
+    pub(crate) fn open_current_dir(&self) -> io::Result<Option<fspy_os::OwnedFd>> {
         use std::{
             fs::OpenOptions,
             os::{fd::IntoRawFd as _, unix::fs::OpenOptionsExt as _},
@@ -83,7 +83,7 @@ impl Command {
         };
         let dir = OpenOptions::new().read(true).custom_flags(OPEN_DIR).open(dir)?;
         // SAFETY: `into_raw_fd` gives up the ownership this takes.
-        Ok(Some(unsafe { fspy_nostd::OwnedFd::from_raw_fd(dir.into_raw_fd()) }))
+        Ok(Some(unsafe { fspy_os::OwnedFd::from_raw_fd(dir.into_raw_fd()) }))
     }
 
     /// The exec of the program, which `resolve_program` must have found.

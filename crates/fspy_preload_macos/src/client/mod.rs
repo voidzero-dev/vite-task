@@ -48,7 +48,7 @@ impl<'a> Client<'a> {
     /// and when the channel is there but cannot be attached to (see
     /// [`ChannelConf::sender`](fspy_protocol::channel::ChannelConf::sender)).
     pub fn from_env(
-        envs: impl Iterator<Item = fspy_nostd::env::Entry>,
+        envs: impl Iterator<Item = fspy_os::env::Entry>,
         allocator: impl Allocator + Clone + 'a,
     ) -> Self {
         let injection =
@@ -92,7 +92,7 @@ impl<'a> Client<'a> {
         config: ExecResolveConfig,
         raw_exec: RawExec,
         allocator: &A,
-    ) -> fspy_nostd::Result<RawExec> {
+    ) -> fspy_os::Result<RawExec> {
         // SAFETY: raw_exec contains valid pointers to C strings and
         // null-terminated arrays, as provided by the caller.
         let mut exec = unsafe { raw_exec.to_exec(allocator) };
@@ -130,7 +130,7 @@ pub fn global_client() -> Option<&'static Client<'static>> {
 // `original()` forward relies on.
 pub fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
     if let Some(client) = global_client() {
-        preserve_errno(|| client.handle_open(path, mode, fspy_nostd::pooled_bump()));
+        preserve_errno(|| client.handle_open(path, mode, fspy_os::pooled_bump()));
     }
 }
 
@@ -159,12 +159,12 @@ fn init_client() {
     // Client<'static> with no lifetime promotion anywhere. The bump is not
     // Sync, so this handle cannot be stored globally by any safe code, and
     // the Send/Sync assertion on Client proves the client keeps no handle.
-    static BUMP: static_cell::StaticCell<fspy_nostd::PageBump> = static_cell::StaticCell::new();
+    static BUMP: static_cell::StaticCell<fspy_os::PageBump> = static_cell::StaticCell::new();
 
     // SAFETY: the ctor only reads the process environment while constructing
     // the client and does not retain borrowed environment views.
-    let current = unsafe { fspy_nostd::env::current() }.unwrap();
-    let bump: &'static fspy_nostd::PageBump = BUMP.init(fspy_nostd::page_bump());
+    let current = unsafe { fspy_os::env::current() }.unwrap();
+    let bump: &'static fspy_os::PageBump = BUMP.init(fspy_os::page_bump());
     let client = Client::from_env(current.envs(), bump);
     CLIENT.set(client).unwrap();
 }

@@ -5,7 +5,7 @@ use std::{
 };
 
 use fspy_detours_sys::DetourUpdateProcessWithDll;
-use fspy_nostd::{BorrowedHandle, query_process_image_name_in};
+use fspy_os::{BorrowedHandle, query_process_image_name_in};
 use fspy_protocol::{
     access::{IpcStr, TrackingLoss},
     windows::unsupported_process_machine,
@@ -199,7 +199,7 @@ unsafe fn create_process_with_tracking(
             // Publish-before-act: report the loss before resuming the untracked
             // child so the receiver cannot miss it if the root task exits soon
             // after the child finishes.
-            let bump = fspy_nostd::pooled_bump();
+            let bump = fspy_os::pooled_bump();
             let program = query_process_image_name_in(borrowed_process, &bump)
                 .ok()
                 .filter(|path| !path.as_units().is_empty())

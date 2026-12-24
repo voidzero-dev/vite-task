@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use fspy_nostd::{BorrowedFd, Error, Result, fs::fd_path_in, to_vec_in};
+use fspy_os::{BorrowedFd, Error, Result, fs::fd_path_in, to_vec_in};
 
 /// Makes `path` absolute, starting a relative one at the directory open at
 /// `cwd`.
@@ -48,7 +48,7 @@ mod tests {
         os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _},
     };
 
-    use fspy_nostd::CWD;
+    use fspy_os::CWD;
 
     use super::*;
 

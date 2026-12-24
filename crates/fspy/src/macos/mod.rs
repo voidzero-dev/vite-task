@@ -6,7 +6,7 @@ use std::{io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 use file_actions::verify_file_actions_layout;
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
-use fspy_nostd::{CWD, OwnedFd};
+use fspy_os::{CWD, OwnedFd};
 use fspy_protocol::{
     access::{self, AccessSender, PathAccess},
     macos::{Injection, Payload},

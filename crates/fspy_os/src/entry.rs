@@ -1,16 +1,16 @@
 /// Defines the entry point (`_start`) of a Linux executable that doesn't use
 /// libc or `std`.
 ///
-/// Invoke it once, as `fspy_nostd::main!(run)`. `run` is called with the
+/// Invoke it once, as `fspy_os::main!(run)`. `run` is called with the
 /// arguments and environment, and must not return:
 ///
 /// ```text
 /// #![no_std]
 /// #![no_main]
 ///
-/// fspy_nostd::main!(run);
+/// fspy_os::main!(run);
 ///
-/// fn run(stack: fspy_nostd::env::InitialStack<'_>) -> ! {
+/// fn run(stack: fspy_os::env::InitialStack<'_>) -> ! {
 ///     // ...
 /// }
 /// ```
@@ -26,10 +26,10 @@
 /// `run` can't require `InitialStack<'static>`:
 ///
 /// ```compile_fail,E0308
-/// fn run(_: fspy_nostd::env::InitialStack<'static>) -> ! {
+/// fn run(_: fspy_os::env::InitialStack<'static>) -> ! {
 ///     loop {}
 /// }
-/// const _: for<'a> fn(fspy_nostd::env::InitialStack<'a>) -> ! = run;
+/// const _: for<'a> fn(fspy_os::env::InitialStack<'a>) -> ! = run;
 /// ```
 #[macro_export]
 macro_rules! main {
@@ -65,7 +65,7 @@ macro_rules! main {
             }
 
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-            compile_error!("fspy_nostd::main! supports only AArch64 and x86-64");
+            compile_error!("fspy_os::main! supports only AArch64 and x86-64");
         };
     };
 }
