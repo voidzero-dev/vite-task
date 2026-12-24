@@ -10,7 +10,7 @@ fspy_elf_loader = { workspace = true }
 fspy_exec = { workspace = true }
 fspy_nostd = { workspace = true }
 fspy_nostd_alloc = { workspace = true }
-fspy_shared = { workspace = true }
+fspy_protocol = { workspace = true }
 itoa = { workspace = true }
 linux-raw-sys = { workspace = true, features = ["errno", "general", "no_std"] }
 syscalls = { workspace = true }

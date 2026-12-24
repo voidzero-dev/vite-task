@@ -3,8 +3,8 @@ use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
 use fspy_nostd::{CWD, OwnedFd};
-use fspy_shared::{
-    ipc::{self, AccessSender, PathAccess},
+use fspy_protocol::{
+    access::{self, AccessSender, PathAccess},
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
@@ -68,7 +68,7 @@ impl SpyImpl {
         // this file: clearing its close-on-exec flag in the child only would
         // take a `pre_exec`, which makes std `fork` instead of `posix_spawn`.
         exec.resolve(
-            |path| sender.send(&PathAccess::Read(ipc::Path::from_bytes(path))),
+            |path| sender.send(&PathAccess::Read(access::Path::from_bytes(path))),
             // `Command::spawn` has already resolved the program against `PATH`.
             ExecResolveConfig::search_path_disabled()
                 .with_cwd(dir.as_ref().map_or(CWD, OwnedFd::as_fd)),

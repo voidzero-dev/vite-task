@@ -15,8 +15,8 @@ use fspy_detours_sys::{
 };
 use fspy_nostd::current_process;
 use fspy_nostd_alloc::query_process_image_name_in;
-use fspy_shared::{
-    ipc::{IpcStr, TrackingLoss},
+use fspy_protocol::{
+    access::{IpcStr, TrackingLoss},
     windows::PAYLOAD_ID,
 };
 use winapi::{

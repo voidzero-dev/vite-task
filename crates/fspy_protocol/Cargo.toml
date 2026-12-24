@@ -1,5 +1,5 @@
 [package]
-name = "fspy_shared"
+name = "fspy_protocol"
 version = "0.0.0"
 edition = "2024"
 license.workspace = true

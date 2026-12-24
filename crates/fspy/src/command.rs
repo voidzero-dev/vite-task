@@ -8,7 +8,7 @@ use std::{
 
 #[cfg(unix)]
 use fspy_exec::Exec;
-use fspy_shared::ipc::AccessSender;
+use fspy_protocol::access::AccessSender;
 use tokio::process::{Child, Command as TokioCommand};
 
 use crate::{

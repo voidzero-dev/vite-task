@@ -7,8 +7,8 @@ use file_actions::verify_file_actions_layout;
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
 use fspy_nostd::{CWD, OwnedFd};
-use fspy_shared::{
-    ipc::{self, AccessSender, PathAccess},
+use fspy_protocol::{
+    access::{self, AccessSender, PathAccess},
     macos::{Injection, Payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
@@ -85,7 +85,7 @@ impl SpyImpl {
                 &mut exec,
                 // `Command::spawn` has already resolved the program against `PATH`.
                 ExecResolveConfig::search_path_disabled().with_cwd(cwd),
-                |path| sender.send(&PathAccess::Read(ipc::Path::from_bytes(path))),
+                |path| sender.send(&PathAccess::Read(access::Path::from_bytes(path))),
             )
             .map_err(|error| {
                 SpawnError::OsSpawn(io::Error::from_raw_os_error(error.raw_os_error()))

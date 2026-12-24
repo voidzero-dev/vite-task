@@ -7,8 +7,8 @@ use std::{
 use fspy_detours_sys::DetourUpdateProcessWithDll;
 use fspy_nostd::BorrowedHandle;
 use fspy_nostd_alloc::query_process_image_name_in;
-use fspy_shared::{
-    ipc::{IpcStr, TrackingLoss},
+use fspy_protocol::{
+    access::{IpcStr, TrackingLoss},
     windows::unsupported_process_machine,
 };
 use winapi::{

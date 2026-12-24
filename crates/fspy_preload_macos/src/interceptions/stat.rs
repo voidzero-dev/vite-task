@@ -1,4 +1,4 @@
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use libc::{c_char, c_int, stat as stat_struct};
 
 use crate::{

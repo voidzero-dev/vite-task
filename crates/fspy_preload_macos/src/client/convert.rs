@@ -2,7 +2,7 @@ use std::alloc::Allocator;
 
 use fspy_nostd::{BorrowedFd, CWD};
 use fspy_nostd_alloc::fs::fd_path;
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use libc::{c_char, c_int};
 
 pub trait ToAbsolutePath {

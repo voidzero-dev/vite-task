@@ -83,7 +83,7 @@ Each page of the sparse backing file costs one fault the first time a process to
 
 | File        | Role                                                                                                          |
 | ----------- | ------------------------------------------------------------------------------------------------------------- |
-| `mod.rs`    | Public surface, and integration tests over a mocked region (`cargo miri test -p fspy_shared shm_io`).         |
+| `mod.rs`    | Public surface, and integration tests over a mocked region (`cargo miri test -p fspy_protocol shm_io`).       |
 | `writer.rs` | Claim a frame, fill it, finish it.                                                                            |
 | `reader.rs` | Seal the channel, then iterate committed frames, with the argument for why its borrows hold.                  |
 | `layout.rs` | What both sides share: the `repr(C)` shape, the descriptor format, the ordering contract, and `MappedLayout`. |

@@ -8,8 +8,8 @@ use fspy_elf_loader::sigsys::{self, Scratch, SyscallAction};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_nostd::{BorrowedFd, CStr, CWD, Error, Fat, Thin, fs::readlinkat};
 use fspy_nostd_alloc::{CString, pooled_bump, to_vec_in};
-use fspy_shared::{
-    ipc::AccessMode,
+use fspy_protocol::{
+    access::AccessMode,
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
 };
 use linux_raw_sys::{

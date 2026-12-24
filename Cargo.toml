@@ -89,8 +89,8 @@ fspy_exec = { path = "crates/fspy_exec" }
 fspy_ipc_str = { path = "crates/fspy_ipc_str" }
 fspy_preload_macos = { path = "crates/fspy_preload_macos", artifact = "cdylib" }
 fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdylib" }
+fspy_protocol = { path = "crates/fspy_protocol" }
 fspy_shm = { path = "crates/fspy_shm" }
-fspy_shared = { path = "crates/fspy_shared" }
 fspy_subprocess_test = { path = "crates/fspy_subprocess_test" }
 futures = "0.3.31"
 futures-util = "0.3.31"

@@ -1,5 +1,5 @@
-use fspy_shared::{
-    ipc::AccessMode,
+use fspy_protocol::{
+    access::AccessMode,
     probe::{PROBE_REPLY, is_probe_call},
 };
 use libc::{c_char, c_int};

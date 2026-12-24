@@ -6,8 +6,8 @@ use std::{alloc::Allocator, fmt::Debug, sync::OnceLock};
 
 use convert::{ToAbsolutePath, ToAccessMode};
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_shared::{
-    ipc::{AccessMode, AccessSender, Path},
+use fspy_protocol::{
+    access::{AccessMode, AccessSender, Path},
     macos::Injection,
 };
 
@@ -46,7 +46,7 @@ impl<'a> Client<'a> {
     ///
     /// Panics when the payload is missing, malformed, or cannot be decoded,
     /// and when the channel is there but cannot be attached to (see
-    /// [`ChannelConf::sender`](fspy_shared::ipc::channel::ChannelConf::sender)).
+    /// [`ChannelConf::sender`](fspy_protocol::channel::ChannelConf::sender)).
     pub fn from_env(
         envs: impl Iterator<Item = fspy_nostd::env::Entry>,
         allocator: impl Allocator + Clone + 'a,
@@ -60,7 +60,7 @@ impl<'a> Client<'a> {
 
     /// Whether the supervisor verified that this macOS version's
     /// `posix_spawn_file_actions_t` matches the XNU layout read by
-    /// [`fspy_shared::macos::chdir_actions`].
+    /// [`fspy_protocol::macos::chdir_actions`].
     #[must_use]
     pub const fn spawn_file_actions_layout_verified(&self) -> bool {
         self.injection.spawn_file_actions_layout_verified()

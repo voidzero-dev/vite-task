@@ -7,7 +7,7 @@
 //! rename needs no record, and neither does the target of a symlink, which
 //! is stored as text, not accessed.
 
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use libc::{c_char, c_int, mode_t};
 
 use crate::{

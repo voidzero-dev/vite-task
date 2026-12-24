@@ -5,7 +5,7 @@ use core::{alloc::Allocator, ptr::with_exposed_provenance};
 
 use fspy_nostd::{BorrowedFd, CStr, Thin};
 use fspy_nostd_alloc::pooled_bump;
-use fspy_shared::ipc::{AccessMode, Path};
+use fspy_protocol::access::{AccessMode, Path};
 #[cfg(target_arch = "x86_64")]
 use linux_raw_sys::general::AT_FDCWD;
 use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, open_how};

@@ -6,9 +6,10 @@
 #[cfg(not(windows))]
 extern crate alloc;
 
+pub mod access;
+pub mod channel;
 #[cfg(not(windows))]
 mod codec;
-pub mod ipc;
 #[cfg(any(target_os = "linux", target_os = "none"))]
 pub mod linux;
 #[cfg(target_os = "macos")]

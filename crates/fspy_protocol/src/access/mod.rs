@@ -1,5 +1,8 @@
-pub mod channel;
+//! What a traced process reports: the accesses it made, and why some may be
+//! missing.
+
 mod path;
+
 #[cfg(not(target_os = "none"))]
 use core::alloc::Allocator;
 use core::iter;
@@ -7,6 +10,8 @@ use core::iter;
 pub use fspy_ipc_str::IpcStr;
 pub use path::Path;
 use wincode::{SchemaRead, SchemaWrite};
+
+use crate::channel;
 
 /// Structured reason a traced process could not record everything it went on
 /// to do.
