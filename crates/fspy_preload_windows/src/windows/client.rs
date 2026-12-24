@@ -1,8 +1,8 @@
 use std::{alloc::Allocator, cell::UnsafeCell, ffi::CStr, mem::MaybeUninit};
 
 use fspy_detours_sys::DetourCopyPayloadToProcess;
-use fspy_shared::{
-    ipc::{AccessSender, PathAccess, TrackingLoss},
+use fspy_protocol::{
+    access::{AccessSender, PathAccess, TrackingLoss},
     windows::{PAYLOAD_ID, Payload},
 };
 use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
@@ -10,40 +10,30 @@ use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
 pub struct Client<'a> {
     payload: Payload<'a>,
     payload_bytes: &'a [u8],
-    ipc_sender: Option<AccessSender>,
+    ipc_sender: AccessSender,
 }
 
 impl<'a> Client<'a> {
     pub fn from_payload_bytes(payload_bytes: &'a [u8], allocator: impl Allocator) -> Self {
         let payload: Payload<'a> = wincode::deserialize_exact(payload_bytes).unwrap();
-
-        // `None` when the channel is already closed — because the root target
-        // exited, the channel overflowed, or an earlier process aborted
-        // tracking. Nothing is said about it: a detours DLL writing to the
-        // traced process's stderr corrupts whatever that process is printing.
         let ipc_sender = payload.channel_conf.sender(allocator);
 
         Self { payload, payload_bytes, ipc_sender }
     }
 
     pub fn send(&self, access: PathAccess<'_>) {
-        let Some(sender) = &self.ipc_sender else {
-            return;
-        };
         // The intercepted call proceeds whether or not the record could be
         // sent; a detours DLL can never panic its host.
-        sender.send(&access);
+        self.ipc_sender.send(&access);
     }
 
     /// Marks the run's trace incomplete with a structured loss reason, so the
     /// receiver treats it as untracked and the runner does not cache it. Call
     /// it before performing an operation that tracking cannot record (such as
     /// resuming an untracked cross-architecture child process). It does nothing
-    /// when this client has no channel sender.
+    /// when the channel is already closed.
     pub fn report_loss(&self, loss: TrackingLoss<'_>) {
-        if let Some(sender) = &self.ipc_sender {
-            sender.report_loss(&loss);
-        }
+        self.ipc_sender.report_loss(&loss);
     }
 
     pub unsafe fn prepare_child_process(&self, child_handle: HANDLE) -> BOOL {

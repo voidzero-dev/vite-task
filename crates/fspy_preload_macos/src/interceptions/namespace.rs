@@ -7,7 +7,7 @@
 //! rename needs no record, and neither does the target of a symlink, which
 //! is stored as text, not accessed.
 
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use libc::{c_char, c_int, mode_t};
 
 use crate::{
@@ -17,15 +17,15 @@ use crate::{
 
 intercept!(mkdir: unsafe extern "C" fn(path: *const c_char, mode: mode_t) -> c_int);
 unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
-    // SAFETY: path is a valid C string pointer provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(path.cast()), AccessMode::Mkdir) };
+    // SAFETY: path is null or a valid C string pointer provided by the caller of the interposed function
+    unsafe { handle_open(fspy_os::CStr::try_from_ptr(path.cast()), AccessMode::Mkdir) };
     // SAFETY: calling the original libc mkdir() with the same arguments forwarded from the interposed function
     unsafe { mkdir::original()(path, mode) }
 }
 
 intercept!(mkdirat: unsafe extern "C" fn(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int);
 unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
-    // SAFETY: dirfd is -1 or a valid file descriptor, and path is a valid C string, provided by the caller of the interposed function
+    // SAFETY: dirfd is -1 or a valid file descriptor, and path is null or a valid C string, provided by the caller of the interposed function
     unsafe { handle_open(PathAt::borrow_raw(dirfd, path), AccessMode::Mkdir) };
     // SAFETY: calling the original libc mkdirat() with the same arguments forwarded from the interposed function
     unsafe { mkdirat::original()(dirfd, path, mode) }
@@ -33,8 +33,8 @@ unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t) ->
 
 intercept!(rename: unsafe extern "C" fn(old: *const c_char, new: *const c_char) -> c_int);
 unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int {
-    // SAFETY: new is a valid C string pointer provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(new.cast()), AccessMode::RenameTarget) };
+    // SAFETY: new is null or a valid C string pointer provided by the caller of the interposed function
+    unsafe { handle_open(fspy_os::CStr::try_from_ptr(new.cast()), AccessMode::RenameTarget) };
     // SAFETY: calling the original libc rename() with the same arguments forwarded from the interposed function
     unsafe { rename::original()(old, new) }
 }
@@ -46,7 +46,7 @@ unsafe extern "C" fn renameat(
     newdirfd: c_int,
     new: *const c_char,
 ) -> c_int {
-    // SAFETY: newdirfd is -1 or a valid file descriptor, and new is a valid C string, provided by the caller of the interposed function
+    // SAFETY: newdirfd is -1 or a valid file descriptor, and new is null or a valid C string, provided by the caller of the interposed function
     unsafe { handle_open(PathAt::borrow_raw(newdirfd, new), AccessMode::RenameTarget) };
     // SAFETY: calling the original libc renameat() with the same arguments forwarded from the interposed function
     unsafe { renameat::original()(olddirfd, old, newdirfd, new) }
@@ -60,8 +60,8 @@ unsafe extern "C" fn renamex_np(
     new: *const c_char,
     flags: libc::c_uint,
 ) -> c_int {
-    // SAFETY: new is a valid C string pointer provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(new.cast()), AccessMode::RenameTarget) };
+    // SAFETY: new is null or a valid C string pointer provided by the caller of the interposed function
+    unsafe { handle_open(fspy_os::CStr::try_from_ptr(new.cast()), AccessMode::RenameTarget) };
     // SAFETY: calling the original libc renamex_np() with the same arguments forwarded from the interposed function
     unsafe { renamex_np::original()(old, new, flags) }
 }
@@ -76,7 +76,7 @@ unsafe extern "C" fn renameatx_np(
     new: *const c_char,
     flags: libc::c_uint,
 ) -> c_int {
-    // SAFETY: newdirfd is -1 or a valid file descriptor, and new is a valid C string, provided by the caller of the interposed function
+    // SAFETY: newdirfd is -1 or a valid file descriptor, and new is null or a valid C string, provided by the caller of the interposed function
     unsafe { handle_open(PathAt::borrow_raw(newdirfd, new), AccessMode::RenameTarget) };
     // SAFETY: calling the original libc renameatx_np() with the same arguments forwarded from the interposed function
     unsafe { renameatx_np::original()(olddirfd, old, newdirfd, new, flags) }
@@ -84,8 +84,8 @@ unsafe extern "C" fn renameatx_np(
 
 intercept!(link: unsafe extern "C" fn(old: *const c_char, new: *const c_char) -> c_int);
 unsafe extern "C" fn link(old: *const c_char, new: *const c_char) -> c_int {
-    // SAFETY: new is a valid C string pointer provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(new.cast()), AccessMode::Write) };
+    // SAFETY: new is null or a valid C string pointer provided by the caller of the interposed function
+    unsafe { handle_open(fspy_os::CStr::try_from_ptr(new.cast()), AccessMode::Write) };
     // SAFETY: calling the original libc link() with the same arguments forwarded from the interposed function
     unsafe { link::original()(old, new) }
 }
@@ -98,7 +98,7 @@ unsafe extern "C" fn linkat(
     new: *const c_char,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: newdirfd is -1 or a valid file descriptor, and new is a valid C string, provided by the caller of the interposed function
+    // SAFETY: newdirfd is -1 or a valid file descriptor, and new is null or a valid C string, provided by the caller of the interposed function
     unsafe { handle_open(PathAt::borrow_raw(newdirfd, new), AccessMode::Write) };
     // SAFETY: calling the original libc linkat() with the same arguments forwarded from the interposed function
     unsafe { linkat::original()(olddirfd, old, newdirfd, new, flags) }
@@ -106,8 +106,8 @@ unsafe extern "C" fn linkat(
 
 intercept!(symlink: unsafe extern "C" fn(target: *const c_char, link: *const c_char) -> c_int);
 unsafe extern "C" fn symlink(target: *const c_char, link: *const c_char) -> c_int {
-    // SAFETY: link is a valid C string pointer provided by the caller of the interposed function
-    unsafe { handle_open(fspy_nostd::CStr::from_ptr(link.cast()), AccessMode::Write) };
+    // SAFETY: link is null or a valid C string pointer provided by the caller of the interposed function
+    unsafe { handle_open(fspy_os::CStr::try_from_ptr(link.cast()), AccessMode::Write) };
     // SAFETY: calling the original libc symlink() with the same arguments forwarded from the interposed function
     unsafe { symlink::original()(target, link) }
 }
@@ -118,7 +118,7 @@ unsafe extern "C" fn symlinkat(
     newdirfd: c_int,
     link: *const c_char,
 ) -> c_int {
-    // SAFETY: newdirfd is -1 or a valid file descriptor, and link is a valid C string, provided by the caller of the interposed function
+    // SAFETY: newdirfd is -1 or a valid file descriptor, and link is null or a valid C string, provided by the caller of the interposed function
     unsafe { handle_open(PathAt::borrow_raw(newdirfd, link), AccessMode::Write) };
     // SAFETY: calling the original libc symlinkat() with the same arguments forwarded from the interposed function
     unsafe { symlinkat::original()(target, newdirfd, link) }

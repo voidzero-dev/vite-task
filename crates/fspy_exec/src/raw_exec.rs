@@ -5,7 +5,7 @@ use core::{
     ptr::null,
 };
 
-use fspy_nostd_alloc::to_vec_in;
+use fspy_os::to_vec_in;
 
 use crate::exec::Exec;
 
@@ -22,6 +22,9 @@ impl RawExec {
         allocator: A,
         mut map_fn: impl FnMut(&[u8]) -> T,
     ) -> Vec<T, A> {
+        if strs.is_null() {
+            return Vec::new_in(allocator);
+        }
         let mut count = 0usize;
         let mut cur_str = strs;
         // SAFETY: cur_str points into a valid null-terminated array of C
@@ -60,18 +63,19 @@ impl RawExec {
         ptrs.leak().as_ptr()
     }
 
-    /// Copies the raw exec arguments into `allocator`.
+    /// Copies the raw exec arguments into `allocator`. A null `argv` or `envp`
+    /// is empty, as the Linux and macOS kernels take it.
     ///
     /// # Safety
     ///
     /// `prog` must point to a valid C string. `argv` and `envp` must each
-    /// point to a readable, null-terminated array of valid C string pointers.
+    /// be null or point to a readable, null-terminated array of valid C string pointers.
     pub unsafe fn to_exec<A: Allocator + Clone>(self, allocator: A) -> Exec<A> {
         // SAFETY: self.prog is a non-null pointer to a valid null-terminated C
         // string, as guaranteed by the libc exec calling convention.
         let program = to_vec_in(unsafe { CStr::from_ptr(self.prog) }.to_bytes(), allocator.clone());
 
-        // SAFETY: self.argv is a valid null-terminated array of C string
+        // SAFETY: self.argv is null or a valid null-terminated array of C string
         // pointers, as guaranteed by the libc exec calling convention.
         let args = unsafe {
             Self::collect_c_str_array(self.argv, allocator.clone(), |arg| {
@@ -79,7 +83,7 @@ impl RawExec {
             })
         };
 
-        // SAFETY: self.envp is a valid null-terminated array of C string
+        // SAFETY: self.envp is null or a valid null-terminated array of C string
         // pointers, as guaranteed by the libc exec calling convention.
         let envs = unsafe {
             Self::collect_c_str_array(self.envp, allocator.clone(), |env| {

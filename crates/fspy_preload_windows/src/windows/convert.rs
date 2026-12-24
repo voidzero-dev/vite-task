@@ -1,11 +1,11 @@
 use std::fmt::Debug;
 
-use fspy_nostd::{BorrowedHandle, Error, Fat, WideCStr};
-use fspy_nostd_alloc::{
+use fspy_os::{
+    BorrowedHandle, Error, Fat, WideCStr,
     fs::{combine_paths_in, get_final_path_name_in},
     pooled_bump,
 };
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use widestring::U16Str;
 use winapi::{
     shared::ntdef::{HANDLE, POBJECT_ATTRIBUTES},

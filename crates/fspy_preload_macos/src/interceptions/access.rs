@@ -1,5 +1,7 @@
-use fspy_shared::ipc::AccessMode;
-use fspy_shared_unix::probe::{PROBE_REPLY, is_probe_call};
+use fspy_protocol::{
+    access::AccessMode,
+    probe::{PROBE_REPLY, is_probe_call},
+};
 use libc::{c_char, c_int};
 
 use crate::{
@@ -9,9 +11,9 @@ use crate::{
 
 intercept!(access(64): unsafe extern "C" fn(pathname: *const c_char, mode: c_int) -> c_int);
 unsafe extern "C" fn access(pathname: *const c_char, mode: c_int) -> c_int {
-    // SAFETY: pathname is a valid C string pointer provided by the caller of the interposed function
+    // SAFETY: pathname is null or a valid C string pointer provided by the caller of the interposed function
     unsafe {
-        handle_open(fspy_nostd::CStr::from_ptr(pathname.cast()), AccessMode::Read);
+        handle_open(fspy_os::CStr::try_from_ptr(pathname.cast()), AccessMode::Read);
     }
     // SAFETY: calling the original libc access() with the same arguments forwarded from the interposed function
     unsafe { access::original()(pathname, mode) }
@@ -27,7 +29,7 @@ unsafe extern "C" fn faccessat(
     if is_probe_call(dirfd, mode, flags) {
         return PROBE_REPLY;
     }
-    // SAFETY: dirfd is -1 or a valid file descriptor, and pathname is a valid C string, provided by the caller of the interposed function
+    // SAFETY: dirfd is -1 or a valid file descriptor, and pathname is null or a valid C string, provided by the caller of the interposed function
     unsafe {
         handle_open(PathAt::borrow_raw(dirfd, pathname), AccessMode::Read);
     }

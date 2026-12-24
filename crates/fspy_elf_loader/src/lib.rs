@@ -1,18 +1,6 @@
-//! Load a Linux ELF executable inside an existing process.
-//!
-//! For a dynamic executable, the kernel maps the executable and its ELF
-//! interpreter, writes startup data onto a new stack, and enters the
-//! interpreter. The interpreter (such as `ld-linux`) loads shared libraries,
-//! fixes addresses through relocations, and enters the executable's startup
-//! code. That startup code eventually calls the application's `main`.
-//!
-//! For a static executable there is no `PT_INTERP`. The kernel maps only the
-//! executable and enters its `e_entry`. `AT_BASE` is 0. Static-PIE images are
-//! `ET_DYN` without an interpreter; their CRT applies `RELATIVE` relocations.
-//!
-//! We implement the mapping, stack, and entry steps after the kernel has
-//! already executed our freestanding loader. We leave its mappings and signal
-//! handlers in place. Calling another kernel exec here would discard them.
+//! Internal to [`fspy`](https://docs.rs/fspy). Its API can change in any
+//! release, so don't depend on it directly.
+#![doc(hidden)]
 #![cfg(any(target_os = "linux", target_os = "none"))]
 #![no_std]
 
@@ -23,7 +11,7 @@ extern crate std;
 
 use core::alloc::Allocator;
 
-use fspy_nostd::{CStr, OwnedFd, Thin, env::AuxEntry};
+use fspy_os::{CStr, OwnedFd, Thin, env::AuxEntry};
 use linux_raw_sys::auxvec::AT_PAGESZ;
 
 mod headers;
@@ -36,6 +24,21 @@ mod stack;
 pub use headers::Elf;
 
 /// Loads an ELF executable into the current process and enters it.
+///
+/// For a dynamic executable, the kernel maps the executable and its ELF
+/// interpreter, writes startup data onto a new stack, and enters the
+/// interpreter. The interpreter (such as `ld-linux`) loads shared libraries,
+/// fixes addresses through relocations, and enters the executable's startup
+/// code. That startup code eventually calls the application's `main`.
+///
+/// For a static executable there is no `PT_INTERP`. The kernel maps only the
+/// executable and enters its `e_entry`. `AT_BASE` is 0. Static-PIE images are
+/// `ET_DYN` without an interpreter; their CRT applies `RELATIVE` relocations.
+///
+/// This implements the mapping, stack, and entry steps after the kernel has
+/// already executed our freestanding loader. It leaves the loader's mappings
+/// and signal handlers in place. Calling another kernel exec here would
+/// discard them.
 ///
 /// Takes ownership of a private executable descriptor and closes it after
 /// mapping. Reads its headers with [`Elf::read`], which callers use to check
@@ -107,11 +110,11 @@ pub unsafe fn exec_elf<'a, A: Allocator + Clone>(
     // dynamic linking and libc startup to the program's own interpreter.
     // Static and static-PIE images omit it; the executable is the startup image.
     let interpreter = executable.interpreter().map(|path| {
-        let fd = fspy_nostd::fs::openat(
-            fspy_nostd::CWD,
+        let fd = fspy_os::fs::openat(
+            fspy_os::CWD,
             path,
-            fspy_nostd::fs::OFlags::RDONLY | fspy_nostd::fs::OFlags::CLOEXEC,
-            fspy_nostd::fs::Mode::empty(),
+            fspy_os::fs::OFlags::RDONLY | fspy_os::fs::OFlags::CLOEXEC,
+            fspy_os::fs::Mode::empty(),
         )
         .expect("cannot open ELF interpreter");
         let file = image::File::new(fd, allocator);

@@ -1,6 +1,9 @@
 use std::{ffi::OsString, fmt, path::PathBuf};
 
+use fspy_protocol::access::{IpcStr, TrackingLoss};
+
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum SpawnError {
     /// No executable named by the command's program was found: on its
     /// `PATH`, or in its working directory when the name has a path
@@ -16,8 +19,9 @@ pub enum SpawnError {
     #[error("failed to create IPC channel: {0}")]
     ChannelCreation(std::io::Error),
 
-    /// On unix systems, the injection happens before the spawn actually occurs on.
-    /// On Windows, the injection happens after the spawn but before resuming the process.
+    /// The program was started but could not be prepared for tracking, so it
+    /// was killed before it ran. Only on Windows, where fspy injects into the
+    /// started process.
     #[error("failed to prepare the command for injection: {0}")]
     Injection(std::io::Error),
 
@@ -50,6 +54,7 @@ const fn process_architecture_name(machine: u16) -> Option<&'static str> {
 /// access, caching above all, which has to treat the run as untracked
 /// rather than as having touched only the paths that fit.
 #[derive(thiserror::Error, Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum TrackingIncomplete {
     /// The shared-memory tracking channel ran out of capacity (buffer space,
     /// descriptor slots, or the single-record length limit).
@@ -70,6 +75,15 @@ pub enum TrackingIncomplete {
     /// process), so it ran untracked.
     #[error("{}", UnsupportedArchDisplay(.program.as_deref(), *.machine))]
     UnsupportedProcessArchitecture { program: Option<PathBuf>, machine: u16 },
+
+    /// The hooks that record file accesses could not be installed in a
+    /// Windows process, so it ran untracked.
+    #[error(
+        "could not install tracking hooks in `{}`: {}",
+        .program.as_deref().unwrap_or_else(|| std::path::Path::new("<unknown>")).display(),
+        std::io::Error::from_raw_os_error(*.error)
+    )]
+    HookInstallFailed { program: Option<PathBuf>, error: i32 },
 }
 
 struct UnsupportedArchDisplay<'a>(Option<&'a std::path::Path>, u16);
@@ -96,21 +110,21 @@ impl fmt::Display for UnsupportedArchDisplay<'_> {
     }
 }
 
-impl From<fspy_shared::ipc::TrackingLoss<'_>> for TrackingIncomplete {
-    fn from(loss: fspy_shared::ipc::TrackingLoss<'_>) -> Self {
+impl TrackingIncomplete {
+    /// What a traced process reported, for the caller of `fspy`.
+    pub(crate) fn from_loss(loss: TrackingLoss<'_>) -> Self {
+        let to_path = |path: &IpcStr| PathBuf::from(path.to_cow_os_str().into_owned());
         match loss {
-            fspy_shared::ipc::TrackingLoss::SeccompInstallFailed { program, errno } => {
-                Self::SeccompInstallFailed {
-                    program: PathBuf::from(program.to_cow_os_str().into_owned()),
-                    errno,
-                }
+            TrackingLoss::SeccompInstallFailed { program, errno } => {
+                Self::SeccompInstallFailed { program: to_path(program), errno }
             }
-            fspy_shared::ipc::TrackingLoss::UnsupportedProcessArchitecture { program, machine } => {
-                Self::UnsupportedProcessArchitecture {
-                    program: program.map(|p| PathBuf::from(p.to_cow_os_str().into_owned())),
-                    machine,
-                }
+            TrackingLoss::UnsupportedProcessArchitecture { program, machine } => {
+                Self::UnsupportedProcessArchitecture { program: program.map(to_path), machine }
             }
+            TrackingLoss::HookInstallFailed { program, error } => Self::HookInstallFailed {
+                program: program.map(to_path),
+                error: error.cast_signed(),
+            },
         }
     }
 }

@@ -3,11 +3,12 @@ name = "fspy_exec"
 edition = "2024"
 license.workspace = true
 publish = false
+readme.workspace = true
+exclude = ["/README.md"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "none"))'.dependencies]
 bstr = { workspace = true }
-fspy_nostd = { workspace = true }
-fspy_nostd_alloc = { workspace = true }
+fspy_os = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
 fspy_elf_loader = { workspace = true }

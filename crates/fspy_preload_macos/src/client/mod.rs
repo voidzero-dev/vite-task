@@ -1,0 +1,170 @@
+//! Reports the file accesses of this process to the fspy supervisor.
+
+pub mod convert;
+
+use std::{alloc::Allocator, fmt::Debug, sync::OnceLock};
+
+use convert::{ToAbsolutePath, ToAccessMode};
+use fspy_exec::{ExecResolveConfig, RawExec};
+use fspy_protocol::{
+    access::{AccessMode, AccessSender, Path},
+    macos::Injection,
+};
+
+pub struct Client<'a> {
+    injection: Injection<'a>,
+    sender: AccessSender,
+}
+
+// Seals the view-only design: the client holds views of leaked memory and
+// the sender, never an allocator. A retained allocator handle is
+// interior-mutable and would fail this assertion. (`Sender`'s own manual
+// `Send`/`Sync` impls are the one audited exception the check trusts.)
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Client<'static>>();
+};
+
+impl Debug for Client<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client").finish()
+    }
+}
+
+impl<'a> Client<'a> {
+    /// Constructs a client from the injection in the process environment,
+    /// leaking the injection's storage into `allocator`.
+    ///
+    /// The sender's temporary path decode also comes from `allocator` and
+    /// drops before this returns; a bump allocator gets that space back,
+    /// since the block is its most recent allocation. `A: 'a` bounds the
+    /// client's lifetime — a `'static` allocator yields a `Client<'static>`
+    /// with no further ceremony — and the client never retains the
+    /// allocator itself (see the `Send + Sync` assertion above).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the payload is missing, malformed, or cannot be decoded,
+    /// and when the channel is there but cannot be attached to (see
+    /// [`ChannelConf::sender`](fspy_protocol::channel::ChannelConf::sender)).
+    pub fn from_env(
+        envs: impl Iterator<Item = fspy_os::env::Entry>,
+        allocator: impl Allocator + Clone + 'a,
+    ) -> Self {
+        let injection =
+            Injection::from_env(envs, allocator.clone()).unwrap_or_else(|error| panic!("{error}"));
+        let sender = injection.channel().sender(allocator);
+
+        Self { injection, sender }
+    }
+
+    /// Whether the supervisor verified that this macOS version's
+    /// `posix_spawn_file_actions_t` matches the XNU layout read by
+    /// [`fspy_protocol::macos::chdir_actions`].
+    #[must_use]
+    pub const fn spawn_file_actions_layout_verified(&self) -> bool {
+        self.injection.spawn_file_actions_layout_verified()
+    }
+
+    fn send(&self, mode: AccessMode, path: &[u8]) {
+        if path.starts_with(b"/dev/") {
+            return;
+        }
+        // The interception proceeds whether or not the record could be
+        // sent — a preload library can never panic its host process.
+        self.sender.send(&mode.with_path(Path::from_bytes(path)));
+    }
+
+    /// Resolves and reports an exec, returning the transformed arguments to
+    /// forward.
+    ///
+    /// # Safety
+    ///
+    /// `raw_exec` must contain the valid C strings and pointer arrays required
+    /// by [`RawExec::to_exec`]. The returned `RawExec` points into
+    /// `allocator`, and must not be used after `allocator` is dropped.
+    ///
+    /// # Errors
+    ///
+    /// See [`Injection::prepare_exec`].
+    pub unsafe fn handle_exec<A: Allocator>(
+        &self,
+        config: ExecResolveConfig,
+        raw_exec: RawExec,
+        allocator: &A,
+    ) -> fspy_os::Result<RawExec> {
+        // SAFETY: raw_exec contains valid pointers to C strings and
+        // null-terminated arrays, as provided by the caller.
+        let mut exec = unsafe { raw_exec.to_exec(allocator) };
+        self.injection.prepare_exec(&mut exec, config, |path| {
+            self.send(AccessMode::Read, path);
+        })?;
+        Ok(RawExec::from_exec(exec))
+    }
+
+    /// Reports one intercepted file access.
+    ///
+    /// A path that has no absolute form is not reported: a null one, a
+    /// relative one at an invalid descriptor, or one relative to a directory
+    /// whose own path can't be read. The caller forwards the call either way.
+    pub fn handle_open(
+        &self,
+        path: impl ToAbsolutePath,
+        mode: impl ToAccessMode,
+        allocator: impl Allocator,
+    ) {
+        if let Some(path) = path.to_absolute_path(&allocator) {
+            self.send(mode.to_access_mode(), path.as_units());
+        }
+    }
+}
+
+static CLIENT: OnceLock<Client<'static>> = OnceLock::new();
+
+pub fn global_client() -> Option<&'static Client<'static>> {
+    CLIENT.get()
+}
+
+// The handler needs no re-entry guard: dyld never applies `__interpose`
+// tuples to the interposing image's own bindings, the same exemption every
+// `original()` forward relies on.
+pub fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
+    if let Some(client) = global_client() {
+        preserve_errno(|| client.handle_open(path, mode, fspy_os::pooled_bump()));
+    }
+}
+
+/// Runs `f` and puts `errno` back to what it was.
+///
+/// A successful call leaves `errno` alone, and some callers rely on it: after
+/// `readdir` returns null, a changed `errno` means an error rather than the
+/// end of the directory.
+pub fn preserve_errno<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: `__error` returns a valid pointer to the calling thread's errno
+    let errno = unsafe { libc::__error() };
+    // SAFETY: as above
+    let saved = unsafe { errno.read() };
+    let result = f();
+    // SAFETY: as above, and `f` ran on this same thread
+    unsafe { errno.write(saved) };
+    result
+}
+
+// The process running this library's own unit tests is not a tracked one.
+#[cfg_attr(not(test), ctor::ctor(unsafe))]
+#[cfg_attr(test, expect(dead_code, reason = "runs only in tracked processes"))]
+fn init_client() {
+    // The attach's storage: one page-backed bump housed in a static, so
+    // its borrow is 'static by construction and the client comes out as
+    // Client<'static> with no lifetime promotion anywhere. The bump is not
+    // Sync, so this handle cannot be stored globally by any safe code, and
+    // the Send/Sync assertion on Client proves the client keeps no handle.
+    static BUMP: static_cell::StaticCell<fspy_os::PageBump> = static_cell::StaticCell::new();
+
+    // SAFETY: the ctor only reads the process environment while constructing
+    // the client and does not retain borrowed environment views.
+    let current = unsafe { fspy_os::env::current() }.unwrap();
+    let bump: &'static fspy_os::PageBump = BUMP.init(fspy_os::page_bump());
+    let client = Client::from_env(current.envs(), bump);
+    CLIENT.set(client).unwrap();
+}
