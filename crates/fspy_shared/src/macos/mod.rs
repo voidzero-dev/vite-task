@@ -9,7 +9,9 @@
 mod env;
 mod file_actions;
 
-use std::{alloc::Allocator, ffi::OsStr, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    alloc::Allocator, ffi::OsStr, fmt, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path,
+};
 
 use env::{append_path_env, ensure_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
@@ -65,6 +67,15 @@ pub enum FromEnvError {
     Missing,
     /// The environment's payload can't be decoded.
     Invalid,
+}
+
+impl fmt::Display for FromEnvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "Environment variable 'FSPY_PAYLOAD' not found",
+            Self::Invalid => "Environment variable 'FSPY_PAYLOAD' is invalid",
+        })
+    }
 }
 
 impl<'a> Injection<'a> {
