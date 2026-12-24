@@ -1540,19 +1540,6 @@ name = "fspy_benchmark_target"
 version = "0.0.0"
 
 [[package]]
-name = "fspy_client_unix"
-version = "0.0.0"
-dependencies = [
- "fspy_exec",
- "fspy_nostd",
- "fspy_nostd_alloc",
- "fspy_shared",
- "fspy_shared_unix",
- "libc",
- "nix 0.32.0",
-]
-
-[[package]]
 name = "fspy_detours_sys"
 version = "0.0.0"
 dependencies = [
@@ -1676,13 +1663,13 @@ name = "fspy_preload_macos"
 version = "0.0.0"
 dependencies = [
  "ctor",
- "fspy_client_unix",
  "fspy_exec",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_shared",
  "fspy_shared_unix",
  "libc",
+ "nix 0.32.0",
  "static_cell",
  "tempfile",
 ]
