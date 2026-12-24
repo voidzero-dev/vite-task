@@ -392,10 +392,16 @@ mod tests {
             std::os::unix::fs::symlink(target, link.as_path()).unwrap();
         }
         #[cfg(windows)]
-        if directory {
-            std::os::windows::fs::symlink_dir(target, link.as_path()).unwrap();
-        } else {
-            std::os::windows::fs::symlink_file(target, link.as_path()).unwrap();
+        {
+            use cow_utils::CowUtils as _;
+
+            // Windows does not resolve a link target with `/` separators.
+            let target = target.cow_replace("/", "\\");
+            if directory {
+                std::os::windows::fs::symlink_dir(&*target, link.as_path()).unwrap();
+            } else {
+                std::os::windows::fs::symlink_file(&*target, link.as_path()).unwrap();
+            }
         }
     }
 
