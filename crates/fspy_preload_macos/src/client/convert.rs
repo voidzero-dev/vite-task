@@ -1,46 +1,18 @@
 use std::alloc::Allocator;
 
 use fspy_nostd::{BorrowedFd, CWD};
+use fspy_nostd_alloc::fs::fd_path;
 use fspy_shared::ipc::AccessMode;
 use libc::{c_char, c_int};
-
-fn get_fd_path<A: Allocator>(allocator: A, fd: BorrowedFd<'_>) -> nix::Result<Option<Vec<u8, A>>> {
-    if fd.as_raw_fd() == CWD.as_raw_fd() {
-        let path = fspy_nostd_alloc::fs::getcwd(allocator)
-            .map_err(|errno| nix::errno::Errno::from_raw(errno.raw_os_error()))?
-            .into_units();
-        return Ok(Some(path));
-    }
-
-    match fspy_nostd_alloc::fs::fcntl_getpath(allocator, fd) {
-        Ok(path) => {
-            // `F_GETPATH` does not return a length. Count at this caller before
-            // converting its allocation into the returned path.
-            Ok(Some(path.count().into_units()))
-        }
-        Err(fspy_nostd::Error::BADF | fspy_nostd::Error::NOENT) => Ok(None),
-        Err(errno) => Err(nix::errno::Errno::from_raw(errno.raw_os_error())),
-    }
-}
 
 pub trait ToAbsolutePath {
     /// Resolves this argument to an absolute path allocated in `allocator`,
     /// or borrowed from the argument itself when it is already absolute.
-    ///
-    /// The result is a C string so that callers forwarding it to an exec —
-    /// which needs a terminator — cannot be handed unterminated bytes;
-    /// [`as_units`] gives the path without the NUL.
-    ///
-    /// [`as_units`]: fspy_nostd::CStr::as_units
-    ///
-    /// # Errors
-    ///
-    /// Returns the error reported while resolving a descriptor or the current
-    /// working directory.
+    /// `None` if it has no absolute path that can be read.
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> nix::Result<Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>>
+    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
     where
         Self: 'a;
 }
@@ -49,18 +21,16 @@ impl ToAbsolutePath for BorrowedFd<'_> {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> nix::Result<Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>>
+    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
     where
         Self: 'a,
     {
-        let Some(mut path) = get_fd_path(allocator, self)? else {
-            return Ok(None);
-        };
+        let mut path = fd_path(allocator, self).ok()?;
         path.push(0);
         // SAFETY: a resolved descriptor path carries no interior NUL, and
         // exactly one was appended above. The storage stays in `allocator`
         // until it is dropped, which for a per-call arena ends the call.
-        Ok(Some(unsafe { fspy_nostd::CStr::from_units_with_nul_unchecked(path.leak()) }))
+        Some(unsafe { fspy_nostd::CStr::from_units_with_nul_unchecked(path.leak()) })
     }
 }
 
@@ -68,11 +38,11 @@ impl<T: ToAbsolutePath> ToAbsolutePath for Option<T> {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> nix::Result<Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>>
+    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
     where
         Self: 'a,
     {
-        self.map_or(Ok(None), |path| path.to_absolute_path(allocator))
+        self.and_then(|path| path.to_absolute_path(allocator))
     }
 }
 
@@ -108,27 +78,19 @@ impl ToAbsolutePath for PathAt<'_, '_> {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> nix::Result<Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>>
+    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
     where
         Self: 'a,
     {
-        let Some(pathname) = self.1 else {
-            return Ok(None);
-        };
-        let counted = pathname.count();
+        let counted = self.1?.count();
         let pathname = counted.as_units();
 
         if pathname.starts_with(b"/") {
             // Already absolute, and already NUL-terminated by the caller.
-            Ok(Some(counted))
+            Some(counted)
         } else {
             // A relative pathname at `-1` accesses nothing: the call fails.
-            let Some(dirfd) = self.0 else {
-                return Ok(None);
-            };
-            let Some(mut base) = get_fd_path(allocator, dirfd)? else {
-                return Ok(None);
-            };
+            let mut base = fd_path(allocator, self.0?).ok()?;
             if !pathname.is_empty() {
                 if !base.ends_with(b"/") {
                     base.push(b'/');
@@ -140,7 +102,7 @@ impl ToAbsolutePath for PathAt<'_, '_> {
             // interior NUL — both come from C strings or the kernel — and
             // exactly one was appended above. The storage stays in
             // `allocator` until it is dropped.
-            Ok(Some(unsafe { fspy_nostd::CStr::from_units_with_nul_unchecked(base.leak()) }))
+            Some(unsafe { fspy_nostd::CStr::from_units_with_nul_unchecked(base.leak()) })
         }
     }
 }
@@ -149,7 +111,7 @@ impl ToAbsolutePath for fspy_nostd::CStr<'_, fspy_nostd::Thin> {
     fn to_absolute_path<'a, A: Allocator>(
         self,
         allocator: &'a A,
-    ) -> nix::Result<Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>>
+    ) -> Option<fspy_nostd::CStr<'a, fspy_nostd::Fat>>
     where
         Self: 'a,
     {

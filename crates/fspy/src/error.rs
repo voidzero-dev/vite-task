@@ -16,8 +16,9 @@ pub enum SpawnError {
     #[error("failed to create IPC channel: {0}")]
     ChannelCreation(std::io::Error),
 
-    /// On unix systems, the injection happens before the spawn actually occurs on.
-    /// On Windows, the injection happens after the spawn but before resuming the process.
+    /// The program was started but could not be prepared for tracking, so it
+    /// was killed before it ran. Only on Windows, where fspy injects into the
+    /// started process.
     #[error("failed to prepare the command for injection: {0}")]
     Injection(std::io::Error),
 

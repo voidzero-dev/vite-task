@@ -10,7 +10,5 @@ mod codec;
 #[cfg(any(target_os = "linux", target_os = "none"))]
 pub mod linux;
 #[cfg(target_os = "macos")]
-pub mod payload;
+pub mod macos;
 pub mod probe;
-#[cfg(target_os = "macos")]
-pub mod spawn;

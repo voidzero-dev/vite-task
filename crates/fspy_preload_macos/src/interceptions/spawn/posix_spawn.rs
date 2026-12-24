@@ -47,20 +47,19 @@ unsafe fn handle_posix_spawn(
             // SAFETY: `file_actions` is null or valid for this `posix_spawn`
             // call, its layout was verified by `SpyImpl::init`, and any
             // `PSFA_FCHDIR` descriptors stay open for the duration of this call.
-            unsafe { open_directory(file_actions.as_ref()) }
-                .map_err(fspy_nostd::Error::raw_os_error)?
+            unsafe { open_directory(file_actions.as_ref())? }
         } else {
             None
         };
         let config =
             directory.as_ref().map_or(config, |directory| config.with_cwd(directory.as_fd()));
         // SAFETY: file, argv, and envp are valid pointers forwarded from the interposed posix_spawn(p) function
-        unsafe { client.handle_exec(config, raw_exec, &arena) }.map_err(|errno| errno as c_int)
+        unsafe { client.handle_exec(config, raw_exec, &arena) }
         // `directory` closes here, before spawning the child and while `errno` is preserved.
     });
     let raw_command = match handled {
         Ok(raw_command) => raw_command,
-        Err(errno) => return errno,
+        Err(error) => return error.raw_os_error(),
     };
     // SAFETY: the caller's pointers are forwarded unchanged, and raw_command's
     // strings and arrays live in `arena`, which outlives the call

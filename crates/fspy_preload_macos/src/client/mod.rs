@@ -2,22 +2,16 @@
 
 pub mod convert;
 
-use std::{
-    alloc::Allocator, ffi::OsStr, fmt::Debug, os::unix::ffi::OsStrExt as _, path::Path,
-    sync::OnceLock,
-};
+use std::{alloc::Allocator, fmt::Debug, sync::OnceLock};
 
 use convert::{ToAbsolutePath, ToAccessMode};
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_shared::ipc::{self, AccessMode, AccessSender};
-use fspy_shared_unix::{
-    payload::{EncodedPayload, decode_payload_from_env},
-    spawn::handle_exec,
-};
+use fspy_shared::ipc::{AccessMode, AccessSender, Path};
+use fspy_shared_unix::macos::Injection;
 
 pub struct Client<'a> {
-    encoded_payload: EncodedPayload<'a>,
-    ipc_sender: AccessSender,
+    injection: Injection<'a>,
+    sender: AccessSender,
 }
 
 // Seals the view-only design: the client holds views of leaked memory and
@@ -36,8 +30,8 @@ impl Debug for Client<'_> {
 }
 
 impl<'a> Client<'a> {
-    /// Constructs a client from the encoded payload in the process
-    /// environment, leaking the payload's storage into `allocator`.
+    /// Constructs a client from the injection in the process environment,
+    /// leaking the injection's storage into `allocator`.
     ///
     /// The sender's temporary path decode also comes from `allocator` and
     /// drops before this returns; a bump allocator gets that space back,
@@ -55,28 +49,28 @@ impl<'a> Client<'a> {
         envs: impl Iterator<Item = fspy_nostd::env::Entry>,
         allocator: impl Allocator + Clone + 'a,
     ) -> Self {
-        let encoded_payload = decode_payload_from_env(envs, allocator.clone()).unwrap();
-        let ipc_sender = encoded_payload.payload.ipc_channel_conf.sender(allocator);
+        let injection =
+            Injection::from_env(envs, allocator.clone()).unwrap_or_else(|error| panic!("{error}"));
+        let sender = injection.channel().sender(allocator);
 
-        Self { encoded_payload, ipc_sender }
+        Self { injection, sender }
     }
 
     /// Whether the supervisor verified that this macOS version's
     /// `posix_spawn_file_actions_t` matches the XNU layout read by
-    /// [`fspy_shared_unix::spawn::chdir_actions`].
+    /// [`fspy_shared_unix::macos::chdir_actions`].
     #[must_use]
     pub const fn spawn_file_actions_layout_verified(&self) -> bool {
-        self.encoded_payload.payload.spawn_file_actions_layout_verified
+        self.injection.spawn_file_actions_layout_verified()
     }
 
-    fn send(&self, mode: AccessMode, path: &Path) {
-        let path_bytes = path.as_os_str().as_bytes();
-        if path_bytes.starts_with(b"/dev/") {
+    fn send(&self, mode: AccessMode, path: &[u8]) {
+        if path.starts_with(b"/dev/") {
             return;
         }
         // The interception proceeds whether or not the record could be
         // sent — a preload library can never panic its host process.
-        self.ipc_sender.send(&mode.with_path(ipc::Path::from_bytes(path_bytes)));
+        self.sender.send(&mode.with_path(Path::from_bytes(path)));
     }
 
     /// Resolves and reports an exec, returning the transformed arguments to
@@ -90,17 +84,17 @@ impl<'a> Client<'a> {
     ///
     /// # Errors
     ///
-    /// Returns errors from exec resolution or platform preparation.
+    /// See [`Injection::prepare_exec`].
     pub unsafe fn handle_exec<A: Allocator>(
         &self,
         config: ExecResolveConfig,
         raw_exec: RawExec,
         allocator: &A,
-    ) -> nix::Result<RawExec> {
+    ) -> fspy_nostd::Result<RawExec> {
         // SAFETY: raw_exec contains valid pointers to C strings and
         // null-terminated arrays, as provided by the caller.
         let mut exec = unsafe { raw_exec.to_exec(allocator) };
-        handle_exec(&mut exec, config, &self.encoded_payload, |path| {
+        self.injection.prepare_exec(&mut exec, config, |path| {
             self.send(AccessMode::Read, path);
         })?;
         Ok(RawExec::from_exec(exec))
@@ -117,8 +111,8 @@ impl<'a> Client<'a> {
         mode: impl ToAccessMode,
         allocator: impl Allocator,
     ) {
-        if let Ok(Some(path)) = path.to_absolute_path(&allocator) {
-            self.send(mode.to_access_mode(), Path::new(OsStr::from_bytes(path.as_units())));
+        if let Some(path) = path.to_absolute_path(&allocator) {
+            self.send(mode.to_access_mode(), path.as_units());
         }
     }
 }
