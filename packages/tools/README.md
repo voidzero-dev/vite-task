@@ -48,4 +48,4 @@ Those snapshots are skipped on musl because workerd's prebuilt binaries require 
 
 `src/prebuilt/` has the scripts that `.github/workflows/prebuilt.yml` runs to make a `prebuilt-*` tag, check it with stable Rust, and write its Release notes. Each script documents its usage. They use only Node's built-in modules, so they run with `node` and no `pnpm install`.
 
-`third-party-licenses.ts` writes `crates/fspy/THIRD-PARTY-LICENSES`, the notices for the code in the preloads and in the macOS binaries that `crates/fspy/build.rs` downloads. CI fails if the file is stale. Run `node packages/tools/src/prebuilt/third-party-licenses.ts` after a change to the preloads' dependencies or to those binaries.
+`third-party-licenses.ts` writes `crates/fspy/THIRD-PARTY-LICENSES`, the notices for the code in the preloads and in the macOS binaries that `crates/fspy/build.rs` downloads. CI fails if the file is stale. Run `node packages/tools/src/prebuilt/third-party-licenses.ts` after a change to the preloads' dependencies, the Rust toolchain or those binaries.
