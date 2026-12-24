@@ -246,13 +246,15 @@ impl<A: Allocator> Drop for ShmKeeper<A> {
 }
 
 impl<P: ChannelProtocol> ChannelConf<'_, P> {
-    /// Creates a sender, or `None` when the channel is already closed.
+    /// Creates a sender. If the channel is already closed, the sender does
+    /// nothing, like one whose channel closes later.
     ///
-    /// Never blocks. `None` means the receiver removed the backing file, or
-    /// any close gate (receiver seal, capacity overflow, or prior writer
-    /// abort) is already set. In all cases further records would either land
-    /// past the receiver's boundary or into a channel the receiver will reject,
-    /// so attaching is unnecessary.
+    /// Never blocks. The channel is closed when the receiver removed the
+    /// backing file, or any close gate (receiver seal, capacity overflow, or
+    /// prior writer abort) is already set. In all cases further records would
+    /// either land past the receiver's boundary or into a channel the receiver
+    /// will reject. Nothing is printed about it: that would corrupt the output
+    /// of the program this process runs.
     ///
     /// # Panics
     ///
@@ -261,7 +263,7 @@ impl<P: ChannelProtocol> ChannelConf<'_, P> {
     /// hold the protocol. A process with no sender has no way to tell the
     /// receiver it recorded nothing, so it stops here.
     #[must_use]
-    pub fn sender<A: Allocator>(&self, allocator: A) -> Option<Sender<P>> {
+    pub fn sender<A: Allocator>(&self, allocator: A) -> Sender<P> {
         // The allocation is transient: the decoded path only has to outlive
         // the open call below, and dropping it hands the space back to a
         // bump allocator, whose most recent allocation it is.
@@ -275,7 +277,7 @@ impl<P: ChannelProtocol> ChannelConf<'_, P> {
                 // The receiver removed the backing file, so it has already
                 // stopped collecting.
                 if error == fspy_nostd::Error::NOENT {
-                    return None;
+                    return Sender { writer: None, _protocol: PhantomData };
                 }
                 panic!("cannot open the shared-memory channel: {error:?}");
             }
@@ -287,15 +289,14 @@ impl<P: ChannelProtocol> ChannelConf<'_, P> {
             .expect("the shared-memory region cannot hold the channel");
         // The channel is already closed (sealed by the receiver, overflowed,
         // or aborted by an earlier sender).
-        if writer.is_closed() {
-            return None;
-        }
-        Some(Sender { writer, _protocol: PhantomData })
+        let writer = (!writer.is_closed()).then_some(writer);
+        Sender { writer, _protocol: PhantomData }
     }
 }
 
 pub struct Sender<P> {
-    writer: ShmWriter<Mapping>,
+    /// `None` if the channel was already closed when this sender attached.
+    writer: Option<ShmWriter<Mapping>>,
     _protocol: PhantomData<fn() -> P>,
 }
 
@@ -320,10 +321,13 @@ impl<P: ChannelProtocol> Sender<P> {
     /// When `loss` cannot report its serialized size or disagrees with the
     /// bytes it writes.
     pub fn report_loss(&self, loss: &P::Loss<'_>) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
         let serialized_size = <P::Loss<'_>>::serialized_size(loss)
             .expect("a loss record cannot report its serialized size");
         let frame_size = usize::try_from(serialized_size).unwrap_or(usize::MAX);
-        let Ok(mut frame) = self.writer.claim_abort(frame_size) else {
+        let Ok(mut frame) = writer.claim_abort(frame_size) else {
             return;
         };
         let mut buf: &mut [u8] = &mut frame;
@@ -345,13 +349,16 @@ impl<P: ChannelProtocol> Sender<P> {
     /// it writes. Nothing a valid codec produces can cause that, so it
     /// indicates a bug in the record schema.
     pub fn send(&self, value: &P::Record<'_>) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
         let serialized_size = <P::Record<'_>>::serialized_size(value)
             .expect("a record cannot report its serialized size");
         let frame_size = usize::try_from(serialized_size)
             .ok()
             .and_then(NonZeroUsize::new)
             .expect("a record reports a serialized size of zero, or one no frame could hold");
-        let Ok(mut frame) = self.writer.claim_frame(frame_size) else {
+        let Ok(mut frame) = writer.claim_frame(frame_size) else {
             return;
         };
         let mut buf: &mut [u8] = &mut frame;
@@ -493,7 +500,7 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
         // since.
         let writer = unsafe { ShmWriter::new(mapping, SLOTS) }
             .expect("the shared-memory region cannot hold the channel");
-        Ok(Sender { writer, _protocol: PhantomData })
+        Ok(Sender { writer: Some(writer), _protocol: PhantomData })
     }
 
     /// Closes the channel and returns every committed record, borrowed from
@@ -662,7 +669,7 @@ mod tests {
 
         let mut command = command_for_fn!(conf, |conf: Vec<u8>| {
             let conf: ChannelConf<'_, U16Protocol> = wincode::deserialize(&conf).unwrap();
-            let sender = conf.sender(Global).unwrap();
+            let sender = conf.sender(Global);
             sender.send(&42);
         });
         command.cwd = changed_cwd.clone();
@@ -682,7 +689,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sender_round_trips_records() {
         let receiver = channel::<AccessProtocol, _>(CAPACITY, Global).unwrap();
-        let sender = receiver.conf().sender(Global).unwrap();
+        let sender = receiver.conf().sender(Global);
         #[cfg(unix)]
         let owned = ["/tmp/one", "/tmp/two/three"];
         #[cfg(windows)]
@@ -706,11 +713,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn report_loss_returns_reported_close_error() {
         let receiver = channel::<U16Protocol, _>(CAPACITY, Global).unwrap();
-        let sender = receiver.conf().sender(Global).unwrap();
+        let sender = receiver.conf().sender(Global);
         sender.send(&7);
         sender.report_loss(&"unsupported child");
         // New senders see the closed gate and give up without attaching.
-        assert!(receiver.conf().sender(Global).is_none());
+        assert!(receiver.conf().sender(Global).writer.is_none());
         let Err(CloseError::Reported(report)) = receiver.close() else {
             panic!("expected CloseError::Reported");
         };
@@ -723,7 +730,7 @@ mod tests {
         let conf = wincode::serialize(&receiver.conf()).unwrap();
         let cmd = command_for_fn!(conf, |conf: Vec<u8>| {
             let conf: ChannelConf<'_, U16Protocol> = wincode::deserialize(&conf).unwrap();
-            let sender = conf.sender(Global).unwrap();
+            let sender = conf.sender(Global);
             sender.send(&1);
             sender.report_loss(&"cross-process loss");
         });
@@ -738,7 +745,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn report_loss_supports_zero_sized_payload() {
         let receiver = channel::<UnitLossProtocol, _>(CAPACITY, Global).unwrap();
-        let sender = receiver.conf().sender(Global).unwrap();
+        let sender = receiver.conf().sender(Global);
         sender.report_loss(&());
         let Err(CloseError::Reported(report)) = receiver.close() else {
             panic!("expected CloseError::Reported");
@@ -751,7 +758,7 @@ mod tests {
         // Descriptor table (512 MiB) + 24-byte counters + 4 bytes of payload
         // room: fits two u16 records (4 bytes) and overflows on the third.
         let receiver = channel::<U16Protocol, _>(SLOTS * 8 + 28, Global).unwrap();
-        let sender = receiver.conf().sender(Global).unwrap();
+        let sender = receiver.conf().sender(Global);
         sender.send(&1);
         sender.send(&2);
         sender.send(&3);
@@ -764,7 +771,7 @@ mod tests {
         // room: not enough for a longer wincode-encoded `&str` loss reason, so
         // it must still report Capacity.
         let receiver = channel::<U16Protocol, _>(SLOTS * 8 + 28, Global).unwrap();
-        let sender = receiver.conf().sender(Global).unwrap();
+        let sender = receiver.conf().sender(Global);
         sender.report_loss(&"longer than four bytes");
         assert!(matches!(receiver.close(), Err(CloseError::Capacity)));
     }
@@ -775,7 +782,7 @@ mod tests {
         let conf = wincode::serialize(&receiver.conf()).unwrap();
         let cmd = command_for_fn!(conf, |conf: Vec<u8>| {
             let conf: ChannelConf<'_, U16Protocol> = wincode::deserialize(&conf).unwrap();
-            let sender = conf.sender(Global).unwrap();
+            let sender = conf.sender(Global);
             sender.send(&42);
         });
         assert!(std::process::Command::from(cmd).status().unwrap().success());
@@ -789,14 +796,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[expect(clippy::print_stdout, reason = "test diagnostics")]
-    async fn forbid_new_senders_after_close() {
+    async fn new_senders_after_close_do_nothing() {
         let receiver = channel::<U16Protocol, _>(CAPACITY, Global).unwrap();
         let conf = wincode::serialize(&receiver.conf()).unwrap();
         let _records = receiver.close().unwrap();
 
         let cmd = command_for_fn!(conf, |conf: Vec<u8>| {
             let conf: ChannelConf<'_, U16Protocol> = wincode::deserialize(&conf).unwrap();
-            print!("{}", conf.sender(Global).is_some());
+            let sender = conf.sender(Global);
+            sender.send(&1);
+            sender.report_loss(&"after the close");
+            print!("{}", sender.writer.is_some());
         });
         let output = std::process::Command::from(cmd).output().unwrap();
         assert!(B(&output.stdout) == B("false"));
@@ -804,14 +814,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[expect(clippy::print_stdout, reason = "test diagnostics")]
-    async fn forbid_new_senders_after_receiver_dropped() {
+    async fn new_senders_after_receiver_dropped_do_nothing() {
         let receiver = channel::<U16Protocol, _>(CAPACITY, Global).unwrap();
         let conf = wincode::serialize(&receiver.conf()).unwrap();
         drop(receiver);
 
         let cmd = command_for_fn!(conf, |conf: Vec<u8>| {
             let conf: ChannelConf<'_, U16Protocol> = wincode::deserialize(&conf).unwrap();
-            print!("{}", conf.sender(Global).is_some());
+            let sender = conf.sender(Global);
+            sender.send(&1);
+            sender.report_loss(&"after the close");
+            print!("{}", sender.writer.is_some());
         });
         let output = std::process::Command::from(cmd).output().unwrap();
         assert!(B(&output.stdout) == B("false"));
@@ -822,14 +835,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn attached_sender_cannot_claim_after_close() {
         let receiver = channel::<U16Protocol, _>(CAPACITY, Global).unwrap();
-        let sender = receiver.conf().sender(Global).unwrap();
+        let sender = receiver.conf().sender(Global);
         sender.send(&42);
 
         let records = receiver.close().unwrap();
         assert!(records.iter().next().unwrap() == 42);
 
         assert!(
-            sender.writer.claim_frame(NonZeroUsize::new(2).unwrap()).unwrap_err()
+            sender.writer.as_ref().unwrap().claim_frame(NonZeroUsize::new(2).unwrap()).unwrap_err()
                 == shm_io::ClaimError::Closed
         );
     }
@@ -846,7 +859,7 @@ mod tests {
         let conf = wincode::serialize(&receiver.conf()).unwrap();
         let cmd = command_for_fn!(conf, |conf: Vec<u8>| {
             let conf: ChannelConf<'_, U16Protocol> = wincode::deserialize(&conf).unwrap();
-            let sender = conf.sender(Global).unwrap();
+            let sender = conf.sender(Global);
             sender.send(&24);
         });
         assert!(std::process::Command::from(cmd).status().unwrap().success());
@@ -855,7 +868,12 @@ mod tests {
         assert!(records.iter().collect::<Vec<_>>() == [42, 24]);
 
         assert!(
-            local_sender.writer.claim_frame(NonZeroUsize::new(2).unwrap()).unwrap_err()
+            local_sender
+                .writer
+                .as_ref()
+                .unwrap()
+                .claim_frame(NonZeroUsize::new(2).unwrap())
+                .unwrap_err()
                 == shm_io::ClaimError::Closed
         );
     }
@@ -867,7 +885,7 @@ mod tests {
         for i in 0u16..200 {
             let cmd = command_for_fn!((conf.clone(), i), |(conf, i): (Vec<u8>, u16)| {
                 let conf: ChannelConf<'_, U16Protocol> = wincode::deserialize(&conf).unwrap();
-                let sender = conf.sender(Global).unwrap();
+                let sender = conf.sender(Global);
                 sender.send(&i);
             });
             let output = std::process::Command::from(cmd).output().unwrap();

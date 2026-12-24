@@ -77,9 +77,7 @@ pub fn send(mode: AccessMode, path: &[u8]) {
     if path.starts_with(b"/dev/") || path.starts_with(b"/proc/") || path.starts_with(b"/sys/") {
         return;
     }
-    if let Some(sender) = &runtime().sender {
-        sender.send(&mode.with_path(Path::from_bytes(path)));
-    }
+    runtime().sender.send(&mode.with_path(Path::from_bytes(path)));
 }
 
 const fn open_mode(flags: u32) -> AccessMode {

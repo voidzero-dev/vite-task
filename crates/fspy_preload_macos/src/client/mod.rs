@@ -17,7 +17,7 @@ use fspy_shared_unix::{
 
 pub struct Client<'a> {
     encoded_payload: EncodedPayload<'a>,
-    ipc_sender: Option<AccessSender>,
+    ipc_sender: AccessSender,
 }
 
 // Seals the view-only design: the client holds views of leaked memory and
@@ -56,11 +56,6 @@ impl<'a> Client<'a> {
         allocator: impl Allocator + Clone + 'a,
     ) -> Self {
         let encoded_payload = decode_payload_from_env(envs, allocator.clone()).unwrap();
-
-        // `None` when the channel is already closed — because the root target
-        // exited, the channel overflowed, or an earlier process aborted
-        // tracking. Nothing is said about it: a preload library writing to the
-        // traced process's stderr corrupts whatever that process is printing.
         let ipc_sender = encoded_payload.payload.ipc_channel_conf.sender(allocator);
 
         Self { encoded_payload, ipc_sender }
@@ -75,16 +70,13 @@ impl<'a> Client<'a> {
     }
 
     fn send(&self, mode: AccessMode, path: &Path) {
-        let Some(ipc_sender) = &self.ipc_sender else {
-            return;
-        };
         let path_bytes = path.as_os_str().as_bytes();
         if path_bytes.starts_with(b"/dev/") {
             return;
         }
         // The interception proceeds whether or not the record could be
         // sent — a preload library can never panic its host process.
-        ipc_sender.send(&mode.with_path(ipc::Path::from_bytes(path_bytes)));
+        self.ipc_sender.send(&mode.with_path(ipc::Path::from_bytes(path_bytes)));
     }
 
     /// Resolves and reports an exec, returning the transformed arguments to
