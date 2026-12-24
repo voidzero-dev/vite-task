@@ -13,7 +13,7 @@ use std::{
     alloc::Allocator, ffi::OsStr, fmt, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path,
 };
 
-use env::{append_path_env, ensure_env};
+use env::{append_path_env, set_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig, absolute};
 use fspy_nostd::{BorrowedFd, CWD, fs::PATH_MAX};
@@ -127,9 +127,7 @@ impl<'a> Injection<'a> {
     ///
     /// # Errors
     ///
-    /// Fails as the exec would, if it can't run the program, and with
-    /// [`Error::INVAL`](fspy_nostd::Error::INVAL) if the environment already
-    /// holds a different payload.
+    /// Fails as the exec would, if it can't run the program.
     pub fn prepare_exec<A: Allocator + Clone>(
         &self,
         exec: &mut Exec<A>,
@@ -145,7 +143,9 @@ impl<'a> Injection<'a> {
             // short-circuit a libc call stay invisible to fspy — what the OS
             // actually executed is what we want to record.
             append_path_env(&mut exec.envs, DYLD_INSERT_LIBRARIES, self.payload.preload_path);
-            ensure_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded)?;
+            // A program may pass on an environment it saved in an earlier run,
+            // with that run's payload.
+            set_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded);
         } else {
             exec.envs.retain(|(name, _)| name != DYLD_INSERT_LIBRARIES && name != PAYLOAD_ENV_NAME);
         }

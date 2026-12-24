@@ -3,26 +3,14 @@
 use std::alloc::Allocator;
 
 use fspy_exec::Env;
-use fspy_nostd::{Error, Result};
 use fspy_nostd_alloc::to_vec_in;
 
-/// Ensures the environment variable `name` is set to `value`.
-///
-/// # Errors
-///
-/// Returns [`Error::INVAL`] if it already has a different value.
-pub fn ensure_env<A: Allocator + Clone>(
-    envs: &mut Vec<Env<A>, A>,
-    name: &[u8],
-    value: &[u8],
-) -> Result<()> {
-    if let Some(existing) = envs.iter().find_map(|(n, v)| if n == name { v.as_ref() } else { None })
-    {
-        return if existing == value { Ok(()) } else { Err(Error::INVAL) };
-    }
+/// Sets the environment variable `name` to `value`, replacing every value it
+/// has.
+pub fn set_env<A: Allocator + Clone>(envs: &mut Vec<Env<A>, A>, name: &[u8], value: &[u8]) {
     let allocator = envs.allocator().clone();
+    envs.retain(|(n, _)| n != name);
     envs.push((to_vec_in(name, allocator.clone()), Some(to_vec_in(value, allocator))));
-    Ok(())
 }
 
 /// Ensures `value` is the trailing colon-separated entry of env var `name`.
@@ -64,7 +52,7 @@ pub fn append_path_env<A: Allocator + Clone>(envs: &mut Vec<Env<A>, A>, name: &[
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, append_path_env, ensure_env};
+    use super::{append_path_env, set_env};
 
     type Envs = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
@@ -142,11 +130,10 @@ mod tests {
     }
 
     #[test]
-    fn ensure_env_rejects_a_different_value() {
-        let mut envs = Envs::new();
-        ensure_env(&mut envs, b"FSPY_PAYLOAD", b"one").unwrap();
-        ensure_env(&mut envs, b"FSPY_PAYLOAD", b"one").unwrap();
-        assert_eq!(ensure_env(&mut envs, b"FSPY_PAYLOAD", b"two"), Err(Error::INVAL));
-        assert_eq!(envs, [(b"FSPY_PAYLOAD".to_vec(), Some(b"one".to_vec()))]);
+    fn set_env_replaces_every_value() {
+        let old = (b"FSPY_PAYLOAD".to_vec(), Some(b"old".to_vec()));
+        let mut envs = vec![old.clone(), old];
+        set_env(&mut envs, b"FSPY_PAYLOAD", b"new");
+        assert_eq!(envs, [(b"FSPY_PAYLOAD".to_vec(), Some(b"new".to_vec()))]);
     }
 }
