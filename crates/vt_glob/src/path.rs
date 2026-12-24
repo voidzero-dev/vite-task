@@ -71,16 +71,6 @@ impl PathGlob {
         self.glob.match_dir(path.as_ref()).matches()
     }
 
-    /// The paths the pattern spells out in full: `dist/{a,b}` gives `dist/a` and
-    /// `dist/b`, and `dist/*` gives none.
-    pub fn literal_paths(&self) -> impl Iterator<Item = Str> {
-        self.glob
-            .static_prefixes()
-            .into_iter()
-            .filter(|path| !path.is_empty() && self.glob.is_match(path))
-            .filter_map(|path| std::str::from_utf8(&path).ok().map(Str::from))
-    }
-
     /// The pattern text.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -202,24 +192,6 @@ mod tests {
 
         // The folder a pattern is matched from is the empty path.
         assert!(PathGlob::new("**")?.is_match_dir(""));
-        Ok(())
-    }
-
-    #[test]
-    fn literal_paths_are_those_spelled_out_in_full() -> Result<(), PathGlobError> {
-        let cases: &[(&str, &[&str])] = &[
-            ("dist/current", &["dist/current"]),
-            ("dist/{a,b}", &["dist/a", "dist/b"]),
-            ("dist/\\[a\\]", &["dist/[a]"]),
-            ("dist/*", &[]),
-            ("dist/**", &[]),
-            ("**", &[]),
-        ];
-        for &(pattern, expected) in cases {
-            let mut paths = PathGlob::new(pattern)?.literal_paths().collect::<Vec<_>>();
-            paths.sort();
-            assert_eq!(paths, expected, "{pattern:?}");
-        }
         Ok(())
     }
 

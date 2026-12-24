@@ -10,9 +10,10 @@
 //! them: `src/.hidden` keeps `src/.hidden/a.ts`. When it matches everything in
 //! a folder, as `dist/**` does, the folder is skipped unread.
 //!
-//! Symlinks are yielded as themselves and matched as files, so `dist/**` keeps
-//! a link named `dist`. They are not followed, except where a pattern spells
-//! them out, such as `dist` in `dist/**`.
+//! Symlinks are yielded as themselves and matched as files, so an exclude
+//! pattern `dist/**` keeps a link named `dist`. A walk goes into a link only
+//! where an include pattern spells it out and goes on below it, such as `dist`
+//! in `dist/*`.
 
 use std::{fs, io};
 
@@ -29,9 +30,18 @@ pub struct WalkEntry {
     pub path: AbsolutePathBuf,
     /// The entry's path from the root, `/`-separated.
     pub relative: Str,
-    /// A file or a symlink. Symlinks are not followed, except at a pattern's
-    /// literal head.
+    /// The type of the entry itself, not of what a symlink leads to.
     pub file_type: fs::FileType,
+}
+
+impl WalkEntry {
+    /// Whether the entry is a file or a symlink that leads to one.
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        self.file_type.is_file()
+            || (self.file_type.is_symlink()
+                && fs::metadata(&self.path).is_ok_and(|meta| meta.is_file()))
+    }
 }
 
 /// A folder or an entry a [`PathGlobWalk`] could not read.

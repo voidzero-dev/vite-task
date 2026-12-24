@@ -1916,15 +1916,15 @@ dependencies = [
 
 [[package]]
 name = "globstar"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a73cffb62892e51808fe3595b2b1ac6c6851ab437f07ff0f77ba7171bf38677"
+checksum = "3e70a6f707a77987cedf40ad081ef79e8939bd5242ea76b713c67d457a26c5cb"
 
 [[package]]
 name = "globstar-walk"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "854c3d4510d9d4b3e5d53265b9b463b251cf855dd98504be885dfe29883138a1"
+checksum = "00ce520d27ff5b2efcb496e8db0a03684a4276c2876fb1fb5e1840b28fc0378a"
 dependencies = [
  "globstar",
 ]

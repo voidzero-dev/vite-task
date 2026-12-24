@@ -258,7 +258,7 @@ impl WorkspaceMemberGlobs {
                 continue;
             };
 
-            if !entry.file_type.is_file() {
+            if !entry.is_file() {
                 continue;
             }
 
@@ -750,6 +750,31 @@ mod tests {
                 FxHashSet::from_iter(["", "packages/included", "!kept"]),
                 "{globs:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_get_package_graph_finds_a_package_json_that_is_a_symlink() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = AbsolutePath::new(temp_dir.path()).unwrap();
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        fs::create_dir_all(root.join("manifests")).unwrap();
+        fs::write(root.join("manifests/a.json"), r#"{ "name": "a" }"#).unwrap();
+        let link = root.join("packages/a/package.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../manifests/a.json", &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(r"..\..\manifests\a.json", &link).unwrap();
+
+        for packages in ["packages/*", "packages/a"] {
+            fs::write(
+                root.join("pnpm-workspace.yaml"),
+                serde_json::json!({ "packages": [packages] }).to_string(),
+            )
+            .unwrap();
+
+            let graph = discover_package_graph(root).unwrap();
+            assert!(graph.node_weights().any(|node| node.package_json.name == "a"), "{packages}");
         }
     }
 

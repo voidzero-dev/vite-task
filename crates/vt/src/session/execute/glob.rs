@@ -5,20 +5,18 @@
 //! negative globs filter them out. The input path adds per-file content
 //! hashing on top; the output path only needs the paths.
 
-use std::{collections::BTreeMap, fs, io, ops::ControlFlow};
+use std::{collections::BTreeMap, io, iter, ops::ControlFlow};
 
-use vt_glob::{
-    path::{PathGlob, PathGlobSet},
-    walk::PathGlobWalk,
-};
+use rustc_hash::FxHashSet;
+use vt_glob::walk::{PathGlobWalk, WalkEntry};
 use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
 
 use super::fingerprint_reader::{FingerprintReader, ReadError};
 
 /// Walk positive globs (rooted at `root`), filtering with negative globs, and
-/// call `for_each_file` with the path from `root`, the absolute path and the
-/// type of each file or symlink, each once.
+/// call `for_each_file` with the path from `root` and the entry of each file or
+/// symlink, each once.
 ///
 /// Walk errors for non-existent directories are skipped gracefully. Returning
 /// `Err` from `for_each_file` aborts the walk with that error; returning
@@ -27,11 +25,7 @@ fn walk_glob_files(
     root: &AbsolutePath,
     positive_globs: &std::collections::BTreeSet<Str>,
     negative_globs: &std::collections::BTreeSet<Str>,
-    mut for_each_file: impl FnMut(
-        RelativePathBuf,
-        &AbsolutePath,
-        std::fs::FileType,
-    ) -> anyhow::Result<ControlFlow<()>>,
+    mut for_each_file: impl FnMut(RelativePathBuf, WalkEntry) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
     let walk = PathGlobWalk::new(
         root,
@@ -47,7 +41,7 @@ fn walk_glob_files(
         let path = entry.relative.as_str();
         let relative =
             RelativePathBuf::new(path).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
-        if for_each_file(relative, &entry.path, entry.file_type)?.is_break() {
+        if for_each_file(relative, entry)?.is_break() {
             return Ok(());
         }
     }
@@ -58,7 +52,7 @@ fn walk_glob_files(
 ///
 /// Globs are rooted at `root` (typically the workspace root, resolved at task
 /// graph stage). Returns a sorted map of paths relative to `root` to their
-/// content hashes. Only files are included (directories are skipped).
+/// content hashes. Only files and symlinks to files are included.
 pub fn compute_globbed_inputs(
     reader: &FingerprintReader,
     root: &AbsolutePath,
@@ -66,11 +60,11 @@ pub fn compute_globbed_inputs(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<BTreeMap<RelativePathBuf, u64>> {
     let mut result = BTreeMap::new();
-    walk_glob_files(root, positive_globs, negative_globs, |relative, absolute, file_type| {
-        if !file_type.is_file() {
+    walk_glob_files(root, positive_globs, negative_globs, |relative, entry| {
+        if !entry.is_file() {
             return Ok(ControlFlow::Continue(()));
         }
-        match reader.hash_file(&absolute.into()) {
+        match reader.hash_file(&entry.path.into()) {
             Ok(hash) => {
                 result.insert(relative, hash);
             }
@@ -94,34 +88,29 @@ pub fn collect_glob_paths(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<Vec<RelativePathBuf>> {
     let mut result = Vec::new();
-    walk_glob_files(root, positive_globs, negative_globs, |relative, _, _| {
+    let mut links = FxHashSet::default();
+    walk_glob_files(root, positive_globs, negative_globs, |relative, entry| {
+        if entry.file_type.is_symlink() {
+            links.insert(relative.clone());
+        }
         result.push(relative);
         Ok(ControlFlow::Continue(()))
     })?;
-    // The walk follows a link that a pattern spells out in full, such as
-    // `dist/current`. The output is the link itself, not what it leads to.
-    let negatives = PathGlobSet::new(negative_globs)?;
-    let mut links = Vec::new();
-    for pattern in positive_globs {
-        for path in PathGlob::new(pattern)?.literal_paths() {
-            if !negatives.is_match(path.as_str())
-                && fs::symlink_metadata(root.join(&path)).is_ok_and(|meta| meta.is_symlink())
-            {
-                links.push(
-                    RelativePathBuf::new(&path).map_err(|err| anyhow::anyhow!("{path}: {err}"))?,
-                );
-            }
-        }
-    }
-    result.retain(|path| !links.iter().any(|link| path.strip_prefix(link).is_some()));
-    result.append(&mut links);
+    // `dist/*` and `dist/current/*` match a link `dist/current` and the files in
+    // the folder it leads to. Only the link is an output: a restore can make it
+    // before that folder.
+    result.retain(|path| {
+        !iter::successors(path.parent(), |parent| parent.parent())
+            .any(|parent| links.contains(parent))
+    });
     result.sort();
-    result.dedup();
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::TempDir;
     use vt_path::AbsolutePathBuf;
 
@@ -435,13 +424,13 @@ mod tests {
             outputs.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
             ["dist/dangling", "dist/dependency", "dist/file.js", "dist/regular.js"]
         );
-        // Inputs are unchanged: a link is not a globbed input.
+        // A link to a file is an input too. Other links are not.
         let inputs =
             compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
                 .unwrap();
         assert_eq!(
             inputs.keys().map(|path| path.as_str()).collect::<Vec<_>>(),
-            ["dist/regular.js"]
+            ["dist/file.js", "dist/regular.js"]
         );
     }
 
@@ -472,13 +461,14 @@ mod tests {
 
         // Nothing below the link is an output of its own: a restore can make
         // the link before the folder it leads to.
-        let outputs =
-            collect_glob_paths(&workspace, &globs(&["dist/**", "dist/folder"]), &globs(&[]))
-                .unwrap();
-        assert_eq!(
-            outputs.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
-            ["dist/dangling", "dist/file", "dist/folder", "dist/v1/index.js"]
-        );
+        for below in ["dist/folder", "dist/folder/**"] {
+            let outputs =
+                collect_glob_paths(&workspace, &globs(&["dist/**", below]), &globs(&[])).unwrap();
+            assert_eq!(
+                outputs.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
+                ["dist/dangling", "dist/file", "dist/folder", "dist/v1/index.js"]
+            );
+        }
     }
 
     #[test]
