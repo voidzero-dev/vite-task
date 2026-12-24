@@ -1,5 +1,10 @@
+#[cfg(feature = "alloc")]
+mod allocating;
+
 use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull, slice};
 
+#[cfg(feature = "alloc")]
+pub use allocating::{INITIAL_WIDE_LEN, alloc_wide_c_string_in, query_process_image_name_in};
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_DATA, HANDLE},
     Security::SECURITY_ATTRIBUTES,

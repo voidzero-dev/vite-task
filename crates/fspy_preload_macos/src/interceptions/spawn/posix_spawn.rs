@@ -39,7 +39,7 @@ unsafe fn handle_posix_spawn(
     let client = global_client()
         .expect("posix_spawn(p) unexpectedly called before client initialized in ctor");
 
-    let arena = fspy_nostd_alloc::pooled_bump();
+    let arena = fspy_nostd::pooled_bump();
     let raw_exec = RawExec { prog: file, argv: argv.cast(), envp: envp.cast() };
     let handled = preserve_errno(|| {
         // The child changes its directory before it finds the program.

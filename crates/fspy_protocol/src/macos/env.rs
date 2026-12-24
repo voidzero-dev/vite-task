@@ -3,8 +3,7 @@
 use std::alloc::Allocator;
 
 use fspy_exec::Env;
-use fspy_nostd::{Error, Result};
-use fspy_nostd_alloc::to_vec_in;
+use fspy_nostd::{Error, Result, to_vec_in};
 
 /// Ensures the environment variable `name` is set to `value`.
 ///

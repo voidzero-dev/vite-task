@@ -5,7 +5,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use fspy_nostd::{
+use crate::{
     mm::{MapFlags, ProtFlags, mmap_anonymous, munmap},
     param::page_size,
 };
@@ -19,7 +19,7 @@ use fspy_nostd::{
 /// the kernel does all the bookkeeping. A signal or a `fork()` can never
 /// catch it holding a lock or a half-written structure, because there is
 /// nothing to hold. The mapping calls and the page-size read come from
-/// [`fspy_nostd::mm`] and [`fspy_nostd::param`], which carry the same guarantee (see
+/// [`crate::mm`] and [`crate::param`], which carry the same guarantee (see
 /// their docs).
 ///
 /// # What it accepts

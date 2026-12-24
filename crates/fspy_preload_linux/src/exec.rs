@@ -6,8 +6,9 @@ use core::{alloc::Allocator, mem::MaybeUninit, ptr::with_exposed_provenance};
 
 use fspy_elf_loader::sigsys::{self, Scratch, SyscallAction};
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_nostd::{BorrowedFd, CStr, CWD, Error, Fat, Thin, fs::readlinkat};
-use fspy_nostd_alloc::{CString, pooled_bump, to_vec_in};
+use fspy_nostd::{
+    BorrowedFd, CStr, CString, CWD, Error, Fat, Thin, fs::readlinkat, pooled_bump, to_vec_in,
+};
 use fspy_protocol::{
     access::AccessMode,
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},

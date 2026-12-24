@@ -77,7 +77,7 @@ unsafe extern "C" fn execve(
     envp: *const *const libc::c_char,
 ) -> libc::c_int {
     handle_exec(
-        fspy_nostd_alloc::pooled_bump(),
+        fspy_nostd::pooled_bump(),
         ExecResolveConfig::search_path_disabled(),
         prog,
         argv,
@@ -92,7 +92,7 @@ unsafe extern "C" fn execl(path: *const c_char, arg: *const c_char, mut valist: 
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execl::original;
-    let arena = fspy_nostd_alloc::pooled_bump();
+    let arena = fspy_nostd::pooled_bump();
     // SAFETY: valist holds execl's NULL-terminated argument list after arg,
     // and environ() returns the valid process environment pointer
     let (argv, envp) = unsafe { (collect_argv(&arena, arg, &mut valist), environ()) };
@@ -106,7 +106,7 @@ unsafe extern "C" fn execlp(path: *const c_char, arg: *const c_char, mut valist:
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execlp::original;
-    let arena = fspy_nostd_alloc::pooled_bump();
+    let arena = fspy_nostd::pooled_bump();
     // SAFETY: valist holds execlp's NULL-terminated argument list after arg,
     // and environ() returns the valid process environment pointer
     let (argv, envp) = unsafe { (collect_argv(&arena, arg, &mut valist), environ()) };
@@ -126,7 +126,7 @@ unsafe extern "C" fn execle(path: *const c_char, arg: *const c_char, mut valist:
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execle::original;
-    let arena = fspy_nostd_alloc::pooled_bump();
+    let arena = fspy_nostd::pooled_bump();
     // SAFETY: valist holds execle's NULL-terminated argument list after arg,
     // followed by envp
     let (argv, envp) = unsafe {
@@ -146,7 +146,7 @@ unsafe extern "C" fn execv(path: *const c_char, argv: *const *const c_char) -> c
     // SAFETY: path, argv are valid pointers forwarded from the interposed function; environ() returns the process environment
     unsafe {
         handle_exec(
-            fspy_nostd_alloc::pooled_bump(),
+            fspy_nostd::pooled_bump(),
             ExecResolveConfig::search_path_disabled(),
             path,
             argv,
@@ -166,7 +166,7 @@ unsafe extern "C" fn execvp(prog: *const c_char, argv: *const *const c_char) -> 
     )]
     let _unused = execvp::original;
     handle_exec(
-        fspy_nostd_alloc::pooled_bump(),
+        fspy_nostd::pooled_bump(),
         ExecResolveConfig::search_path_enabled(caller_path()),
         prog,
         argv,

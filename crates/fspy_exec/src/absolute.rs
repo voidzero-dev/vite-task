@@ -1,8 +1,7 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use fspy_nostd::{BorrowedFd, Error, Result};
-use fspy_nostd_alloc::{fs::fd_path, to_vec_in};
+use fspy_nostd::{BorrowedFd, Error, Result, fs::fd_path_in, to_vec_in};
 
 /// Makes `path` absolute, starting a relative one at the directory open at
 /// `cwd`.
@@ -23,8 +22,11 @@ pub fn absolute<A: Allocator>(
     if path.is_empty() {
         return Err(Error::INVAL);
     }
-    let mut absolute =
-        if path.starts_with(b"/") { to_vec_in(b"/", allocator) } else { fd_path(allocator, cwd)? };
+    let mut absolute = if path.starts_with(b"/") {
+        to_vec_in(b"/", allocator)
+    } else {
+        fd_path_in(cwd, allocator)?
+    };
     let components = path.split(|&byte| byte == b'/');
     for component in components.filter(|component| !matches!(*component, b"" | b".")) {
         if absolute.last() != Some(&b'/') {

@@ -45,8 +45,7 @@ fspy_preload_macos = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 fspy_detours_sys = { workspace = true }
-fspy_nostd = { workspace = true }
-fspy_nostd_alloc = { workspace = true }
+fspy_nostd = { workspace = true, features = ["alloc"] }
 fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 omnipath = { workspace = true }

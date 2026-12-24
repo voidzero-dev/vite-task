@@ -1,9 +1,13 @@
-//! System calls and C strings for code that can't use `std` or allocate.
+//! System calls, C strings, and OS-backed allocators for code that can't use
+//! `std` or the global allocator.
 //!
 //! # Where it can be used
 //!
-//! Nothing in this crate allocates, takes a lock of its own, or needs
-//! initialization, so it works before `main` and in these places:
+//! By default, nothing in this crate allocates, takes a lock of its own, or
+//! needs initialization. Enabling the `alloc` feature adds owned C strings,
+//! allocating wrappers (`*_in`), and OS-backed bump allocators (`PageAllocator`,
+//! `page_bump`, `pooled_bump`) that take an explicit `Allocator` and never use
+//! the global allocator. Everything works before `main` and in these places:
 //!
 //! - On Linux and macOS, in a signal handler, and in the child of `fork()` in a
 //!   multithreaded process. `malloc` can deadlock in both, because its lock may
@@ -26,10 +30,11 @@
 
 // Rules for anything exported from this crate:
 //
-// - Don't allocate, lock, or initialize global state lazily behind the caller's
-//   back. An atomic cache like the one in `param::page_size` is fine. Write to
-//   storage the caller provides; `fspy_nostd_alloc` has the allocating
-//   versions.
+// - Don't use the global allocator, take a lock, or initialize global state
+//   lazily behind the caller's back. An atomic cache like the one in
+//   `param::page_size` or the lock-free chunk pool behind the `alloc` feature
+//   is fine. Without the `alloc` feature, write to storage the caller provides;
+//   with `alloc`, take an explicit `Allocator`.
 // - On Linux and macOS, be async-signal-safe. fspy interposes functions that
 //   POSIX requires to be, so programs call them in signal handlers and after
 //   `fork()`.
@@ -41,7 +46,14 @@
 
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "alloc")]
+mod bump;
 mod c_str;
+#[cfg(feature = "alloc")]
+mod c_string;
 #[cfg(any(target_os = "linux", target_os = "none"))]
 mod entry;
 mod error;
@@ -70,13 +82,24 @@ pub mod stdio;
 #[cfg(any(target_os = "linux", target_os = "none"))]
 pub mod thread;
 
+#[cfg(feature = "alloc")]
+pub use bump::{BumpAllocator, to_vec_in};
+#[cfg(all(
+    feature = "alloc",
+    any(target_os = "linux", target_os = "none", target_os = "macos", windows)
+))]
+pub use bump::{PageAllocator, PageBump, page_bump, pooled_bump};
 pub use c_str::{CStr, CStrUnit, Fat, OsCStr, Thin, Units, WideCStr};
+#[cfg(feature = "alloc")]
+pub use c_string::{CString, OsCString};
 pub use error::{Error, Result};
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 pub use fd::{BorrowedFd, CWD, OwnedFd, RawFd};
 #[cfg(any(target_os = "linux", target_os = "none"))]
 #[doc(hidden)]
 pub use panic::handle as __panic_handler;
+#[cfg(all(windows, feature = "alloc"))]
+pub use windows::query_process_image_name_in;
 #[cfg(windows)]
 pub use windows::{
     BorrowedHandle, IsWow64Process2, OwnedHandle, RawHandle, SecurityAttributes, bool_result,

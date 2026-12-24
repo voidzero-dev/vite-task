@@ -10,7 +10,7 @@ use fspy_artifact::{Artifact, artifact};
 use fspy_detours_sys::{
     DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,
 };
-use fspy_nostd_alloc::query_process_image_name_in;
+use fspy_nostd::query_process_image_name_in;
 use fspy_protocol::{
     access::{AccessSender, IpcStr, TrackingLoss},
     windows::{PAYLOAD_ID, Payload, unsupported_process_machine},

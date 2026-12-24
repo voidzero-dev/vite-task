@@ -67,7 +67,7 @@ mod freestanding {
                     path.count().as_units(),
                     &TEST_INTERCEPTOR,
                     true,
-                    fspy_nostd_alloc::page_bump(),
+                    fspy_nostd::page_bump(),
                 )
             }
             .expect("cannot install the seccomp filter");
@@ -78,7 +78,7 @@ mod freestanding {
         unsafe {
             fspy_elf_loader::exec_elf(
                 file,
-                &fspy_nostd_alloc::page_bump(),
+                &fspy_nostd::page_bump(),
                 path,
                 args,
                 stack.envs().iter().copied(),

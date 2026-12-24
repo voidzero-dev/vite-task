@@ -4,11 +4,10 @@ use core::{alloc::Allocator, mem::replace};
 #[cfg(target_os = "macos")]
 use fspy_nostd::fs::fgetattrlist_user_access;
 use fspy_nostd::{
-    BorrowedFd, CWD, Error, Fat, OwnedFd, Result,
+    BorrowedFd, CString, CWD, Error, Fat, OwnedFd, Result,
     fs::{AccessFlags, Mode, OFlags, faccessat, fstat, openat},
     io::pread,
 };
-use fspy_nostd_alloc::CString;
 
 #[cfg(target_os = "macos")]
 use crate::which::which;

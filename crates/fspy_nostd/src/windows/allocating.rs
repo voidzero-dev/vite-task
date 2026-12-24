@@ -1,15 +1,13 @@
 use alloc::vec::Vec;
 use core::{alloc::Allocator, mem::MaybeUninit};
 
-use fspy_nostd::{BorrowedHandle, Error, Fat, Result, WideCStr};
-
-use crate::{CString, OsCString};
+use crate::{BorrowedHandle, CString, Error, Fat, OsCString, Result, WideCStr};
 
 // Windows paths are capped at 32,767 UTF-16 code units plus NUL.
 pub const INITIAL_WIDE_LEN: usize = 260;
-pub const MAX_WIDE_LEN: usize = 32_768;
+const MAX_WIDE_LEN: usize = 32_768;
 
-/// Allocates a wide C string via a single-shot `fspy_nostd` query that reports
+/// Allocates a wide C string via a single-shot query that reports
 /// [`Error::INSUFFICIENT_BUFFER`] when the buffer is too small, doubling
 /// capacity up to [`MAX_WIDE_LEN`].
 ///
@@ -59,19 +57,19 @@ pub fn alloc_wide_c_string_in<A: Allocator>(
 ///
 /// The buffer starts at `MAX_PATH` (260 UTF-16 code units) and doubles up to
 /// the Win32 extended-length path cap (32,768 UTF-16 code units including NUL)
-/// while [`fspy_nostd::query_process_image_name`] reports
+/// while [`crate::query_process_image_name`] reports
 /// [`Error::INSUFFICIENT_BUFFER`].
 ///
 /// # Errors
 ///
 /// Returns [`Error::NOMEM`] if storage cannot be allocated, or the error from
-/// [`fspy_nostd::query_process_image_name`].
+/// [`crate::query_process_image_name`].
 pub fn query_process_image_name_in<A: Allocator>(
     process: BorrowedHandle<'_>,
     allocator: A,
 ) -> Result<OsCString<Fat, A>> {
     alloc_wide_c_string_in(allocator, INITIAL_WIDE_LEN, |buf| {
-        fspy_nostd::query_process_image_name(process, buf)
+        super::query_process_image_name(process, buf)
     })
 }
 
@@ -86,20 +84,20 @@ mod tests {
     fn queries_current_process_image_name_with_global_and_pooled_bump() {
         let mut scratch = vec![MaybeUninit::uninit(); MAX_WIDE_LEN];
         let expected =
-            fspy_nostd::query_process_image_name(fspy_nostd::current_process(), &mut scratch)
+            super::super::query_process_image_name(super::super::current_process(), &mut scratch)
                 .unwrap();
 
-        let global = query_process_image_name_in(fspy_nostd::current_process(), Global).unwrap();
+        let global = query_process_image_name_in(super::super::current_process(), Global).unwrap();
         assert_eq!(global.as_units_with_nul(), expected.as_units_with_nul());
 
         let pooled =
-            query_process_image_name_in(fspy_nostd::current_process(), crate::pooled_bump())
+            query_process_image_name_in(super::super::current_process(), crate::pooled_bump())
                 .unwrap();
         assert_eq!(pooled.as_units_with_nul(), expected.as_units_with_nul());
 
         // Exercise the `ERROR_INSUFFICIENT_BUFFER` retry and doubling path.
         let grown = alloc_wide_c_string_in(crate::pooled_bump(), 4, |buf| {
-            fspy_nostd::query_process_image_name(fspy_nostd::current_process(), buf)
+            super::super::query_process_image_name(super::super::current_process(), buf)
         })
         .unwrap();
         assert_eq!(grown.as_units_with_nul(), expected.as_units_with_nul());
@@ -107,10 +105,9 @@ mod tests {
 
     #[test]
     fn rejects_closure_returning_unrelated_wide_string() {
-        let err = alloc_wide_c_string_in(Global, 4, |_buf| {
-            Ok(fspy_nostd::wide_cstr!("unrelated").count())
-        })
-        .err();
+        let err =
+            alloc_wide_c_string_in(Global, 4, |_buf| Ok(crate::wide_cstr!("unrelated").count()))
+                .err();
         assert_eq!(err, Some(Error::INVALID_DATA));
     }
 }

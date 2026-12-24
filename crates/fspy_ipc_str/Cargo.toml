@@ -8,8 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 bstr = { workspace = true }
-fspy_nostd = { workspace = true, optional = true }
-fspy_nostd_alloc = { workspace = true, optional = true }
+fspy_nostd = { workspace = true, features = ["alloc"], optional = true }
 ref-cast = { workspace = true }
 wincode = { workspace = true }
 
@@ -17,7 +16,7 @@ wincode = { workspace = true }
 # Conversions from `IpcStr` to fspy's C strings. Off by default because
 # fspy_nostd builds only on the platforms fspy supports, while `IpcStr` is
 # used on every platform.
-fspy_nostd = ["dep:fspy_nostd", "dep:fspy_nostd_alloc"]
+fspy_nostd = ["dep:fspy_nostd"]
 
 [lints]
 workspace = true

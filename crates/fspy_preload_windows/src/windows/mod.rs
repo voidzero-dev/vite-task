@@ -13,8 +13,7 @@ use fspy_detours_sys::{
     DetourFindPayloadEx, DetourIsHelperProcess, DetourRestoreAfterWith, DetourTransactionAbort,
     DetourTransactionBegin, DetourTransactionCommit, DetourUpdateThread,
 };
-use fspy_nostd::current_process;
-use fspy_nostd_alloc::query_process_image_name_in;
+use fspy_nostd::{current_process, query_process_image_name_in};
 use fspy_protocol::{
     access::{IpcStr, TrackingLoss},
     windows::PAYLOAD_ID,
@@ -84,14 +83,14 @@ fn dll_main(_hinstance: HINSTANCE, reason: u32) -> winsafe::SysResult<()> {
     let payload_bytes = unsafe {
         slice::from_raw_parts::<'static, u8>(payload_ptr, payload_len.try_into().unwrap())
     };
-    let client = Client::from_payload_bytes(payload_bytes, fspy_nostd_alloc::pooled_bump());
+    let client = Client::from_payload_bytes(payload_bytes, fspy_nostd::pooled_bump());
     // SAFETY: setting the global client during single-threaded DLL_PROCESS_ATTACH
     unsafe { set_global_client(client) };
 
     if let Err(error) = install_hooks() {
         // Failing here would make Windows end the process. Let the program
         // run without hooks, and report that it does before it starts.
-        let bump = fspy_nostd_alloc::pooled_bump();
+        let bump = fspy_nostd::pooled_bump();
         let program = query_process_image_name_in(current_process(), &bump)
             .ok()
             .and_then(|path| IpcStr::from_wide_in(path.as_units(), &bump).ok());

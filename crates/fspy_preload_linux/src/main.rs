@@ -19,11 +19,11 @@ mod launcher {
 
     use fspy_elf_loader::sigsys::{self, Syscall, SyscallAction, SyscallInterceptor};
     use fspy_nostd::{
-        CStr, CWD, Fat, OwnedFd, Thin,
+        CStr, CWD, Fat, OwnedFd, PageBump, Thin,
         env::InitialStack,
         fs::{Mode, OFlags, openat},
+        page_bump, to_vec_in,
     };
-    use fspy_nostd_alloc::{PageBump, page_bump, to_vec_in};
     use fspy_protocol::{
         access::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss},
         linux::{ExecName, Launch, LaunchMode},

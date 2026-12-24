@@ -12,8 +12,7 @@ crate-type = ["cdylib"]
 wincode = { workspace = true }
 constcat = { workspace = true }
 fspy_detours_sys = { workspace = true }
-fspy_nostd = { workspace = true }
-fspy_nostd_alloc = { workspace = true }
+fspy_nostd = { workspace = true, features = ["alloc"] }
 fspy_protocol = { workspace = true }
 ntapi = { workspace = true }
 widestring = { workspace = true }

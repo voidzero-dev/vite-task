@@ -1,7 +1,6 @@
 use std::mem::{offset_of, size_of, size_of_val};
 
-use fspy_nostd::BorrowedHandle;
-use fspy_nostd_alloc::{fs::get_final_path_name_in, pooled_bump};
+use fspy_nostd::{BorrowedHandle, fs::get_final_path_name_in, pooled_bump};
 use fspy_protocol::access::{AccessMode, IpcStr, Path, PathAccess};
 use ntapi::{
     ntioapi::{
