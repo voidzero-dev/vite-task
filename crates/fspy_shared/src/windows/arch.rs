@@ -1,12 +1,9 @@
 //! Pure decision logic for detecting cross-architecture Windows processes.
-//!
-//! Separated from `windows` so the architecture matrix can be
-//! unit-tested on non-Windows hosts as well as on Windows.
 
 pub const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0;
 pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
-#[cfg(any(all(windows, target_arch = "aarch64"), test))]
+#[cfg(any(target_arch = "aarch64", test))]
 pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 
 /// Converts `IsWow64Process` booleans (used on Windows versions before 1709

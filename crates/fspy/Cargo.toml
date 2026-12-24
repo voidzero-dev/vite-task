@@ -19,7 +19,6 @@ which = { workspace = true, features = ["tracing"] }
 bump-scope = { workspace = true, features = ["alloc"] }
 fspy_exec = { workspace = true }
 fspy_nostd = { workspace = true }
-fspy_shared_unix = { workspace = true }
 nix = { workspace = true, features = ["fs", "process", "socket", "feature"] }
 
 # The preload artifact deps live under `[dependencies]` — not

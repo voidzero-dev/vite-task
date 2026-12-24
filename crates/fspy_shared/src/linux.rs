@@ -9,10 +9,10 @@
 use core::alloc::Allocator;
 
 use fspy_nostd::{CStr, Thin};
-use fspy_shared::ipc::AccessChannelConf;
 use wincode::{SchemaRead, SchemaWrite};
 
 pub use crate::codec::DecodeError;
+use crate::ipc::AccessChannelConf;
 
 /// The environment variable that tells the launcher what to run.
 pub const LAUNCH_ENV_NAME: &[u8] = b"FSPY_LAUNCH";
@@ -92,9 +92,9 @@ mod tests {
     use alloc::alloc::Global;
 
     use fspy_nostd::{CStr, Thin};
-    use fspy_shared::ipc::{AccessChannelConf, IpcStr};
 
     use super::{ExecName, Launch, LaunchMode};
+    use crate::ipc::{AccessChannelConf, IpcStr};
 
     fn entry(value: &[u8]) -> Vec<u8> {
         [&b"FSPY_LAUNCH="[..], value].concat()

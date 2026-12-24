@@ -7,8 +7,8 @@ use file_actions::verify_file_actions_layout;
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
 use fspy_nostd::{CWD, OwnedFd};
-use fspy_shared::ipc::{self, AccessSender, PathAccess};
-use fspy_shared_unix::{
+use fspy_shared::{
+    ipc::{self, AccessSender, PathAccess},
     macos::{Injection, Payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };

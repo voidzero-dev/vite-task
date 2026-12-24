@@ -1488,7 +1488,6 @@ dependencies = [
  "fspy_preload_macos",
  "fspy_preload_windows",
  "fspy_shared",
- "fspy_shared_unix",
  "fspy_subprocess_test",
  "fspy_test_bin",
  "libc",
@@ -1652,7 +1651,6 @@ dependencies = [
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_shared",
- "fspy_shared_unix",
  "itoa",
  "linux-raw-sys 0.12.1",
  "syscalls",
@@ -1667,7 +1665,6 @@ dependencies = [
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_shared",
- "fspy_shared_unix",
  "libc",
  "static_cell",
  "tempfile",
@@ -1695,35 +1692,25 @@ name = "fspy_shared"
 version = "0.0.0"
 dependencies = [
  "assert2",
+ "base64 0.23.1",
  "bstr",
  "bytemuck",
  "ctor",
+ "fspy_exec",
  "fspy_ipc_str",
  "fspy_nostd",
  "fspy_nostd_alloc",
  "fspy_shm",
  "fspy_subprocess_test",
+ "libc",
  "omnipath",
  "ref-cast",
  "rustc-hash",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
  "winapi",
- "wincode",
-]
-
-[[package]]
-name = "fspy_shared_unix"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "fspy_exec",
- "fspy_nostd",
- "fspy_nostd_alloc",
- "fspy_shared",
- "libc",
- "tempfile",
  "wincode",
 ]
 

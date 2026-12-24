@@ -3,10 +3,17 @@
 #![doc(hidden)]
 #![cfg_attr(target_os = "none", no_std)]
 
-pub mod ipc;
+#[cfg(not(windows))]
+extern crate alloc;
 
+#[cfg(not(windows))]
+mod codec;
+pub mod ipc;
+#[cfg(any(target_os = "linux", target_os = "none"))]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(not(windows))]
+pub mod probe;
 #[cfg(windows)]
 pub mod windows;
-
-#[cfg(any(windows, test))]
-mod windows_arch;
