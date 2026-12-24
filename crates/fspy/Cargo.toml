@@ -21,32 +21,9 @@ fspy_exec = { workspace = true }
 fspy_os = { workspace = true }
 nix = { workspace = true, features = ["fs", "process", "socket", "feature"] }
 
-# The preload artifact deps live under `[dependencies]` — not
-# `[build-dependencies]`, where Cargo would compile them with the
-# build-override profile (opt-level 0 in release; see
-# https://github.com/rust-lang/cargo/issues/16719) — so they get the normal
-# profile, in this workspace and downstream ones, with no per-package profile
-# overrides. Cargo provides `CARGO_BIN_FILE_*` / `CARGO_CDYLIB_FILE_*` while
-# compiling this crate for `artifact!` to embed. Each dep is scoped to the
-# targets whose code embeds it. Scoping artifact deps under `[target.cfg…]` is
-# only safe for normal deps: the same shape under
-# `[target.cfg….build-dependencies]` panics cargo's resolver on cross-compile.
-# `prebuilt-*` tags point at commits that remove every artifact dep, which
-# stable Cargo can't parse, and download prebuilt preloads instead; see
-# `build.rs`.
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target = "x86_64-unknown-none" }
-
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
-fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target = "aarch64-unknown-none-softfloat" }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-fspy_preload_macos = { workspace = true }
-
 [target.'cfg(target_os = "windows")'.dependencies]
 fspy_detours_sys = { workspace = true }
 fspy_os = { workspace = true, features = ["alloc"] }
-fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 omnipath = { workspace = true }
 winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleapi"] }
@@ -72,12 +49,6 @@ fspy_subprocess_test = { workspace = true, features = ["fspy"] }
 ntest = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std"] }
-
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
-fspy_test_bin = { path = "../fspy_test_bin", artifact = "bin", target = "aarch64-unknown-linux-musl" }
-
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
-fspy_test_bin = { path = "../fspy_test_bin", artifact = "bin", target = "x86_64-unknown-linux-musl" }
 
 [build-dependencies]
 anyhow = { workspace = true }

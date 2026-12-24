@@ -1,3 +1,7 @@
-# Empty in source checkouts, which build these files through artifact
-# dependencies. The commits that `prebuilt-*` tags point at list each prebuilt
-# file here as `<key> <sha256> <url>`; see build.rs.
+# <key> <sha256> <url> of each prebuilt file; see build.rs.
+x86_64-linux 97997ea3a8c9663793beb251d043e2a832e65353c092df8a0b84e0eebcdaa0fe https://raw.githubusercontent.com/voidzero-dev/vite-task/daa89f7ae79f5ab72c76be98407e2fbba7ec09a3/prebuilt/fspy-preload-x86_64-linux
+aarch64-linux ab611bf3f0532f977cf0cd9443067a53c0c7afd5383a207d4a6e9be930ca939e https://raw.githubusercontent.com/voidzero-dev/vite-task/daa89f7ae79f5ab72c76be98407e2fbba7ec09a3/prebuilt/fspy-preload-aarch64-linux
+aarch64-macos b67d1e053ada802ced667a1bd5ee352ea9e9ea2c717bb41a615e35483f4220cd https://raw.githubusercontent.com/voidzero-dev/vite-task/daa89f7ae79f5ab72c76be98407e2fbba7ec09a3/prebuilt/fspy-preload-aarch64-macos.dylib
+x86_64-macos 2eae2a00867da156c2aed19498261be5be3ecd5f83553e58b85379104d53dcd7 https://raw.githubusercontent.com/voidzero-dev/vite-task/daa89f7ae79f5ab72c76be98407e2fbba7ec09a3/prebuilt/fspy-preload-x86_64-macos.dylib
+x86_64-windows a3b67c8562d976550e234845f46623c7713ca81b04c04c78c06fb438d3dadc9c https://raw.githubusercontent.com/voidzero-dev/vite-task/daa89f7ae79f5ab72c76be98407e2fbba7ec09a3/prebuilt/fspy-preload-x86_64-windows.dll
+aarch64-windows abf4cbade91089208b420e7747f2c686e7aa8e743e1bab0b1cedcc5a1c989ee5 https://raw.githubusercontent.com/voidzero-dev/vite-task/daa89f7ae79f5ab72c76be98407e2fbba7ec09a3/prebuilt/fspy-preload-aarch64-windows.dll
