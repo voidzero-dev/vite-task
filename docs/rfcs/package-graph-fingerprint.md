@@ -9,7 +9,7 @@ When a task reads files from an installed package, `vp run` records which packag
 
 A cached run is reused only if the current install has the same packages connected in the same way. Everything else a task reads is still fingerprinted file by file.
 
-For pnpm, the graph is the same on every platform. That makes a second feature possible: `cache.crossPlatform`, which lets a task share cached results between platforms.
+For pnpm, the graph is the same on every platform. Cached results still aren't shared between platforms: the platform is part of the cache key.
 
 The first version supports pnpm's default (isolated) layout. Other layouts keep today's behavior.
 
@@ -17,7 +17,6 @@ The first version supports pnpm's default (isolated) layout. Other layouts keep 
 
 - **Stale hits.** Files in `node_modules/.bin` are fingerprinted only by whether they exist. When an update changes which version a package uses but the old version stays installed for another package, `vp run` can miss it. Vite's own commit [`928e721b3`](https://github.com/vitejs/vite/commit/928e721b3) moves TypeScript from 6.0.3 to 7.0.2. After it, `tsc -p src/node` in `packages/vite` is still a cache hit that replays the TypeScript 6 result.
 - **Too many files.** 41 tasks from five open-source repositories touched 101,735 paths in `node_modules`, which came from only 2,274 packages.
-- **No sharing between platforms.** Paths such as `node_modules/.pnpm/@esbuild+linux-x64@0.28.2` exist on one platform only, so a file-by-file fingerprint recorded on Linux can't match on macOS.
 - **Unhelpful miss reasons.** `'node_modules/.pnpm/zod@4.6.5/node_modules/zod/index.js' removed` doesn't say that `zod` was updated.
 
 ## Example
@@ -134,53 +133,20 @@ The [run plan](./dry-run.md) gets a new kind of change, and `-vv` lists unchange
 { "kind": "package", "name": "zod", "from": "4.6.5", "to": "4.6.6", "dependent": "packages/api" }
 ```
 
-## Sharing between platforms
+## Platforms
 
-### Why the graph is portable
+### The graph is portable
 
 pnpm's `lock.yaml` lists the packages for every platform, installed or not. A graph recorded on Linux contains `@esbuild/linux-x64`, and that node still checks out on macOS. The rules in step 1 keep the remaining paths free of platform-specific folders and failed lookups.
 
-A portable graph doesn't make a task's _result_ portable, so sharing is off by default.
+A portable graph doesn't make a task's _result_ portable. A test that passed on Linux may fail on macOS, and nothing in the graph would show it.
 
-### By default, the platform is in the cache key
+### The platform is in the cache key
 
-The key has the OS, the architecture and, on Linux, the libc (glibc or musl). The remote cache key already has the first two. Changes:
+So the key has to keep platforms apart: it has the OS, the architecture and, on Linux, the libc (glibc or musl). The remote cache key already has the first two. Changes:
 
 - **libc is added.** Today, glibc and musl runs stay apart only because their file paths differ, and the graph removes that difference. It must be the libc of the machine, not the one `vp` was built for.
 - **The local cache uses the same key.** A `node_modules` folder can be shared by two platforms, for example by macOS and a Linux container.
-
-### `cache.crossPlatform`
-
-```ts
-// packages/api/vite.config.ts
-import { defineConfig } from 'vite-plus';
-
-export default defineConfig({
-  run: {
-    tasks: {
-      typecheck: { command: 'tsc --noEmit', cache: { crossPlatform: true } },
-    },
-  },
-});
-```
-
-`crossPlatform: true` means "this task gives the same result on every platform", and removes the platform from its cache key. It defaults to `false`. It affects the local and the remote cache.
-
-`vp run` can't check the claim, so the documentation should say when to make it:
-
-- **Good candidates:** type checking, linting, and bundling plain JavaScript.
-- **Not suitable:** tests, because a pass on Linux would be replayed as a pass on macOS; and anything that builds or copies native binaries.
-
-A run recorded on Linux depends on `@esbuild/linux-x64`, not on `@esbuild/darwin-arm64`. If an override changes only the macOS package, a Mac still hits the Linux run. That is what the option asks for.
-
-### Windows
-
-Windows can't share with macOS or Linux yet, even with `crossPlatform`. Setting the option there is harmless: the keys just differ.
-
-- A tool from `node_modules/.bin` runs as `tsc.cmd` or through `powershell.exe`, and the command is part of the key.
-- Still to be checked: pnpm links folders with junctions instead of symlinks, which may change recorded folder listings, and Git may check files out with different line endings.
-
-The first version covers macOS and Linux. Windows can follow once commands are recorded the same way everywhere.
 
 ## Evidence
 
@@ -229,7 +195,7 @@ The history check works from lockfiles: it asks whether any dependency the task 
 
 These keep file-by-file fingerprints for now.
 
-- **Hoisted layouts** (npm, Yarn with `node_modules`, Bun, and pnpm with `nodeLinker: hoisted`). Packages can import what they don't declare, and get whichever version is on top. Edges can't show that, so these layouts should record which package is installed at each location the task read, such as `node_modules/ms → ms@2.1.3`. For sharing between platforms, npm also needs another source: its installed lockfile leaves out other platforms' packages.
+- **Hoisted layouts** (npm, Yarn with `node_modules`, Bun, and pnpm with `nodeLinker: hoisted`). Packages can import what they don't declare, and get whichever version is on top. Edges can't show that, so these layouts should record which package is installed at each location the task read, such as `node_modules/ms → ms@2.1.3`. npm's graph also wouldn't be portable: its installed lockfile leaves out other platforms' packages.
 - **pnpm's global virtual store** (`enableGlobalVirtualStore: true`). Packages live outside the workspace, where `vp run` ignores file accesses. This already causes stale hits: with pnpm 11 and 12, updating a transitive dependency is still a cache hit. A package graph can fix it, once paths in the store can be mapped back to packages.
 
 ## Implementation
@@ -237,15 +203,13 @@ These keep file-by-file fingerprints for now.
 1. **Read the install state** in a new crate or module: parse `lock.yaml` and `.modules.yaml`, and map `.pnpm` folder names to package keys for pnpm 10, 11 and 12. Read it at most once per `vp run`, and again only when the files change.
 2. **Record the graph** in `PostRunFingerprint` next to `inferred_inputs`. It belongs in the cache value, not the key, because it is known only after a run.
 3. **Check the graph** before the paths. It is cheaper, and gives a better miss reason.
-4. **Add the platform to `CacheEntryKey`**, with libc, and leave it out for `crossPlatform` tasks. It replaces `os` and `arch` in the remote cache's `KeyHeader`.
-5. **Add `crossPlatform`** to the task's `cache` config, and document it.
+4. **Add the platform to `CacheEntryKey`**, with libc. It replaces `os` and `arch` in the remote cache's `KeyHeader`.
 
-Steps 1 to 4 must ship together: without libc in the key, the graph would let glibc and musl machines share results. Step 5 can follow. The cache schema version goes up, so existing cached runs are not reused.
+These must ship together: without the platform in the key, the graph would let different platforms share results. The cache schema version goes up, so existing cached runs are not reused.
 
 Before release:
 
 - **Measure the cost of reading the install state.** In the five repositories, `lock.yaml` is 0.5 to 1.1 MB, and a cache hit must not get slower.
-- **Test a real remote cache hit** from macOS to Linux and back.
 - **Cover the scenarios above** with end-to-end tests.
 
 ## Alternatives
@@ -255,7 +219,6 @@ Before release:
 - **Compare only the peers a task read.** This cuts needless misses from 3.3% to 0.4% in the history check, but needs a walk through both dependency trees instead of single lookups. It can be added later.
 - **Add every platform's optional packages to the graph.** Not needed for pnpm, because a recorded package can be looked up on any platform. It gave the same results.
 
-## Open questions
+## Open question
 
 - **Exclusions.** With `input: [{ auto: true }, '!**/node_modules/**']`, should dependency updates be ignored? This RFC says yes: exclusions apply first, as they do today. The alternative is to record packages anyway and apply exclusions only to files.
-- **The option's name.** `crossPlatform: true` describes the task. `platform: false` would describe the key.
