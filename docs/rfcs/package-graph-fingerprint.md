@@ -64,7 +64,7 @@ The **install state** is what pnpm records about the current `node_modules`: `no
 
 ### 1. Sort each path into a package or a file
 
-For every path the task accessed, after the exclusions in `cache.input`:
+For every path the task accessed:
 
 | Path                                                                                                                        | Recorded as                             |
 | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
@@ -78,6 +78,13 @@ For every path the task accessed, after the exclusions in `cache.input`:
 - **Failed lookups of platform packages don't.** On Linux, esbuild's search for `@esbuild/darwin-arm64` always fails. A lookup counts as one of these when the install state lists the package with `os`, `cpu` or `libc`, wherever pnpm would have put it: next to the package that needs it, in the hoist folder, or in the root `node_modules`. With `--no-optional`, pnpm leaves these packages out of the install state, so the failed lookups are recorded and a later full install is noticed.
 - **A `.pnpm` folder that matches no package in the install state** is recorded file by file. pnpm shortens long folder names, and how it does so has changed between versions.
 - **A file in a package that the task also wrote** is recorded file by file.
+
+**Exclusions in `cache.input` apply only to files.** Packages are recorded first, then the exclusions remove paths from what is left. With `input: [{ auto: true }, '!**/node_modules/**']`:
+
+- updating a package the task read is a miss;
+- a failed lookup is a path, so it is excluded, and installing a package that was missing goes unnoticed.
+
+This is a change: today such a task ignores dependency updates, and the [inputs guide](../inputs.md#auto-inference-with-exclusions) promises that for `!node_modules/**`. Where no package graph is recorded, exclusions work as they do today. A task that should still ignore them can list its inputs without `{ auto: true }`, which records no packages.
 
 ### 2. Add the nodes
 
@@ -204,6 +211,7 @@ These keep file-by-file fingerprints for now.
 2. **Record the graph** in `PostRunFingerprint` next to `inferred_inputs`. It belongs in the cache value, not the key, because it is known only after a run.
 3. **Check the graph** before the paths. It is cheaper, and gives a better miss reason.
 4. **Add the platform to `CacheEntryKey`**, with libc. It replaces `os` and `arch` in the remote cache's `KeyHeader`.
+5. **Apply exclusions after packages are recorded.** Update the `!node_modules/**` example in `docs/inputs.md`, and list the change in the changelog.
 
 These must ship together: without the platform in the key, the graph would let different platforms share results. The cache schema version goes up, so existing cached runs are not reused.
 
@@ -214,11 +222,8 @@ Before release:
 
 ## Alternatives
 
+- **Let exclusions remove packages too.** This matches today's behavior, but a broad pattern such as `!**/node_modules/**` or `!**/dist/**` could silently drop dependencies from the fingerprint and allow stale hits.
 - **Hash the whole lockfile.** Simple and safe, but almost any dependency update reruns every task, as the 98.7% above shows.
 - **Record packages without the edges from workspace packages.** This misses changes when both versions stay installed, as in the [example](#example).
 - **Compare only the peers a task read.** This cuts needless misses from 3.3% to 0.4% in the history check, but needs a walk through both dependency trees instead of single lookups. It can be added later.
 - **Add every platform's optional packages to the graph.** Not needed for pnpm, because a recorded package can be looked up on any platform. It gave the same results.
-
-## Open question
-
-- **Exclusions.** With `input: [{ auto: true }, '!**/node_modules/**']`, should dependency updates be ignored? This RFC says yes: exclusions apply first, as they do today. The alternative is to record packages anyway and apply exclusions only to files.
