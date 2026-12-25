@@ -8,7 +8,7 @@ use std::{
     vec::Vec,
 };
 
-use fspy_nostd::{CWD, Error};
+use fspy_os::{CWD, Error};
 
 use super::*;
 

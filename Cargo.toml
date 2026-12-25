@@ -7,6 +7,9 @@ authors = ["Vite+ Authors"]
 edition = "2024"
 license = "MIT"
 publish = false
+# For the crates that are internal to fspy. Their own README.md is for people
+# working in this repo, so they exclude it from the package.
+readme = "crates/fspy/INTERNAL_CRATES_README.md"
 rust-version = "1.100.0"
 
 [workspace.lints.rust]
@@ -80,16 +83,15 @@ fspy = { path = "crates/fspy" }
 fspy_artifact = { path = "crates/fspy_artifact" }
 fspy_benchmark_launcher = { path = "crates/fspy_benchmark_launcher", artifact = "bin" }
 fspy_benchmark_target = { path = "crates/fspy_benchmark_target", artifact = "bin" }
-fspy_client_unix = { path = "crates/fspy_client_unix" }
 fspy_detours_sys = { path = "crates/fspy_detours_sys" }
 fspy_elf_loader = { path = "crates/fspy_elf_loader" }
 fspy_exec = { path = "crates/fspy_exec" }
 fspy_ipc_str = { path = "crates/fspy_ipc_str" }
+fspy_os = { path = "crates/fspy_os" }
 fspy_preload_macos = { path = "crates/fspy_preload_macos", artifact = "cdylib" }
 fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdylib" }
+fspy_protocol = { path = "crates/fspy_protocol" }
 fspy_shm = { path = "crates/fspy_shm" }
-fspy_shared = { path = "crates/fspy_shared" }
-fspy_shared_unix = { path = "crates/fspy_shared_unix" }
 fspy_subprocess_test = { path = "crates/fspy_subprocess_test" }
 futures = "0.3.31"
 futures-util = "0.3.31"
@@ -115,7 +117,6 @@ notify = "8.0.0"
 path-clean = "1.0.1"
 pathdiff = "0.2.3"
 petgraph = "0.8.2"
-phf = "0.14.0"
 portable-pty = "0.9.0"
 pretty_assertions = "1.4.1"
 ratatui = "0.30.0"
@@ -135,8 +136,6 @@ serde_json = "1.0.140"
 serde_norway = "0.9.42"
 sha2 = "0.11.0"
 shell-escape = "0.1.5"
-fspy_nostd = { path = "crates/fspy_nostd" }
-fspy_nostd_alloc = { path = "crates/fspy_nostd_alloc" }
 similar = "3.0.0"
 static_cell = "2"
 supports-color = "3.0.1"

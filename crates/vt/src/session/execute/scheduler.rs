@@ -302,9 +302,10 @@ impl ExecutionContext<'_> {
 impl Session<'_> {
     /// Execute an execution graph, reporting events through the provided reporter builder.
     ///
-    /// Cache is initialized only if any leaf execution needs it. The reporter is built
-    /// after cache initialization, so cache errors are reported directly to stderr
-    /// without involving the reporter at all.
+    /// The cache folder is created before the reporter is built, so an error creating it
+    /// is reported directly to stderr without involving the reporter at all. The cache
+    /// database is opened by the first task that uses it, and an error opening it fails
+    /// that task.
     ///
     /// In a dry run (`RunKind::Dry`), each leaf only reports what a real run
     /// would do: nothing runs, and no cache entry is written.

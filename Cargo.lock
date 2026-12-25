@@ -918,7 +918,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb2a7d3066da2de787b7f032c736763eb7ae5d355f81a68bab2675a96008b0bf"
 dependencies = [
  "lab",
- "phf 0.11.3",
+ "phf",
 ]
 
 [[package]]
@@ -1477,17 +1477,16 @@ dependencies = [
  "bump-scope",
  "csv-async",
  "ctor",
+ "elf",
  "flate2",
  "fspy_artifact",
  "fspy_detours_sys",
  "fspy_exec",
- "fspy_nostd",
- "fspy_nostd_alloc",
+ "fspy_os",
  "fspy_preload_linux",
  "fspy_preload_macos",
  "fspy_preload_windows",
- "fspy_shared",
- "fspy_shared_unix",
+ "fspy_protocol",
  "fspy_subprocess_test",
  "fspy_test_bin",
  "libc",
@@ -1539,21 +1538,6 @@ name = "fspy_benchmark_target"
 version = "0.0.0"
 
 [[package]]
-name = "fspy_client_unix"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "bstr",
- "fspy_exec",
- "fspy_nostd",
- "fspy_nostd_alloc",
- "fspy_shared",
- "fspy_shared_unix",
- "libc",
- "nix 0.32.0",
-]
-
-[[package]]
 name = "fspy_detours_sys"
 version = "0.0.0"
 dependencies = [
@@ -1580,7 +1564,7 @@ name = "fspy_elf_loader"
 version = "0.1.0"
 dependencies = [
  "elf",
- "fspy_nostd",
+ "fspy_os",
  "linux-raw-sys 0.12.1",
  "syscalls",
  "tempfile",
@@ -1591,8 +1575,7 @@ name = "fspy_elf_loader_test_launcher"
 version = "0.0.0"
 dependencies = [
  "fspy_elf_loader",
- "fspy_nostd",
- "fspy_nostd_alloc",
+ "fspy_os",
  "syscalls",
 ]
 
@@ -1614,8 +1597,7 @@ dependencies = [
  "bstr",
  "elf",
  "fspy_elf_loader",
- "fspy_nostd",
- "fspy_nostd_alloc",
+ "fspy_os",
  "itoa",
  "libc",
  "tempfile",
@@ -1626,19 +1608,20 @@ name = "fspy_ipc_str"
 version = "0.0.0"
 dependencies = [
  "bstr",
- "fspy_nostd",
- "fspy_nostd_alloc",
+ "fspy_os",
  "ref-cast",
  "wincode",
 ]
 
 [[package]]
-name = "fspy_nostd"
+name = "fspy_os"
 version = "0.0.0"
 dependencies = [
  "atoi",
  "bitflags 2.13.2",
  "bstr",
+ "bump-scope",
+ "itoa",
  "libc",
  "linux-raw-sys 0.12.1",
  "syscalls",
@@ -1648,24 +1631,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "fspy_nostd_alloc"
-version = "0.0.0"
-dependencies = [
- "bump-scope",
- "fspy_nostd",
- "tempfile",
-]
-
-[[package]]
 name = "fspy_preload_linux"
 version = "0.0.0"
 dependencies = [
  "fspy_elf_loader",
  "fspy_exec",
- "fspy_nostd",
- "fspy_nostd_alloc",
- "fspy_shared",
- "fspy_shared_unix",
+ "fspy_os",
+ "fspy_protocol",
  "itoa",
  "linux-raw-sys 0.12.1",
  "syscalls",
@@ -1676,14 +1648,12 @@ name = "fspy_preload_macos"
 version = "0.0.0"
 dependencies = [
  "ctor",
- "fspy_client_unix",
  "fspy_exec",
- "fspy_nostd",
- "fspy_nostd_alloc",
- "fspy_shared",
- "fspy_shared_unix",
+ "fspy_os",
+ "fspy_protocol",
  "libc",
  "static_cell",
+ "tempfile",
 ]
 
 [[package]]
@@ -1692,9 +1662,8 @@ version = "0.1.0"
 dependencies = [
  "constcat",
  "fspy_detours_sys",
- "fspy_nostd",
- "fspy_nostd_alloc",
- "fspy_shared",
+ "fspy_os",
+ "fspy_protocol",
  "ntapi",
  "widestring",
  "winapi",
@@ -1704,21 +1673,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "fspy_shared"
+name = "fspy_protocol"
 version = "0.0.0"
 dependencies = [
  "assert2",
+ "base64 0.23.1",
  "bstr",
  "bytemuck",
  "ctor",
+ "fspy_exec",
  "fspy_ipc_str",
- "fspy_nostd",
- "fspy_nostd_alloc",
+ "fspy_os",
  "fspy_shm",
  "fspy_subprocess_test",
+ "libc",
  "omnipath",
  "ref-cast",
  "rustc-hash",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -1727,28 +1699,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "fspy_shared_unix"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "bstr",
- "elf",
- "fspy_exec",
- "fspy_nostd",
- "fspy_nostd_alloc",
- "fspy_shared",
- "nix 0.32.0",
- "phf 0.14.0",
- "wincode",
-]
-
-[[package]]
 name = "fspy_shm"
 version = "0.0.0"
 dependencies = [
  "ctor",
- "fspy_nostd",
+ "fspy_os",
  "fspy_subprocess_test",
  "tempfile",
  "windows-sys 0.101.0",
@@ -3306,19 +3261,8 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
 dependencies = [
- "phf_macros 0.11.3",
- "phf_shared 0.11.3",
-]
-
-[[package]]
-name = "phf"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
-dependencies = [
- "phf_macros 0.14.0",
- "phf_shared 0.14.0",
- "serde",
+ "phf_macros",
+ "phf_shared",
 ]
 
 [[package]]
@@ -3327,8 +3271,8 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aef8048c789fa5e851558d709946d6d79a8ff88c0440c587967f8e94bfb1216a"
 dependencies = [
- "phf_generator 0.11.3",
- "phf_shared 0.11.3",
+ "phf_generator",
+ "phf_shared",
 ]
 
 [[package]]
@@ -3337,18 +3281,8 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c80231409c20246a13fddb31776fb942c38553c51e871f8cbd687a4cfb5843d"
 dependencies = [
- "phf_shared 0.11.3",
+ "phf_shared",
  "rand 0.8.5",
-]
-
-[[package]]
-name = "phf_generator"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100"
-dependencies = [
- "fastrand",
- "phf_shared 0.14.0",
 ]
 
 [[package]]
@@ -3357,21 +3291,8 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f84ac04429c13a7ff43785d75ad27569f2951ce0ffd30a3321230db2fc727216"
 dependencies = [
- "phf_generator 0.11.3",
- "phf_shared 0.11.3",
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
-name = "phf_macros"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fa8d0ca26d424d27630da600c6624696e7dec8bf7b3b492b383c5dc49e5e085"
-dependencies = [
- "phf_generator 0.14.0",
- "phf_shared 0.14.0",
+ "phf_generator",
+ "phf_shared",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -3382,15 +3303,6 @@ name = "phf_shared"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
-dependencies = [
- "siphasher",
-]
-
-[[package]]
-name = "phf_shared"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
 dependencies = [
  "siphasher",
 ]
@@ -4547,7 +4459,7 @@ checksum = "d4ea810f0692f9f51b382fff5893887bb4580f5fa246fde546e0b13e7fcee662"
 dependencies = [
  "fnv",
  "nom",
- "phf 0.11.3",
+ "phf",
  "phf_codegen",
 ]
 
@@ -4584,7 +4496,7 @@ dependencies = [
  "ordered-float",
  "pest",
  "pest_derive",
- "phf 0.11.3",
+ "phf",
  "sha2 0.10.9",
  "signal-hook 0.3.18",
  "siphasher",

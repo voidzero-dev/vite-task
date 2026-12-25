@@ -18,14 +18,14 @@ mod launcher {
     use core::{cell::UnsafeCell, iter::once, ptr::with_exposed_provenance};
 
     use fspy_elf_loader::sigsys::{self, Syscall, SyscallAction, SyscallInterceptor};
-    use fspy_nostd::{
-        CStr, CWD, Fat, OwnedFd, Thin,
+    use fspy_os::{
+        CStr, CWD, Fat, OwnedFd, PageBump, Thin,
         env::InitialStack,
         fs::{Mode, OFlags, openat},
+        page_bump, to_vec_in,
     };
-    use fspy_nostd_alloc::{PageBump, page_bump, to_vec_in};
-    use fspy_shared::ipc::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss};
-    use fspy_shared_unix::{
+    use fspy_protocol::{
+        access::{AccessChannelConf, AccessSender, IpcStr, TrackingLoss},
         linux::{ExecName, Launch, LaunchMode},
         probe::{PROBE_REPLY, is_probe_call},
     };
@@ -40,8 +40,8 @@ mod launcher {
         report::{self, arg_i32, arg_u32},
     };
 
-    fspy_nostd::main!(run);
-    fspy_nostd::no_global_alloc!();
+    fspy_os::main!(run);
+    fspy_os::no_global_alloc!();
 
     struct SyncCell<T>(UnsafeCell<T>);
 
@@ -55,8 +55,7 @@ mod launcher {
         pub channel: AccessChannelConf<'static>,
         /// The path this launcher was exec'd by, which nested execs reuse.
         pub launcher: &'static [u8],
-        /// `None` when the channel is already closed.
-        pub sender: Option<AccessSender>,
+        pub sender: AccessSender,
     }
 
     static STARTUP_BUMP: SyncCell<PageBump> = SyncCell(UnsafeCell::new(page_bump()));
@@ -256,12 +255,10 @@ mod launcher {
         };
         if let Err(error) = installed {
             // Run untracked, and say so, so the run is not cached.
-            if let Some(sender) = &runtime().sender {
-                sender.report_loss(&TrackingLoss::SeccompInstallFailed {
-                    program: IpcStr::from_bytes(program.count().as_units()),
-                    errno: error.raw_os_error(),
-                });
-            }
+            runtime().sender.report_loss(&TrackingLoss::SeccompInstallFailed {
+                program: IpcStr::from_bytes(program.count().as_units()),
+                errno: error.raw_os_error(),
+            });
             // The program runs from its path; it doesn't inherit the file.
             drop(file);
             let mut env_pointers = Vec::with_capacity_in(envs.len() + 1, bump);
@@ -285,7 +282,7 @@ mod launcher {
         // program's exec would have. Under a filter that traps `prctl`, the
         // installed handler fails the call instead of the trap killing the
         // process.
-        let _ = fspy_nostd::thread::set_name(comm);
+        let _ = fspy_os::thread::set_name(comm);
         if let LaunchMode::Nested { sigmask, .. } = mode {
             // `SIGSYS` stays unblocked: a trap with it blocked kills the thread.
             let sigmask = kernel_sigset_t { sig: [sigmask & !(1 << (SIGSYS - 1))] };

@@ -6,19 +6,19 @@ use core::{alloc::Allocator, mem::MaybeUninit, ptr::with_exposed_provenance};
 
 use fspy_elf_loader::sigsys::{self, Scratch, SyscallAction};
 use fspy_exec::{ExecResolveConfig, RawExec};
-use fspy_nostd::{BorrowedFd, CStr, CWD, Error, Fat, Thin, fs::readlinkat};
-use fspy_nostd_alloc::{CString, pooled_bump, to_vec_in};
-use fspy_shared::ipc::AccessMode;
-use fspy_shared_unix::linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode};
+use fspy_os::{
+    BorrowedFd, CStr, CString, CWD, Error, Fat, Thin, fs::readlinkat, pooled_bump, to_vec_in,
+};
+use fspy_protocol::{
+    access::AccessMode,
+    linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
+};
 use linux_raw_sys::{
     errno::ELOOP,
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
 };
 
 use crate::{launcher::runtime, report};
-
-/// Stands in for a NULL `argv` or `envp`, which Linux takes as empty.
-static EMPTY: [usize; 1] = [0];
 
 const fn error(error: Error) -> SyscallAction {
     SyscallAction::Return(-(error.raw_os_error() as isize))
@@ -109,22 +109,19 @@ pub unsafe fn handle(
         ))
     };
 
-    let pointer_array = |pointer: usize| {
-        if pointer == 0 { EMPTY.as_ptr().cast() } else { with_exposed_provenance(pointer) }
-    };
     let raw = RawExec {
         prog: c_path.as_ptr().cast(),
-        argv: pointer_array(argv),
-        envp: pointer_array(envp),
+        argv: with_exposed_provenance(argv),
+        envp: with_exposed_provenance(envp),
     };
-    // SAFETY: the caller passes `argv` and `envp` as NULL-terminated arrays
-    // of C strings.
+    // SAFETY: the caller passes `argv` and `envp` as NULL or
+    // NULL-terminated arrays of C strings.
     let mut exec = unsafe { raw.to_exec(&bump) };
     exec.program = program;
     // Fails as the kernel's exec would, while the program can still handle
     // the error: after the launcher is exec'd it no longer can.
     let file = match exec.resolve(
-        |path| report::path_bytes_at(AT_FDCWD, path, AccessMode::Read),
+        |path| report::send(AccessMode::Read, path),
         ExecResolveConfig::search_path_disabled(),
     ) {
         Ok(file) => file,
