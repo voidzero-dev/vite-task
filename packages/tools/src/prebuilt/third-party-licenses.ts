@@ -36,11 +36,6 @@ interface Package {
 
 const noticeFile = 'crates/fspy/THIRD-PARTY-LICENSES';
 
-// coreutils has modified copies of these crates in its own source: `utf-8` in
-// `wc` and `shell-words` in `env`. Search the source for others when updating
-// coreutils. It also copies from `rand`, which it links too.
-const cratesCopiedByCoreutils = ['utf-8-0.7.6', 'shell-words-1.1.0'];
-
 // The toolchain that built coreutils' release binaries.
 const coreutilsToolchain = '1.85.0';
 
@@ -188,6 +183,13 @@ function readLicenses(paths: readonly string[], license: string): string[] {
   );
 }
 
+function standardText(license: string, copyright: string): string {
+  const template = download(
+    `https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/${license}.txt`,
+  );
+  return template.replace(/^Copyright \(c\) <year> .*$/m, () => copyright);
+}
+
 function crateLicenses(crate: Package, license: string): string[] {
   const files = licenseFiles(dirname(crate.manifest_path));
   const contents = readLicenses(files, license);
@@ -203,11 +205,7 @@ function crateLicenses(crate: Package, license: string): string[] {
   if (notice === undefined) {
     fail(`${label} has no license text; review its copyright and add it to reviewedNotices`);
   }
-  const [id, copyright] = notice;
-  const template = download(
-    `https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/${id}.txt`,
-  );
-  return [template.replace(/^Copyright \(c\) <year> .*$/m, () => copyright)];
+  return [standardText(...notice)];
 }
 
 const texts = new Map<string, { text: string; usedBy: Set<string> }>();
@@ -243,6 +241,16 @@ function addSection(title: string, components: readonly string[], crates: readon
   });
   const lines = [...components, ...crateLines];
   sections.push(`${title}:\n\n${lines.map((line) => `- ${line}\n`).join('')}`);
+}
+
+/** The copyright lines in the comment at the top of a source file. */
+function copyrightHeader(path: string): string {
+  const header = readFileSync(path, 'utf8').split('\n\n', 1)[0] ?? '';
+  const lines = [...header.matchAll(/^\/\/ (Copyright .+)$/gm)].map((match) => match[1]);
+  if (lines.length === 0) {
+    fail(`${path} has no copyright lines`);
+  }
+  return lines.join('\n');
 }
 
 /** Adds the license texts of the standard library, and returns its line. */
@@ -297,6 +305,40 @@ for (const url of coreutilsUrls) {
     fail(`Rust ${coreutilsToolchain} did not build ${url}; update coreutilsToolchain`);
   }
 }
+// Code that coreutils copied into its own source. Its notices can differ from
+// those of the published crates. Search the source for others when updating
+// coreutils.
+const github = 'https://raw.githubusercontent.com';
+const randAdapter = 'src/uu/shuf/src/rand_read_adapter.rs';
+const copiedByCoreutils = [
+  {
+    name: 'shell-words',
+    path: 'src/uu/env/src/split_iterator.rs',
+    text: download(`${github}/tmiasko/shell-words/v1.1.0/LICENSE-MIT`),
+  },
+  {
+    name: 'immeta',
+    path: 'src/uu/od/src/byteorder_io.rs',
+    text: download(`${github}/netvl/immeta/4460ee4fd3de34b670961b5b3bb11bd5e5c310f1/LICENSE`),
+  },
+  {
+    name: 'rand',
+    path: randAdapter,
+    text: standardText('MIT', copyrightHeader(join(coreutilsDir, randAdapter))),
+  },
+  {
+    name: 'utf-8',
+    path: 'src/uu/wc/src/utf8/mod.rs',
+    text: readFileSync(join(coreutilsDir, 'src/uu/wc/src/utf8/LICENSE'), 'utf8'),
+  },
+  {
+    name: 'Cargo',
+    path: 'src/uucore/src/lib/features/fs.rs',
+    text: download(
+      `${github}/rust-lang/cargo/2e4cfc2b7d43328b207879228a2ca7d427d188bb/LICENSE-MIT`,
+    ),
+  },
+];
 const macosTargets = ['aarch64-apple-darwin', 'x86_64-apple-darwin'];
 addText(readFileSync(join(coreutilsDir, 'LICENSE'), 'utf8'), 'uutils coreutils');
 addSection(
@@ -304,6 +346,14 @@ addSection(
   [
     `uutils coreutils ${coreutilsVersion} (MIT) https://github.com/uutils/coreutils/tree/${coreutilsVersion}`,
     addRust(coreutilsToolchain, coreutilsRust),
+    ...copiedByCoreutils.map(({ name, path, text }) => {
+      if (!existsSync(join(coreutilsDir, path))) {
+        fail(`coreutils ${coreutilsVersion} has no ${path}; update copiedByCoreutils`);
+      }
+      const label = `Code from ${name} in coreutils`;
+      addText(text, label);
+      return `${label} (MIT) https://github.com/uutils/coreutils/blob/${coreutilsVersion}/${path}`;
+    }),
   ],
   [
     // The features of the release build: see its .github/workflows/CICD.yml.
@@ -312,11 +362,6 @@ addSection(
       'feat_os_macos',
     ]),
     ...linkedCrates(join(rustLibrary(coreutilsRust), 'std/Cargo.toml'), macosTargets, stdFeatures),
-    ...cratesCopiedByCoreutils.flatMap((id) => {
-      const name = id.replace(/-[^-]+$/, '');
-      const dir = downloadArchive(`https://static.crates.io/crates/${name}/${id}.crate`);
-      return cargoMetadata(['--no-deps', '--manifest-path', join(dir, id, 'Cargo.toml')]);
-    }),
   ],
 );
 
