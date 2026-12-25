@@ -5,6 +5,11 @@ coreutils 0.4.0, embedded on macOS:
 
 - uutils coreutils 0.4.0 (MIT) https://github.com/uutils/coreutils/tree/0.4.0
 - Rust standard library 1.85.0 (MIT OR Apache-2.0) https://github.com/rust-lang/rust
+- Code from shell-words in coreutils (MIT) https://github.com/uutils/coreutils/blob/0.4.0/src/uu/env/src/split_iterator.rs
+- Code from immeta in coreutils (MIT) https://github.com/uutils/coreutils/blob/0.4.0/src/uu/od/src/byteorder_io.rs
+- Code from rand in coreutils (MIT) https://github.com/uutils/coreutils/blob/0.4.0/src/uu/shuf/src/rand_read_adapter.rs
+- Code from utf-8 in coreutils (MIT) https://github.com/uutils/coreutils/blob/0.4.0/src/uu/wc/src/utf8/mod.rs
+- Code from Cargo in coreutils (MIT) https://github.com/uutils/coreutils/blob/0.4.0/src/uucore/src/lib/features/fs.rs
 - addr2line 0.22.0 (Apache-2.0 OR MIT) https://crates.io/crates/addr2line/0.22.0
 - adler 1.0.2 (0BSD OR MIT OR Apache-2.0) https://crates.io/crates/adler/1.0.2
 - aho-corasick 1.1.3 (Unlicense OR MIT) https://crates.io/crates/aho-corasick/1.1.3
@@ -177,7 +182,6 @@ coreutils 0.4.0, embedded on macOS:
 - sha1 0.10.6 (MIT OR Apache-2.0) https://crates.io/crates/sha1/0.10.6
 - sha2 0.10.9 (MIT OR Apache-2.0) https://crates.io/crates/sha2/0.10.9
 - sha3 0.10.8 (MIT OR Apache-2.0) https://crates.io/crates/sha3/0.10.8
-- shell-words 1.1.0 (MIT/Apache-2.0) https://crates.io/crates/shell-words/1.1.0
 - signal-hook 0.3.18 (Apache-2.0/MIT) https://crates.io/crates/signal-hook/0.3.18
 - signal-hook-mio 0.2.4 (Apache-2.0/MIT) https://crates.io/crates/signal-hook-mio/0.2.4
 - signal-hook-registry 1.4.5 (Apache-2.0/MIT) https://crates.io/crates/signal-hook-registry/1.4.5
@@ -205,7 +209,6 @@ coreutils 0.4.0, embedded on macOS:
 - unicode-width 0.1.14 (MIT OR Apache-2.0) https://crates.io/crates/unicode-width/0.1.14
 - unicode-width 0.2.2 (MIT OR Apache-2.0) https://crates.io/crates/unicode-width/0.2.2
 - unit-prefix 0.5.1 (MIT) https://crates.io/crates/unit-prefix/0.5.1
-- utf-8 0.7.6 (MIT OR Apache-2.0) https://crates.io/crates/utf-8/0.7.6
 - utf16_iter 1.0.5 (Apache-2.0 OR MIT) https://crates.io/crates/utf16_iter/1.0.5
 - utf8_iter 1.0.4 (Apache-2.0 OR MIT) https://crates.io/crates/utf8_iter/1.0.4
 - utf8parse 0.2.2 (Apache-2.0 OR MIT) https://crates.io/crates/utf8parse/0.2.2
@@ -328,7 +331,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-Rust standard library 1.85.0, adler 1.0.2, allocator-api2 0.2.21, binary-heap-plus 0.5.0, ctor 0.6.1, ctrlc 3.4.7, dtor 0.1.0, fastrand 2.3.0, intl_pluralrules 7.0.2, itoa 1.0.15, linux-raw-sys 0.12.0, lscolors 0.21.0, once_cell 1.21.3, portable-atomic 1.11.1, rustc-hash 2.1.1, rustix 1.1.2, thiserror 1.0.69, thiserror 2.0.17, unic-langid 0.9.6, unic-langid-impl 0.9.6, utf-8 0.7.6, winnow 0.7.11, itoa 1.0.19, linux-raw-sys 0.12.1, ref-cast 1.0.25, thiserror 2.0.21, adler2 2.0.1, ctor 1.0.12, link-section 0.19.2, portable-atomic 1.13.1, constcat 0.6.1
+Rust standard library 1.85.0, Code from Cargo in coreutils, adler 1.0.2, allocator-api2 0.2.21, binary-heap-plus 0.5.0, ctor 0.6.1, ctrlc 3.4.7, dtor 0.1.0, fastrand 2.3.0, intl_pluralrules 7.0.2, itoa 1.0.15, linux-raw-sys 0.12.0, lscolors 0.21.0, once_cell 1.21.3, portable-atomic 1.11.1, rustc-hash 2.1.1, rustix 1.1.2, thiserror 1.0.69, thiserror 2.0.17, unic-langid 0.9.6, unic-langid-impl 0.9.6, winnow 0.7.11, itoa 1.0.19, linux-raw-sys 0.12.1, ref-cast 1.0.25, thiserror 2.0.21, adler2 2.0.1, ctor 1.0.12, link-section 0.19.2, portable-atomic 1.13.1, constcat 0.6.1
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -410,6 +413,111 @@ SOFTWARE.
 Rust standard library 1.85.0, Rust standard library nightly
 
 Copyright (c) 2017 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from shell-words in coreutils
+
+Copyright (c) 2016 Tomasz Miąsko
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from immeta in coreutils
+
+Copyright (c) 2015 Vladimir Matveev
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from rand in coreutils
+
+MIT License
+
+Copyright 2018 Developers of the Rand project.
+Copyright 2013 The Rust Project Developers.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from utf-8 in coreutils
+
+// spell-checker:ignore Sapin
+Copyright (c) Simon Sapin and many others
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -5152,35 +5260,6 @@ Copyright (c) 2006-2009 Graydon Hoare
 Copyright (c) 2009-2013 Mozilla Foundation
 Copyright (c) 2014 Sébastien Martini
 Copyright (c) 2016-2023 Artyom Pavlov, Marek Kotewicz
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
---------------------------------------------------------------------------------
-shell-words 1.1.0
-
-Copyright (c) 2016 Tomasz Miąsko
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
