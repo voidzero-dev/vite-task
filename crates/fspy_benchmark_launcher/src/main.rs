@@ -93,7 +93,9 @@ async fn run_tracked(target: &OsString, target_args: &[OsString], relative: bool
         command.current_dir(ROOT_DIR);
     }
     let start = Instant::now();
-    let (mut child, tracker) = command.spawn().expect("failed to spawn tracked benchmark target");
+    let (mut child, tracker) = command
+        .spawn(|cmd| tokio::process::Command::from(cmd).spawn())
+        .expect("failed to spawn tracked benchmark target");
     let stdout = child.stdout.take().expect("tracked benchmark target has no stdout");
     let status = child.wait().await.expect("failed to wait for tracked target");
     // Closing the channel is part of a tracked launch; releasing what it
@@ -152,7 +154,9 @@ async fn validate(target: &OsString, target_args: &[OsString], relative: bool) {
     if relative {
         command.current_dir(ROOT_DIR);
     }
-    let (mut child, tracker) = command.spawn().expect("failed to spawn tracked benchmark target");
+    let (mut child, tracker) = command
+        .spawn(|cmd| tokio::process::Command::from(cmd).spawn())
+        .expect("failed to spawn tracked benchmark target");
     let status = child.wait().await.expect("failed to wait for tracked target");
     assert!(status.success(), "benchmark target failed: {status}");
     let accesses = tracker.finish().expect("the tracking region holds every record this run makes");

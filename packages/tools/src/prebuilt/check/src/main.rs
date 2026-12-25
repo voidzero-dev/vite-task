@@ -18,16 +18,10 @@ fn main() {
     let mut command = fspy::Command::new(env::current_exe().expect("find the current executable"));
     command.arg(&file).envs(env::vars_os());
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("start a Tokio runtime");
-    let accesses = runtime.block_on(async {
-        let (mut child, tracker) = command.spawn().expect("spawn under fspy");
-        let status = child.wait().await.expect("wait for the tracked run");
-        assert!(status.success(), "the tracked run failed: {status}");
-        tracker.finish().expect("fspy tracked the whole run")
-    });
+    let (mut child, tracker) = command.spawn(|mut cmd| cmd.spawn()).expect("spawn under fspy");
+    let status = child.wait().expect("wait for the tracked run");
+    assert!(status.success(), "the tracked run failed: {status}");
+    let accesses = tracker.finish().expect("fspy tracked the whole run");
 
     // fspy reports verbatim paths on Windows.
     #[cfg(windows)]

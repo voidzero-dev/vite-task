@@ -2,7 +2,8 @@ use std::{
     alloc::Global,
     ffi::{CStr, c_char},
     io,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle as _, process::CommandExt as _},
+    process,
     sync::Arc,
 };
 
@@ -16,14 +17,13 @@ use fspy_protocol::{
     windows::{PAYLOAD_ID, Payload, unsupported_process_machine},
 };
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};
-use tokio::process::Child;
 use winapi::{
     shared::{minwindef::TRUE, ntdef::NT_SUCCESS},
-    um::winbase::CREATE_SUSPENDED,
+    um::{processthreadsapi::TerminateProcess, winbase::CREATE_SUSPENDED},
 };
 use winsafe::co::{CP, WC};
 
-use crate::{Tracker, command::Command, error::SpawnError};
+use crate::{ChildProcess, Command, Tracker, error::SpawnError};
 
 /// Returns whether the current process is already traced by an outer fspy
 /// session via Detours payload injection.
@@ -59,26 +59,26 @@ impl SpyImpl {
         Ok(Self { ansi_dll_path_with_nul: ansi_dll_path_with_nul.into() })
     }
 
-    pub(crate) fn spawn(
+    pub(crate) fn spawn<C: ChildProcess>(
         &self,
         mut command: Command,
-        tracker: Tracker,
+        tracker: &Tracker,
         sender: AccessSender,
-    ) -> Result<(Child, Tracker), SpawnError> {
+        spawn: impl FnOnce(process::Command) -> io::Result<C>,
+    ) -> Result<C, SpawnError> {
         let ansi_dll_path_with_nul = &self.ansi_dll_path_with_nul;
         command.env("FSPY", "1");
 
-        let mut command = command.into_tokio_command();
+        let mut command = command.into_std_command();
         command.creation_flags(CREATE_SUSPENDED);
-        let mut child = command.spawn().map_err(SpawnError::OsSpawn)?;
+        let child = spawn(command).map_err(SpawnError::OsSpawn)?;
 
+        let process_handle = child.process_handle();
+        let raw_process = process_handle.as_raw_handle().cast::<winapi::ctypes::c_void>();
         let preparation = (|| {
-            let raw_process =
-                child.raw_handle().expect("a child that was just spawned has a process handle");
-            // SAFETY: the child owns this valid process handle, and nothing
-            // waits on the child while it is borrowed here.
-            let borrowed_process = unsafe { fspy_os::BorrowedHandle::borrow_raw(raw_process) };
-            let raw_process = raw_process.cast::<winapi::ctypes::c_void>();
+            // SAFETY: `process_handle` keeps the handle open.
+            let borrowed_process =
+                unsafe { fspy_os::BorrowedHandle::borrow_raw(process_handle.as_raw_handle()) };
 
             // Skip DLL injection when the spawned process uses a different
             // architecture (e.g. a 32-bit x86 binary on 64-bit Windows):
@@ -104,7 +104,8 @@ impl SpyImpl {
 
                 let mut dll_paths = ansi_dll_path_with_nul.as_ptr().cast::<c_char>();
                 // SAFETY: raw_process is a valid handle to the suspended child process,
-                // dll_paths points to a valid null-terminated ANSI string.
+                // which `ChildProcess` promises is not this one, and dll_paths points to a
+                // valid null-terminated ANSI string.
                 let success =
                     unsafe { DetourUpdateProcessWithDll(raw_process, &raw mut dll_paths, 1) };
                 if success != TRUE {
@@ -126,7 +127,8 @@ impl SpyImpl {
                 }
             }
 
-            // Resume using the process handle: tokio's `Child` does not expose the main thread handle.
+            // Resume using the process handle: `ChildProcess` does not expose the main
+            // thread handle, which tokio's `Child` lacks.
             // SAFETY: raw_process is a valid child process handle with PROCESS_SUSPEND_RESUME access.
             let status = unsafe { NtResumeProcess(raw_process) };
             if !NT_SUCCESS(status) {
@@ -144,9 +146,10 @@ impl SpyImpl {
 
         if let Err(err) = preparation {
             // Do not leave a suspended process behind if tracking initialization fails.
-            let _ = child.start_kill();
+            // SAFETY: raw_process is a valid child process handle.
+            unsafe { TerminateProcess(raw_process, 1) };
             return Err(err);
         }
-        Ok((child, tracker))
+        Ok(child)
     }
 }

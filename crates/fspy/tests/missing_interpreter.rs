@@ -62,7 +62,7 @@ fn missing_interpreter_elf(dir: &Path, name: &str) -> PathBuf {
 async fn spawn_fails_with_enoent() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let program = missing_interpreter_elf(dir.path(), "program");
-    let error = match fspy::Command::new(program).spawn() {
+    let error = match fspy::Command::new(program).spawn(|mut cmd| cmd.spawn()) {
         Err(SpawnError::OsSpawn(error)) => error,
         Err(error) => panic!("expected an OS spawn error, got {error:?}"),
         Ok(_) => panic!("expected an OS spawn error, got a child"),
@@ -77,8 +77,8 @@ async fn traced_exec_fails_with_enoent() -> anyhow::Result<()> {
     let program = missing_interpreter_elf(dir.path(), "program");
     let mut command = fspy::Command::new("/bin/sh");
     command.args(["-c", r#""$0" 2>/dev/null; exit $?"#]).arg(program);
-    let (mut child, tracker) = command.spawn()?;
-    let status = child.wait().await?;
+    let (mut child, tracker) = command.spawn(|mut cmd| cmd.spawn())?;
+    let status = child.wait()?;
     tracker.finish()?;
     // The shell's code for a program that is not found.
     assert_eq!(status.code(), Some(127));

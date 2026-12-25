@@ -107,7 +107,7 @@ pub fn spawn_piped(
         PipedMode::Tracked => {
             let mut fspy_cmd = build_fspy_command(cmd, extra_envs);
             fspy_cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            match fspy_cmd.spawn() {
+            match fspy_cmd.spawn(|cmd| Command::from(cmd).spawn()) {
                 Ok((child, tracker)) => {
                     return PipedChild::new(child, Some(Tracking::Tracked(tracker)));
                 }

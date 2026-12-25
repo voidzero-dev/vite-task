@@ -1,4 +1,4 @@
-use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
+use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf, process};
 
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
@@ -8,9 +8,8 @@ use fspy_protocol::{
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
-use tokio::process::Child;
 
-use crate::{Command, Tracker, error::SpawnError};
+use crate::{ChildProcess, Command, Tracker, error::SpawnError};
 
 /// Copies `path` into a C string, failing like `execve` for one with a NUL
 /// inside.
@@ -49,12 +48,13 @@ impl SpyImpl {
         Ok(Self { launcher_path: std::path::absolute(launcher_path.as_path())? })
     }
 
-    pub(crate) fn spawn(
+    pub(crate) fn spawn<C: ChildProcess>(
         &self,
         mut command: Command,
-        tracker: Tracker,
+        tracker: &Tracker,
         sender: AccessSender,
-    ) -> Result<(Child, Tracker), SpawnError> {
+        spawn: impl FnOnce(process::Command) -> io::Result<C>,
+    ) -> Result<C, SpawnError> {
         // Record what resolving the program reads in the run's channel, as
         // the launcher does for the execs it traps.
         let mut exec = command.get_exec().map_err(SpawnError::OsSpawn)?;
@@ -90,7 +90,6 @@ impl SpyImpl {
         command.set_exec(exec);
         command.env("FSPY", "1");
 
-        let child = command.into_tokio_command().spawn().map_err(SpawnError::OsSpawn)?;
-        Ok((child, tracker))
+        spawn(command.into_std_command()).map_err(SpawnError::OsSpawn)
     }
 }

@@ -6,13 +6,17 @@ license.workspace = true
 publish = false
 exclude = ["/INTERNAL_CRATES_README.md"]
 
+[features]
+# Lets the closure of `Command::spawn` return a `tokio::process::Child`.
+tokio = ["dep:tokio"]
+
 [dependencies]
 fspy_artifact = { workspace = true }
 fspy_protocol = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process"], optional = true }
 which = { workspace = true, features = ["tracing"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -49,7 +53,12 @@ fspy_os = { workspace = true, features = ["alloc"] }
 fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 omnipath = { workspace = true }
-winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleapi"] }
+winapi = { workspace = true, features = [
+  "winbase",
+  "securitybaseapi",
+  "handleapi",
+  "processthreadsapi",
+] }
 wincode = { workspace = true }
 winsafe = { workspace = true, features = ["kernel"] }
 
@@ -71,7 +80,7 @@ ctor = { workspace = true }
 fspy_subprocess_test = { workspace = true, features = ["fspy"] }
 ntest = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std", "process"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
 fspy_test_bin = { path = "../fspy_test_bin", artifact = "bin", target = "aarch64-unknown-linux-musl" }

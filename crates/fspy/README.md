@@ -26,19 +26,28 @@ When the hooks can't be installed in a process, such as one that Windows forbids
 
 ## Unified interface
 
-`Command`, in `src/command.rs`, is configured like `std::process::Command`, except that it inherits no environment variables. `Command::spawn` returns a `tokio::process::Child` and a `Tracker`. Wait for the child, or kill it to cancel the run, then call `Tracker::finish` for the accesses the child and its descendants made until then:
+`Command`, in `src/command.rs`, is configured like `std::process::Command`, except that it inherits no environment variables. `Command::spawn` hands a closure the `std::process::Command` that runs the program tracked. The closure spawns it, and `spawn` returns the child with a `Tracker`. Wait for the child, or kill it to cancel the run, then call `Tracker::finish` for the accesses the child and its descendants made until then:
 
 ```rust
 let mut command = fspy::Command::new(program);
 command.args(args);
-let (mut child, tracker) = command.spawn()?;
-let status = child.wait().await?;
+let (mut child, tracker) = command.spawn(|mut cmd| cmd.spawn())?;
+let status = child.wait()?;
 for access in tracker.finish()?.iter() {
     // ...
 }
 ```
 
 `finish` returns `TrackingIncomplete` instead when a tracked process could not record something it went on to do.
+
+The closure can use any process library whose command converts from std's, and configure what `Command` has no method for. With the `tokio` feature, it can return tokio's child:
+
+```rust
+let (mut child, tracker) = command
+    .spawn(|cmd| tokio::process::Command::from(cmd).kill_on_drop(true).spawn())?;
+```
+
+For another library, wrap its child in a type of your own that implements `ChildProcess`, an unsafe trait that gives fspy the process handle it injects through on Windows.
 
 ## Preload Libraries
 

@@ -18,7 +18,7 @@ async fn nested_spawn_returns_already_traced_and_plain_spawn_is_tracked_by_outer
             assert_eq!(contents, b"hello from grandchild");
         });
         let err = fspy::Command::from(sub_cmd.clone())
-            .spawn()
+            .spawn(|mut cmd| cmd.spawn())
             .err()
             .expect("nested fspy::Command::spawn should fail with AlreadyTraced");
         assert!(

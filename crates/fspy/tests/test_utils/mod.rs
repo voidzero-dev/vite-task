@@ -152,8 +152,8 @@ macro_rules! track_fn {
 pub async fn run_tracked(
     command: fspy::Command,
 ) -> anyhow::Result<Result<PathAccessIterable, TrackingIncomplete>> {
-    let (mut child, tracker) = command.spawn()?;
-    let status = child.wait().await?;
+    let (mut child, tracker) = command.spawn(|mut cmd| cmd.spawn())?;
+    let status = tokio::task::spawn_blocking(move || child.wait()).await??;
     assert!(status.success(), "the tracked command failed: {status}");
     Ok(tracker.finish())
 }

@@ -16,5 +16,5 @@ test = false
 doctest = false
 
 [dependencies]
-fspy = { workspace = true }
+fspy = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["io-util", "process", "rt-multi-thread"] }

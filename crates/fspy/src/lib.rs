@@ -14,11 +14,13 @@ mod os_impl;
 #[path = "./windows/mod.rs"]
 mod os_impl;
 
+mod child;
 mod command;
 mod resolve;
 
 use std::sync::LazyLock;
 
+pub use child::ChildProcess;
 pub use command::Command;
 pub use error::TrackingIncomplete;
 pub use fspy_protocol::access::{Path, PathAccess};

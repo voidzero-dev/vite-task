@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-fspy = { workspace = true }
+fspy = { workspace = true, features = ["tokio"] }
 rustc-hash = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }

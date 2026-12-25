@@ -83,7 +83,7 @@ vt_str = { workspace = true, features = ["schemars"] }
 sha2 = { workspace = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
-fspy = { workspace = true }
+fspy = { workspace = true, features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["dir", "poll"] }

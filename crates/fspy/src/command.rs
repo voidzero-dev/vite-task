@@ -1,18 +1,18 @@
 #[cfg(unix)]
-use std::{alloc::Global, io};
+use std::alloc::Global;
 use std::{
     ffi::{OsStr, OsString},
+    io,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command as StdCommand, Stdio},
 };
 
 #[cfg(unix)]
 use fspy_exec::Exec;
 use fspy_protocol::access::AccessSender;
-use tokio::process::{Child, Command as TokioCommand};
 
 use crate::{
-    SPY_IMPL, Tracker, error::SpawnError, ipc::DEFAULT_ACCESS_BUFFER_CAPACITY,
+    ChildProcess, SPY_IMPL, Tracker, error::SpawnError, ipc::DEFAULT_ACCESS_BUFFER_CAPACITY,
     resolve::ProgramSearch,
 };
 
@@ -208,23 +208,45 @@ impl Command {
         self
     }
 
-    /// Spawns the program with file access tracking.
+    /// Spawns the program with file access tracking, through `spawn`.
+    ///
+    /// `spawn` gets a [`std::process::Command`] that runs the program tracked,
+    /// and spawns it with any process library:
+    ///
+    /// - std: `|mut cmd| cmd.spawn()`;
+    /// - tokio, with fspy's `tokio` feature:
+    ///   `|cmd| tokio::process::Command::from(cmd).spawn()`;
+    /// - another whose command converts from std's, with a child type that
+    ///   implements [`ChildProcess`].
+    ///
+    /// `spawn` may configure the command further, but it must spawn that
+    /// command, once, and keep what makes it tracked. Otherwise the program may
+    /// fail to run, or run without its accesses being recorded and without
+    /// [`Tracker::finish`] reporting it. So don't call:
+    ///
+    /// - `env_clear`, or anything that changes the variables fspy added;
+    /// - `current_dir`, since fspy has resolved the program in the directory
+    ///   that [`Self::current_dir`] set;
+    /// - `creation_flags` on Windows, where fspy starts the program suspended.
     ///
     /// Returns the child and the [`Tracker`] collecting the file accesses of
-    /// the child and its descendants. Wait for the child with
-    /// [`Child::wait`], and kill it with [`Child::start_kill`] to cancel the
-    /// run, then call [`Tracker::finish`] for the accesses.
+    /// the child and its descendants. Wait for the child, or kill it to cancel
+    /// the run, then call [`Tracker::finish`] for the accesses.
     ///
     /// # Errors
     ///
     /// Returns [`SpawnError::AlreadyTraced`] if the current process is already
-    /// tracked by an outer fspy session, or another [`SpawnError`] if program
-    /// resolution fails or the process cannot be spawned.
+    /// tracked by an outer fspy session, [`SpawnError::OsSpawn`] with the
+    /// error `spawn` returned, or another [`SpawnError`] if program resolution
+    /// fails or the process cannot be tracked.
     ///
     /// # Panics
     ///
     /// Panics if no `cwd` is set and `std::env::current_dir()` fails.
-    pub fn spawn(mut self) -> Result<(Child, Tracker), SpawnError> {
+    pub fn spawn<C: ChildProcess>(
+        mut self,
+        spawn: impl FnOnce(StdCommand) -> io::Result<C>,
+    ) -> Result<(C, Tracker), SpawnError> {
         if crate::os_impl::is_traced_by_outer_fspy() {
             return Err(SpawnError::AlreadyTraced);
         }
@@ -234,7 +256,8 @@ impl Command {
         // channel again.
         let sender = tracker.sender().map_err(SpawnError::ChannelCreation)?;
         self.resolve_program(&sender)?;
-        SPY_IMPL.spawn(self, tracker, sender)
+        let child = SPY_IMPL.spawn(self, &tracker, sender, spawn)?;
+        Ok((child, tracker))
     }
 
     /// Resolves the program name to a full path using the command's `PATH`
@@ -259,35 +282,38 @@ impl Command {
         Ok(())
     }
 
-    /// Convert to a `tokio::process::Command` without tracking.
+    /// Convert to a `std::process::Command` without tracking.
     #[must_use]
-    pub(crate) fn into_tokio_command(self) -> TokioCommand {
-        let mut tokio_cmd = TokioCommand::new(self.program);
+    pub(crate) fn into_std_command(self) -> StdCommand {
+        #[cfg(unix)]
+        use std::os::unix::process::CommandExt as _;
+
+        let mut std_cmd = StdCommand::new(self.program);
         if let Some(cwd) = &self.cwd {
-            tokio_cmd.current_dir(cwd);
+            std_cmd.current_dir(cwd);
         }
 
         #[cfg(unix)]
         if let Some(arg0) = self.arg0 {
-            tokio_cmd.arg0(arg0);
+            std_cmd.arg0(arg0);
         }
-        tokio_cmd.args(self.args);
-        tokio_cmd.env_clear();
-        tokio_cmd.envs(self.envs);
+        std_cmd.args(self.args);
+        std_cmd.env_clear();
+        std_cmd.envs(self.envs);
 
         if let Some(stdin) = self.stdin {
-            tokio_cmd.stdin(stdin);
+            std_cmd.stdin(stdin);
         }
 
         if let Some(stdout) = self.stdout {
-            tokio_cmd.stdout(stdout);
+            std_cmd.stdout(stdout);
         }
 
         if let Some(stderr) = self.stderr {
-            tokio_cmd.stderr(stderr);
+            std_cmd.stderr(stderr);
         }
 
-        tokio_cmd
+        std_cmd
     }
 }
 

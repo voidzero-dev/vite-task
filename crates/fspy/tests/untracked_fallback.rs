@@ -40,8 +40,9 @@ async fn exec_errors_are_not_reported_as_lost() {
 
     let mut command = fspy::Command::new("/bin/sh");
     command.arg("-c").arg(script.as_os_str()).stdin(Stdio::null());
-    let (mut child, tracker) = command.spawn().expect("failed to spawn /bin/sh");
-    let status = child.wait().await.expect("failed to wait for /bin/sh");
+    let (mut child, tracker) =
+        command.spawn(|mut cmd| cmd.spawn()).expect("failed to spawn /bin/sh");
+    let status = child.wait().expect("failed to wait for /bin/sh");
     assert!(status.success(), "the script without a shebang did not run");
     assert!(tracker.finish().is_ok(), "an authentic exec error was reported as an untracked exec");
 }
@@ -85,22 +86,20 @@ fn seccomp_blocked_sandbox_falls_back_to_untracked() {
                 .unwrap();
         }
 
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let mut command = fspy::Command::new("/bin/echo");
-            command.arg("sandbox-ok").stdout(Stdio::piped()).stdin(Stdio::null());
-            let (child, tracker) =
-                command.spawn().expect("sandboxed spawn should fall back untracked");
-            let output = child.wait_with_output().await.unwrap();
-            assert!(output.status.success());
-            assert_eq!(output.stdout, b"sandbox-ok\n");
-            let Err(TrackingIncomplete::SeccompInstallFailed { program, errno }) = tracker.finish()
-            else {
-                panic!("the untracked spawn did not report the failed seccomp install");
-            };
-            assert_eq!(program, std::path::Path::new("/bin/echo"));
-            assert_eq!(errno, EPERM.cast_signed());
-        });
+        let mut command = fspy::Command::new("/bin/echo");
+        command.arg("sandbox-ok").stdout(Stdio::piped()).stdin(Stdio::null());
+        let (child, tracker) = command
+            .spawn(|mut cmd| cmd.spawn())
+            .expect("sandboxed spawn should fall back untracked");
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"sandbox-ok\n");
+        let Err(TrackingIncomplete::SeccompInstallFailed { program, errno }) = tracker.finish()
+        else {
+            panic!("the untracked spawn did not report the failed seccomp install");
+        };
+        assert_eq!(program, std::path::Path::new("/bin/echo"));
+        assert_eq!(errno, EPERM.cast_signed());
     });
 
     let output = std::process::Command::from(cmd).output().expect("failed to run sandbox test");

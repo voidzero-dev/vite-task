@@ -6,6 +6,5 @@ publish = false
 
 # check.ts adds the fspy and vt dependencies, pointing at the tag to check.
 [dependencies]
-tokio = { version = "1", features = ["rt"] }
 
 [workspace]

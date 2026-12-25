@@ -84,7 +84,7 @@ async fn main() {
             .stderr(Stdio::piped())
             .current_dir(&dir);
 
-        let (child, tracker) = cmd.spawn().unwrap();
+        let (child, tracker) = cmd.spawn(|cmd| tokio::process::Command::from(cmd).spawn()).unwrap();
         let output = child.wait_with_output().await.unwrap();
 
         if !output.status.success() {

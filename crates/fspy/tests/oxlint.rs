@@ -28,7 +28,7 @@ fn find_oxlint() -> std::path::PathBuf {
         .expect("oxlint not found in packages/tools/node_modules/.bin")
 }
 
-async fn track_oxlint(dir: &std::path::Path, args: &[&str]) -> anyhow::Result<PathAccessIterable> {
+fn track_oxlint(dir: &std::path::Path, args: &[&str]) -> anyhow::Result<PathAccessIterable> {
     let oxlint_path = find_oxlint();
     let mut command = fspy::Command::new(&oxlint_path);
 
@@ -44,9 +44,9 @@ async fn track_oxlint(dir: &std::path::Path, args: &[&str]) -> anyhow::Result<Pa
 
     command.args(args).envs(vars_os()).env("PATH", new_path).current_dir(dir);
 
-    let (mut child, tracker) = command.spawn()?;
+    let (mut child, tracker) = command.spawn(|mut cmd| cmd.spawn())?;
     // oxlint may return non-zero if it finds lint errors, that's OK
-    child.wait().await?;
+    child.wait()?;
     Ok(tracker.finish()?)
 }
 
@@ -60,7 +60,7 @@ async fn oxlint_reads_js_file() -> anyhow::Result<()> {
     let js_file = tmpdir_path.join("test.js");
     std::fs::write(&js_file, "console.log('hello');")?;
 
-    let accesses = track_oxlint(&tmpdir_path, &[]).await?;
+    let accesses = track_oxlint(&tmpdir_path, &[])?;
 
     // Check that oxlint read the JS file
     test_utils::assert_contains(&accesses, &js_file, PathAccess::Read);
@@ -76,7 +76,7 @@ async fn oxlint_reads_directory() -> anyhow::Result<()> {
     // on macOS, tmpdir.path() may be a symlink, so we need to canonicalize it
     let tmpdir_path = std::fs::canonicalize(tmpdir.path())?;
 
-    let accesses = track_oxlint(&tmpdir_path, &[]).await?;
+    let accesses = track_oxlint(&tmpdir_path, &[])?;
 
     // Check that oxlint read the directory to find JS files
     // This is the key check - if READ_DIR is not tracked, cache won't detect new files
@@ -106,7 +106,7 @@ declare const _foo: Foo;
     )?;
 
     // Run oxlint without --type-aware first
-    let accesses = track_oxlint(&tmpdir_path, &[""]).await?;
+    let accesses = track_oxlint(&tmpdir_path, &[""])?;
     let access_to_types_ts = accesses.iter().find(|access| {
         access.paths().any(|path| {
             path.to_path().strip_prefix(&tmpdir_path).is_ok_and(|p| p.ends_with("types.ts"))
@@ -115,7 +115,7 @@ declare const _foo: Foo;
     assert_eq!(access_to_types_ts, None, "oxlint should not read types.ts without --type-aware");
 
     // Run oxlint with --type-aware to enable type-aware linting
-    let accesses = track_oxlint(&tmpdir_path, &["--type-aware"]).await?;
+    let accesses = track_oxlint(&tmpdir_path, &["--type-aware"])?;
 
     // Check that oxlint read types.ts
     test_utils::assert_contains(&accesses, &tmpdir_path.join("types.ts"), PathAccess::Read);

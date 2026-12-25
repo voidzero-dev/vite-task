@@ -182,13 +182,13 @@ async fn untracked_observers_see_the_name() -> anyhow::Result<()> {
         let (stdout_reader, stdout) = io::pipe()?;
         let mut command = fspy::Command::new(program);
         command.args(args).stdin(stdin).stdout(stdout);
-        let (mut child, tracker) = command.spawn()?;
-        let pid = child.id().unwrap();
+        let (mut child, tracker) = command.spawn(|mut cmd| cmd.spawn())?;
+        let pid = child.id();
         assert_eq!(name_once_ready(pid, stdout_reader), expected);
         // Only tracked observers see the program in the `exe` link.
         assert!(is_launcher(&fs::read_link(format!("/proc/{pid}/exe"))?));
         drop(stdin_writer);
-        assert!(child.wait().await?.success());
+        assert!(child.wait()?.success());
         tracker.finish()?;
     }
     Ok(())

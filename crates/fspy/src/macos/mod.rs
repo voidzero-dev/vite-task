@@ -1,7 +1,7 @@
 mod file_actions;
 mod macos_artifacts;
 
-use std::{io, os::unix::ffi::OsStrExt as _, path::PathBuf};
+use std::{io, os::unix::ffi::OsStrExt as _, path::PathBuf, process};
 
 use file_actions::verify_file_actions_layout;
 use fspy_artifact::{Artifact, artifact};
@@ -12,9 +12,8 @@ use fspy_protocol::{
     macos::{Injection, Payload},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
-use tokio::process::Child;
 
-use crate::{Command, Tracker, error::SpawnError};
+use crate::{ChildProcess, Command, Tracker, error::SpawnError};
 
 /// Returns whether the current process is already traced by an outer fspy
 /// session (via `DYLD_INSERT_LIBRARIES`).
@@ -57,12 +56,13 @@ impl SpyImpl {
         })
     }
 
-    pub(crate) fn spawn(
+    pub(crate) fn spawn<C: ChildProcess>(
         &self,
         mut command: Command,
-        tracker: Tracker,
+        tracker: &Tracker,
         sender: AccessSender,
-    ) -> Result<(Child, Tracker), SpawnError> {
+        spawn: impl FnOnce(process::Command) -> io::Result<C>,
+    ) -> Result<C, SpawnError> {
         // Spawn-scoped storage for the injection, freed when this spawn
         // returns.
         let bump: bump_scope::Bump = bump_scope::Bump::new();
@@ -94,7 +94,6 @@ impl SpyImpl {
         command.set_exec(exec);
         command.env("FSPY", "1");
 
-        let child = command.into_tokio_command().spawn().map_err(SpawnError::OsSpawn)?;
-        Ok((child, tracker))
+        spawn(command.into_std_command()).map_err(SpawnError::OsSpawn)
     }
 }

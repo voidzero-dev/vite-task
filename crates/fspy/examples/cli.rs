@@ -18,8 +18,8 @@ async fn main() -> anyhow::Result<()> {
     let mut command = fspy::Command::new(program);
     command.envs(std::env::vars_os()).args(args);
 
-    let (mut child, tracker) = command.spawn()?;
-    let status = child.wait().await?;
+    let (mut child, tracker) = command.spawn(|mut cmd| cmd.spawn())?;
+    let status = child.wait()?;
     let accesses = tracker.finish()?;
 
     let mut access_count = 0usize;

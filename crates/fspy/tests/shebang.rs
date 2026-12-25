@@ -188,7 +188,7 @@ async fn spawn_root_shebang_with_missing_interpreter() -> anyhow::Result<()> {
 
     let mut command = fspy::Command::new(&script_path);
     command.current_dir(tmp_dir.path());
-    let error = match command.spawn() {
+    let error = match command.spawn(|mut cmd| cmd.spawn()) {
         Err(SpawnError::OsSpawn(error)) => error,
         Err(error) => panic!("expected an OS spawn error, got {error:?}"),
         Ok(_) => panic!("expected an OS spawn error, got a child"),

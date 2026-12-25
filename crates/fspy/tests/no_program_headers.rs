@@ -48,7 +48,7 @@ fn elf_without_program_headers(dir: &Path) -> PathBuf {
 async fn spawn_fails_with_enoexec() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let program = elf_without_program_headers(dir.path());
-    let error = match fspy::Command::new(program).spawn() {
+    let error = match fspy::Command::new(program).spawn(|mut cmd| cmd.spawn()) {
         Err(SpawnError::OsSpawn(error)) => error,
         Err(error) => panic!("expected an OS spawn error, got {error:?}"),
         Ok(_) => panic!("expected an OS spawn error, got a child"),
