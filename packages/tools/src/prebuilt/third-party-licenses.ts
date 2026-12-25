@@ -36,6 +36,14 @@ interface Package {
 
 const noticeFile = 'crates/fspy/THIRD-PARTY-LICENSES';
 
+const github = 'https://raw.githubusercontent.com';
+
+// The downloads whose sources, including the crates, were searched for copied
+// code. After an update, search the new sources, and update the notices in this
+// script.
+const reviewedCoreutils = '0.4.0';
+const reviewedOils = '0.38.0-git-d114978ca467143f171a835cbcbe8ab6ccc009a7';
+
 // The toolchain that built coreutils' release binaries.
 const coreutilsToolchain = '1.85.0';
 
@@ -49,6 +57,20 @@ const reviewedNotices: Readonly<Record<string, readonly [license: string, copyri
     'MIT',
     'Copyright 2012-2016 The Rust Project Developers.\nCopyright 2016-2024 Frank Denis.',
   ],
+};
+
+// Notices that the license files of a crate don't have: those in its source
+// files, and the licenses of code that it copied.
+const extraNotices: Readonly<Record<string, readonly string[]>> = {
+  bigdecimal: ['src/lib.rs'],
+  chrono: ['src/format/parse.rs', `${github}/x-hgg-x/tz-rs/v0.6.0/LICENSE-MIT`],
+  clap_builder: [
+    `${github}/contain-rs/vec-map/be5e1fa3c26e351761b33010ddbdaf5f05dbcc33/LICENSE-MIT`,
+  ],
+  'crc-fast': [`${github}/corsix/fast-crc32/1511b2444374ab7f29415630fc65945cd627c74f/LICENSE.md`],
+  ctrlc: ['src/lib.rs'],
+  gimli: ['src/constants.rs'],
+  libm: ['src/math/exp2.rs', 'src/math/pow.rs'],
 };
 
 const temporaryDir = mkdtempSync(join(tmpdir(), 'third-party-licenses-'));
@@ -115,6 +137,10 @@ function rustSource(toolchain: string): string {
   const name = `rust-src-${nightly === undefined ? toolchain : 'nightly'}`;
   const path = nightly === undefined ? name : `${nightly}/${name}`;
   return join(downloadArchive(`https://static.rust-lang.org/dist/${path}.tar.gz`), name);
+}
+
+function rustCommit(source: string): string {
+  return readFileSync(join(source, 'git-commit-hash'), 'utf8').trim();
 }
 
 /** The folder of the standard library's crates in the `rust-src` component. */
@@ -184,9 +210,7 @@ function readLicenses(paths: readonly string[], license: string): string[] {
 }
 
 function standardText(license: string, copyright: string): string {
-  const template = download(
-    `https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/${license}.txt`,
-  );
+  const template = download(`${github}/spdx/license-list-data/v3.27.0/text/${license}.txt`);
   return template.replace(/^Copyright \(c\) <year> .*$/m, () => copyright);
 }
 
@@ -206,6 +230,29 @@ function crateLicenses(crate: Package, license: string): string[] {
     fail(`${label} has no license text; review its copyright and add it to reviewedNotices`);
   }
   return [standardText(...notice)];
+}
+
+/** The comment that has the copyright notice of a source file. */
+function sourceNotice(source: string): string {
+  const marker = /^ *(?:\/\/|\/\*|\*\/|\*|#(?=\s|$)|\.\\")-? ?/;
+  const lines = source.split('\n');
+  const isComment = (line: string | undefined) => line !== undefined && marker.test(line);
+  const notice = lines.findIndex((line) => isComment(line) && /copyright/i.test(line));
+  if (notice === -1) {
+    fail(`no copyright notice in the source file that starts with: ${lines[0]}`);
+  }
+  let start = notice;
+  while (isComment(lines[start - 1])) {
+    start -= 1;
+  }
+  let end = notice + 1;
+  while (isComment(lines[end])) {
+    end += 1;
+  }
+  return lines
+    .slice(start, end)
+    .map((line) => line.replace(marker, '').replace(/ *\*\/$/, ''))
+    .join('\n');
 }
 
 const texts = new Map<string, { text: string; usedBy: Set<string> }>();
@@ -237,20 +284,18 @@ function addSection(title: string, components: readonly string[], crates: readon
     for (const text of crateLicenses(crate, license)) {
       addText(text, label);
     }
+    for (const notice of extraNotices[name] ?? []) {
+      addText(
+        notice.startsWith('https:')
+          ? download(notice)
+          : sourceNotice(readFileSync(join(dirname(crate.manifest_path), notice), 'utf8')),
+        label,
+      );
+    }
     return `${label} (${license}) https://crates.io/crates/${name}/${version}`;
   });
   const lines = [...components, ...crateLines];
   sections.push(`${title}:\n\n${lines.map((line) => `- ${line}\n`).join('')}`);
-}
-
-/** The copyright lines in the comment at the top of a source file. */
-function copyrightHeader(path: string): string {
-  const header = readFileSync(path, 'utf8').split('\n\n', 1)[0] ?? '';
-  const lines = [...header.matchAll(/^\/\/ (Copyright .+)$/gm)].map((match) => match[1]);
-  if (lines.length === 0) {
-    fail(`${path} has no copyright lines`);
-  }
-  return lines.join('\n');
 }
 
 /** Adds the license texts of the standard library, and returns its line. */
@@ -265,7 +310,26 @@ function addRust(toolchain: string, source: string): string {
   for (const text of readLicenses(files, 'MIT OR Apache-2.0')) {
     addText(text, label);
   }
-  return `${label} (MIT OR Apache-2.0) https://github.com/rust-lang/rust`;
+  // `core` has tables of Unicode data. `core` and `std` have copies of code from
+  // `memchr` and `crossbeam-channel`.
+  addText(
+    download(`${github}/rust-lang/rust/${rustCommit(source)}/LICENSES/Unicode-3.0.txt`),
+    label,
+  );
+  for (const path of ['core/src/slice/memchr.rs', 'std/src/sync/mpmc/mod.rs']) {
+    addText(sourceNotice(readFileSync(join(rustLibrary(source), path), 'utf8')), label);
+  }
+  // Rust 1.85.0 still gets this from crates.io, so it is in the list of crates.
+  const builtins = join(rustLibrary(source), 'compiler-builtins/compiler-builtins/Cargo.toml');
+  const licenses = ['(MIT OR Apache-2.0)', 'Unicode-3.0'];
+  if (existsSync(builtins)) {
+    const license = /^license = "(.+)"$/m.exec(readFileSync(builtins, 'utf8'))?.[1];
+    if (license === undefined) {
+      fail(`${builtins} has no license`);
+    }
+    licenses.push(...license.split(' AND '));
+  }
+  return `${label} (${[...new Set(licenses)].join(' AND ')}) https://github.com/rust-lang/rust`;
 }
 
 // Distributed toolchains have this feature.
@@ -290,6 +354,9 @@ if (
 ) {
   fail('update this script for the new downloads in crates/fspy/build.rs');
 }
+if (coreutilsVersion !== reviewedCoreutils || oilsRelease !== reviewedOils) {
+  fail('search the new coreutils or Oils sources for copied code; see reviewedCoreutils');
+}
 
 const coreutilsDir = join(
   downloadArchive(
@@ -298,41 +365,58 @@ const coreutilsDir = join(
   `coreutils-${coreutilsVersion}`,
 );
 const coreutilsRust = rustSource(coreutilsToolchain);
-const coreutilsRustCommit = readFileSync(join(coreutilsRust, 'git-commit-hash'), 'utf8').trim();
 for (const url of coreutilsUrls) {
   const path = join(downloadArchive(url), basename(url, '.tar.gz'), 'coreutils');
-  if (!readFileSync(path).includes(`/rustc/${coreutilsRustCommit}/`)) {
+  if (!readFileSync(path).includes(`/rustc/${rustCommit(coreutilsRust)}/`)) {
     fail(`Rust ${coreutilsToolchain} did not build ${url}; update coreutilsToolchain`);
   }
 }
 // Code that coreutils copied into its own source. Its notices can differ from
-// those of the published crates. Search the source for others when updating
-// coreutils.
-const github = 'https://raw.githubusercontent.com';
+// those of the published crates.
 const randAdapter = 'src/uu/shuf/src/rand_read_adapter.rs';
+const randNotice = sourceNotice(readFileSync(join(coreutilsDir, randAdapter), 'utf8'));
 const copiedByCoreutils = [
   {
+    name: 'GNU dircolors',
+    license: 'FSF permissive notice',
+    path: 'src/uucore/src/lib/features/colors.rs',
+    text: sourceNotice(download(`${github}/coreutils/coreutils/v9.1/src/dircolors.hin`)),
+  },
+  {
     name: 'shell-words',
+    license: 'MIT',
     path: 'src/uu/env/src/split_iterator.rs',
     text: download(`${github}/tmiasko/shell-words/v1.1.0/LICENSE-MIT`),
   },
   {
+    // The help text is from the manual page. Its notice includes the one of
+    // `id.c`. The university withdrew the advertising clause of older copies.
+    name: 'BSD id',
+    license: 'BSD-3-Clause',
+    path: 'src/uu/id/src/id.rs',
+    text: sourceNotice(download(`${github}/freebsd/freebsd-src/release/14.0.0/usr.bin/id/id.1`)),
+  },
+  {
     name: 'immeta',
+    license: 'MIT',
     path: 'src/uu/od/src/byteorder_io.rs',
     text: download(`${github}/netvl/immeta/4460ee4fd3de34b670961b5b3bb11bd5e5c310f1/LICENSE`),
   },
   {
     name: 'rand',
+    license: 'MIT',
     path: randAdapter,
-    text: standardText('MIT', copyrightHeader(join(coreutilsDir, randAdapter))),
+    text: standardText('MIT', (randNotice.match(/^Copyright .+$/gm) ?? []).join('\n')),
   },
   {
     name: 'utf-8',
+    license: 'MIT',
     path: 'src/uu/wc/src/utf8/mod.rs',
     text: readFileSync(join(coreutilsDir, 'src/uu/wc/src/utf8/LICENSE'), 'utf8'),
   },
   {
     name: 'Cargo',
+    license: 'MIT',
     path: 'src/uucore/src/lib/features/fs.rs',
     text: download(
       `${github}/rust-lang/cargo/2e4cfc2b7d43328b207879228a2ca7d427d188bb/LICENSE-MIT`,
@@ -346,13 +430,10 @@ addSection(
   [
     `uutils coreutils ${coreutilsVersion} (MIT) https://github.com/uutils/coreutils/tree/${coreutilsVersion}`,
     addRust(coreutilsToolchain, coreutilsRust),
-    ...copiedByCoreutils.map(({ name, path, text }) => {
-      if (!existsSync(join(coreutilsDir, path))) {
-        fail(`coreutils ${coreutilsVersion} has no ${path}; update copiedByCoreutils`);
-      }
+    ...copiedByCoreutils.map(({ name, license, path, text }) => {
       const label = `Code from ${name} in coreutils`;
       addText(text, label);
-      return `${label} (MIT) https://github.com/uutils/coreutils/blob/${coreutilsVersion}/${path}`;
+      return `${label} (${license}) https://github.com/uutils/coreutils/blob/${coreutilsVersion}/${path}`;
     }),
   ],
   [
@@ -365,18 +446,29 @@ addSection(
   ],
 );
 
-// Oils' own license also names yajl, which only its Python build uses. The
-// C++ build has code from Python: `os_path`, the pgen2 parser, and parts of the
-// `mycpp` runtime.
+// Oils' own license also names yajl, which only its Python build uses.
 const [oilsVersion, oilsCommit] = oilsRelease.split('-git-');
-const oilsFiles = `https://raw.githubusercontent.com/oils-for-unix/oils/${oilsCommit}`;
+const oilsFiles = `${github}/oils-for-unix/oils/${oilsCommit}`;
 addText(download(`${oilsFiles}/LICENSE.txt`), 'Oils for Unix');
-addText(download(`${oilsFiles}/Python-2.7.13/LICENSE`), 'Python');
+addText(download(`${oilsFiles}/Python-2.7.13/LICENSE`), 'Python 2.7.13');
+addText(sourceNotice(download(`${oilsFiles}/pgen2/parse.py`)), 'Python 2.7.13');
+// Oils doesn't say which 3.7 release. This was the latest one when it copied
+// the grammar.
+addText(download(`${github}/python/cpython/v3.7.3/LICENSE`), 'Python 3.7');
 addSection(
   `oils-for-unix ${oilsVersion}, embedded on macOS`,
   [
     `Oils for Unix ${oilsVersion} (Apache-2.0) https://github.com/oils-for-unix/oils/tree/${oilsCommit}`,
-    'Python 2.7.13 (Python-2.0) https://www.python.org',
+    // Python's license requires a summary of the changes.
+    `Python 2.7.13 (Python-2.0.1) https://www.python.org
+  Changes: this build has only parts of Python, translated to or rewritten in
+  C++. Path joining takes two arguments. The pgen2 parser takes the token label
+  from its caller, and has no callback that converts the tree. String splitting
+  supports only a one-character separator, and strip() removes only space, tab,
+  CR and LF.`,
+    `Python 3.7 (Python-2.0.1) https://www.python.org
+  Changes: the expression grammar and the syntax tree definition are adapted to
+  the YSH language, and compiled to C++.`,
   ],
   [],
 );
@@ -405,6 +497,13 @@ for (const preload of new Set(preloadDeps.map((dep) => dep.package))) {
       ? linkedCrates(join(rustLibrary(rust), 'alloc/Cargo.toml'), targets, [])
       : linkedCrates(join(rustLibrary(rust), 'std/Cargo.toml'), targets, stdFeatures)),
   ]);
+}
+
+const linkedNames = new Set(sections.join('').match(/^- \S+(?= \d)/gm));
+for (const name of Object.keys(extraNotices)) {
+  if (!linkedNames.has(`- ${name}`)) {
+    fail(`${name} is no longer linked; remove it from extraNotices`);
+  }
 }
 
 writeFileSync(
