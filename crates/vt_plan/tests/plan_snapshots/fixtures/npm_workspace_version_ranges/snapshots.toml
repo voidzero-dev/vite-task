@@ -1,0 +1,22 @@
+# npm rejects `workspace:`, so packages in its workspaces depend on each other by version range.
+# `legacy` needs a version of `lib` that the workspace doesn't have, so it doesn't depend on it.
+
+[[plan]]
+compact = true
+name = "recursive_runs_dependencies_first"
+args = ["run", "-r", "build"]
+
+[[plan]]
+compact = true
+name = "filter_with_dependencies"
+args = ["run", "--filter", "app...", "build"]
+
+[[plan]]
+compact = true
+name = "filter_with_dependents"
+args = ["run", "--filter", "...lib", "build"]
+
+[[plan]]
+compact = true
+name = "depends_on_from_dependencies"
+args = ["run", "app#check"]

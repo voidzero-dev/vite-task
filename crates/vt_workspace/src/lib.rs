@@ -331,26 +331,35 @@ impl PackageGraphBuilder {
                     continue;
                 }
 
-                // Resolve dependency name to path, then find the node
-                if let Some(dep_paths) = self.name_to_path.get(dep_name)
-                    && let Some((dep_id, _)) = self.id_and_deps_by_path.get(dep_paths.first())
-                {
-                    if let [dep_path1, dep_path2, ..] = dep_paths.as_slice() {
-                        return Err(Error::DuplicatedPackageName {
-                            name: dep_name.clone(),
-                            path1: dep_path1.clone(),
-                            path2: dep_path2.clone(),
-                        });
-                    }
-                    // Skip self-referential edges: a package listing itself as a dependency
-                    // (e.g. for testing purposes) must not create a cycle in the task graph.
-                    if *id != *dep_id
-                        && version_satisfies(&self.graph[*dep_id].package_json.version, range)
-                    {
-                        self.graph.add_edge(*id, *dep_id, *dep_type);
-                    }
+                // Resolve dependency name to the packages that satisfy the range
+                let Some(dep_paths) = self.name_to_path.get(dep_name) else {
+                    // It might be an external package
+                    continue;
+                };
+                // npm, Yarn and Bun link the member, not the workspace root, when they share a name.
+                let skip_root = self.link_workspace_packages && dep_paths.len() > 1;
+                let candidates = dep_paths
+                    .iter()
+                    .filter(|path| !(skip_root && path.as_str().is_empty()))
+                    .filter_map(|path| Some((path, self.id_and_deps_by_path.get(path)?.0)))
+                    .filter(|(_, dep_id)| {
+                        version_satisfies(&self.graph[*dep_id].package_json.version, range)
+                    })
+                    .collect::<Vec<_>>();
+                if let [(path1, _), (path2, _), ..] = candidates.as_slice() {
+                    return Err(Error::DuplicatedPackageName {
+                        name: dep_name.clone(),
+                        path1: (*path1).clone(),
+                        path2: (*path2).clone(),
+                    });
                 }
-                // Silently skip if dependency not found - it might be an external package
+                // Skip self-referential edges: a package listing itself as a dependency
+                // (e.g. for testing purposes) must not create a cycle in the task graph.
+                if let Some((_, dep_id)) = candidates.first()
+                    && id != dep_id
+                {
+                    self.graph.add_edge(*id, *dep_id, *dep_type);
+                }
             }
         }
         Ok(self.graph)
@@ -887,6 +896,47 @@ mod tests {
         // duplicate package names is allowed.
         let result = discover_package_graph(temp_dir_path);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn npm_workspace_root_sharing_a_member_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = AbsolutePath::new(temp_dir.path()).unwrap();
+        for (dir, package_json) in [
+            (
+                "",
+                serde_json::json!({ "name": "lib", "version": "0.9.0", "workspaces": ["packages/*"] }),
+            ),
+            ("packages/lib", serde_json::json!({ "name": "lib", "version": "1.0.0" })),
+            (
+                "packages/app",
+                serde_json::json!({ "name": "app", "dependencies": { "lib": "^1.0.0" } }),
+            ),
+            (
+                "packages/old",
+                serde_json::json!({ "name": "old", "dependencies": { "lib": "^0.9.0" } }),
+            ),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("package.json"), package_json.to_string()).unwrap();
+        }
+
+        let graph = discover_package_graph(root).unwrap();
+        let edges: Vec<_> = graph
+            .edge_references()
+            .map(|edge| (graph[edge.source()].path.as_str(), graph[edge.target()].path.as_str()))
+            .collect();
+        assert_eq!(edges, [("packages/app", "packages/lib")]);
+    }
+
+    #[test]
+    fn package_json_ignores_non_string_version() {
+        for version in ["null", "1", "{}"] {
+            let json = vt_str::format!(r#"{{"name":"a","version":{version}}}"#);
+            let package_json: PackageJson = serde_json::from_str(&json).unwrap();
+            assert_eq!(package_json.name, "a");
+            assert_eq!(package_json.version, "");
+        }
     }
 
     #[test]

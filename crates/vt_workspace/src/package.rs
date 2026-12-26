@@ -1,6 +1,6 @@
 use js_semver::{Range, Version};
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use vt_str::Str;
 
 use crate::WorkspaceCatalogs;
@@ -18,7 +18,7 @@ pub enum DependencyType {
 pub struct PackageJson {
     #[serde(default)]
     pub name: Str,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_empty")]
     pub version: Str,
     #[serde(default)]
     pub scripts: FxHashMap<Str, Str>,
@@ -28,6 +28,14 @@ pub struct PackageJson {
     pub dev_dependencies: FxHashMap<Str, Str>,
     #[serde(default)]
     pub peer_dependencies: FxHashMap<Str, Str>,
+}
+
+/// Package managers accept a `version` that isn't a string, so it must not fail the whole workspace.
+fn string_or_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Str, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(value) => value.into(),
+        _ => Str::default(),
+    })
 }
 
 impl std::fmt::Debug for PackageJson {
