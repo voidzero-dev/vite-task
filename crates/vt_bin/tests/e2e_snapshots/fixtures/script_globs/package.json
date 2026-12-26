@@ -4,7 +4,7 @@
   "scripts": {
     "print": "vtt print *.txt",
     "quoted": "vtt print '*.txt'",
-    "filter": "vt run --filter ./packages/* build",
+    "filter": "vt run --concurrency-limit 1 --filter ./packages/* build",
     "clean": "vtt print clean && vtt rm *.txt"
   }
 }

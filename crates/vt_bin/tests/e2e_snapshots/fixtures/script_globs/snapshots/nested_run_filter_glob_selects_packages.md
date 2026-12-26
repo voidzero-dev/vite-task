@@ -6,9 +6,9 @@ A nested run matches an unquoted `--filter` glob itself on every platform. If a 
 
 ```
 ~/packages/a$ vtt print built-a
-~/packages/b$ vtt print built-b
 built-a
 
+~/packages/b$ vtt print built-b
 built-b
 
 ---
