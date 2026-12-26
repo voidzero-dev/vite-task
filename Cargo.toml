@@ -50,7 +50,7 @@ base64 = { version = "0.23.0", default-features = false }
 bytes = "1.11.1"
 url = "2.5.8"
 wincode = { version = "0.6.0", default-features = false, features = ["alloc"] }
-bindgen = "0.72.1"
+bindgen = "0.73.0"
 bitflags = "2.10.0"
 brush-parser = "0.5.0"
 bstr = { version = "1.12.0", default-features = false }
@@ -125,7 +125,7 @@ rcgen = { version = "0.14.12", default-features = false }
 ref-cast = "1.0.24"
 regex = "1.11.3"
 reqwest = { version = "0.13.5", default-features = false }
-rusqlite = "0.43.0"
+rusqlite = "0.44.0"
 rustc-hash = "2.1.1"
 rustls = { version = "0.23.44", default-features = false }
 schemars = "1.2.3"
