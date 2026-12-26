@@ -1,0 +1,7 @@
+// run --filter app... build
+{
+  "packages/app#build": [
+    "packages/lib#build"
+  ],
+  "packages/lib#build": []
+}
