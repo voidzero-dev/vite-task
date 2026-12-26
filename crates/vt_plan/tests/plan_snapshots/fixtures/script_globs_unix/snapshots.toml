@@ -25,6 +25,11 @@ args = ["run", "echo"]
 name = "cd"
 args = ["run", "cd"]
 
+# A shell for `cd` alone would not move the next entry of the list. The glob stays literal, so that entry fails to start instead of running in the wrong directory.
+[[plan]]
+name = "cd_in_list"
+args = ["run", "cd-in-list"]
+
 # A nested run stays in process and matches the `--filter` glob itself.
 [[plan]]
 name = "filter"

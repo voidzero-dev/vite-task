@@ -133,10 +133,13 @@ async fn plan_task_as_execution_node(
         // Try to parse the command string as a list of subcommands separated by `&&`
         if let Some(parsed_subcommands) = try_parse_as_and_list(command_str)
             // Only a shell can tell where `cd packages/*` leads, and the commands after
-            // it run there, so the shell runs all of them.
-            && !parsed_subcommands
-                .iter()
-                .any(|(and_item, _)| and_item.program == "cd" && shell_expands_globs(and_item))
+            // it run there, so the shell runs all of them. It can't do that for later
+            // entries of a command list, so there the glob stays literal and the next
+            // command fails, instead of running in the wrong directory.
+            && !(is_last_command
+                && parsed_subcommands
+                    .iter()
+                    .any(|(and_item, _)| and_item.program == "cd" && shell_expands_globs(and_item)))
         {
             let and_item_count = parsed_subcommands.len();
             for (and_item_index, (and_item, add_item_span)) in

@@ -4,15 +4,16 @@
 flowchart TD
   task_0["<workspace>/#and-list"]
   task_1["<workspace>/#cd"]
-  task_2["<workspace>/#dry-run"]
-  task_3["<workspace>/#echo"]
-  task_4["<workspace>/#filter"]
-  task_5["<workspace>/#program"]
-  task_6["<workspace>/#quoted"]
-  task_7["<workspace>/#synthetic"]
-  task_8["<workspace>/#synthetic-in-dir"]
-  task_9["<workspace>/packages/a#build"]
-  task_10["<workspace>/packages/b#build"]
+  task_2["<workspace>/#cd-in-list"]
+  task_3["<workspace>/#dry-run"]
+  task_4["<workspace>/#echo"]
+  task_5["<workspace>/#filter"]
+  task_6["<workspace>/#program"]
+  task_7["<workspace>/#quoted"]
+  task_8["<workspace>/#synthetic"]
+  task_9["<workspace>/#synthetic-in-dir"]
+  task_10["<workspace>/packages/a#build"]
+  task_11["<workspace>/packages/b#build"]
 ```
 
 ## `<workspace>/#and-list`
@@ -92,6 +93,47 @@ flowchart TD
     }
   },
   "source": "PackageJsonScript"
+}
+```
+
+## `<workspace>/#cd-in-list`
+
+```json
+{
+  "task_display": {
+    "package_name": "script-globs",
+    "task_name": "cd-in-list",
+    "package_path": "<workspace>/"
+  },
+  "resolved_config": {
+    "commands": [
+      "cd packages/*",
+      "vtt print-cwd"
+    ],
+    "resolved_options": {
+      "cwd": "<workspace>/",
+      "cache_config": {
+        "remote_cache_allowed": true,
+        "env_config": {
+          "fingerprinted_envs": [],
+          "untracked_env": [
+            "<default untracked envs>"
+          ]
+        },
+        "input_config": {
+          "includes_auto": true,
+          "positive_globs": [],
+          "negative_globs": []
+        },
+        "output_config": {
+          "includes_auto": true,
+          "positive_globs": [],
+          "negative_globs": []
+        }
+      }
+    }
+  },
+  "source": "TaskConfig"
 }
 ```
 
