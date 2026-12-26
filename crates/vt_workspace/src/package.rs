@@ -56,9 +56,20 @@ impl std::fmt::Debug for PackageJson {
     }
 }
 
+/// A dependency in a `package.json` that can resolve to a workspace package.
+pub(crate) struct WorkspaceDependency {
+    /// The name of the package depended on. It differs from the key in `package.json` for an alias like
+    /// `"alias": "workspace:name@*"`.
+    pub name: Str,
+    /// The `package.json` field that lists the dependency.
+    pub dep_type: DependencyType,
+    /// The version range that the workspace package must satisfy, or `None` for a `workspace:` dependency, which
+    /// links whatever the version.
+    pub range: Option<Str>,
+}
+
 impl PackageJson {
-    /// Returns the dependencies that can resolve to a workspace package, each with the version range that package must
-    /// satisfy, `*` for a `workspace:` dependency.
+    /// Returns the dependencies that can resolve to a workspace package.
     ///
     /// `link_workspace_packages` also returns dependencies that aren't `workspace:`, for package managers that link a
     /// workspace package whenever its version satisfies the range, as npm, Yarn and Bun do.
@@ -66,7 +77,7 @@ impl PackageJson {
         &'a self,
         catalogs: &'a WorkspaceCatalogs,
         link_workspace_packages: bool,
-    ) -> impl Iterator<Item = (Str, DependencyType, Str)> + use<'a> {
+    ) -> impl Iterator<Item = WorkspaceDependency> + use<'a> {
         self.dependencies
             .iter()
             .map(|entry| (entry, DependencyType::Normal))
@@ -77,18 +88,22 @@ impl PackageJson {
                     .strip_prefix("workspace:")
                     .or_else(|| catalogs.resolve(key, value)?.strip_prefix("workspace:"))
                 else {
-                    return link_workspace_packages.then(|| (key.clone(), dep_type, value.clone()));
+                    return link_workspace_packages.then(|| WorkspaceDependency {
+                        name: key.clone(),
+                        dep_type,
+                        range: Some(value.clone()),
+                    });
                 };
                 // TODO: support paths: https://github.com/pnpm/pnpm/pull/2972
-                Some((
-                    if let Some((name, _)) = workspace_version.rsplit_once('@') {
+                Some(WorkspaceDependency {
+                    name: if let Some((name, _)) = workspace_version.rsplit_once('@') {
                         name.into()
                     } else {
                         key.clone()
                     },
                     dep_type,
-                    "*".into(),
-                ))
+                    range: None,
+                })
             })
     }
 }
