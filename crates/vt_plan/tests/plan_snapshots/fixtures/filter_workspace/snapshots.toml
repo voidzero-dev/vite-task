@@ -210,6 +210,11 @@ args = ["run", "--filter", "!nonexistent", "build"]
 name = "filter_invalid_glob"
 args = ["run", "--filter", "{a", "build"]
 
+# The same for a folder, which is a path glob
+[[plan]]
+name = "filter_invalid_directory_glob"
+args = ["run", "--filter", "./{a", "build"]
+
 # script containing "vt run --filter .... build" — expanded in plan
 [[plan]]
 compact = true

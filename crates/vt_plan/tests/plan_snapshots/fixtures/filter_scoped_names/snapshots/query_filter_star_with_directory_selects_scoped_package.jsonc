@@ -1,0 +1,4 @@
+// run --filter *{./packages/ui} build
+{
+  "packages/ui#build": []
+}

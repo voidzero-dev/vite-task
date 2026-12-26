@@ -12,6 +12,10 @@ Each use case has its own module and error type:
   case-sensitive on Unix and case-insensitive on Windows (mirroring env lookup).
   Use `EnvGlob` for one literal pattern, or `EnvGlobSet` for a set with
   negation: a `!`-prefixed pattern excludes (e.g. `["VITE_*", "!VITE_SECRET"]`).
+- **`package_name`** — package **name** matching for `--filter`. Names are flat
+  strings, so as in pnpm `*` crosses the `/` of a scoped name: `*-utils` matches
+  `@acme/my-utils`. Backed by `globset`, case-sensitive on every platform. Use
+  `PackageNameGlob`.
 - **`path`** — filesystem **path** matching, backed by `globstar`. Use
   `PathGlobSet` for a list, which matches what any of its patterns matches, or
   `PathGlob` for one pattern. A leading `!` is a literal character: a config that
