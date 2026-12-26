@@ -483,6 +483,11 @@ jobs:
           pnpm build-vite-task-client-types
           git diff --exit-code packages/vite-task-client/src/index.d.ts
 
+      - name: Check fspy's third-party notices are not stale
+        run: |
+          node packages/tools/src/prebuilt/third-party-licenses.ts
+          git diff --exit-code crates/fspy/THIRD-PARTY-LICENSES
+
       - name: Check test utility types
         run: pnpm --filter vite-task-tools check
 
