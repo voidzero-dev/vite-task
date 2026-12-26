@@ -1,0 +1,15 @@
+{
+  "name": "script-globs",
+  "private": true,
+  "scripts": {
+    "program": "FOO=1 vtt print *.txt",
+    "quoted": "vtt print '*.txt'",
+    "and-list": "vt run -r build && vtt print *.txt && vtt print plain",
+    "echo": "echo *.txt",
+    "cd": "cd packages/* && vtt print-cwd",
+    "filter": "vt run --filter ./packages/* build",
+    "dry-run": "vt run --dry-run --filter ./packages/* build",
+    "synthetic": "vt tool print *.txt",
+    "synthetic-in-dir": "cd packages/a && vt tool -C src print *.txt"
+  }
+}

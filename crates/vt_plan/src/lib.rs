@@ -166,9 +166,10 @@ pub trait PlanRequestParser: Debug {
     /// - If it returns `Ok(None)`, the (potentially mutated) `command` will be spawned as a normal process.
     /// - If it returns `Ok(Some(PlanRequest::Query))`, the command will be expanded as a `ExpandedExecution` with a task graph queried from the returned `TaskQuery`.
     /// - If it returns `Ok(Some(PlanRequest::Synthetic))`, the command will become a `SpawnExecution` with the synthetic task.
+    /// - If it returns `Ok(Some(PlanRequest::TaskRunner))`, the command will become a `SpawnExecution` of the task runner itself.
     ///
     /// When a `PlanRequest` is returned, mutations to `command` are discarded, except that
-    /// a `PlanRequest::Synthetic` runs in the (potentially mutated) `command.cwd`.
+    /// a `PlanRequest::Synthetic` or `PlanRequest::TaskRunner` runs in the (potentially mutated) `command.cwd`.
     async fn get_plan_request(
         &mut self,
         command: &mut plan_request::ScriptCommand,

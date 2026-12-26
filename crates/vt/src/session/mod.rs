@@ -160,7 +160,7 @@ impl vt_plan::PlanRequestParser for PlanRequestParser<'_> {
                 match cli_command.into_resolved(&command.program)? {
                     ResolvedCommand::Cache { .. }
                     | ResolvedCommand::RunLastDetails
-                    | ResolvedCommand::TaskGraphJson => Ok(Some(PlanRequest::Synthetic(
+                    | ResolvedCommand::TaskGraphJson => Ok(Some(PlanRequest::TaskRunner(
                         command.to_synthetic_plan_request(UserCacheConfig::disabled()),
                     ))),
                     // A nested dry run isn't inlined. It runs as a process, which
@@ -168,7 +168,7 @@ impl vt_plan::PlanRequestParser for PlanRequestParser<'_> {
                     ResolvedCommand::Run(run_command)
                         if matches!(run_command.mode, RunMode::Dry | RunMode::DryJson) =>
                     {
-                        Ok(Some(PlanRequest::Synthetic(
+                        Ok(Some(PlanRequest::TaskRunner(
                             command.to_synthetic_plan_request(UserCacheConfig::disabled()),
                         )))
                     }
@@ -178,7 +178,7 @@ impl vt_plan::PlanRequestParser for PlanRequestParser<'_> {
                                 Ok(Some(PlanRequest::Query(query_plan_request)))
                             }
                             Err(crate::cli::CLITaskQueryError::MissingTaskSpecifier) => {
-                                Ok(Some(PlanRequest::Synthetic(
+                                Ok(Some(PlanRequest::TaskRunner(
                                     command.to_synthetic_plan_request(UserCacheConfig::disabled()),
                                 )))
                             }

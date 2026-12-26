@@ -117,4 +117,8 @@ pub enum PlanRequest {
     Query(QueryPlanRequest),
     /// The request to run a synthetic task (not defined in the task graph), e.g., from `TaskSynthesizer`.
     Synthetic(SyntheticPlanRequest),
+    /// The request to run one of the task runner's own commands as a process, like
+    /// `vp cache clean` or `vp run --dry-run ...`. Unlike in a synthetic task, unquoted
+    /// globs stay literal, because the task runner matches `--filter` patterns itself.
+    TaskRunner(SyntheticPlanRequest),
 }
