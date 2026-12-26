@@ -29,44 +29,17 @@
 //!
 //! [`parsePackageSelector`]: https://github.com/pnpm/pnpm/blob/05dd45ea82fff9c0b687cdc8f478a1027077d343/workspace/filter-workspace-packages/src/parsePackageSelector.ts#L14-L61
 
-use std::{ops::Deref, sync::Arc};
+use std::sync::Arc;
 
 use vec1::Vec1;
-use vt_glob::package_name::{PackageNameGlob, PackageNameGlobError};
+use vt_glob::{
+    package_name::{PackageNameGlob, PackageNameGlobError},
+    path::{PathGlob, PathGlobError},
+};
 use vt_path::AbsolutePath;
 use vt_str::Str;
 
 use crate::package_graph::PackageQuery;
-
-/// Compiled glob pattern with its source string preserved for equality comparison.
-///
-/// `wax::Glob` does not implement `PartialEq`, so this wrapper compares
-/// patterns by their source string representation.
-#[derive(Debug, Clone)]
-pub(crate) struct GlobPattern {
-    glob: wax::Glob<'static>,
-    source: Str,
-}
-
-impl GlobPattern {
-    pub(crate) const fn new(glob: wax::Glob<'static>, source: Str) -> Self {
-        Self { glob, source }
-    }
-}
-
-impl PartialEq for GlobPattern {
-    fn eq(&self, other: &Self) -> bool {
-        self.source == other.source
-    }
-}
-
-impl Deref for GlobPattern {
-    type Target = wax::Glob<'static>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.glob
-    }
-}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Types
@@ -110,7 +83,7 @@ pub(crate) enum DirectoryPattern {
     /// against `pattern`. For example, `./packages/*` with cwd `/ws` produces
     /// `base = /ws/packages`, `pattern = *`, which matches `/ws/packages/app`
     /// (remainder `app` matches `*`).
-    Glob { base: Arc<AbsolutePath>, pattern: Box<GlobPattern> },
+    Glob { base: Arc<AbsolutePath>, pattern: Box<PathGlob> },
 }
 
 /// What packages to initially match.
@@ -207,7 +180,7 @@ pub enum PackageFilterParseError {
     EmptySelector,
 
     #[error(transparent)]
-    InvalidGlob(#[from] wax::BuildError),
+    InvalidGlob(#[from] PathGlobError),
 
     #[error(transparent)]
     InvalidNameGlob(#[from] PackageNameGlobError),
@@ -578,24 +551,20 @@ fn parse_core_selector(
 
 /// Resolve a directory selector string into a [`DirectoryPattern`].
 ///
-/// Uses [`wax::Glob::partition`] to split into an invariant base path and an
-/// optional glob pattern. If `partition` yields no pattern, the result is an
-/// exact path match; otherwise it is a glob match.
+/// Uses [`vt_glob::path::split_prefix`] to split into an invariant base path and
+/// the glob pattern after it. If no pattern follows, the result is an exact path
+/// match; otherwise it is a glob match.
 fn resolve_directory_pattern(
     path_str: &str,
     cwd: &AbsolutePath,
 ) -> Result<DirectoryPattern, PackageFilterParseError> {
-    let glob = wax::Glob::new(path_str)?.into_owned();
-    let (base_pathbuf, pattern) = glob.partition();
-    let base_str = base_pathbuf.to_str().expect("filter paths are always valid UTF-8");
-    let base = resolve_filter_path(if base_str.is_empty() { "." } else { base_str }, cwd);
+    let (prefix, rest) = vt_glob::path::split_prefix(path_str)?;
+    let base = resolve_filter_path(if prefix.is_empty() { "." } else { prefix.as_str() }, cwd);
 
-    match pattern {
-        Some(pattern) => Ok(DirectoryPattern::Glob {
-            base,
-            pattern: Box::new(GlobPattern::new(pattern, path_str.into())),
-        }),
-        None => Ok(DirectoryPattern::Exact(base)),
+    if rest.is_empty() {
+        Ok(DirectoryPattern::Exact(base))
+    } else {
+        Ok(DirectoryPattern::Glob { base, pattern: Box::new(PathGlob::new(&rest)?) })
     }
 }
 

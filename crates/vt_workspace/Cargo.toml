@@ -21,7 +21,6 @@ vec1 = { workspace = true, features = ["smallvec-v1"] }
 vt_glob = { workspace = true }
 vt_path = { workspace = true }
 vt_str = { workspace = true }
-wax = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

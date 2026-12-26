@@ -1,0 +1,1 @@
+Invalid vite task command: vt with args [] under cwd <workspace>/: invalid --filter expression: invalid glob pattern './{a': unterminated brace expansion at byte 2

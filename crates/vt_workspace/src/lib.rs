@@ -11,13 +11,9 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Deserialize;
 use serde_norway::Value as YamlValue;
 use vec1::smallvec_v1::SmallVec1;
-use vt_glob::path::PathGlobSet;
+use vt_glob::{path::PathGlobSet, walk::PathGlobWalk};
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePath, RelativePathBuf};
 use vt_str::Str;
-use wax::{
-    Glob,
-    walk::{Entry as _, FileIterator as _},
-};
 
 pub use crate::{
     error::Error,
@@ -185,9 +181,14 @@ impl WorkspaceMemberGlobs {
         Ok(Self { workspaces: workspace.workspaces.into_packages() })
     }
 
-    /// Converts each member glob into a glob of `package.json` files, paired with whether it is negated.
-    fn package_json_patterns(&self) -> impl Iterator<Item = (Str, bool)> + '_ {
-        self.workspaces.iter().map(|pattern| {
+    /// Converts the member globs into globs of `package.json` files: the ones to include, and
+    /// the ones to exclude.
+    ///
+    /// As in pnpm, a package that any `!` glob matches is excluded, wherever that glob is in the
+    /// list.
+    fn package_json_patterns(&self) -> (Vec<Str>, Vec<Str>) {
+        let (mut include, mut exclude) = (Vec::new(), Vec::new());
+        for pattern in &self.workspaces {
             // Ported from npm's workspace pattern normalization:
             // https://github.com/npm/map-workspaces/blob/76ea3c852171790e245052e006329de15b09e60e/lib/index.js#L17
             let exclusion_count = pattern.bytes().take_while(|byte| *byte == b'!').count();
@@ -200,18 +201,32 @@ impl WorkspaceMemberGlobs {
             };
             let is_negated = exclusion_count % 2 == 1;
 
-            let mut pattern = Str::with_capacity(pattern.len() + "/package.json".len());
-            if is_negated {
-                pattern.push('!');
+            // A glob such as `../shared/*` leads out of the workspace root, where no package can
+            // be in the graph. The walk would fail on it.
+            if RelativePathBuf::new(path)
+                .and_then(|path| path.clean())
+                .is_ok_and(|path| path.as_str().split('/').next() == Some(".."))
+            {
+                continue;
             }
+
+            // This covers every `package.json` that `<path>/package.json` does, and the walk can
+            // skip the whole folder.
+            if is_negated && (path == "**" || path.ends_with("/**")) {
+                exclude.push(Str::from(path));
+                continue;
+            }
+
+            let mut pattern = Str::with_capacity(path.len() + "/package.json".len());
             pattern.push_str(path);
             pattern.push_str(if path.is_empty() || path.ends_with('/') {
                 "package.json"
             } else {
                 "/package.json"
             });
-            (pattern, is_negated)
-        })
+            if is_negated { &mut exclude } else { &mut include }.push(pattern);
+        }
+        (include, exclude)
     }
 
     /// Checks whether the package at `package_path`, relative to the workspace root, is a member.
@@ -220,9 +235,10 @@ impl WorkspaceMemberGlobs {
         if package_path.as_str().split('/').any(|component| component == "node_modules") {
             return Ok(false);
         }
-        let patterns = self.package_json_patterns().map(|(pattern, _)| pattern).collect::<Vec<_>>();
+        let (include, exclude) = self.package_json_patterns();
         let package_json_path = vt_str::format!("{}/package.json", package_path.as_str());
-        Ok(PathGlobSet::new(&patterns)?.is_match(package_json_path.as_str()))
+        Ok(PathGlobSet::new(&include)?.is_match(package_json_path.as_str())
+            && !PathGlobSet::new(&exclude)?.is_match(package_json_path.as_str()))
     }
 
     fn get_package_json_paths(
@@ -231,40 +247,22 @@ impl WorkspaceMemberGlobs {
     ) -> Result<impl IntoIterator<Item = AbsolutePathBuf>, Error> {
         let workspace_root = workspace_root.as_ref();
         let mut package_json_paths = HashSet::<AbsolutePathBuf>::default();
-        let mut has_negated = false;
-        let mut inclusions = Vec::<Str>::new();
-        let mut all = Vec::<Str>::new();
-        for (pattern, is_negated) in self.package_json_patterns() {
-            if is_negated {
-                has_negated = true;
-            } else {
-                inclusions.push(pattern.clone());
+        let (include, exclude) = self.package_json_patterns();
+        let walk = PathGlobWalk::new(
+            workspace_root,
+            include.iter().map(Str::as_str),
+            exclude.iter().map(Str::as_str).chain(["**/node_modules/**"]),
+        )?;
+        for entry in walk {
+            let Ok(entry) = entry else {
+                continue;
+            };
+
+            if !entry.is_file() {
+                continue;
             }
-            all.push(pattern);
-        }
-        let glob_patterns = if has_negated { Some(PathGlobSet::new(&all)?) } else { None };
 
-        // TODO: parallelize this
-        for inclusion in inclusions {
-            let glob = Glob::new(&inclusion)?;
-            for entry in
-                glob.walk(workspace_root.as_path().to_path_buf()).not("**/node_modules/**")?
-            {
-                let Ok(entry) = entry else {
-                    continue;
-                };
-
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-
-                if let Some(glob_patterns) = glob_patterns.as_ref()
-                    && !glob_patterns.is_match(entry.to_candidate_path().as_ref())
-                {
-                    continue;
-                }
-                package_json_paths.insert(AbsolutePathBuf::new(entry.into_path()).unwrap());
-            }
+            package_json_paths.insert(entry.path);
         }
         let mut package_json_paths = package_json_paths.into_iter().collect::<Vec<_>>();
         package_json_paths.sort_unstable();
@@ -722,63 +720,90 @@ mod tests {
     }
 
     #[test]
-    fn test_get_package_graph_workspace_work_with_last_match_wins() {
+    fn test_get_package_graph_workspace_exclusion_wins_in_any_order() {
+        // As in pnpm. `./!kept` names the folder `!kept`, so it excludes nothing.
+        for globs in [
+            ["packages/**", "./!kept", "!packages/excluded/**", "packages/excluded/a"],
+            ["!packages/excluded/**", "packages/excluded/a", "packages/**", "./!kept"],
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let temp_dir_path = AbsolutePath::new(temp_dir.path()).unwrap();
+            fs::write(
+                temp_dir_path.join("pnpm-workspace.yaml"),
+                serde_json::json!({ "packages": globs }).to_string(),
+            )
+            .unwrap();
+            for name in ["packages/included", "packages/excluded", "packages/excluded/a", "!kept"] {
+                fs::create_dir_all(temp_dir_path.join(name)).unwrap();
+                fs::write(
+                    temp_dir_path.join(name).join("package.json"),
+                    serde_json::json!({ "name": name }).to_string(),
+                )
+                .unwrap();
+            }
+
+            let graph = discover_package_graph(temp_dir_path).unwrap();
+            let names: FxHashSet<_> =
+                graph.node_weights().map(|node| node.package_json.name.as_str()).collect();
+            assert_eq!(
+                names,
+                FxHashSet::from_iter(["", "packages/included", "!kept"]),
+                "{globs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_package_graph_finds_a_package_json_that_is_a_symlink() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = AbsolutePath::new(temp_dir.path()).unwrap();
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        fs::create_dir_all(root.join("manifests")).unwrap();
+        fs::write(root.join("manifests/a.json"), r#"{ "name": "a" }"#).unwrap();
+        let link = root.join("packages/a/package.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../manifests/a.json", &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(r"..\..\manifests\a.json", &link).unwrap();
+
+        for packages in ["packages/*", "packages/a"] {
+            fs::write(
+                root.join("pnpm-workspace.yaml"),
+                serde_json::json!({ "packages": [packages] }).to_string(),
+            )
+            .unwrap();
+
+            let graph = discover_package_graph(root).unwrap();
+            assert!(graph.node_weights().any(|node| node.package_json.name == "a"), "{packages}");
+        }
+    }
+
+    #[test]
+    fn test_get_package_graph_workspace_skips_globs_outside_the_root() {
         let temp_dir = TempDir::new().unwrap();
         let temp_dir_path = AbsolutePath::new(temp_dir.path()).unwrap();
-        let workspace_yaml = r#"packages:
-  - "packages/**"
-  - "!packages/excluded/**"
-  - "packages/excluded/a"
-"#;
-        fs::write(temp_dir_path.join("pnpm-workspace.yaml"), workspace_yaml).unwrap();
-
-        // Create packages directory
-        fs::create_dir_all(temp_dir_path.join("packages")).unwrap();
-
-        // Create included package
-        fs::create_dir_all(temp_dir_path.join("packages/included")).unwrap();
-        let included = serde_json::json!({
-            "name": "included-pkg"
-        });
-        fs::write(temp_dir_path.join("packages/included/package.json"), included.to_string())
+        for name in ["root/packages/a", "shared"] {
+            fs::create_dir_all(temp_dir_path.join(name)).unwrap();
+            fs::write(
+                temp_dir_path.join(name).join("package.json"),
+                serde_json::json!({ "name": name }).to_string(),
+            )
             .unwrap();
-
-        // Create excluded package b
-        fs::create_dir_all(temp_dir_path.join("packages/excluded/b")).unwrap();
-        let excluded = serde_json::json!({
-            "name": "excluded-b"
-        });
-        fs::write(temp_dir_path.join("packages/excluded/b/package.json"), excluded.to_string())
-            .unwrap();
-
-        // Create included package a
-        fs::create_dir_all(temp_dir_path.join("packages/excluded/a")).unwrap();
-        let excluded = serde_json::json!({
-            "name": "excluded-a"
-        });
-        fs::write(temp_dir_path.join("packages/excluded/a/package.json"), excluded.to_string())
-            .unwrap();
-
-        let graph = discover_package_graph(temp_dir_path).unwrap();
-
-        // Should have the included package
-        let mut found_included = false;
-        let mut found_b = false;
-        let mut found_a = false;
-        for node in graph.node_weights() {
-            if node.package_json.name == "included-pkg" {
-                found_included = true;
-            }
-            if node.package_json.name == "excluded-b" {
-                found_b = true;
-            }
-            if node.package_json.name == "excluded-a" {
-                found_a = true;
-            }
         }
-        assert!(found_included, "Should have found included package");
-        assert!(!found_b, "Should not have found excluded package b");
-        assert!(found_a, "Should have found included package a");
+        let root = temp_dir_path.join("root");
+
+        for outside in ["../shared", "./../*", "packages/../../shared", "!../shared", "!../**"] {
+            fs::write(
+                root.join("pnpm-workspace.yaml"),
+                serde_json::json!({ "packages": ["packages/*", outside] }).to_string(),
+            )
+            .unwrap();
+
+            let graph = discover_package_graph(&root).unwrap();
+            let names: FxHashSet<_> =
+                graph.node_weights().map(|node| node.package_json.name.as_str()).collect();
+            assert_eq!(names, FxHashSet::from_iter(["", "root/packages/a"]), "{outside}");
+        }
     }
 
     #[test]

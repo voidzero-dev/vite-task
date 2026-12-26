@@ -16,6 +16,7 @@ pub use user::{
     UserGlobalCacheConfig, UserInputEntry, UserInputsConfig, UserOutputEntry,
     UserPackageDependency, UserRunConfig, UserTaskConfig, UserTaskDefinition,
 };
+use vt_glob::path::PathGlobError;
 use vt_path::AbsolutePath;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite};
@@ -289,10 +290,9 @@ impl ResolvedGlobConfig {
 
 /// Resolves cache glob patterns to be workspace-root-relative, parsing each distinct pattern once.
 ///
-/// `wax` compiles a regular expression both when it parses a glob and when it partitions one,
-/// and only the partition's text is kept here. The partition depends on the pattern alone, while
-/// workspaces repeat the same patterns across packages and tasks, so loading a task graph would
-/// otherwise compile the same expressions thousands of times.
+/// Workspaces repeat the same patterns across packages and tasks. A split depends only on its
+/// pattern, so it is cached here; without the cache, loading a task graph would parse the same
+/// patterns thousands of times.
 ///
 /// Pass one by reference to every resolve that should share the cache. It is neither `Send` nor
 /// `Sync`, so its cache needs no lock.
@@ -341,7 +341,7 @@ impl GlobResolver {
             pattern: Str::from(pattern),
         })?;
 
-        let escaped_prefix = wax::escape(stripped.as_str());
+        let escaped_prefix = vt_glob::path::escape(stripped.as_str());
 
         let result = match &partitioned.variant {
             Some(variant_glob) if escaped_prefix.is_empty() => variant_glob.clone(),
@@ -360,20 +360,14 @@ impl GlobResolver {
         let partition = match partitioned.entry_ref(pattern) {
             EntryRef::Occupied(entry) => entry.into_mut(),
             EntryRef::Vacant(entry) => {
-                let invalid = |source| ResolveTaskConfigError::InvalidGlob {
-                    pattern: Str::from(pattern),
-                    source: Box::new(source),
-                };
-                let (invariant_prefix, variant) =
-                    wax::Glob::new(pattern).map_err(invalid)?.partition();
+                let (prefix, rest) = vt_glob::path::split_prefix(pattern)
+                    .map_err(|source| ResolveTaskConfigError::InvalidGlob(Box::new(source)))?;
                 // `str` owns into `String`, not `Str`, so pass the key explicitly.
                 entry.insert_with_key(
                     Str::from(pattern),
                     Rc::new(PartitionedGlob {
-                        // The prefix is made of the pattern's own literal components, so this is
-                        // lossless.
-                        invariant_prefix: Str::from(invariant_prefix.to_string_lossy().as_ref()),
-                        variant: variant.map(|glob| Str::from(glob.to_string().as_str())),
+                        invariant_prefix: prefix,
+                        variant: (!rest.is_empty()).then_some(rest),
                     }),
                 )
             }
@@ -404,12 +398,8 @@ pub enum ResolveTaskConfigError {
     GlobOutsideWorkspace { pattern: Str },
 
     /// A glob pattern is invalid
-    #[error("invalid glob pattern '{pattern}'")]
-    InvalidGlob {
-        pattern: Str,
-        #[source]
-        source: Box<wax::BuildError>,
-    },
+    #[error(transparent)]
+    InvalidGlob(Box<PathGlobError>),
 }
 
 impl ResolvedTaskConfig {

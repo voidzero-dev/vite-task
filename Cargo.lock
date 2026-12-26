@@ -713,26 +713,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
-name = "const_format"
-version = "0.2.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7faa7469a93a566e9ccc1c73fe783b4a65c274c5ace346038dca9c39fe0030ad"
-dependencies = [
- "const_format_proc_macros",
-]
-
-[[package]]
-name = "const_format_proc_macros"
-version = "0.2.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d57c2eccfb16dbac1f4e61e206105db5820c9d26c3c472bc17c774259ef7744"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-xid",
-]
-
-[[package]]
 name = "constcat"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1887,6 +1867,21 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "globstar"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e70a6f707a77987cedf40ad081ef79e8939bd5242ea76b713c67d457a26c5cb"
+
+[[package]]
+name = "globstar-walk"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00ce520d27ff5b2efcb496e8db0a03684a4276c2876fb1fb5e1840b28fc0378a"
+dependencies = [
+ "globstar",
 ]
 
 [[package]]
@@ -3318,15 +3313,6 @@ name = "pkg-config"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
-
-[[package]]
-name = "pori"
-version = "0.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4a63d338dec139f56dacc692ca63ad35a6be6a797442479b55acd611d79e906"
-dependencies = [
- "nom",
-]
 
 [[package]]
 name = "portable-atomic"
@@ -5127,7 +5113,6 @@ dependencies = [
  "vt_snapshot_test",
  "vt_str",
  "vt_workspace",
- "wax",
  "winapi",
  "wincode",
  "zstd",
@@ -5243,9 +5228,11 @@ name = "vt_glob"
 version = "0.0.0"
 dependencies = [
  "globset",
+ "globstar",
+ "globstar-walk",
  "thiserror 2.0.21",
+ "vt_path",
  "vt_str",
- "wax",
 ]
 
 [[package]]
@@ -5269,10 +5256,10 @@ dependencies = [
  "ts-rs",
  "url",
  "vec1",
+ "vt_glob",
  "vt_path",
  "vt_str",
  "vt_workspace",
- "wax",
  "wincode",
 ]
 
@@ -5542,7 +5529,6 @@ dependencies = [
  "vt_glob",
  "vt_path",
  "vt_str",
- "wax",
 ]
 
 [[package]]
@@ -5711,21 +5697,6 @@ dependencies = [
  "hashbrown 0.15.5",
  "indexmap",
  "semver",
-]
-
-[[package]]
-name = "wax"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f8cbf8125142b9b30321ac8721f54c52fbcd6659f76cf863d5e2e38c07a3d7b"
-dependencies = [
- "const_format",
- "itertools 0.14.0",
- "nom",
- "pori",
- "regex",
- "thiserror 2.0.21",
- "walkdir",
 ]
 
 [[package]]

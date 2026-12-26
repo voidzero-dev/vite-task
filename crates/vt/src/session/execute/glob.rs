@@ -5,20 +5,18 @@
 //! negative globs filter them out. The input path adds per-file content
 //! hashing on top; the output path only needs the paths.
 
-use std::{collections::BTreeMap, io, ops::ControlFlow};
+use std::{collections::BTreeMap, io, iter, ops::ControlFlow};
 
-use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
+use rustc_hash::FxHashSet;
+use vt_glob::walk::{PathGlobWalk, WalkEntry};
+use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
-use wax::{
-    Glob,
-    walk::{Entry as _, FileIterator as _},
-};
 
 use super::fingerprint_reader::{FingerprintReader, ReadError};
 
 /// Walk positive globs (rooted at `root`), filtering with negative globs, and
-/// call `for_each_file` with the absolute path and type of each file or symlink. Stripping
-/// the root prefix (if needed) is the caller's responsibility.
+/// call `for_each_file` with the path from `root` and the entry of each file or
+/// symlink, each once.
 ///
 /// Walk errors for non-existent directories are skipped gracefully. Returning
 /// `Err` from `for_each_file` aborts the walk with that error; returning
@@ -27,43 +25,24 @@ fn walk_glob_files(
     root: &AbsolutePath,
     positive_globs: &std::collections::BTreeSet<Str>,
     negative_globs: &std::collections::BTreeSet<Str>,
-    mut for_each_file: impl FnMut(AbsolutePathBuf, std::fs::FileType) -> anyhow::Result<ControlFlow<()>>,
+    mut for_each_file: impl FnMut(RelativePathBuf, WalkEntry) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
-    if positive_globs.is_empty() {
-        return Ok(());
-    }
-
-    let negatives: Vec<Glob<'static>> = negative_globs
-        .iter()
-        .map(|p| Ok(Glob::new(p.as_str())?.into_owned()))
-        .collect::<anyhow::Result<_>>()?;
-    let negation = wax::any(negatives)?;
-
-    for pattern in positive_globs {
-        let glob = Glob::new(pattern.as_str())?.into_owned();
-        let walk = glob.walk(root.as_path());
-        for entry in walk.not(negation.clone())? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    // WalkError -> io::Error preserves the error kind
-                    let io_err: io::Error = err.into();
-                    if io_err.kind() == io::ErrorKind::NotFound {
-                        continue;
-                    }
-                    return Err(io_err.into());
-                }
-            };
-            let file_type = entry.file_type();
-            if !file_type.is_file() && !file_type.is_symlink() {
-                continue;
-            }
-            let Some(absolute) = AbsolutePathBuf::new(entry.path().to_path_buf()) else {
-                continue; // wax can hand back non-absolute paths in some cases
-            };
-            if for_each_file(absolute, file_type)?.is_break() {
-                return Ok(());
-            }
+    let walk = PathGlobWalk::new(
+        root,
+        positive_globs.iter().map(Str::as_str),
+        negative_globs.iter().map(Str::as_str),
+    )?;
+    for entry in walk {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let path = entry.relative.as_str();
+        let relative =
+            RelativePathBuf::new(path).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
+        if for_each_file(relative, entry)?.is_break() {
+            return Ok(());
         }
     }
     Ok(())
@@ -73,7 +52,7 @@ fn walk_glob_files(
 ///
 /// Globs are rooted at `root` (typically the workspace root, resolved at task
 /// graph stage). Returns a sorted map of paths relative to `root` to their
-/// content hashes. Only files are included (directories are skipped).
+/// content hashes. Only files and symlinks to files are included.
 pub fn compute_globbed_inputs(
     reader: &FingerprintReader,
     root: &AbsolutePath,
@@ -81,19 +60,13 @@ pub fn compute_globbed_inputs(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<BTreeMap<RelativePathBuf, u64>> {
     let mut result = BTreeMap::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, file_type| {
-        if !file_type.is_file() {
+    walk_glob_files(root, positive_globs, negative_globs, |relative, entry| {
+        if !entry.is_file() {
             return Ok(ControlFlow::Continue(()));
         }
-        let Some(relative) = strip_root(root, &absolute)? else {
-            return Ok(ControlFlow::Continue(())); // outside root
-        };
-        let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(relative) else {
-            return Ok(ControlFlow::Continue(())); // already hashed via earlier pattern
-        };
-        match reader.hash_file(&absolute.into()) {
+        match reader.hash_file(&entry.path.into()) {
             Ok(hash) => {
-                vacant.insert(hash);
+                result.insert(relative, hash);
             }
             Err(ReadError::Open(err)) if err.kind() == io::ErrorKind::NotFound => {
                 // File was deleted between walk and hash, skip it
@@ -115,25 +88,23 @@ pub fn collect_glob_paths(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<Vec<RelativePathBuf>> {
     let mut result = Vec::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, _| {
-        if let Some(relative) = strip_root(root, &absolute)? {
-            result.push(relative);
+    let mut links = FxHashSet::default();
+    walk_glob_files(root, positive_globs, negative_globs, |relative, entry| {
+        if entry.file_type.is_symlink() {
+            links.insert(relative.clone());
         }
+        result.push(relative);
         Ok(ControlFlow::Continue(()))
     })?;
+    // `dist/*` and `dist/current/*` match a link `dist/current` and the files in
+    // the folder it leads to. Only the link is an output: a restore can make it
+    // before that folder.
+    result.retain(|path| {
+        !iter::successors(path.parent(), |parent| parent.parent())
+            .any(|parent| links.contains(parent))
+    });
     result.sort();
-    result.dedup();
     Ok(result)
-}
-
-/// Strip `root` from `absolute`, returning `None` when the path is outside it.
-/// Wraps [`AbsolutePath::strip_prefix`] so callers can use `?` without
-/// borrowing `absolute` past the call.
-fn strip_root(
-    root: &AbsolutePath,
-    absolute: &AbsolutePath,
-) -> anyhow::Result<Option<RelativePathBuf>> {
-    absolute.strip_prefix(root).map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 #[cfg(test)]
@@ -141,6 +112,7 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
+    use vt_path::AbsolutePathBuf;
 
     use super::*;
 
@@ -420,10 +392,16 @@ mod tests {
             std::os::unix::fs::symlink(target, link.as_path()).unwrap();
         }
         #[cfg(windows)]
-        if directory {
-            std::os::windows::fs::symlink_dir(target, link.as_path()).unwrap();
-        } else {
-            std::os::windows::fs::symlink_file(target, link.as_path()).unwrap();
+        {
+            use cow_utils::CowUtils as _;
+
+            // Windows does not resolve a link target with `/` separators.
+            let target = target.cow_replace("/", "\\");
+            if directory {
+                std::os::windows::fs::symlink_dir(&*target, link.as_path()).unwrap();
+            } else {
+                std::os::windows::fs::symlink_file(&*target, link.as_path()).unwrap();
+            }
         }
     }
 
@@ -452,13 +430,70 @@ mod tests {
             outputs.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
             ["dist/dangling", "dist/dependency", "dist/file.js", "dist/regular.js"]
         );
-        // Inputs are unchanged: a link is not a globbed input.
+        // A link to a file is an input too. Other links are not.
         let inputs =
             compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
                 .unwrap();
         assert_eq!(
             inputs.keys().map(|path| path.as_str()).collect::<Vec<_>>(),
-            ["dist/regular.js"]
+            ["dist/file.js", "dist/regular.js"]
+        );
+    }
+
+    #[test]
+    fn output_paths_include_links_a_pattern_spells_out() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = AbsolutePathBuf::new(temp_dir.path().to_path_buf()).unwrap();
+        fs::create_dir_all(workspace.join("dist/v1")).unwrap();
+        fs::write(workspace.join("dist/v1/index.js"), "").unwrap();
+        symlink("v1", &workspace.join("dist/folder"), true);
+        symlink("missing", &workspace.join("dist/dangling"), false);
+        symlink("v1/index.js", &workspace.join("dist/file"), false);
+        let globs = |globs: &[&str]| globs.iter().copied().map(Str::from).collect();
+
+        for positive in
+            [&["dist/folder", "dist/dangling", "dist/file"][..], &["dist/{folder,dangling,file}"]]
+        {
+            let outputs =
+                collect_glob_paths(&workspace, &globs(positive), &globs(&["dist/none"])).unwrap();
+            assert_eq!(
+                outputs.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
+                ["dist/dangling", "dist/file", "dist/folder"]
+            );
+            let outputs =
+                collect_glob_paths(&workspace, &globs(positive), &globs(&["dist/*"])).unwrap();
+            assert!(outputs.is_empty(), "{outputs:?}");
+        }
+
+        // Nothing below the link is an output of its own: a restore can make
+        // the link before the folder it leads to.
+        for below in ["dist/folder", "dist/folder/**"] {
+            let outputs =
+                collect_glob_paths(&workspace, &globs(&["dist/**", below]), &globs(&[])).unwrap();
+            assert_eq!(
+                outputs.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
+                ["dist/dangling", "dist/file", "dist/folder", "dist/v1/index.js"]
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_globstar_names_a_folder_not_a_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = AbsolutePathBuf::new(temp_dir.path().to_path_buf()).unwrap();
+        fs::write(workspace.join("dist"), "not a folder").unwrap();
+        let dist = std::collections::BTreeSet::from([Str::from("dist/**")]);
+        let all = std::collections::BTreeSet::from([Str::from("*")]);
+        let none = std::collections::BTreeSet::new();
+
+        // `dist/**` names the folder `dist` and what is in it, not a file named `dist`.
+        assert_eq!(
+            collect_glob_paths(&workspace, &dist, &none).unwrap(),
+            [] as [RelativePathBuf; 0]
+        );
+        assert_eq!(
+            collect_glob_paths(&workspace, &all, &dist).unwrap(),
+            [RelativePathBuf::new("dist").unwrap()]
         );
     }
 }

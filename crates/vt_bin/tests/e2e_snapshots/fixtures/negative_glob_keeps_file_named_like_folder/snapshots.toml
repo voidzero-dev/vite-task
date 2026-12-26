@@ -1,0 +1,86 @@
+[[e2e]]
+name = "input_exclusion_keeps_file_named_like_folder"
+comment = """
+`!dist/**` excludes the folder `dist` and what is in it. The task reads a file named `dist`, which isn't in that folder, so it stays an input.
+"""
+steps = [
+  [
+    "vtt",
+    "write-file",
+    "dist",
+    "v1",
+  ],
+  [
+    "vt",
+    "run",
+    "read-file",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "dist",
+    "v2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "read-file",
+  ], comment = "cache miss: the file `dist` changed" },
+]
+
+[[e2e]]
+name = "input_exclusion_leaves_out_folder"
+comment = """
+`!out/**` excludes the folder `out` itself, so the task checking that it exists doesn't make it an input.
+"""
+steps = [
+  [
+    "vtt",
+    "mkdir",
+    "out",
+  ],
+  [
+    "vt",
+    "run",
+    "stat-folder",
+  ],
+  [
+    "vtt",
+    "rm",
+    "-rf",
+    "out",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "stat-folder",
+  ], comment = "cache hit: `out` is excluded" },
+]
+
+[[e2e]]
+name = "output_exclusion_keeps_file_named_like_folder"
+comment = """
+`!dist/**` in `output` excludes the folder `dist` and what is in it. The task writes a file named `dist`, which isn't in that folder, so it is archived and a hit restores it.
+"""
+steps = [
+  [
+    "vt",
+    "run",
+    "write-file",
+  ],
+  [
+    "vtt",
+    "rm",
+    "dist",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "write-file",
+  ], comment = "cache hit restores `dist`" },
+  [
+    "vtt",
+    "print-file",
+    "dist",
+  ],
+]
