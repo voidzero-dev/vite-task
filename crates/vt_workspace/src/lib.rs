@@ -19,7 +19,7 @@ use wax::{
     walk::{Entry as _, FileIterator as _},
 };
 
-use crate::package::version_satisfies;
+use crate::package::{WorkspaceDependency, version_satisfies};
 pub use crate::{
     error::Error,
     package::{DependencyType, PackageJson},
@@ -280,8 +280,6 @@ pub struct PackageInfo {
     pub absolute_path: Arc<AbsolutePath>,
 }
 
-type WorkspaceDependency = (Str, DependencyType, Option<Str>);
-
 #[derive(Default)]
 struct PackageGraphBuilder {
     link_workspace_packages: bool,
@@ -324,7 +322,7 @@ impl PackageGraphBuilder {
 
     fn build(mut self) -> Result<DiGraph<PackageInfo, DependencyType, PackageIx>, Error> {
         for (id, deps) in self.id_and_deps_by_path.values() {
-            for (dep_name, dep_type, range) in deps {
+            for WorkspaceDependency { name: dep_name, dep_type, range } in deps {
                 // Skip dependencies on nameless packages (empty string)
                 // These can't be referenced anyway
                 if dep_name.is_empty() {
