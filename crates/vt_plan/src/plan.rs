@@ -24,7 +24,7 @@ use vt_graph::{
     query::TaskQuery,
 };
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf, relative::InvalidPathDataError};
-use vt_shell::try_parse_as_and_list;
+use vt_shell::{TaskParsedCommand, try_parse_as_and_list};
 use vt_str::Str;
 
 use crate::{
@@ -131,7 +131,13 @@ async fn plan_task_as_execution_node(
         let command_str = command.as_str();
         let is_last_command = command_item_index + 1 == commands.len();
         // Try to parse the command string as a list of subcommands separated by `&&`
-        if let Some(parsed_subcommands) = try_parse_as_and_list(command_str) {
+        if let Some(parsed_subcommands) = try_parse_as_and_list(command_str)
+            // Only a shell can tell where `cd packages/*` leads, and the commands after
+            // it run there, so the shell runs all of them.
+            && !parsed_subcommands
+                .iter()
+                .any(|(and_item, _)| and_item.program == "cd" && shell_expands_globs(and_item))
+        {
             let and_item_count = parsed_subcommands.len();
             for (and_item_index, (and_item, add_item_span)) in
                 parsed_subcommands.into_iter().enumerate()
@@ -149,6 +155,7 @@ async fn plan_task_as_execution_node(
                 // semantics (`FOO=1 a && b` does not set `FOO` for `b`).
                 context.add_envs(and_item.envs.iter());
 
+                let shell_expands_globs = shell_expands_globs(&and_item);
                 let mut args = and_item.args;
                 let extra_args = if is_last_command && and_item_index == and_item_count - 1 {
                     // For the last and_item of the last command, append extra args from the plan context
@@ -193,8 +200,12 @@ async fn plan_task_as_execution_node(
                 };
 
                 // Check for builtin commands like `echo ...`
-                if let Some(builtin_execution) =
-                    InProcessExecution::get_builtin_execution(&and_item.program, args.iter(), &cwd)
+                if !shell_expands_globs
+                    && let Some(builtin_execution) = InProcessExecution::get_builtin_execution(
+                        &and_item.program,
+                        args.iter(),
+                        &cwd,
+                    )
                 {
                     items.push(ExecutionItem {
                         execution_item_display,
@@ -226,7 +237,7 @@ async fn plan_task_as_execution_node(
                     envs,
                     cwd: Arc::clone(&cwd),
                 };
-                let plan_request =
+                let mut plan_request =
                     context.callbacks().get_plan_request(&mut script_command).await.map_err(
                         |error| Error::ParsePlanRequest {
                             program: script_command.program.clone(),
@@ -235,6 +246,29 @@ async fn plan_task_as_execution_node(
                             error,
                         },
                     )?;
+
+                // Run the command's source text in a shell that expands its globs. The task
+                // runner's own commands stay out of the shell and keep their globs, because
+                // they match `--filter` patterns themselves.
+                if shell_expands_globs {
+                    let args = shell_args(execution_item_display.command.clone());
+                    match &mut plan_request {
+                        None => {
+                            script_command.program = Str::from(POSIX_SHELL);
+                            script_command.args = args;
+                            script_command.cwd = Arc::clone(&cwd);
+                        }
+                        // Keep the synthetic task's cache config and envs. Its cwd may come
+                        // from the command's own arguments, like `vp -C <dir>`, which the
+                        // command applies again when the shell runs it.
+                        Some(PlanRequest::Synthetic(synthetic)) => {
+                            synthetic.program = Arc::from(OsStr::new(POSIX_SHELL));
+                            synthetic.args = args;
+                            script_command.cwd = Arc::clone(&cwd);
+                        }
+                        Some(PlanRequest::Query(_) | PlanRequest::TaskRunner(_)) => {}
+                    }
+                }
 
                 let execution_item_kind: ExecutionItemKind = match plan_request {
                     // Expand task query like `vp run -r build`
@@ -286,8 +320,11 @@ async fn plan_task_as_execution_node(
                         }
                         ExecutionItemKind::Expanded(nested_plan.graph)
                     }
-                    // Synthetic task (from CommandHandler)
-                    Some(PlanRequest::Synthetic(synthetic_plan_request)) => {
+                    // Synthetic task (from CommandHandler), or the task runner's own command
+                    Some(
+                        PlanRequest::Synthetic(synthetic_plan_request)
+                        | PlanRequest::TaskRunner(synthetic_plan_request),
+                    ) => {
                         let task_effective_cache = effective_cache_config(
                             task_node.resolved_config.resolved_options.cache_config.as_ref(),
                             task_node.source,
@@ -349,22 +386,6 @@ async fn plan_task_as_execution_node(
                 items.push(ExecutionItem { execution_item_display, kind: execution_item_kind });
             }
         } else {
-            #[expect(clippy::disallowed_types, reason = "PathBuf needed for which fallback path")]
-            static SHELL_PROGRAM_PATH: LazyLock<Arc<AbsolutePath>> = LazyLock::new(|| {
-                if cfg!(target_os = "windows") {
-                    AbsolutePathBuf::new(which::which("cmd.exe").unwrap_or_else(|_| {
-                        std::path::PathBuf::from("C:\\Windows\\System32\\cmd.exe")
-                    }))
-                    .unwrap()
-                    .into()
-                } else {
-                    AbsolutePath::new("/bin/sh").unwrap().into()
-                }
-            });
-
-            static SHELL_ARGS: &[&str] =
-                if cfg!(target_os = "windows") { &["/d", "/s", "/c"] } else { &["-c"] };
-
             let mut context = context.duplicate();
             context.push_stack_frame(task_node.id.clone(), 0..command_str.len());
 
@@ -409,7 +430,7 @@ async fn plan_task_as_execution_node(
                 context.resolved_remote_cache(),
                 context.envs(),
                 Arc::clone(&*SHELL_PROGRAM_PATH),
-                SHELL_ARGS.iter().map(|s| Str::from(*s)).chain(std::iter::once(script)).collect(),
+                shell_args(script),
             )?;
             items.push(ExecutionItem {
                 execution_item_display,
@@ -434,6 +455,36 @@ async fn plan_task_as_execution_node(
     }
 
     Ok(TaskExecution { task_display: task_node.task_display.clone(), items })
+}
+
+const POSIX_SHELL: &str = "/bin/sh";
+
+#[expect(clippy::disallowed_types, reason = "PathBuf needed for which fallback path")]
+static SHELL_PROGRAM_PATH: LazyLock<Arc<AbsolutePath>> = LazyLock::new(|| {
+    if cfg!(target_os = "windows") {
+        AbsolutePathBuf::new(
+            which::which("cmd.exe")
+                .unwrap_or_else(|_| std::path::PathBuf::from("C:\\Windows\\System32\\cmd.exe")),
+        )
+        .unwrap()
+        .into()
+    } else {
+        AbsolutePath::new(POSIX_SHELL).unwrap().into()
+    }
+});
+
+static SHELL_ARGS: &[&str] =
+    if cfg!(target_os = "windows") { &["/d", "/s", "/c"] } else { &["-c"] };
+
+/// Whether the shell that runs scripts expands globs in `command`. `cmd.exe` never does:
+/// it passes them on for the program to expand.
+const fn shell_expands_globs(command: &TaskParsedCommand) -> bool {
+    cfg!(unix) && command.has_unquoted_glob
+}
+
+/// The arguments that make [`SHELL_PROGRAM_PATH`] run `script`.
+fn shell_args(script: Str) -> Arc<[Str]> {
+    SHELL_ARGS.iter().map(|s| Str::from(*s)).chain(std::iter::once(script)).collect()
 }
 
 /// Cache configuration inherited from the parent task that contains a synthetic command.

@@ -1,0 +1,51 @@
+platform = "unix"
+
+# A shell expands an unquoted glob in a program's arguments.
+[[plan]]
+name = "program"
+args = ["run", "program"]
+
+# A quoted glob stays literal and needs no shell.
+[[plan]]
+name = "quoted"
+args = ["run", "quoted"]
+
+# Only the command with the glob runs in a shell. The rest of the `&&` list is planned as usual, including the nested run.
+[[plan]]
+name = "and_list"
+args = ["run", "and-list"]
+
+# `echo` with a glob is not run in process, since the shell has to expand it.
+[[plan]]
+name = "echo"
+args = ["run", "echo"]
+
+# Only the shell can tell where `cd` with a glob leads, so it runs the whole script.
+[[plan]]
+name = "cd"
+args = ["run", "cd"]
+
+# A nested run stays in process and matches the `--filter` glob itself.
+[[plan]]
+name = "filter"
+args = ["run", "filter"]
+
+# A nested dry run is a process of its own, but it still gets the literal `--filter` glob.
+[[plan]]
+name = "dry_run"
+args = ["run", "dry-run"]
+
+# A synthetic task's command runs in a shell from the script's source text.
+[[plan]]
+name = "synthetic"
+args = ["run", "synthetic"]
+
+# The shell starts in the script's cwd, not in the one the handler changed to, as the command applies its `-C` again.
+[[plan]]
+name = "synthetic_in_dir"
+args = ["run", "synthetic-in-dir"]
+
+# Extra arguments are quoted, so the shell only expands globs in the script itself.
+[[plan]]
+name = "extra_args"
+args = ["run", "program", "*.md", "a && b"]
