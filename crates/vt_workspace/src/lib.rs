@@ -19,7 +19,7 @@ use wax::{
     walk::{Entry as _, FileIterator as _},
 };
 
-use crate::package::version_satisfies;
+use crate::package::{WorkspaceDependency, version_satisfies};
 pub use crate::{
     error::Error,
     package::{DependencyType, PackageJson},
@@ -280,8 +280,6 @@ pub struct PackageInfo {
     pub absolute_path: Arc<AbsolutePath>,
 }
 
-type WorkspaceDependency = (Str, DependencyType, Str);
-
 #[derive(Default)]
 struct PackageGraphBuilder {
     link_workspace_packages: bool,
@@ -324,7 +322,7 @@ impl PackageGraphBuilder {
 
     fn build(mut self) -> Result<DiGraph<PackageInfo, DependencyType, PackageIx>, Error> {
         for (id, deps) in self.id_and_deps_by_path.values() {
-            for (dep_name, dep_type, range) in deps {
+            for WorkspaceDependency { name: dep_name, dep_type, range } in deps {
                 // Skip dependencies on nameless packages (empty string)
                 // These can't be referenced anyway
                 if dep_name.is_empty() {
@@ -336,14 +334,18 @@ impl PackageGraphBuilder {
                     // It might be an external package
                     continue;
                 };
-                // npm, Yarn and Bun link the member, not the workspace root, when they share a name.
-                let skip_root = self.link_workspace_packages && dep_paths.len() > 1;
+                // npm, Yarn classic and Bun never link the workspace root for a version range, and link
+                // the member when a `workspace:` dependency names both.
+                let skip_root =
+                    range.is_some() || (self.link_workspace_packages && dep_paths.len() > 1);
                 let candidates = dep_paths
                     .iter()
                     .filter(|path| !(skip_root && path.as_str().is_empty()))
                     .filter_map(|path| Some((path, self.id_and_deps_by_path.get(path)?.0)))
                     .filter(|(_, dep_id)| {
-                        version_satisfies(&self.graph[*dep_id].package_json.version, range)
+                        range.as_ref().is_none_or(|range| {
+                            version_satisfies(&self.graph[*dep_id].package_json.version, range)
+                        })
                     })
                     .collect::<Vec<_>>();
                 if let [(path1, _), (path2, _), ..] = candidates.as_slice() {
@@ -927,6 +929,46 @@ mod tests {
             .map(|edge| (graph[edge.source()].path.as_str(), graph[edge.target()].path.as_str()))
             .collect();
         assert_eq!(edges, [("packages/app", "packages/lib")]);
+    }
+
+    #[test]
+    fn npm_workspace_links_root_only_for_workspace_protocol() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = AbsolutePath::new(temp_dir.path()).unwrap();
+        for (dir, package_json) in [
+            (
+                "",
+                serde_json::json!({
+                    "name": "lib",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/*"],
+                    "devDependencies": { "plugin": "^1.0.0" }
+                }),
+            ),
+            (
+                "packages/plugin",
+                serde_json::json!({
+                    "name": "plugin",
+                    "version": "1.0.0",
+                    "peerDependencies": { "lib": "^1.0.0" }
+                }),
+            ),
+            (
+                "packages/app",
+                serde_json::json!({ "name": "app", "dependencies": { "lib": "workspace:*" } }),
+            ),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("package.json"), package_json.to_string()).unwrap();
+        }
+
+        let graph = discover_package_graph(root).unwrap();
+        let mut edges: Vec<_> = graph
+            .edge_references()
+            .map(|edge| (graph[edge.source()].path.as_str(), graph[edge.target()].path.as_str()))
+            .collect();
+        edges.sort_unstable();
+        assert_eq!(edges, [("", "packages/plugin"), ("packages/app", "")]);
     }
 
     #[test]
