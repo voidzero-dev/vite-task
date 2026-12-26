@@ -64,7 +64,7 @@ The **install state** is what pnpm records about the current `node_modules`: `no
 
 ### 1. Sort each path into a package or a file
 
-For every path the task accessed:
+For every tracked path that is left after the exclusions in `cache.input`:
 
 | Path                                                                                                                        | Recorded as                             |
 | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
@@ -79,12 +79,13 @@ For every path the task accessed:
 - **A `.pnpm` folder that matches no package in the install state** is recorded file by file. pnpm shortens long folder names, and how it does so has changed between versions.
 - **A file in a package that the task also wrote** is recorded file by file.
 
-**Exclusions in `cache.input` apply only to files.** Packages are recorded first, then the exclusions remove paths from what is left. With `input: [{ auto: true }, '!**/node_modules/**']`:
+**Exclusions come first.** An excluded path is not an input, so it doesn't record a package either. This is the filter `vp run` already applies to the paths a task reads, including those a tool reports with `ignoreInput`. A package is left out only if every path the task accessed in it is excluded:
 
-- updating a package the task read is a miss;
-- a failed lookup is a path, so it is excluded, and installing a package that was missing goes unnoticed.
-
-This is a change: today such a task ignores dependency updates, and the [inputs guide](../inputs.md#auto-inference-with-exclusions) promises that for `!node_modules/**`. Where no package graph is recorded, exclusions work as they do today. A task that should still ignore them can list its inputs without `{ auto: true }`, which records no packages.
+| Exclusion                                     | Effect on dependencies                                                                                               |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `!node_modules/**` in a workspace package     | Still tracked. It covers only that package's own `node_modules`, and pnpm keeps the files in the root `.pnpm` folder |
+| `!**/node_modules/**` for the whole workspace | Not tracked, so updates are ignored, as today                                                                        |
+| `!**/dist/**`                                 | Still tracked, unless the task accessed nothing but `dist` files in a package                                        |
 
 ### 2. Add the nodes
 
@@ -208,10 +209,9 @@ These keep file-by-file fingerprints for now.
 ## Implementation
 
 1. **Read the install state** in a new crate or module: parse `lock.yaml` and `.modules.yaml`, and map `.pnpm` folder names to package keys for pnpm 10, 11 and 12. Read it at most once per `vp run`, and again only when the files change.
-2. **Record the graph** in `PostRunFingerprint` next to `inferred_inputs`. It belongs in the cache value, not the key, because it is known only after a run.
+2. **Record the graph** in `PostRunFingerprint` next to `inferred_inputs`, from the reads that `observe_fspy` has already filtered. It belongs in the cache value, not the key, because it is known only after a run.
 3. **Check the graph** before the paths. It is cheaper, and gives a better miss reason.
 4. **Add the platform to `CacheEntryKey`**, with libc. It replaces `os` and `arch` in the remote cache's `KeyHeader`.
-5. **Apply exclusions after packages are recorded.** Update the `!node_modules/**` example in `docs/inputs.md`, and list the change in the changelog.
 
 These must ship together: without the platform in the key, the graph would let different platforms share results. The cache schema version goes up, so existing cached runs are not reused.
 
@@ -222,7 +222,7 @@ Before release:
 
 ## Alternatives
 
-- **Let exclusions remove packages too.** This matches today's behavior, but a broad pattern such as `!**/node_modules/**` or `!**/dist/**` could silently drop dependencies from the fingerprint and allow stale hits.
+- **Record packages before applying exclusions.** Dependency updates would then be noticed even with `!**/node_modules/**`. But the same exclusion would mean different things for packages and files, and for pnpm and other layouts, and the unfiltered paths would have to be kept just for this.
 - **Hash the whole lockfile.** Simple and safe, but almost any dependency update reruns every task, as the 98.7% above shows.
 - **Record packages without the edges from workspace packages.** This misses changes when both versions stay installed, as in the [example](#example).
 - **Compare only the peers a task read.** This cuts needless misses from 3.3% to 0.4% in the history check, but needs a walk through both dependency trees instead of single lookups. It can be added later.
