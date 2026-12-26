@@ -58,7 +58,7 @@ impl std::fmt::Debug for PackageJson {
 
 impl PackageJson {
     /// Returns the dependencies that can resolve to a workspace package, each with the version range that package must
-    /// satisfy, `*` for a `workspace:` dependency.
+    /// satisfy, `None` for a `workspace:` dependency.
     ///
     /// `link_workspace_packages` also returns dependencies that aren't `workspace:`, for package managers that link a
     /// workspace package whenever its version satisfies the range, as npm, Yarn and Bun do.
@@ -66,7 +66,7 @@ impl PackageJson {
         &'a self,
         catalogs: &'a WorkspaceCatalogs,
         link_workspace_packages: bool,
-    ) -> impl Iterator<Item = (Str, DependencyType, Str)> + use<'a> {
+    ) -> impl Iterator<Item = (Str, DependencyType, Option<Str>)> + use<'a> {
         self.dependencies
             .iter()
             .map(|entry| (entry, DependencyType::Normal))
@@ -77,7 +77,8 @@ impl PackageJson {
                     .strip_prefix("workspace:")
                     .or_else(|| catalogs.resolve(key, value)?.strip_prefix("workspace:"))
                 else {
-                    return link_workspace_packages.then(|| (key.clone(), dep_type, value.clone()));
+                    return link_workspace_packages
+                        .then(|| (key.clone(), dep_type, Some(value.clone())));
                 };
                 // TODO: support paths: https://github.com/pnpm/pnpm/pull/2972
                 Some((
@@ -87,7 +88,7 @@ impl PackageJson {
                         key.clone()
                     },
                     dep_type,
-                    "*".into(),
+                    None,
                 ))
             })
     }
