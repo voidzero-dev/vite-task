@@ -1,0 +1,10 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "echo build"
+  },
+  "dependencies": {
+    "lib": "^1.0.0"
+  }
+}

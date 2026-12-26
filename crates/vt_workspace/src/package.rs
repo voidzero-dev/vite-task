@@ -1,5 +1,6 @@
+use js_semver::{Range, Version};
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use vt_str::Str;
 
 use crate::WorkspaceCatalogs;
@@ -17,6 +18,8 @@ pub enum DependencyType {
 pub struct PackageJson {
     #[serde(default)]
     pub name: Str,
+    #[serde(default, deserialize_with = "string_or_empty")]
+    pub version: Str,
     #[serde(default)]
     pub scripts: FxHashMap<Str, Str>,
     #[serde(default)]
@@ -25,6 +28,14 @@ pub struct PackageJson {
     pub dev_dependencies: FxHashMap<Str, Str>,
     #[serde(default)]
     pub peer_dependencies: FxHashMap<Str, Str>,
+}
+
+/// Package managers accept a `version` that isn't a string, so it must not fail the whole workspace.
+fn string_or_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Str, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(value) => value.into(),
+        _ => Str::default(),
+    })
 }
 
 impl std::fmt::Debug for PackageJson {
@@ -46,10 +57,16 @@ impl std::fmt::Debug for PackageJson {
 }
 
 impl PackageJson {
+    /// Returns the dependencies that can resolve to a workspace package, each with the version range that package must
+    /// satisfy, `*` for a `workspace:` dependency.
+    ///
+    /// `link_workspace_packages` also returns dependencies that aren't `workspace:`, for package managers that link a
+    /// workspace package whenever its version satisfies the range, as npm, Yarn and Bun do.
     pub(crate) fn get_workspace_dependencies<'a>(
         &'a self,
         catalogs: &'a WorkspaceCatalogs,
-    ) -> impl Iterator<Item = (Str, DependencyType)> + use<'a> {
+        link_workspace_packages: bool,
+    ) -> impl Iterator<Item = (Str, DependencyType, Str)> + use<'a> {
         self.dependencies
             .iter()
             .map(|entry| (entry, DependencyType::Normal))
@@ -60,8 +77,7 @@ impl PackageJson {
                     .strip_prefix("workspace:")
                     .or_else(|| catalogs.resolve(key, value)?.strip_prefix("workspace:"))
                 else {
-                    // TODO: support link-workspace-packages: https://pnpm.io/workspaces#workspace-protocol-workspace)
-                    return None;
+                    return link_workspace_packages.then(|| (key.clone(), dep_type, value.clone()));
                 };
                 // TODO: support paths: https://github.com/pnpm/pnpm/pull/2972
                 Some((
@@ -71,7 +87,19 @@ impl PackageJson {
                         key.clone()
                     },
                     dep_type,
+                    "*".into(),
                 ))
             })
     }
+}
+
+/// `*` and an empty range match any version, prereleases included, as npm does.
+///
+/// <https://github.com/npm/cli/blob/latest/workspaces/arborist/lib/dep-valid.js>
+pub(crate) fn version_satisfies(version: &str, range: &str) -> bool {
+    let range = range.trim();
+    range.is_empty()
+        || range == "*"
+        || Version::parse(version)
+            .is_ok_and(|version| Range::parse(range).is_ok_and(|range| range.satisfies(&version)))
 }
