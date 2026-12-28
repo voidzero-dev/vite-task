@@ -1,0 +1,6 @@
+// run --filter * build
+{
+  "packages/app#build": [],
+  "packages/my-utils#build": [],
+  "packages/ui#build": []
+}

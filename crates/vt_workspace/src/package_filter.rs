@@ -11,7 +11,7 @@
 //! Follows pnpm's `--filter` specification:
 //!
 //! - `foo`           → exact package name
-//! - `@scope/*`      → glob pattern
+//! - `@scope/*`      → glob pattern (`*` also matches `/`, so `*-utils` selects `@scope/my-utils`)
 //! - `./path`        → packages whose root is at or under this directory (one-way)
 //! - `{./path}`      → same, brace syntax
 //! - `name{./dir}`   → name AND directory (intersection)
@@ -32,6 +32,7 @@
 use std::{ops::Deref, sync::Arc};
 
 use vec1::Vec1;
+use vt_glob::package_name::{PackageNameGlob, PackageNameGlobError};
 use vt_path::AbsolutePath;
 use vt_str::Str;
 
@@ -88,9 +89,8 @@ pub(crate) enum PackageNamePattern {
 
     /// Glob pattern (e.g. `@scope/*`, `*-utils`). Iterates all packages.
     ///
-    /// Only `*` and `?` wildcards are supported (pnpm semantics).
-    /// Stored as an owned `Glob<'static>` so the filter can outlive the input string.
-    Glob(Box<GlobPattern>),
+    /// As in pnpm, `*` also matches the `/` in a scoped name.
+    Glob(Box<PackageNameGlob>),
 }
 
 /// Directory matching pattern for `--filter` selectors.
@@ -208,6 +208,9 @@ pub enum PackageFilterParseError {
 
     #[error(transparent)]
     InvalidGlob(#[from] wax::BuildError),
+
+    #[error(transparent)]
+    InvalidNameGlob(#[from] PackageNameGlobError),
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -452,7 +455,8 @@ impl PackageQueryArgs {
 /// # Errors
 ///
 /// Returns [`PackageFilterParseError::EmptySelector`] if the core selector is empty,
-/// or [`PackageFilterParseError::InvalidGlob`] if the pattern contains an invalid glob.
+/// [`PackageFilterParseError::InvalidGlob`] if a directory is an invalid glob, or
+/// [`PackageFilterParseError::InvalidNameGlob`] if a name is an invalid glob.
 ///
 /// # Syntax
 ///
@@ -610,14 +614,13 @@ fn resolve_filter_path(path_str: &str, cwd: &AbsolutePath) -> Arc<AbsolutePath> 
 
 /// Build a [`PackageNamePattern`] from a name or glob string.
 ///
-/// Uses [`wax::Glob::partition`] to determine if the pattern contains variant
-/// (non-literal) components. If it does, the pattern is a glob; otherwise exact.
+/// A pattern without glob syntax is an exact name; otherwise it is a glob.
 fn build_name_pattern(name: &str) -> Result<PackageNamePattern, PackageFilterParseError> {
-    let glob = wax::Glob::new(name)?.into_owned();
-    if glob.clone().partition().1.is_some() {
-        Ok(PackageNamePattern::Glob(Box::new(GlobPattern::new(glob, name.into()))))
-    } else {
+    let glob = PackageNameGlob::new(name)?;
+    if glob.is_literal() {
         Ok(PackageNamePattern::Exact { name: name.into(), exactly_one: false })
+    } else {
+        Ok(PackageNamePattern::Glob(Box::new(glob)))
     }
 }
 
@@ -665,7 +668,7 @@ mod tests {
     fn assert_glob_name(filter: &PackageFilter, expected_pattern: &str) {
         match &filter.selector {
             PackageSelector::Name(PackageNamePattern::Glob(g)) => {
-                assert_eq!(g.to_string(), expected_pattern, "glob pattern mismatch");
+                assert_eq!(g.pattern(), expected_pattern, "glob pattern mismatch");
             }
             other => panic!("expected Name(Glob({expected_pattern:?})), got {other:?}"),
         }

@@ -391,7 +391,6 @@ impl IndexedPackageGraph {
             }
 
             PackageNamePattern::Glob(glob) => {
-                use wax::Program as _;
                 for (pkg_name, indices) in &self.indices_by_name {
                     if glob.is_match(pkg_name.as_str()) {
                         out.extend(indices.iter().copied());

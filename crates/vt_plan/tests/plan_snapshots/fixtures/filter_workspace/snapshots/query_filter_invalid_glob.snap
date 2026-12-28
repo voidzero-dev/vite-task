@@ -1,1 +1,1 @@
-Invalid vite task command: vt with args [] under cwd <workspace>/: invalid --filter expression: failed to parse glob expression
+Invalid vite task command: vt with args [] under cwd <workspace>/: invalid --filter expression: error parsing glob '{a': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)

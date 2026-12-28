@@ -1,0 +1,7 @@
+// run app#check
+{
+  "packages/app#check": [
+    "packages/lib#build"
+  ],
+  "packages/lib#build": []
+}
