@@ -5097,6 +5097,7 @@ dependencies = [
  "derive_more",
  "fspy",
  "fspy_artifact",
+ "fspy_ipc_str",
  "futures-util",
  "getrandom 0.4.2",
  "nix 0.32.0",

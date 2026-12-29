@@ -8,7 +8,7 @@ use std::path::Path;
 use fspy::PathAccessIterable;
 use test_log::test;
 
-use crate::test_utils::{assert_contains, test_bin_path, track};
+use crate::test_utils::{assert_contains, assert_moved, test_bin_path, track};
 
 mod test_utils;
 
@@ -70,7 +70,7 @@ async fn rename_destination() {
     // The rename fails, since `/hello` doesn't exist; the destination is
     // recorded anyway.
     let accesses = track_test_bin(&["rename", "/hello", "/world"], None).await;
-    assert_contains(&accesses, Path::new("/world"), fspy::PathAccess::RenameTarget);
+    assert_moved(&accesses, Path::new("/hello"), Path::new("/world"));
 }
 
 #[test(tokio::test)]
@@ -78,7 +78,7 @@ async fn renameat2_destination() {
     // Relative to a descriptor for `/`. The rename fails, since `/source`
     // doesn't exist; the destination is recorded anyway.
     let accesses = track_test_bin(&["renameat2", "/", "world"], None).await;
-    assert_contains(&accesses, Path::new("/world"), fspy::PathAccess::RenameTarget);
+    assert_moved(&accesses, Path::new("/source"), Path::new("/world"));
 }
 
 #[test(tokio::test)]
