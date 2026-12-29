@@ -187,8 +187,7 @@ mod tests {
         let system_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let cmd = system_root.join(r"System32\cmd.exe");
         let long = ["d".repeat(150), "e".repeat(150)].join(r"\");
-        let original =
-            INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("fspy").unwrap();
+        let original = INTERPOSE_CDYLIB.path("fspy").unwrap();
         // No ANSI code page other than UTF-8 has all of these letters.
         for dir in ["Jos\u{e9}", "\u{9879}\u{76ee}-\u{5d0}\u{e01}", &long] {
             let temp = tempfile::tempdir().unwrap();
