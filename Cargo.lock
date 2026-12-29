@@ -1513,8 +1513,28 @@ name = "fspy_artifact"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "memchr",
  "tempfile",
+ "winapi",
  "xxhash-rust",
+]
+
+[[package]]
+name = "fspy_artifact_test_fixture"
+version = "0.0.0"
+dependencies = [
+ "fspy_artifact",
+]
+
+[[package]]
+name = "fspy_artifact_tests"
+version = "0.0.0"
+dependencies = [
+ "fspy_artifact",
+ "fspy_artifact_test_fixture",
+ "libc",
+ "tempfile",
+ "winapi",
 ]
 
 [[package]]

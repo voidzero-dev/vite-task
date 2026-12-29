@@ -152,6 +152,21 @@ jobs:
       - name: Run tests
         run: $TEST_CARGO_CMD test --target $TEST_BUILD_TARGET
 
+      # The other tests build fspy with its files embedded. A separate target
+      # folder keeps this feature from rebuilding what the other steps use.
+      - name: Test fspy with its files next to the binary
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/sidecar-target"
+          $TEST_CARGO_CMD build -p fspy --example cli --features fspy_artifact/sidecar --target $TEST_BUILD_TARGET
+          cargo run -p fspy_artifact --bin fspy_extract_artifacts -- \
+            "$CARGO_TARGET_DIR/$TEST_TARGET/debug/examples/cli" "$RUNNER_TEMP/sidecar"
+          mkdir "$RUNNER_TEMP/sidecar-temp"
+          TMPDIR="$RUNNER_TEMP/sidecar-temp" "$RUNNER_TEMP/sidecar/cli" \
+            -o "$RUNNER_TEMP/accesses.csv" /bin/sh -c 'cat Cargo.toml >/dev/null'
+          grep -F "$PWD/Cargo.toml" "$RUNNER_TEMP/accesses.csv"
+          # Fails if anything was left there.
+          rmdir "$RUNNER_TEMP/sidecar-temp"
+
       - name: Run ELF loader tests (release)
         if: ${{ env.TEST_TARGET == 'x86_64-unknown-linux-gnu' }}
         run: $TEST_CARGO_CMD test --release -p fspy_elf_loader_tests --target $TEST_BUILD_TARGET
