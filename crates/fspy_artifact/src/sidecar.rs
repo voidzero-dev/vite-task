@@ -36,9 +36,10 @@ impl Slot {
     /// Marks the start of a slot. A binary with artifacts has it nowhere else,
     /// as long as it doesn't use `extract`: `new` only runs at compile time.
     ///
-    /// The name is there to recognize it in a hex dump. The other bytes are
-    /// arbitrary, except that they aren't valid UTF-8, so no text contains it.
-    pub const MAGIC: [u8; 16] = *b"\x91fspy-artifact\xe2\x07";
+    /// The name is there to recognize it in a hex dump. The 64 random bits after
+    /// it tell it apart from other uses of the name. They aren't valid UTF-8, so
+    /// no text contains them.
+    pub const MAGIC: [u8; 21] = *b"fspy-artifact\x48\x65\xb9\xa7\xc0\x0c\x98\x5d";
     pub(crate) const NOT_EXTRACTED: u8 = 1;
     pub const SOURCE_CAPACITY: usize = 4096;
     pub const SOURCE_OFFSET: usize = offset_of!(Self, source);
