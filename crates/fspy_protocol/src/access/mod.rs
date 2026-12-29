@@ -5,7 +5,6 @@ mod path;
 
 #[cfg(not(target_os = "none"))]
 use core::alloc::Allocator;
-use core::iter;
 
 pub use fspy_ipc_str::IpcStr;
 pub use path::Path;
@@ -101,7 +100,6 @@ pub enum AccessMode {
     Write,
     ReadWrite,
     ReadDir,
-    RenameTarget,
     Mkdir,
 }
 
@@ -113,7 +111,6 @@ impl AccessMode {
             Self::Write => PathAccess::Write(path),
             Self::ReadWrite => PathAccess::ReadWrite(path),
             Self::ReadDir => PathAccess::ReadDir(path),
-            Self::RenameTarget => PathAccess::RenameTarget(path),
             Self::Mkdir => PathAccess::Mkdir(path),
         }
     }
@@ -121,31 +118,48 @@ impl AccessMode {
 
 /// A file system access made by a traced process, with the paths it touched.
 // TODO: add follow_symlinks (O_NOFOLLOW)
-#[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[wincode(tag_encoding = "u8")]
 pub enum PathAccess<'a> {
     Read(&'a Path),
     Write(&'a Path),
     ReadWrite(&'a Path),
     ReadDir(&'a Path),
-    /// The new path of a rename. What is there after the call, a file or a
-    /// whole folder, was put there without being opened.
-    RenameTarget(&'a Path),
+    /// A file or a whole folder moved from `source` to `target` in one call,
+    /// without being opened, recorded whether or not the call succeeded.
+    Move {
+        /// Empty if its absolute path can't be read.
+        source: &'a Path,
+        target: &'a Path,
+    },
+    /// A file or a whole folder copied from `source` to `target` in one call,
+    /// without either being opened, recorded whether or not the call
+    /// succeeded. The files and folders under a copied folder get no records
+    /// of their own.
+    Copy {
+        /// Empty if its absolute path can't be read.
+        source: &'a Path,
+        target: &'a Path,
+    },
     /// A folder made by `mkdir`, recorded whether or not the call succeeded,
     /// so the folder may have been there already.
     Mkdir(&'a Path),
 }
 
 impl<'a> PathAccess<'a> {
-    /// The paths this access touched.
+    /// The paths this access touched: the source and the target of a move or
+    /// a copy, and the one path of any other access.
     pub fn paths(self) -> impl Iterator<Item = &'a Path> {
-        match self {
+        let (path, target) = match self {
             PathAccess::Read(path)
             | PathAccess::Write(path)
             | PathAccess::ReadWrite(path)
             | PathAccess::ReadDir(path)
-            | PathAccess::RenameTarget(path)
-            | PathAccess::Mkdir(path) => iter::once(path),
-        }
+            | PathAccess::Mkdir(path) => (path, None),
+            PathAccess::Move { source, target } | PathAccess::Copy { source, target } => {
+                (source, Some(target))
+            }
+        };
+        [Some(path), target].into_iter().flatten()
     }
 }

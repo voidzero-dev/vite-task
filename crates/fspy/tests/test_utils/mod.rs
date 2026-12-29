@@ -100,6 +100,38 @@ pub fn assert_includes<'a>(
     );
 }
 
+/// Asserts that `source` was moved to `target`, and that `target` was not
+/// accessed in any other way.
+///
+/// # Panics
+///
+/// Panics if there was no such move, or if `target` was also accessed in
+/// another way.
+#[expect(
+    clippy::allow_attributes,
+    reason = "allow attribute required for conditionally-used helper"
+)]
+#[allow(dead_code, reason = "not all test files use this helper")]
+#[track_caller]
+pub fn assert_moved(accesses: &PathAccessIterable, source: &Path, target: &Path) {
+    let target_accesses = accesses
+        .iter()
+        .filter(|access| access.paths().any(|path| is_path(path, target)))
+        .collect::<Vec<_>>();
+    assert!(
+        !target_accesses.is_empty()
+            && target_accesses.iter().all(|access| {
+                matches!(access, PathAccess::Move { source: from, target: to }
+                    if is_path(from, source) && is_path(to, target))
+            }),
+        "Expected {} to be accessed only by a move from {}, found: {:?}. All accesses: {:?}",
+        target.display(),
+        source.display(),
+        target_accesses,
+        accesses.iter().collect::<Vec<_>>()
+    );
+}
+
 /// Asserts that `unexpected_path` was not accessed in any way.
 ///
 /// # Panics

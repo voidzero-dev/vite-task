@@ -695,15 +695,23 @@ mod tests {
         let owned = owned.map(Box::<IpcStr>::from);
         let paths = [Path::from_ipc_str(&owned[0]), Path::from_ipc_str(&owned[1])];
 
-        for path in paths {
-            sender.send(&PathAccess::Read(path));
+        let [source, target] = paths;
+        let accesses = [
+            PathAccess::Read(source),
+            PathAccess::Read(target),
+            PathAccess::Move { source, target },
+            PathAccess::Copy { source, target },
+        ];
+
+        for access in &accesses {
+            sender.send(access);
         }
         drop(sender);
 
         let records = receiver.close().unwrap();
         let mut iter = records.iter();
-        for path in paths {
-            assert!(iter.next().unwrap() == PathAccess::Read(path));
+        for access in accesses {
+            assert!(iter.next().unwrap() == access);
         }
         assert!(iter.next().is_none());
     }
