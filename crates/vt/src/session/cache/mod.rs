@@ -813,8 +813,9 @@ impl ExecutionCache {
     }
 
     /// Look for a hit in the task's local entries, as [`local::resolve`]
-    /// describes. In a real run, a hit becomes the newest entry. Returns `None`
-    /// if `cancel_token` is cancelled while the entries are checked.
+    /// describes. In a real run, a hit becomes the newest entry, or a miss if
+    /// another process deleted it meanwhile. Returns `None` if `cancel_token`
+    /// is cancelled while the entries are checked.
     async fn try_hit_local(
         &self,
         cache_metadata: &CacheMetadata,
@@ -834,8 +835,10 @@ impl ExecutionCache {
         };
         if run_kind == RunKind::Real
             && let Lookup::Hit { id, .. } = &lookup
+            && !self.local.touch(*id).await?
         {
-            self.local.touch(*id).await?;
+            // Its archive is gone too, so it can't be restored.
+            return Ok(Some(Lookup::Miss(CacheMiss::NotFound)));
         }
         Ok(Some(lookup))
     }
@@ -1018,6 +1021,16 @@ impl ExecutionCache {
     /// The entries stay in the local cache.
     pub async fn wait_for_uploads(&self, interrupt_token: &CancellationToken) {
         self.uploads.wait(interrupt_token).await;
+    }
+
+    /// Delete local results that weren't used for a long time, if this cache
+    /// stored one since the last call. Call it once a run is done, so that the
+    /// results it used count as used. A failure is only logged.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub async fn clean_up(&self) {
+        if let Err(err) = self.local.clean_up().await {
+            tracing::warn!(?err, "failed to delete unused cache entries");
+        }
     }
 
     /// Restore the output files of `hit` into `workspace_root`.

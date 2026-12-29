@@ -448,3 +448,63 @@ steps = [
     "dist/y.txt",
   ], comment = "dist/x.txt has 1 and dist/y.txt has 2" },
 ]
+
+[[e2e]]
+name = "archives_without_a_result_are_deleted"
+comment = """
+A crash can leave an output archive that no result in the database names. Deleting the database leaves one too. A run that stores a result deletes such an archive once it's a day old, unless the run failed: it may have skipped tasks whose results are still needed.
+"""
+steps = [
+  [
+    "vt",
+    "run",
+    "copy",
+  ],
+  [
+    "vtt",
+    "rm",
+    "--ext",
+    "cache.db",
+    "node_modules/.vite/task-cache",
+  ],
+  [
+    "vtt",
+    "age-files",
+    "--ext",
+    ".tar.zst",
+    "node_modules/.vite/task-cache",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "copy-and-fail",
+  ], comment = "stores the result of its first command, then fails" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite/task-cache",
+    "--ext",
+    ".tar.zst",
+    "--recursive",
+  ], comment = "the old archive is still there, next to the new one" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "copy",
+  ], comment = "succeeds and stores a result" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite/task-cache",
+    "--ext",
+    ".tar.zst",
+    "--recursive",
+  ], comment = "the old archive is gone, and those of the two results are there" },
+]

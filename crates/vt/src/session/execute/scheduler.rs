@@ -319,6 +319,9 @@ impl Session<'_> {
     /// cancels them instead. Fast-fail doesn't, so tasks that succeeded
     /// before another one failed are still uploaded.
     ///
+    /// A run that did all its tasks then deletes local results that weren't
+    /// used for a long time, if it stored one.
+    ///
     /// Returns `Err(ExitStatus)` to indicate the caller should exit with the given status code.
     /// Returns `Ok(())` when all tasks succeeded.
     #[tracing::instrument(level = "debug", skip_all)]
@@ -355,10 +358,9 @@ impl Session<'_> {
 
         // Execute the graph, fast-failing on a task failure at each level that
         // bails. Leaf-level errors are reported through the reporter,
-        // which also decides the exit status, so whether a task failed isn't
-        // needed here.
+        // which also decides the exit status.
         let scope = CancelScope::root(&interrupt_token, execution_graph.bail);
-        execution_context.execute_expanded_graph(&execution_graph, &[], &scope).await;
+        let failed = execution_context.execute_expanded_graph(&execution_graph, &[], &scope).await;
 
         // Nested graphs share the cache, so this waits for their uploads too.
         // After Ctrl-C, the uploads are cancelled without a message.
@@ -377,6 +379,14 @@ impl Session<'_> {
 
         // Leaf-level errors, non-zero exit statuses, and failed uploads are
         // tracked internally by the reporter.
-        reporter.finish()
+        let result = reporter.finish();
+
+        // Last, so that nothing waits for it. An interrupted or failed run
+        // skipped tasks, whose results would count as unused although the next
+        // run needs them.
+        if !failed && !interrupt_token.is_cancelled() {
+            cache.clean_up().await;
+        }
+        result
     }
 }

@@ -1,12 +1,18 @@
 //! The local cache: a folder with a database of entries and their output
 //! archives.
 
-use std::fs::File;
+use std::{
+    fs::File,
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime},
+};
 
 use once_cell::sync::OnceCell;
 use rusqlite::{Connection, Row, TransactionBehavior};
 use rustc_hash::FxHashSet;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
 
@@ -18,6 +24,17 @@ use super::{
 
 /// How many records a key keeps.
 const RECORDS_PER_KEY: u32 = 8;
+
+/// How long a record is kept after its last use. Long enough that a holiday or
+/// work on another branch doesn't lose results, and short enough that those of
+/// renamed or removed tasks, which nothing else deletes, don't pile up.
+const MAX_UNUSED: Duration = Duration::from_hours(30 * 24);
+
+/// How old an archive that no record names must be to be deleted. A run writes
+/// the archive before it stores the record, so a new one may be about to get
+/// its record from another process. That takes moments, and a day leaves room
+/// for a suspended computer.
+const MIN_ORPHAN_AGE: Duration = Duration::from_hours(24);
 
 /// An entry in the database.
 #[derive(Debug)]
@@ -93,12 +110,14 @@ pub(super) struct Local {
     conn: OnceCell<Mutex<Connection>>,
     /// The folder that holds the database and the output archives.
     dir: AbsolutePathBuf,
+    /// Whether a record was stored since the last [`Self::clean_up`].
+    stored: AtomicBool,
 }
 
 impl Local {
     /// The database in `dir` is opened on first use.
     pub(super) const fn new(dir: AbsolutePathBuf) -> Self {
-        Self { conn: OnceCell::new(), dir }
+        Self { conn: OnceCell::new(), dir, stored: AtomicBool::new(false) }
     }
 
     /// The folder that holds the database and the output archives.
@@ -191,6 +210,7 @@ impl Local {
             .collect::<Result<_, _>>()?;
         transaction.commit()?;
         drop(conn);
+        self.stored.store(true, Ordering::Relaxed);
         for archive in deleted.into_iter().flatten() {
             // Best-effort: it may already be missing, or on Windows, another
             // process may be using it.
@@ -199,16 +219,88 @@ impl Local {
         Ok(())
     }
 
-    /// Make the record `id` the newest one.
-    pub(super) async fn touch(&self, id: i64) -> anyhow::Result<()> {
-        self.conn()?.lock().await.execute(
+    /// Make the record `id` the newest one. Returns whether it still exists:
+    /// another process may have deleted it since the lookup.
+    pub(super) async fn touch(&self, id: i64) -> anyhow::Result<bool> {
+        let updated = self.conn()?.lock().await.execute(
             "UPDATE records SET last_used_ms = max(
                  CAST(unixepoch('subsec') * 1000 AS INTEGER),
                  (SELECT max(last_used_ms) + 1 FROM records)
              ) WHERE id = ?1",
             [id],
         )?;
+        Ok(updated > 0)
+    }
+
+    /// Delete the records unused for [`MAX_UNUSED`], and the archives older
+    /// than [`MIN_ORPHAN_AGE`] that no record names: those of the deleted
+    /// records, and those that a crash or a failed deletion left. Does nothing
+    /// if no record was stored since the last call, so that runs that add
+    /// nothing to the cache don't pay for it.
+    pub(super) async fn clean_up(&self) -> anyhow::Result<()> {
+        if !self.stored.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let conn = self.conn()?.lock().await;
+        let max_unused_ms = i64::try_from(MAX_UNUSED.as_millis())?;
+        // One statement, so a record that another process uses meanwhile is
+        // either renewed first and kept, or gone when `touch` looks for it.
+        let records = conn.execute(
+            "DELETE FROM records
+             WHERE last_used_ms < CAST(unixepoch('subsec') * 1000 AS INTEGER) - ?1",
+            [max_unused_ms],
+        )?;
+
+        // The files are listed before the names are read, so a record stored in
+        // between keeps its archive.
+        let mut orphans = self.old_archives()?;
+        let mut select = conn.prepare("SELECT archive FROM records WHERE archive IS NOT NULL")?;
+        let mut rows = select.query(())?;
+        while let Some(row) = rows.next()? {
+            orphans.remove(row.get_ref(0)?.as_str()?);
+        }
+        drop(rows);
+        drop(select);
+        drop(conn);
+        for archive in &orphans {
+            if let Err(err) = std::fs::remove_file(self.dir.join(archive.as_str()).as_path()) {
+                // The next cleanup tries again. Another process may have
+                // deleted it already, or on Windows, be using it.
+                tracing::debug!(?err, %archive, "failed to delete an unused output archive");
+            }
+        }
+        tracing::debug!(
+            records,
+            archives = orphans.len(),
+            elapsed = ?start.elapsed(),
+            "deleted unused cache entries"
+        );
         Ok(())
+    }
+
+    /// The names of the archives in the cache folder that are older than
+    /// [`MIN_ORPHAN_AGE`].
+    fn old_archives(&self) -> io::Result<FxHashSet<Str>> {
+        let now = SystemTime::now();
+        let mut archives = FxHashSet::default();
+        for file in std::fs::read_dir(self.dir.as_path())? {
+            let file = file?;
+            let name = file.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let id = name.strip_suffix(".tar.zst");
+            if id.is_none_or(|id| Uuid::try_parse(id).is_err()) {
+                continue;
+            }
+            // Another process may have just deleted it.
+            let Ok(modified) = file.metadata().and_then(|metadata| metadata.modified()) else {
+                continue;
+            };
+            if now.duration_since(modified).is_ok_and(|age| age > MIN_ORPHAN_AGE) {
+                archives.insert(Str::from(name));
+            }
+        }
+        Ok(archives)
     }
 }
 
@@ -347,6 +439,107 @@ mod tests {
         assert!(dir.join("1.tar.zst").as_path().exists());
         assert_eq!(values(&local, &other_key).await, [100]);
         assert!(dir.join("100.tar.zst").as_path().exists());
+    }
+
+    const MINUTE: Duration = Duration::from_mins(1);
+
+    /// The file name of the archive `id`.
+    fn archive(id: u128) -> Str {
+        vt_str::format!("{}.tar.zst", Uuid::from_u128(id))
+    }
+
+    /// Write a file into the cache folder that was modified `age` ago.
+    fn write_aged(dir: &AbsolutePath, name: &str, age: Duration) {
+        let file = File::create(dir.join(name).as_path()).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    /// Store a record with the value `[id]` and the archive `id`, both last
+    /// used `unused` ago.
+    async fn store_aged(local: &Local, id: u8, unused: Duration) {
+        let name = archive(id.into());
+        write_aged(&local.dir, &name, unused);
+        local.store(&[id; 32], &[id], Some(&name)).await.unwrap();
+        let unused_ms = i64::try_from(unused.as_millis()).unwrap();
+        let sql = "UPDATE records SET last_used_ms =
+             CAST(unixepoch('subsec') * 1000 AS INTEGER) - ?2 WHERE value = ?1";
+        local.conn().unwrap().lock().await.execute(sql, ([id], unused_ms)).unwrap();
+    }
+
+    /// Whether the record `id` and its archive exist.
+    async fn exists(local: &Local, id: u8) -> (bool, bool) {
+        let records = local.records(&[id; 32]).await.unwrap();
+        (!records.is_empty(), local.dir.join(archive(id.into()).as_str()).as_path().exists())
+    }
+
+    /// Records unused for more than 30 days are deleted with their archives.
+    /// One that this run hit isn't unused, however old it was.
+    #[tokio::test]
+    async fn clean_up_deletes_unused_records() {
+        let (_tmp, dir) = temp_dir();
+        let local = Local::new(dir);
+        store_aged(&local, 1, MAX_UNUSED + MINUTE).await;
+        store_aged(&local, 2, MAX_UNUSED.saturating_sub(MINUTE)).await;
+        store_aged(&local, 3, MAX_UNUSED + MINUTE).await;
+        let hit = local.records(&[3; 32]).await.unwrap().pop().unwrap();
+        assert!(local.touch(hit.id).await.unwrap());
+        let deleted = local.records(&[1; 32]).await.unwrap().pop().unwrap();
+
+        local.clean_up().await.unwrap();
+
+        assert_eq!(exists(&local, 1).await, (false, false));
+        assert_eq!(exists(&local, 2).await, (true, true));
+        assert_eq!(exists(&local, 3).await, (true, true));
+        // A lookup that found the record before it was deleted has no hit.
+        assert!(!local.touch(deleted.id).await.unwrap());
+    }
+
+    /// Archives that no record names are deleted once they are a day old, also
+    /// if another process stored the record that names one. No other file is.
+    #[tokio::test]
+    async fn clean_up_deletes_only_old_archives_without_a_record() {
+        let (_tmp, dir) = temp_dir();
+        let local = Local::new(dir.clone());
+        store_aged(&local, 1, Duration::ZERO).await;
+        let other_process = Local::new(dir.clone());
+        store_aged(&other_process, 2, MIN_ORPHAN_AGE * 2).await;
+        write_aged(&dir, &archive(3), MIN_ORPHAN_AGE + MINUTE);
+        write_aged(&dir, &archive(4), MIN_ORPHAN_AGE.saturating_sub(MINUTE));
+        // Not archives by name.
+        let others = ["last-summary.json", "other.tar.zst", &vt_str::format!("{}.tmp", archive(5))];
+        for name in others {
+            write_aged(&dir, name, MAX_UNUSED * 2);
+        }
+
+        local.clean_up().await.unwrap();
+
+        assert_eq!(exists(&local, 2).await, (true, true));
+        assert!(!dir.join(archive(3).as_str()).as_path().exists());
+        assert!(dir.join(archive(4).as_str()).as_path().exists());
+        for name in others {
+            assert!(dir.join(name).as_path().exists(), "{name}");
+        }
+        assert!(dir.join("cache.db").as_path().exists());
+    }
+
+    /// Without a new record since the last cleanup, nothing is deleted, and
+    /// the database isn't opened.
+    #[tokio::test]
+    async fn clean_up_needs_a_stored_record() {
+        let (_tmp, dir) = temp_dir();
+        let local = Local::new(dir.clone());
+        local.clean_up().await.unwrap();
+        assert_eq!(std::fs::read_dir(dir.as_path()).unwrap().count(), 0);
+
+        store_aged(&local, 1, Duration::ZERO).await;
+        local.clean_up().await.unwrap();
+        write_aged(&dir, &archive(2), MAX_UNUSED);
+        local.clean_up().await.unwrap();
+        assert!(dir.join(archive(2).as_str()).as_path().exists());
+
+        store_aged(&local, 3, Duration::ZERO).await;
+        local.clean_up().await.unwrap();
+        assert!(!dir.join(archive(2).as_str()).as_path().exists());
     }
 
     /// `synchronous` is `NORMAL` only when the database is in WAL mode (see `enable_wal` for why).
