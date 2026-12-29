@@ -1,7 +1,13 @@
 #[cfg(feature = "alloc")]
 mod allocating;
 
-use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull, slice};
+use core::{
+    ffi::c_void,
+    marker::PhantomData,
+    mem::{ManuallyDrop, MaybeUninit},
+    ptr::NonNull,
+    slice,
+};
 
 #[cfg(feature = "alloc")]
 pub use allocating::{INITIAL_WIDE_LEN, alloc_wide_c_string_in, query_process_image_name_in};
@@ -74,14 +80,22 @@ impl BorrowedHandle<'_> {
 }
 
 impl OwnedHandle {
-    /// Creates an owned handle after the caller has validated the raw value.
+    /// Takes ownership of a raw handle.
     ///
     /// # Safety
     ///
     /// `handle` must be a valid, uniquely owned handle that may be closed with
     /// `CloseHandle`.
-    pub(crate) const unsafe fn from_raw_handle(handle: RawHandle) -> Self {
+    #[must_use]
+    pub const unsafe fn from_raw_handle(handle: RawHandle) -> Self {
         Self { handle }
+    }
+
+    /// Gives up ownership and returns the raw handle, which the caller has to
+    /// close.
+    #[must_use]
+    pub fn into_raw_handle(self) -> RawHandle {
+        ManuallyDrop::new(self).handle
     }
 
     /// Borrows the handle.

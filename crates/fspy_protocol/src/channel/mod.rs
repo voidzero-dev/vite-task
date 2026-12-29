@@ -172,7 +172,7 @@ fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u8, A> {
     units
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "std"))]
 fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u16, A> {
     use std::os::windows::ffi::OsStrExt as _;
 
@@ -188,7 +188,7 @@ fn shm_error_to_io(error: fspy_os::Error) -> io::Error {
     io::Error::from_raw_os_error(error.raw_os_error())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "std"))]
 fn shm_error_to_io(error: fspy_os::Error) -> io::Error {
     io::Error::from_raw_os_error(error.raw_os_error().cast_signed())
 }
@@ -211,7 +211,7 @@ fn shm_backing_path() -> io::Result<PathBuf> {
 /// of the legacy `MAX_PATH` limit without relying on the system's long-path
 /// opt-in, which the arbitrary processes opening shared memory could not
 /// count on anyway.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "std"))]
 fn to_verbatim_if_long(path: PathBuf) -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStrExt as _;
 

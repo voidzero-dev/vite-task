@@ -33,12 +33,11 @@ temp-dir = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ntapi = { workspace = true }
-omnipath = { workspace = true }
+omnipath = { workspace = true, optional = true }
 winapi = { workspace = true, features = [
   "handleapi",
   "ntdef",
   "processthreadsapi",
-  "std",
   "winerror",
   "winnt",
 ] }
@@ -49,8 +48,8 @@ winapi = { workspace = true, features = ["securitybaseapi", "userenv", "winbase"
 # Scoped away from `target_os = "none"`, where `fspy_preload_linux` builds
 # this crate as an artifact dependency: Cargo unifies these dev-dependencies'
 # features into that build, and `std` features do not build there. Neither do
-# they in `fspy_preload_macos`, which these can't be scoped away from: see the
-# README of `fspy_preload_macos`.
+# they in `fspy_preload_macos` and `fspy_preload_windows`, which these can't be
+# scoped away from: see their READMEs.
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 bstr = { workspace = true }
 ctor = { workspace = true }
@@ -61,8 +60,8 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "tim
 [features]
 default = ["std"]
 # The supervisor's side: creating channels and reading records from them. The
-# preloads for Linux and macOS don't link `std`, and only send records.
-std = ["dep:uuid", "fspy_ipc_str/std"]
+# preloads don't link `std`, and only send records.
+std = ["dep:omnipath", "dep:uuid", "fspy_ipc_str/std"]
 
 [lints]
 workspace = true

@@ -1,9 +1,10 @@
-use std::{
+use alloc::{boxed::Box, vec::Vec};
+use core::{
     alloc::Allocator,
     mem::{offset_of, size_of, size_of_val},
 };
 
-use fspy_os::{BorrowedHandle, fs::get_final_path_name_in, pooled_bump};
+use fspy_os::{BorrowedHandle, Error, fs::get_final_path_name_in, pooled_bump};
 use fspy_protocol::access::{AccessMode, IpcStr, Path, PathAccess};
 use ntapi::{
     ntioapi::{
@@ -145,8 +146,9 @@ unsafe fn read_process_image_attribute<'a>(
     // many contiguous entries follow it in the actual variable-length allocation.
     let first_attribute = attribute_list.Attributes.first()?;
     // SAFETY: TotalLength covers a contiguous variable-length tail starting at first_attribute.
-    let attributes: &[PS_ATTRIBUTE] =
-        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(first_attribute), attribute_count) };
+    let attributes: &[PS_ATTRIBUTE] = unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(first_attribute), attribute_count)
+    };
     for attribute in attributes {
         if attribute.Attribute != PS_ATTRIBUTE_IMAGE_NAME {
             continue;
@@ -161,8 +163,8 @@ unsafe fn read_process_image_attribute<'a>(
         // SAFETY: the attribute contract guarantees a valid UTF-16 buffer of Size bytes for this
         // call. Size is the counted string length, so no NUL-terminator parsing is needed.
         return Some(unsafe {
-            std::slice::from_raw_parts(
-                std::ptr::from_ref(image_path),
+            core::slice::from_raw_parts(
+                core::ptr::from_ref(image_path),
                 attribute.Size / size_of::<u16>(),
             )
         });
@@ -334,8 +336,8 @@ unsafe fn with_destination<A: Allocator>(
     // SAFETY: `FileName` is the trailing array, and `name_length` bytes of it
     // are within the buffer
     let file_name = unsafe {
-        std::slice::from_raw_parts(
-            std::ptr::addr_of!((*info).FileName).cast::<u16>(),
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!((*info).FileName).cast::<u16>(),
             name_length / size_of::<u16>(),
         )
     };
@@ -379,8 +381,8 @@ unsafe fn with_destination<A: Allocator>(
         RootDirectory: root_directory,
         ObjectName: &raw mut object_name,
         Attributes: 0,
-        SecurityDescriptor: std::ptr::null_mut(),
-        SecurityQualityOfService: std::ptr::null_mut(),
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
     };
 
     record(&raw mut object_attributes);
@@ -559,7 +561,7 @@ unsafe fn handle_open_in<A: Allocator>(
             let mut verbatim_buf = Vec::new_in(allocator);
             let tracked_path = to_verbatim_in(tracked_path, &mut verbatim_buf)
                 .and_then(|tracked_path| IpcStr::from_wide_in(tracked_path, allocator))
-                .map_err(|_| winsafe::co::ERROR::NOT_ENOUGH_MEMORY)?;
+                .map_err(|_| Error::NOMEM)?;
             let tracked_path = Path::from_ipc_str(&tracked_path);
             client.send(if wildcard_pos.is_some() {
                 PathAccess::ReadDir(tracked_path)
@@ -616,7 +618,7 @@ unsafe fn tracked_path_in<A: Allocator>(
             to_verbatim_in(path.as_slice(), &mut verbatim_buf)
                 .and_then(|path| IpcStr::from_wide_in(path, allocator))
                 .map(Some)
-                .map_err(|_| winsafe::co::ERROR::NOT_ENOUGH_MEMORY)
+                .map_err(|_| Error::NOMEM)
         })
     }
     .unwrap()

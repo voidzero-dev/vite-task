@@ -123,16 +123,17 @@ export const artifactDeps: Readonly<Record<string, readonly ArtifactDep[]>> = {
     napiClient(['build'], 'aarch64-apple-darwin', 'libvt_client_napi.dylib', 'aarch64-macos'),
     napiClient(['build'], 'x86_64-apple-darwin', 'libvt_client_napi.dylib', 'x86_64-macos'),
   ],
-  // Cross-compiled with cargo-xwin.
+  // Cross-compiled with cargo-xwin. The preload's default feature is off for
+  // the same reason as on macOS.
   windows: [
     preload(
-      ['xwin', 'build'],
+      ['xwin', 'build', '--no-default-features'],
       'x86_64-pc-windows-msvc',
       'fspy_preload_windows.dll',
       'x86_64-windows',
     ),
     preload(
-      ['xwin', 'build'],
+      ['xwin', 'build', '--no-default-features'],
       'aarch64-pc-windows-msvc',
       'fspy_preload_windows.dll',
       'aarch64-windows',

@@ -59,10 +59,10 @@ mod entry;
 mod error;
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 mod fd;
-#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 #[doc(hidden)]
 pub mod no_global_alloc;
-#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 mod panic;
 #[cfg(windows)]
 mod windows;
@@ -95,7 +95,7 @@ pub use c_string::{CString, OsCString};
 pub use error::{Error, Result};
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
 pub use fd::{BorrowedFd, CWD, OwnedFd, RawFd};
-#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 #[doc(hidden)]
 pub use panic::handle as __panic_handler;
 #[cfg(all(windows, feature = "alloc"))]

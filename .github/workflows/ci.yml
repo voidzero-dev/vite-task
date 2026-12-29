@@ -101,6 +101,7 @@ jobs:
         run: |
           cargo-xwin clippy --locked --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings
           cargo-xwin clippy --locked -p fspy_artifact --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          cargo-xwin clippy --locked -p fspy_preload_windows --no-default-features --target x86_64-pc-windows-msvc -- -D warnings
 
   # fspy builds only on Windows, macOS, and Linux, but vp must still build
   # without it on other platforms. Cross-building `vt_bin` for FreeBSD catches
@@ -324,6 +325,11 @@ jobs:
           name: windows-${{ env.WINDOWS_ARCH }}-test-archive
           path: windows-${{ env.WINDOWS_ARCH }}-tests.tar.zst
           retention-days: 7
+
+      # Only a build with LTO fails to link if the preload uses the global
+      # allocator: see its `runtime` module.
+      - name: Check that the preload doesn't use the global allocator
+        run: cargo xwin build --locked --release -p fspy_preload_windows --no-default-features --target "$WINDOWS_TARGET"
 
       # The archive has fspy with its files embedded.
       - name: Build fspy with its files next to the binary

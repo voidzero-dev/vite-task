@@ -43,7 +43,8 @@ unsafe impl GlobalAlloc for ForbiddenGlobalAllocator {
 ///
 /// Calls that the compiler or linker removes as unused are not reported. The
 /// linker must be set to reject undefined symbols, which is not the default for
-/// shared libraries on Linux.
+/// shared libraries on Linux. Windows linkers also report calls in unused code,
+/// so link with LTO there, which removes it first.
 #[macro_export]
 macro_rules! no_global_alloc {
     () => {

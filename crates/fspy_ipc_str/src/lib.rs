@@ -11,6 +11,8 @@
 #[cfg(any(windows, feature = "fspy_os"))]
 extern crate alloc;
 
+#[cfg(windows)]
+use alloc::boxed::Box;
 #[cfg(any(windows, feature = "fspy_os"))]
 use alloc::vec::Vec;
 #[cfg(windows)]
@@ -18,14 +20,12 @@ use core::alloc::AllocError;
 #[cfg(any(unix, windows, feature = "fspy_os"))]
 use core::alloc::Allocator;
 use core::{fmt::Debug, mem::MaybeUninit};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "std"))]
 use std::ffi::OsString;
 #[cfg(all(unix, feature = "std"))]
 use std::os::unix::ffi::OsStrExt as _;
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt as _;
-#[cfg(windows)]
-use std::os::windows::ffi::OsStringExt as _;
+#[cfg(all(windows, feature = "std"))]
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 #[cfg(feature = "std")]
 use std::{borrow::Cow, ffi::OsStr};
 
@@ -87,7 +87,7 @@ impl IpcStr {
     const fn wrap_ref(data: &[u8]) -> &Self;
 
     /// Wraps owned bytes that are a valid encoding (see the type docs).
-    #[cfg(feature = "std")]
+    #[cfg(any(windows, feature = "std"))]
     fn wrap_box<A: Allocator>(data: Box<[u8], A>) -> Box<Self, A> {
         let (ptr, allocator) = Box::into_raw_with_allocator(data);
         // SAFETY: `IpcStr` is `repr(transparent)` over `[u8]`, so both have
@@ -237,7 +237,7 @@ impl IpcStr {
     ///
     /// Available on Windows. [`to_cow_os_str`](Self::to_cow_os_str) works on
     /// Unix too, and avoids the copy for most strings.
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "std"))]
     #[must_use]
     pub fn to_os_string(&self) -> OsString {
         self.to_cow_os_str().into_owned()
@@ -297,8 +297,23 @@ impl Debug for IpcStr {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         #[cfg(any(unix, target_os = "none"))]
         return <BStr as Debug>::fmt(BStr::new(&self.data), f);
+        // As `OsStr` does, which needs `std`.
         #[cfg(windows)]
-        return <OsStr as Debug>::fmt(self.to_cow_os_str().as_ref(), f);
+        {
+            use core::fmt::Write as _;
+
+            if let Some(str) = self.as_str() {
+                return <str as Debug>::fmt(str, f);
+            }
+            f.write_char('"')?;
+            for char in char::decode_utf16(self.wide_units()) {
+                match char {
+                    Ok(char) => write!(f, "{}", char.escape_debug())?,
+                    Err(error) => write!(f, "\\u{{{:x}}}", error.unpaired_surrogate())?,
+                }
+            }
+            f.write_char('"')
+        }
     }
 }
 
@@ -453,6 +468,19 @@ mod tests {
         assert_eq!(&ipc_str.data, &[WIDE_MARKER, b'a', 0, 0x00, 0xD8, b'b', 0]);
         assert_eq!(round_trip(&ipc_str), units);
         assert_eq!(*Box::<IpcStr>::from(OsString::from_wide(&units)), *ipc_str);
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_macros, reason = "this crate doesn't depend on vt_str")]
+    fn debug_matches_os_str() {
+        for units in [
+            wide(r"C:\foo\bar"),
+            wide("\u{4E2D}\n\"\u{10348}"),
+            [&wide(r"C:\")[..], &[0xD800], &wide("\n\"\u{10348}")].concat(),
+        ] {
+            let os_string = OsString::from_wide(&units);
+            assert_eq!(format!("{:?}", encode(&units)), format!("{os_string:?}"));
+        }
     }
 
     #[cfg(feature = "fspy_os")]
