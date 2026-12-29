@@ -2,9 +2,9 @@
 //! program's environment, with what the library needs to do the same for the
 //! programs that process runs.
 //!
-//! macOS doesn't load the library into its own programs in `/bin` and
-//! `/usr/bin`. fspy runs its own builds of `sh`, `bash` and the tools
-//! in [`DARWIN_UTILS_TOOLS`] instead.
+//! macOS doesn't load the library into its own programs in `/bin`,
+//! `/usr/bin` and `/sbin`. fspy runs its own builds of `sh`, `bash` and the
+//! tools in [`DARWIN_UTILS_TOOLS`] instead.
 
 mod env;
 mod file_actions;
@@ -201,7 +201,7 @@ impl<'a> Injection<'a> {
         else {
             return true;
         };
-        if !matches!(parent.as_os_str().as_bytes(), b"/bin" | b"/usr/bin") {
+        if !matches!(parent.as_os_str().as_bytes(), b"/bin" | b"/usr/bin" | b"/sbin") {
             return true;
         }
         let replacement = match file_name.as_bytes() {
@@ -295,8 +295,10 @@ mod tests {
             (b"/bin/cat", Some(b"/tmp/darwin-utils")),
             (b"/usr/bin/env", Some(b"/tmp/darwin-utils")),
             (b"/usr/bin/grep", Some(b"/tmp/darwin-utils")),
+            (b"/sbin/sha256sum", Some(b"/tmp/darwin-utils")),
             (b"/bin/zsh", None),
             (b"/usr/bin/git", None),
+            (b"/sbin/ping", None),
         ] {
             let injection = injection();
             let injected = vec![

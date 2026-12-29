@@ -124,3 +124,18 @@ async fn zip_unzip_and_rsync_read_and_write_files() -> anyhow::Result<()> {
     assert!(is_move_target(&accesses, &dir.join("synced/file")));
     Ok(())
 }
+
+/// macOS keeps some of its tools in `/sbin`.
+#[cfg(target_os = "macos")]
+#[test(tokio::test)]
+async fn sbin_tools_read_files() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::tempdir()?;
+    let dir = tmp_dir.path().canonicalize()?;
+    fs::write(dir.join("file"), "text\n")?;
+
+    for script in ["/sbin/md5sum file", "/sbin/sha256sum file"] {
+        let accesses = track_script(&dir, script).await?;
+        assert_contains(&accesses, &dir.join("file"), PathAccess::Read);
+    }
+    Ok(())
+}
