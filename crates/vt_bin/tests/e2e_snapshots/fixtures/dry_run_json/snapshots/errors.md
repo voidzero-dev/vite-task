@@ -25,7 +25,7 @@ For more information, try '--help'.
 ```
 error: the argument '--json' cannot be used with '--log <LOG>'
 
-Usage: vt run --dry-run --json <TASK_SPECIFIER> <ADDITIONAL_ARGS>...
+Usage: vt run --dry-run --json <TASK_SPECIFIER> [ADDITIONAL_ARGS]...
 
 For more information, try '--help'.
 ```

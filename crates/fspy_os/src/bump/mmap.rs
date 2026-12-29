@@ -49,9 +49,9 @@ use crate::{
 /// `allocate` returns the whole page-rounded block, and `bump_scope` [uses
 /// the full returned length][fit], so none of the page is wasted.
 ///
-/// [chunk-align]: https://docs.rs/bump-scope/3.0.1/src/bump_scope/chunk_types/allocated_chunk.rs.html#17-24
-/// [site]: https://docs.rs/bump-scope/3.0.1/src/bump_scope/chunk_types/allocated_chunk.rs.html#225
-/// [fit]: https://docs.rs/bump-scope/3.0.1/src/bump_scope/chunk_types/allocated_chunk.rs.html#230-245
+/// [chunk-align]: https://docs.rs/bump-scope/3.1.0/src/bump_scope/chunk_types/allocated_chunk.rs.html#16-22
+/// [site]: https://docs.rs/bump-scope/3.1.0/src/bump_scope/chunk_types/allocated_chunk.rs.html#222
+/// [fit]: https://docs.rs/bump-scope/3.1.0/src/bump_scope/chunk_types/allocated_chunk.rs.html#227-242
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MmapAllocator;
 
