@@ -81,6 +81,10 @@ elsa = "1.11.2"
 flate2 = "1.0.35"
 fspy = { path = "crates/fspy" }
 fspy_artifact = { path = "crates/fspy_artifact" }
+fspy_artifact_test_fixture = { path = "crates/fspy_artifact_test_fixture", artifact = [
+  "bin",
+  "cdylib",
+] }
 fspy_benchmark_launcher = { path = "crates/fspy_benchmark_launcher", artifact = "bin" }
 fspy_benchmark_target = { path = "crates/fspy_benchmark_target", artifact = "bin" }
 fspy_detours_sys = { path = "crates/fspy_detours_sys" }
@@ -104,6 +108,7 @@ jsonc-parser = "0.34.0"
 libc = "0.2.185"
 linux-raw-sys = { version = "0.12", default-features = false }
 libtest-mimic = "0.8.2"
+memchr = "2.7.4"
 monostate = "1.0.2"
 napi = "3"
 napi-build = "2"
