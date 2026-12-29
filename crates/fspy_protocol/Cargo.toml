@@ -25,6 +25,8 @@ base64 = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 fspy_exec = { workspace = true }
 libc = { workspace = true }
+object = { workspace = true, features = ["macho", "read_core"] }
+xmlparser = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = { workspace = true }

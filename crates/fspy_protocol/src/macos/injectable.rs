@@ -4,55 +4,39 @@
 //! dyld ignores `DYLD_INSERT_LIBRARIES` without an error in a program that
 //! doesn't allow it, which then runs untracked. In a program for another
 //! architecture, dyld fails to load the library and ends the process.
+//!
+//! `object`'s `MachOFile` and `LinkeditDataCommand::code_signature` are not
+//! used here: the first needs the global allocator, which a preload can't use
+//! in the child of `fork()`, and the second needs the whole signature in
+//! memory, which is over 1 MB in Node.js.
 
 use std::{alloc::Allocator, mem::MaybeUninit};
 
 use fspy_os::{BorrowedFd, Error, Result, io::pread};
+use object::{
+    BigEndian, LittleEndian,
+    macho::{
+        CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_MASK, CPU_TYPE_ARM64, CPU_TYPE_X86_64, CS_REQUIRE_LV,
+        CS_RESTRICT, CS_RUNTIME, CSMAGIC_CODEDIRECTORY, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS,
+        CSMAGIC_EMBEDDED_ENTITLEMENTS, CSMAGIC_EMBEDDED_SIGNATURE, CSSLOT_CODEDIRECTORY,
+        CSSLOT_DER_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, CpuSubtype, CpuType, CsBlobIndex,
+        CsCodeDirectoryV0, CsGenericBlob, CsSlot, CsSuperBlob, LC_CODE_SIGNATURE,
+        LinkeditDataCommand, MachHeader64,
+    },
+    pod::{Pod, from_bytes, slice_from_bytes},
+    read::macho::{FatArch as _, MachHeader as _, MachOFatFile32, Section as _, Segment as _},
+};
+use xmlparser::{ElementEnd, Token, Tokenizer};
 
-// <mach-o/fat.h>, big-endian.
-const FAT_MAGIC: u32 = 0xcafe_babe;
-const FAT_HEADER_SIZE: usize = 8;
-const FAT_ARCH_SIZE: usize = 20;
 /// The kernel only looks for a fat binary's architectures in the first page.
-const FAT_MAX_ARCHS: usize = (4096 - FAT_HEADER_SIZE) / FAT_ARCH_SIZE;
-
-// <mach-o/loader.h>, little-endian.
-const MH_MAGIC_64: u32 = 0xfeed_facf;
-const MACH_HEADER_SIZE: usize = 32;
-const LC_SEGMENT_64: u32 = 0x19;
-const LC_CODE_SIGNATURE: u32 = 0x1d;
-const SEGMENT_COMMAND_SIZE: usize = 72;
-const SECTION_SIZE: usize = 80;
-
-// <mach/machine.h>
-const CPU_TYPE_X86_64: u32 = 0x0100_0007;
-const CPU_TYPE_ARM64: u32 = 0x0100_000c;
-/// The bits of a CPU subtype that hold flags.
-const CPU_SUBTYPE_MASK: u32 = 0xff00_0000;
-const CPU_SUBTYPE_ARM64_V8: u32 = 1;
-
-// <kern/cs_blobs.h>, big-endian.
-const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
-const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
-const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade_7171;
-const CSMAGIC_EMBEDDED_DER_ENTITLEMENTS: u32 = 0xfade_7172;
-const CSSLOT_CODEDIRECTORY: u32 = 0;
-const CSSLOT_ENTITLEMENTS: u32 = 5;
-const CSSLOT_DER_ENTITLEMENTS: u32 = 7;
-/// The program takes no `DYLD_` variables.
-const CS_RESTRICT: u32 = 0x800;
-/// The program only loads libraries signed by its own team or Apple.
-const CS_REQUIRE_LV: u32 = 0x2000;
-/// The program has the hardened runtime, which implies both of the above
-/// unless its entitlements say otherwise.
-const CS_RUNTIME: u32 = 0x1_0000;
+const FAT_HEADER_MAX_SIZE: usize = 4096;
 
 /// `SF_RESTRICTED` in <sys/stat.h>: System Integrity Protection protects the
 /// file, as it does all of macOS. Such a program takes no `DYLD_` variables.
 const SF_RESTRICTED: u32 = 0x8_0000;
 
-const ALLOW_DYLD_VARIABLES: &[u8] = b"com.apple.security.cs.allow-dyld-environment-variables";
-const DISABLE_LIBRARY_VALIDATION: &[u8] = b"com.apple.security.cs.disable-library-validation";
+const ALLOW_DYLD_VARIABLES: &str = "com.apple.security.cs.allow-dyld-environment-variables";
+const DISABLE_LIBRARY_VALIDATION: &str = "com.apple.security.cs.disable-library-validation";
 
 /// No real program comes near this many bytes of load commands or
 /// entitlements. It keeps a malformed file from asking for more memory.
@@ -74,13 +58,11 @@ pub(super) fn is_injectable<A: Allocator + Clone>(
     if file_flags(fd)? & SF_RESTRICTED != 0 {
         return Ok(false);
     }
-    let slice = match find_slice(fd, allocator.clone())? {
-        Slice::Native(offset) => offset,
-        Slice::Foreign => return Ok(false),
-        Slice::Malformed => return Ok(true),
+    let Some(slice) = find_slice(fd)? else {
+        return Ok(false);
     };
     let signature = match read_load_commands(fd, slice, allocator.clone())? {
-        LoadCommands::Restricted => return Ok(false),
+        LoadCommands::NotInjectable => return Ok(false),
         LoadCommands::Signed(offset) => slice + u64::from(offset),
         LoadCommands::Unsigned => return Ok(true),
     };
@@ -97,124 +79,90 @@ fn file_flags(fd: BorrowedFd<'_>) -> Result<u32> {
     Ok(unsafe { stat.assume_init() }.st_flags)
 }
 
-/// The part of a file that runs: all of it, or one architecture of a fat
-/// binary.
-#[derive(Debug, PartialEq, Eq)]
-enum Slice {
-    /// Runs as the architecture the preload library is built for, from this
-    /// offset in the file.
-    Native(u64),
-    /// Runs as another architecture, such as an x86-64 program that Rosetta
-    /// translates.
-    Foreign,
-    /// The file is not a program.
-    Malformed,
-}
-
-fn find_slice<A: Allocator>(fd: BorrowedFd<'_>, allocator: A) -> Result<Slice> {
-    let Some(header) = read_array::<12>(fd, 0)? else {
-        return Ok(Slice::Malformed);
-    };
-    if le32(&header, 0) == Some(MH_MAGIC_64) {
-        let arch = (le32(&header, 4), le32(&header, 8));
-        return Ok(match arch {
-            (Some(cpu_type), Some(cpu_subtype)) if is_native(cpu_type, cpu_subtype) => {
-                Slice::Native(0)
-            }
-            _ => Slice::Foreign,
-        });
-    }
-    if be32(&header, 0) != Some(FAT_MAGIC) {
-        return Ok(Slice::Malformed);
-    }
-    let arch_count = be32(&header, 4).map_or(0, |count| count as usize).min(FAT_MAX_ARCHS);
-    let Some(archs) = read_vec(fd, FAT_HEADER_SIZE as u64, arch_count * FAT_ARCH_SIZE, allocator)?
-    else {
-        return Ok(Slice::Malformed);
+/// Finds the offset of the program that runs: the start of the file, or of one
+/// architecture of a fat binary. Returns `None` if a fat binary runs as an
+/// architecture the preload library is not built for, such as an x86-64
+/// program that Rosetta translates.
+fn find_slice(fd: BorrowedFd<'_>) -> Result<Option<u64>> {
+    let mut header = [0; FAT_HEADER_MAX_SIZE];
+    let len = pread(fd, &mut header, 0)?;
+    let Ok(fat) = MachOFatFile32::parse(&header[..len]) else {
+        return Ok(Some(0));
     };
     let mut native = None;
-    for arch in archs.as_chunks::<FAT_ARCH_SIZE>().0 {
-        let (Some(cpu_type), Some(cpu_subtype), Some(offset)) =
-            (be32(arch, 0), be32(arch, 4), be32(arch, 8))
-        else {
-            continue;
-        };
-        if is_native(cpu_type, cpu_subtype) {
-            native = Some(u64::from(offset));
-        } else if cfg!(target_arch = "aarch64") && cpu_type == CPU_TYPE_ARM64 {
+    for arch in fat.arches() {
+        if is_native(arch.cputype(), arch.cpusubtype()) {
+            native = Some(arch.offset().into());
+        } else if cfg!(target_arch = "aarch64") && arch.cputype() == CPU_TYPE_ARM64 {
             // The kernel prefers arm64e to arm64.
-            return Ok(Slice::Foreign);
+            return Ok(None);
         }
     }
-    Ok(native.map_or(Slice::Foreign, Slice::Native))
+    Ok(native)
 }
 
 /// Whether a program for this CPU loads libraries built for the architecture
 /// of this code, which is the preload library's.
-const fn is_native(cpu_type: u32, cpu_subtype: u32) -> bool {
+fn is_native(cpu_type: CpuType, cpu_subtype: CpuSubtype) -> bool {
     if cfg!(target_arch = "aarch64") {
         // Subtypes above are the arm64e ones, which only load arm64e libraries.
-        cpu_type == CPU_TYPE_ARM64 && cpu_subtype & !CPU_SUBTYPE_MASK <= CPU_SUBTYPE_ARM64_V8
+        cpu_type == CPU_TYPE_ARM64 && cpu_subtype.0 & !CPU_SUBTYPE_MASK <= CPU_SUBTYPE_ARM64_V8.0
     } else {
         cpu_type == CPU_TYPE_X86_64
     }
 }
 
-/// What a program's load commands say about injection.
+/// What a program's header and load commands say about injection.
 enum LoadCommands {
-    /// The program has a `__RESTRICT,__restrict` section, which makes dyld
-    /// ignore `DYLD_` variables.
-    Restricted,
+    /// The program is for another architecture, or has a
+    /// `__RESTRICT,__restrict` section, which makes dyld ignore `DYLD_`
+    /// variables.
+    NotInjectable,
     /// The program has a code signature at this offset in its slice.
     Signed(u32),
+    /// The program has no code signature, or is malformed.
     Unsigned,
 }
 
-fn read_load_commands<A: Allocator>(
+fn read_load_commands<A: Allocator + Clone>(
     fd: BorrowedFd<'_>,
     slice: u64,
     allocator: A,
 ) -> Result<LoadCommands> {
-    let Some(header) = read_array::<MACH_HEADER_SIZE>(fd, slice)? else {
+    let header = read_pod::<MachHeader64<LittleEndian>, _>(fd, slice, allocator.clone())?;
+    let Some(header) = header.filter(MachHeader64::is_little_endian) else {
         return Ok(LoadCommands::Unsigned);
     };
-    let size = le32(&header, 20).map_or(0, |size| size as usize);
-    let Some(commands) = read_vec(fd, slice + MACH_HEADER_SIZE as u64, size, allocator)? else {
+    if !is_native(header.cputype(LittleEndian), header.cpusubtype(LittleEndian)) {
+        return Ok(LoadCommands::NotInjectable);
+    }
+    // `load_commands` expects the header in front of the commands.
+    let size = size_of_val(&header).saturating_add(header.sizeofcmds(LittleEndian) as usize);
+    let Some(bytes) = read_vec(fd, slice, size, allocator)? else {
+        return Ok(LoadCommands::Unsigned);
+    };
+    let Ok(mut commands) = header.load_commands(LittleEndian, bytes.as_slice(), 0) else {
         return Ok(LoadCommands::Unsigned);
     };
 
     let mut signature = None;
-    let mut rest = commands.as_slice();
-    while let (Some(kind), Some(size)) = (le32(rest, 0), le32(rest, 4)) {
-        let Some((command, next)) = rest.split_at_checked(size as usize) else {
-            break;
-        };
-        // A command holds at least its kind and size.
-        if command.len() < 8 {
-            break;
+    while let Ok(Some(command)) = commands.next() {
+        if let Ok(Some((segment, sections))) = command.segment_64() {
+            if segment.name() == b"__RESTRICT"
+                && segment.sections(LittleEndian, sections).is_ok_and(|sections| {
+                    sections.iter().any(|section| section.name() == b"__restrict")
+                })
+            {
+                return Ok(LoadCommands::NotInjectable);
+            }
+        } else if command.cmd() == LC_CODE_SIGNATURE {
+            signature = command
+                .data::<LinkeditDataCommand<LittleEndian>>()
+                .ok()
+                .map(|command| command.dataoff.get(LittleEndian));
         }
-        match kind {
-            LC_SEGMENT_64 if is_restrict_segment(command) => return Ok(LoadCommands::Restricted),
-            LC_CODE_SIGNATURE => signature = le32(command, 8),
-            _ => {}
-        }
-        rest = next;
     }
     Ok(signature.map_or(LoadCommands::Unsigned, LoadCommands::Signed))
-}
-
-/// Whether an `LC_SEGMENT_64` command holds the `__RESTRICT,__restrict`
-/// section.
-fn is_restrict_segment(command: &[u8]) -> bool {
-    let is_name = |bytes: &[u8], at: usize, name: &[u8; 16]| bytes.get(at..at + 16) == Some(name);
-    is_name(command, 8, b"__RESTRICT\0\0\0\0\0\0")
-        && command.get(SEGMENT_COMMAND_SIZE..).is_some_and(|sections| {
-            sections
-                .as_chunks::<SECTION_SIZE>()
-                .0
-                .iter()
-                .any(|section| is_name(section, 0, b"__restrict\0\0\0\0\0\0"))
-        })
 }
 
 /// Reads the code signature at `signature` in the file.
@@ -223,43 +171,51 @@ fn signature_allows_injection<A: Allocator + Clone>(
     signature: u64,
     allocator: A,
 ) -> Result<bool> {
-    let Some(header) = read_array::<12>(fd, signature)? else {
+    let Some(header) = read_pod::<CsSuperBlob, _>(fd, signature, allocator.clone())? else {
         return Ok(true);
     };
-    if be32(&header, 0) != Some(CSMAGIC_EMBEDDED_SIGNATURE) {
+    if header.magic.get(BigEndian) != CSMAGIC_EMBEDDED_SIGNATURE {
         return Ok(true);
     }
-    let index_size = be32(&header, 8).map_or(0, |count| count as usize).saturating_mul(8);
-    let Some(index) = read_vec(fd, signature + 12, index_size, allocator.clone())? else {
+    let count = header.count.get(BigEndian) as usize;
+    let Some(index) = read_vec(
+        fd,
+        signature + size_of_val(&header) as u64,
+        count.saturating_mul(size_of::<CsBlobIndex>()),
+        allocator.clone(),
+    )?
+    else {
         return Ok(true);
     };
-    let find_blob = |slot: u32| {
+    let Ok((index, _)) = slice_from_bytes::<CsBlobIndex>(&index, count) else {
+        return Ok(true);
+    };
+    let find_blob = |slot: CsSlot| {
         index
-            .as_chunks::<8>()
-            .0
             .iter()
-            .find(|entry| be32(*entry, 0) == Some(slot))
-            .and_then(|entry| be32(entry, 4))
-            .map(|offset| signature + u64::from(offset))
+            .find(|entry| entry.slot.get(BigEndian) == slot)
+            .map(|entry| signature + u64::from(entry.offset.get(BigEndian)))
     };
 
     let Some(directory) = find_blob(CSSLOT_CODEDIRECTORY) else {
         return Ok(true);
     };
-    let Some(directory) = read_array::<40>(fd, directory)? else {
-        return Ok(true);
-    };
-    let (Some(CSMAGIC_CODEDIRECTORY), Some(flags)) = (be32(&directory, 0), be32(&directory, 12))
+    let directory = read_pod::<CsCodeDirectoryV0, _>(fd, directory, allocator.clone())?;
+    let Some(directory) =
+        directory.filter(|directory| directory.magic.get(BigEndian) == CSMAGIC_CODEDIRECTORY)
     else {
         return Ok(true);
     };
-    // Set in the programs that are part of macOS, which take no `DYLD_`
-    // variables.
-    let platform = directory[38];
-    if platform != 0 || flags & (CS_RESTRICT | CS_REQUIRE_LV) != 0 {
+    let flags = directory.flags.get(BigEndian);
+    // The programs that are part of macOS have a platform, and take no `DYLD_`
+    // variables. Neither do those with `CS_RESTRICT`, and those with
+    // `CS_REQUIRE_LV` only load libraries signed by their own team or Apple.
+    if directory.platform != 0 || flags.intersects(CS_RESTRICT.with(CS_REQUIRE_LV)) {
         return Ok(false);
     }
-    if flags & CS_RUNTIME == 0 {
+    // The hardened runtime implies both flags, unless the program's
+    // entitlements say otherwise.
+    if !flags.contains(CS_RUNTIME) {
         return Ok(true);
     }
 
@@ -273,14 +229,13 @@ fn signature_allows_injection<A: Allocator + Clone>(
         } else {
             return Ok(false);
         };
-    let Some(header) = read_array::<8>(fd, entitlements)? else {
+    let header = read_pod::<CsGenericBlob, _>(fd, entitlements, allocator.clone())?;
+    let Some(header) = header.filter(|header| header.magic.get(BigEndian) == magic) else {
         return Ok(false);
     };
-    if be32(&header, 0) != Some(magic) {
-        return Ok(false);
-    }
-    let size = be32(&header, 4).map_or(0, |size| (size as usize).saturating_sub(header.len()));
-    let Some(entitlements) = read_vec(fd, entitlements + header.len() as u64, size, allocator)?
+    let size = (header.length.get(BigEndian) as usize).saturating_sub(size_of_val(&header));
+    let Some(entitlements) =
+        read_vec(fd, entitlements + size_of_val(&header) as u64, size, allocator)?
     else {
         return Ok(false);
     };
@@ -290,48 +245,48 @@ fn signature_allows_injection<A: Allocator + Clone>(
 
 /// Whether entitlements, the first argument, have the one named by the second
 /// set to true.
-type HasEntitlement = fn(&[u8], &[u8]) -> bool;
+type HasEntitlement = fn(&[u8], &str) -> bool;
 
 /// Whether DER-encoded entitlements have `name` set to true: a `UTF8String`
 /// followed by a `BOOLEAN`. True is any value but 0: Node.js 18 has 1, which
 /// older versions of `codesign` wrote, and newer programs have 0xff.
-fn der_has_entitlement(der: &[u8], name: &[u8]) -> bool {
-    find_all(der, name).any(|at| {
-        der[..at].ends_with(&[0x0c, name.len().to_le_bytes()[0]])
+fn der_has_entitlement(der: &[u8], name: &str) -> bool {
+    der.windows(name.len()).enumerate().any(|(at, window)| {
+        window == name.as_bytes()
+            && der[..at].ends_with(&[0x0c, name.len().to_le_bytes()[0]])
             && matches!(der[at + name.len()..], [0x01, 0x01, value, ..] if value != 0)
     })
 }
 
-/// Whether entitlements in an XML property list have `name` set to true.
-fn xml_has_entitlement(xml: &[u8], name: &[u8]) -> bool {
-    find_all(xml, name).any(|at| {
-        xml[..at].ends_with(b"<key>")
-            && xml[at + name.len()..]
-                .strip_prefix(b"</key>")
-                .is_some_and(|value| value.trim_ascii_start().starts_with(b"<true/>"))
-    })
+/// Whether entitlements in an XML property list have `name` set to true: a
+/// `<key>` with the name, whose next element is `<true/>`.
+fn xml_has_entitlement(xml: &[u8], name: &str) -> bool {
+    let Ok(xml) = str::from_utf8(xml) else {
+        return false;
+    };
+    let mut in_key = false;
+    let mut found = false;
+    for token in Tokenizer::from(xml) {
+        match token {
+            Ok(Token::ElementStart { local, .. }) if found => return local == "true",
+            Ok(Token::ElementStart { local, .. }) => in_key = local == "key",
+            Ok(Token::Text { text }) if in_key => found = text == name,
+            Ok(Token::ElementEnd { end: ElementEnd::Close(..), .. }) => in_key = false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
-/// The offsets at which `needle` occurs in `haystack`.
-fn find_all(haystack: &[u8], needle: &[u8]) -> impl Iterator<Item = usize> {
-    haystack
-        .windows(needle.len())
-        .enumerate()
-        .filter_map(move |(at, window)| (window == needle).then_some(at))
-}
-
-fn le32(bytes: &[u8], at: usize) -> Option<u32> {
-    bytes.get(at..)?.first_chunk().copied().map(u32::from_le_bytes)
-}
-
-fn be32(bytes: &[u8], at: usize) -> Option<u32> {
-    bytes.get(at..)?.first_chunk().copied().map(u32::from_be_bytes)
-}
-
-/// Reads `N` bytes from `offset`, or returns `None` if the file ends before.
-fn read_array<const N: usize>(fd: BorrowedFd<'_>, offset: u64) -> Result<Option<[u8; N]>> {
-    let mut array = [0; N];
-    Ok((pread(fd, &mut array, offset)? == N).then_some(array))
+/// Reads a `T` from `offset`, or returns `None` if the file ends before.
+fn read_pod<T: Pod, A: Allocator>(
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    allocator: A,
+) -> Result<Option<T>> {
+    let bytes = read_vec(fd, offset, size_of::<T>(), allocator)?;
+    Ok(bytes.and_then(|bytes| from_bytes(&bytes).ok().map(|(value, _)| *value)))
 }
 
 /// Reads `len` bytes from `offset`, or returns `None` if the file ends before
@@ -354,7 +309,12 @@ fn read_vec<A: Allocator>(
 mod tests {
     use std::{alloc::Global, fs::File, io::Write as _, os::fd::AsRawFd as _};
 
+    use object::macho::{FAT_MAGIC, LC_SEGMENT_64, MH_MAGIC_64, Section64, SegmentCommand64};
+
     use super::*;
+
+    const SEGMENT_COMMAND_SIZE: usize = size_of::<SegmentCommand64<LittleEndian>>();
+    const SECTION_SIZE: usize = size_of::<Section64<LittleEndian>>();
 
     fn check(file: &File) -> bool {
         // SAFETY: `file` stays open for the call.
@@ -395,9 +355,9 @@ mod tests {
         bytes
     }
 
-    const ARM64: (u32, u32) = (CPU_TYPE_ARM64, 0);
-    const ARM64E: (u32, u32) = (CPU_TYPE_ARM64, 0x8000_0002);
-    const X86_64: (u32, u32) = (CPU_TYPE_X86_64, 3);
+    const ARM64: (u32, u32) = (CPU_TYPE_ARM64.0, 0);
+    const ARM64E: (u32, u32) = (CPU_TYPE_ARM64.0, 0x8000_0002);
+    const X86_64: (u32, u32) = (CPU_TYPE_X86_64.0, 3);
 
     #[test]
     fn architectures() {
@@ -419,9 +379,11 @@ mod tests {
         for (section, injectable) in [(&b"__restrict"[..], false), (b"__other", true)] {
             let mut command = vec![0; SEGMENT_COMMAND_SIZE + SECTION_SIZE];
             let size = u32::try_from(command.len()).unwrap();
-            command[..4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+            command[..4].copy_from_slice(&LC_SEGMENT_64.0.to_le_bytes());
             command[4..8].copy_from_slice(&size.to_le_bytes());
             command[8..][..10].copy_from_slice(b"__RESTRICT");
+            // The number of sections.
+            command[64] = 1;
             command[SEGMENT_COMMAND_SIZE..][..section.len()].copy_from_slice(section);
             assert_eq!(check_bytes(&program(native.0, native.1, &command)), injectable);
         }
@@ -449,7 +411,7 @@ mod tests {
     fn der_entitlements() {
         let entry = |value: &[u8]| {
             let len = u8::try_from(DISABLE_LIBRARY_VALIDATION.len()).unwrap();
-            [&[0x30, len + 5, 0x0c, len], DISABLE_LIBRARY_VALIDATION, value].concat()
+            [&[0x30, len + 5, 0x0c, len], DISABLE_LIBRARY_VALIDATION.as_bytes(), value].concat()
         };
         for (value, expected) in [
             (&[0x01, 0x01, 0xff][..], true),
@@ -466,15 +428,29 @@ mod tests {
 
     #[test]
     fn xml_entitlements() {
-        let name = str::from_utf8(DISABLE_LIBRARY_VALIDATION).unwrap();
+        let name = DISABLE_LIBRARY_VALIDATION;
         for (entry, expected) in [
             (format!("<key>{name}</key>\n\t<true/>"), true),
             (format!("<key>{name}</key><true/>"), true),
-            (format!("<key>{name}</key><false/>"), false),
+            (format!("<key>{name}</key><!-- comment --><true></true>"), true),
+            (format!("<key>other</key><false/><key>{name}</key><true/>"), true),
+            (format!("<key>{name}</key><false/><key>other</key><true/>"), false),
+            (format!("<key>{name}</key>"), false),
             (format!("<string>{name}</string><true/>"), false),
+            (format!("<!-- <key>{name}</key><true/> -->"), false),
         ] {
-            assert_eq!(xml_has_entitlement(entry.as_bytes(), DISABLE_LIBRARY_VALIDATION), expected);
-            assert!(!xml_has_entitlement(entry.as_bytes(), ALLOW_DYLD_VARIABLES));
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	{entry}
+</dict>
+</plist>
+"#
+            );
+            assert_eq!(xml_has_entitlement(xml.as_bytes(), name), expected, "{entry}");
+            assert!(!xml_has_entitlement(xml.as_bytes(), ALLOW_DYLD_VARIABLES), "{entry}");
         }
     }
 }
