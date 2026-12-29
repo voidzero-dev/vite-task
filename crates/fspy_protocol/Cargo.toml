@@ -29,7 +29,7 @@ object = { workspace = true, features = ["macho", "read_core"] }
 xmlparser = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
-fspy_test_dir = { workspace = true }
+temp-dir = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ntapi = { workspace = true }
@@ -50,7 +50,7 @@ winapi = { workspace = true, features = ["securitybaseapi", "userenv", "winbase"
 # this crate as an artifact dependency: Cargo unifies these dev-dependencies'
 # features into that build, and `std` features do not build there. Neither do
 # they in `fspy_preload_macos`, which these can't be scoped away from: see the
-# README of `fspy_test_dir`.
+# README of `fspy_preload_macos`.
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 bstr = { workspace = true }
 ctor = { workspace = true }

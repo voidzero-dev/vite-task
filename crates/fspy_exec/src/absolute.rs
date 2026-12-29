@@ -78,7 +78,7 @@ mod tests {
 
     #[test]
     fn starts_at_the_open_directory() {
-        let dir = fspy_test_dir::tempdir().unwrap();
+        let dir = temp_dir::TempDir::new().unwrap();
         let expected = dir.path().canonicalize().unwrap().join("foo");
         let dir = File::open(dir.path()).unwrap();
         // SAFETY: `dir` stays open for the call.

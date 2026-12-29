@@ -323,7 +323,7 @@ mod tests {
     }
 
     fn check_bytes(bytes: &[u8]) -> bool {
-        let dir = fspy_test_dir::tempdir().unwrap();
+        let dir = temp_dir::TempDir::new().unwrap();
         let mut file = File::options()
             .read(true)
             .write(true)

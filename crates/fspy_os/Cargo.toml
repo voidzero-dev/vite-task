@@ -51,9 +51,9 @@ workspace = true
 
 # Cargo unifies the features that these enable into the library that fspy
 # injects, which doesn't build if a dependency links `std`: see the README of
-# `fspy_test_dir`.
+# `fspy_preload_macos`.
 [dev-dependencies]
-fspy_test_dir = { workspace = true }
+temp-dir = { workspace = true }
 
 [package.metadata.cargo-shear]
 # Compiled by rustc from tests/no_global_alloc.rs, not as a crate module.

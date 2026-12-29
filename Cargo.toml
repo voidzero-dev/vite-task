@@ -96,7 +96,6 @@ fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdyli
 fspy_protocol = { path = "crates/fspy_protocol", default-features = false }
 fspy_shm = { path = "crates/fspy_shm" }
 fspy_subprocess_test = { path = "crates/fspy_subprocess_test" }
-fspy_test_dir = { path = "crates/fspy_test_dir" }
 futures = "0.3.31"
 futures-util = "0.3.31"
 globset = "0.4.18"
@@ -148,6 +147,7 @@ static_cell = "2"
 supports-color = "3.0.1"
 syscalls = { version = "0.8.0", default-features = false }
 tar = "0.4.45"
+temp-dir = "0.2.0"
 tempfile = "3.14.0"
 test-log = "0.2.18"
 thiserror = { version = "2", default-features = false }

@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn other_paths_get_an_alias_that_lives_as_long_as_the_process() {
-        let temp = fspy_test_dir::tempdir().unwrap();
+        let temp = temp_dir::TempDir::new().unwrap();
         let long = ["d".repeat(150), "e".repeat(150)].join(r"\");
         for dir in ["Jos\u{e9}", "\u{9879}\u{76ee}", &long] {
             let dir = temp.path().join(dir);

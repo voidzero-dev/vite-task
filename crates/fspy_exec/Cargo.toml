@@ -20,9 +20,9 @@ libc = { workspace = true }
 
 # Cargo unifies the features that these enable into the library that fspy
 # injects, which doesn't build if a dependency links `std`: see the README of
-# `fspy_test_dir`.
+# `fspy_preload_macos`.
 [dev-dependencies]
-fspy_test_dir = { workspace = true }
+temp-dir = { workspace = true }
 
 [lints]
 workspace = true

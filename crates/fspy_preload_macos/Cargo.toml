@@ -24,10 +24,9 @@ fspy_os = { workspace = true, features = ["alloc"] }
 static_cell = { workspace = true }
 
 # Cargo unifies the features that these enable into the library that fspy
-# injects, which doesn't build if a dependency links `std`: see the README of
-# `fspy_test_dir`.
+# injects, which doesn't build if a dependency links `std`: see the README.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-fspy_test_dir = { workspace = true }
+temp-dir = { workspace = true }
 
 [lints]
 workspace = true

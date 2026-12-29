@@ -126,7 +126,7 @@ mod tests {
     /// ends, even on panic — the job the fspy channel's keeper does in
     /// production.
     struct BackingPath {
-        _dir: fspy_test_dir::TempDir,
+        _dir: temp_dir::TempDir,
         path: PathBuf,
         #[cfg(unix)]
         units: Vec<u8>,
@@ -136,7 +136,7 @@ mod tests {
 
     impl BackingPath {
         fn new() -> Self {
-            let dir = fspy_test_dir::tempdir().unwrap();
+            let dir = temp_dir::TempDir::new().unwrap();
             let path = dir.path().join("backing.shm");
             let units = encode(path.as_os_str());
             Self { _dir: dir, path, units }

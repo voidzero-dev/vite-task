@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn rewrites_relative_program_when_cwd_changed_and_same_file() {
-        let tmp = fspy_test_dir::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let dir_path = tmp.path().canonicalize().unwrap();
         let prog_path = dir_path.join("tool");
         fs::write(&prog_path, b"").unwrap();
@@ -399,7 +399,7 @@ mod tests {
             return;
         }
 
-        let tmp = fspy_test_dir::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let parent = tmp.path().join("parent");
         let dir_path = parent.join("dir");
         fs::create_dir_all(&dir_path).unwrap();
@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn keeps_relative_program_when_path_points_to_different_file() {
-        let tmp = fspy_test_dir::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let dir_path = tmp.path().canonicalize().unwrap();
         let prog_path = dir_path.join("tool");
         let other_path = dir_path.join("other");
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn keeps_relative_program_when_absolute_would_exceed_path_max() {
-        let tmp = fspy_test_dir::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let mut dir_path = tmp.path().canonicalize().unwrap();
         while dir_path.as_os_str().len() < PATH_MAX - 100 {
             dir_path.push("d".repeat(80));
@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn prepends_dot_slash_for_bare_program_when_not_rewritten() {
-        let tmp = fspy_test_dir::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let prog_path = tmp.path().join("tool");
         fs::write(&prog_path, b"").unwrap();
         let prog = File::open(&prog_path).unwrap();

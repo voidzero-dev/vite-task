@@ -15,7 +15,7 @@ fn global_allocator_is_checked_at_link_time() {
         for optimization in ["0", "3"] {
             for operation in ["unused", "alloc", "alloc_zeroed", "dealloc", "realloc", "global_vec"]
             {
-                let directory = fspy_test_dir::tempdir().unwrap();
+                let directory = temp_dir::TempDir::new().unwrap();
                 // Run a full link: cargo check cannot detect undefined symbols.
                 // --cfg selects the fixture's operation. Abort avoids an unwind
                 // runtime, and --no-pie matches our fixed-address launcher.

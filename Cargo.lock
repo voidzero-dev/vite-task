@@ -1618,9 +1618,9 @@ dependencies = [
  "elf",
  "fspy_elf_loader",
  "fspy_os",
- "fspy_test_dir",
  "itoa",
  "libc",
+ "temp-dir",
 ]
 
 [[package]]
@@ -1641,11 +1641,11 @@ dependencies = [
  "bitflags 2.13.2",
  "bstr",
  "bump-scope",
- "fspy_test_dir",
  "itoa",
  "libc",
  "linux-raw-sys 0.12.1",
  "syscalls",
+ "temp-dir",
  "wincode",
  "windows-sys 0.101.0",
 ]
@@ -1671,9 +1671,9 @@ dependencies = [
  "fspy_exec",
  "fspy_os",
  "fspy_protocol",
- "fspy_test_dir",
  "libc",
  "static_cell",
+ "temp-dir",
 ]
 
 [[package]]
@@ -1705,13 +1705,13 @@ dependencies = [
  "fspy_os",
  "fspy_shm",
  "fspy_subprocess_test",
- "fspy_test_dir",
  "libc",
  "ntapi",
  "object 0.41.1",
  "omnipath",
  "ref-cast",
  "rustc-hash",
+ "temp-dir",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -1727,7 +1727,7 @@ dependencies = [
  "ctor",
  "fspy_os",
  "fspy_subprocess_test",
- "fspy_test_dir",
+ "temp-dir",
  "windows-sys 0.101.0",
 ]
 
@@ -1749,10 +1749,6 @@ version = "0.0.0"
 dependencies = [
  "nix 0.32.0",
 ]
-
-[[package]]
-name = "fspy_test_dir"
-version = "0.0.0"
 
 [[package]]
 name = "futures"
@@ -4459,6 +4455,12 @@ dependencies = [
  "libc",
  "xattr",
 ]
+
+[[package]]
+name = "temp-dir"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "016ef9739649996fcc983b9c588fe3d557cf216d4d98503ce1b057ab5a66d689"
 
 [[package]]
 name = "tempfile"

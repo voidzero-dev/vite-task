@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 # Without `std`, which the crates that `fspy_preload_macos` is built from can't
-# enable in their dev-dependencies: see the README of `fspy_test_dir`.
+# enable in their dev-dependencies: see its README.
 base64 = { workspace = true, features = ["alloc"] }
 wincode = { workspace = true }
 ctor = { workspace = true }
