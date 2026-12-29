@@ -76,9 +76,7 @@ jobs:
       # The code for macOS and Windows, which the commands above skip. Zig has
       # the macOS headers and linker that building it needs.
       - name: Clippy for macOS
-        run: |
-          cargo-zigbuild clippy --locked --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
-          cargo-zigbuild clippy --locked -p fspy_artifact --all-targets --target aarch64-apple-darwin -- -D warnings
+        run: cargo-zigbuild clippy --locked --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
 
       - uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
         with:
