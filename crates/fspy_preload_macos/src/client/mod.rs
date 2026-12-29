@@ -101,6 +101,32 @@ impl<'a> Client<'a> {
         });
     }
 
+    /// Reports one intercepted copy of a file or folder.
+    ///
+    /// A target that has no absolute form is not reported, as in
+    /// [`Self::handle_open`]. A source that has none is reported as empty, so
+    /// the target still is.
+    pub fn handle_copy(
+        &self,
+        source: impl ToAbsolutePath,
+        target: impl ToAbsolutePath,
+        allocator: impl Allocator,
+    ) {
+        let Some(target) = target.to_absolute_path(&allocator) else {
+            return;
+        };
+        let target = target.as_units();
+        if target.starts_with(b"/dev/") {
+            return;
+        }
+        let source = source.to_absolute_path(&allocator);
+        let source = source.as_ref().map_or(&[][..], |source| source.as_units());
+        self.sender.send(&PathAccess::Copy {
+            source: Path::from_bytes(source),
+            target: Path::from_bytes(target),
+        });
+    }
+
     /// Resolves and reports an exec, returning the transformed arguments to
     /// forward.
     ///
@@ -164,6 +190,13 @@ pub fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
 pub fn handle_move(source: impl ToAbsolutePath, target: impl ToAbsolutePath) {
     if let Some(client) = global_client() {
         preserve_errno(|| client.handle_move(source, target, fspy_os::pooled_bump()));
+    }
+}
+
+/// Reports a copy, as [`handle_open`] reports an access of one path.
+pub fn handle_copy(source: impl ToAbsolutePath, target: impl ToAbsolutePath) {
+    if let Some(client) = global_client() {
+        preserve_errno(|| client.handle_copy(source, target, fspy_os::pooled_bump()));
     }
 }
 

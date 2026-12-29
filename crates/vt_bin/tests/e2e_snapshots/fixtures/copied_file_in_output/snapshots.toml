@@ -1,0 +1,27 @@
+[[e2e]]
+name = "copied_file_in_output"
+comment = """
+The task copies `src/a.txt` to `out.txt` with one call to Rust's `std::fs::copy`, which on macOS clones the file and never opens `out.txt`. The copy is still one of the task's outputs, so a cache hit restores it.
+"""
+steps = [
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  { argv = [
+    "vtt",
+    "rm",
+    "out.txt",
+  ], comment = "remove the copy, as on a clean checkout" },
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  { argv = [
+    "vtt",
+    "print-file",
+    "out.txt",
+  ], comment = "the cache hit restored the copy" },
+]
