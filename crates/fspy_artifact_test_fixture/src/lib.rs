@@ -3,7 +3,7 @@
 
 use std::slice;
 
-use fspy_artifact::{Artifact, Slot};
+use fspy_artifact::Slot;
 
 /// What `artifact!` makes with the `sidecar` feature, which isn't on here because
 /// it would apply to every crate that Cargo builds with this one. The tests
@@ -22,7 +22,7 @@ static SLOT: Slot = Slot::new("from_cdylib.txt", env!("CARGO_MANIFEST_DIR"), fal
 /// `buffer` must be valid for writes of `capacity` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn artifact_path(buffer: *mut u8, capacity: usize) -> usize {
-    let result = match Artifact::sidecar(&SLOT).path("unused") {
+    let result = match SLOT.path() {
         Ok(path) => path.into_os_string().into_string().expect("the path is UTF-8"),
         Err(err) => format!("error: {err}"),
     };

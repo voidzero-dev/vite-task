@@ -5,13 +5,15 @@
 
 use std::{io, path::PathBuf};
 
+#[cfg(not(feature = "sidecar"))]
 mod embedded;
 pub mod extract;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "sidecar")))]
 mod linux;
 mod module_path;
 mod sidecar;
 
+#[cfg(not(feature = "sidecar"))]
 use embedded::Embedded;
 pub use sidecar::Slot;
 
@@ -29,47 +31,50 @@ pub use sidecar::Slot;
 ///   compiled. After building it, run `fspy_extract_artifacts` on it, which
 ///   copies the files next to it and removes those paths (see [`extract`]).
 #[derive(Clone, Copy)]
-pub struct Artifact(Source);
-
-#[derive(Clone, Copy)]
-enum Source {
-    Embedded(Embedded),
-    Sidecar(&'static Slot),
-}
+pub struct Artifact(
+    #[cfg(not(feature = "sidecar"))] Embedded,
+    #[cfg(feature = "sidecar")] &'static Slot,
+);
 
 impl Artifact {
+    #[cfg(not(feature = "sidecar"))]
     #[must_use]
-    pub const fn embedded(
+    pub const fn __new(
         file_name: &'static str,
         content: &'static [u8],
         hash: Option<&'static str>,
         executable: bool,
     ) -> Self {
-        Self(Source::Embedded(Embedded { file_name, content, hash, executable }))
+        Self(Embedded { file_name, content, hash, executable })
     }
 
+    #[cfg(feature = "sidecar")]
     #[must_use]
-    pub const fn sidecar(slot: &'static Slot) -> Self {
-        Self(Source::Sidecar(slot))
+    pub const fn __new(slot: &'static Slot) -> Self {
+        Self(slot)
     }
 
     /// The path of the file on disk.
     ///
-    /// An embedded artifact is written, if it isn't there yet, to the current
-    /// user's own folder in the system temp dir, whose name starts with
-    /// `temp_dir_prefix`.
+    /// Without the `sidecar` feature, the file is written, if it isn't there
+    /// yet, to the current user's own folder in the system temp dir, whose name
+    /// starts with `temp_dir_prefix`.
     ///
     /// # Errors
     ///
-    /// - Embedded: the folder or the file can't be written, or, on Unix, the
-    ///   existing folder isn't one that only the current user can write to.
-    /// - Sidecar: the artifacts weren't extracted from the binary, or the file
-    ///   isn't next to it, or isn't executable but should be.
-    pub fn path(&self, temp_dir_prefix: &str) -> io::Result<PathBuf> {
-        match &self.0 {
-            Source::Embedded(embedded) => embedded.write_in_user_temp_dir(temp_dir_prefix),
-            Source::Sidecar(slot) => slot.path(),
-        }
+    /// - Without the `sidecar` feature: the folder or the file can't be written,
+    ///   or, on Unix, the existing folder isn't one that only the current user
+    ///   can write to.
+    /// - With it: see [`Slot::path`].
+    #[cfg_attr(
+        feature = "sidecar",
+        expect(unused_variables, reason = "nothing is written to the temp dir")
+    )]
+    pub fn path(self, temp_dir_prefix: &str) -> io::Result<PathBuf> {
+        #[cfg(not(feature = "sidecar"))]
+        return self.0.write_in_user_temp_dir(temp_dir_prefix);
+        #[cfg(feature = "sidecar")]
+        return self.0.path();
     }
 }
 
@@ -109,7 +114,7 @@ macro_rules! artifact {
 #[macro_export]
 macro_rules! __artifact {
     ($file_name:literal, $env_var:literal, $executable:literal) => {
-        $crate::Artifact::embedded(
+        $crate::Artifact::__new(
             $file_name,
             ::core::include_bytes!(::core::env!(
                 $env_var,
@@ -137,6 +142,6 @@ macro_rules! __artifact {
             ),
             $executable,
         );
-        $crate::Artifact::sidecar(&SLOT)
+        $crate::Artifact::__new(&SLOT)
     }};
 }

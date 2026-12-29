@@ -70,7 +70,12 @@ impl Slot {
     }
 
     /// The path of the file next to the binary.
-    pub(crate) fn path(&'static self) -> io::Result<PathBuf> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the artifacts weren't extracted from the binary, or
+    /// the file isn't next to it, or isn't executable but should be.
+    pub fn path(&'static self) -> io::Result<PathBuf> {
         // `extract` changes the slot in the built binary, which the compiler
         // doesn't know about: a plain read would be compiled into the value at
         // compile time. Reading all of it also keeps the compiler from

@@ -66,6 +66,8 @@ jobs:
 
       # --locked: verify Cargo.lock is up to date (replaces the removed `cargo check --locked`)
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # The `sidecar` feature replaces the code that embeds files.
+      - run: cargo clippy --locked -p fspy_artifact --all-targets -- -D warnings
       - run: |
           cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher -p fspy_preload_linux --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher -p fspy_preload_linux --target aarch64-unknown-none-softfloat -- -D warnings
