@@ -1,4 +1,4 @@
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use fspy_os::{BorrowedFd, CWD, fs::fd_path_in};
 use fspy_protocol::access::AccessMode;

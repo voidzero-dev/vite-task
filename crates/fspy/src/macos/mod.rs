@@ -98,3 +98,29 @@ impl SpyImpl {
         Ok((child, tracker))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{env, os::unix::process::ExitStatusExt as _, process};
+
+    use super::*;
+
+    /// The library doesn't link `std`, so its panic handler is fspy's own.
+    #[test]
+    fn preload_panic_prints_its_message_and_aborts() {
+        let preload_path = SpyImpl::init().unwrap().preload_path;
+        // Any program that accepts the library: it aborts before `main`.
+        let output = process::Command::new(env::current_exe().unwrap())
+            .arg("--list")
+            .env("DYLD_INSERT_LIBRARIES", preload_path)
+            .env("FSPY_PAYLOAD", "invalid")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+        assert!(
+            stderr.contains("Environment variable 'FSPY_PAYLOAD' is invalid"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+}
