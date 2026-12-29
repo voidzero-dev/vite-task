@@ -1,0 +1,31 @@
+# As in pnpm, `*` in a name pattern also matches the `/` in a scoped name.
+
+# pnpm: `*` selects every package, scoped or not
+[[plan]]
+compact = true
+name = "filter_star_selects_scoped_packages"
+args = ["run", "--filter", "*", "build"]
+
+# A leading `*` matches across the scope
+[[plan]]
+compact = true
+name = "filter_star_suffix_selects_scoped_package"
+args = ["run", "--filter", "*-utils", "build"]
+
+# An exclusion matches across the scope too
+[[plan]]
+compact = true
+name = "filter_exclude_star_suffix_excludes_scoped_package"
+args = ["run", "--filter", "!*-utils", "build"]
+
+# `@*` selects the scoped packages only
+[[plan]]
+compact = true
+name = "filter_at_star_selects_all_scopes"
+args = ["run", "--filter", "@*", "build"]
+
+# The name half of `name{dir}` matches the same way
+[[plan]]
+compact = true
+name = "filter_star_with_directory_selects_scoped_package"
+args = ["run", "--filter", "*{./packages/ui}", "build"]

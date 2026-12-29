@@ -15,7 +15,7 @@ use elf::{
     endian::LittleEndian,
     segment::{ProgramHeader, SegmentTable},
 };
-use fspy_nostd::{
+use fspy_os::{
     CStr, Fat, OwnedFd, fs,
     mm::{self, MapFlags, MprotectFlags, ProtFlags},
 };

@@ -5,7 +5,7 @@ ELF into the current process and jump to it, so intercept state installed
 before entry (SIGSYS, handlers, mappings) survives.
 
 Kernel `execve` of the target would reset intercept state, so fspy never
-execs the target. It resolves PATH and shebang in userland, kernel-execs a
+execs a target it tracks. It resolves PATH and shebang in userland, kernel-execs a
 freestanding launcher ([`fspy_preload_linux`](../fspy_preload_linux/README.md)),
 which calls [`exec_elf`](src/lib.rs).
 
@@ -18,8 +18,8 @@ panic.
 [`Elf::read`](src/headers.rs) reads the headers as the kernel's exec does
 before its point of no return and fails where it does, mostly with
 `ENOEXEC`. `fspy_exec`
-checks the program with it and `exec_elf` loads with it, so a program that
-passes the check loads. What `exec_elf` finds afterwards, such as overlapping
+checks the program with it and `exec_elf` loads with it, so the two agree
+on the headers. What `exec_elf` finds afterwards, such as overlapping
 segments, panics, as the kernel kills a process that fails after its point
 of no return.
 

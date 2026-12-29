@@ -36,7 +36,7 @@ use core::{
 };
 
 use elf::abi::{PF_X, PT_LOAD, PT_PHDR};
-use fspy_nostd::{
+use fspy_os::{
     BorrowedFd, CStr, CWD, OwnedFd, Result, Thin,
     env::AuxEntry,
     fs::{Mode, OFlags, openat, readlinkat},
@@ -171,8 +171,8 @@ static INTERCEPTOR: AtomicPtr<SyscallInterceptor> = AtomicPtr::new(core::ptr::nu
 static TARGET_FILTER: AtomicBool = AtomicBool::new(false);
 /// The launcher's executable range, whose syscalls the filter lets pass.
 static LAUNCHER_CODE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static EXE_PATH: SyncCell<[u8; fspy_nostd::fs::PATH_MAX]> =
-    SyncCell(UnsafeCell::new([0; fspy_nostd::fs::PATH_MAX]));
+static EXE_PATH: SyncCell<[u8; fspy_os::fs::PATH_MAX]> =
+    SyncCell(UnsafeCell::new([0; fspy_os::fs::PATH_MAX]));
 static EXE_PATH_LEN: AtomicUsize = AtomicUsize::new(0);
 static SIGSYS_ACTION: VirtualSigaction = VirtualSigaction {
     handler: AtomicUsize::new(0),
@@ -225,7 +225,7 @@ pub unsafe fn install<A: Allocator>(
     install_filter: bool,
     allocator: A,
 ) -> Result<()> {
-    assert!(exe_path.len() < fspy_nostd::fs::PATH_MAX, "the executable path is too long");
+    assert!(exe_path.len() < fspy_os::fs::PATH_MAX, "the executable path is too long");
     // SAFETY: single-threaded, and the handler is not installed yet.
     let exe = unsafe { &mut *EXE_PATH.0.get() };
     exe[..exe_path.len()].copy_from_slice(exe_path);

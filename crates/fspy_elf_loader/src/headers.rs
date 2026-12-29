@@ -14,7 +14,7 @@ use elf::{
     file::{self, Class, FileHeader},
     segment::SegmentTable,
 };
-use fspy_nostd::{BorrowedFd, CStr, Error, Fat, Result, io::pread};
+use fspy_os::{BorrowedFd, CStr, Error, Fat, Result, io::pread};
 
 #[cfg(test)]
 mod tests;

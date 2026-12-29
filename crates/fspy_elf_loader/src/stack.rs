@@ -19,7 +19,7 @@ use core::{
     ptr,
 };
 
-use fspy_nostd::{
+use fspy_os::{
     CStr, Thin,
     env::AuxEntry,
     mm::{self, MprotectFlags},
@@ -275,7 +275,7 @@ pub unsafe fn build<'a>(
 
 #[cfg(test)]
 mod tests {
-    use fspy_nostd::env::InitialStack;
+    use fspy_os::env::InitialStack;
 
     use super::*;
 
@@ -283,7 +283,7 @@ mod tests {
     fn args_and_envs_are_contiguous_in_forward_order() {
         let args = [c"program", c"", c"\xff", c"longer-argument"];
         let envs = [c"EMPTY=", c"BYTES=\xff", c"A=B=C"];
-        let page = fspy_nostd::param::page_size();
+        let page = fspy_os::param::page_size();
         for argc in 0..=args.len() {
             for envc in 0..=envs.len() {
                 let mut builder = Builder::new(page);
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn stops_at_at_null_and_aligns_at_random() {
-        let page = fspy_nostd::param::page_size();
+        let page = fspy_os::param::page_size();
         let random = [0x5a_u8; 16];
         let image = Image::test_stub(page);
         let thin = |value: &'static core::ffi::CStr| {
@@ -388,7 +388,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "initial stack exceeds capacity")]
     fn rejects_stack_without_call_headroom() {
-        let page = fspy_nostd::param::page_size();
+        let page = fspy_os::param::page_size();
         let mut builder = Builder::new(page);
         let huge = std::vec![b'x'; CAPACITY - MIN_STACK_HEADROOM / 2];
         let _ = builder.copy(&huge);

@@ -84,6 +84,10 @@ async fn oxlint_reads_directory() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Skipped on musl: type-aware linting needs `oxlint-tsgolint`, which has no
+// musl build. Since 7.1.2000 its linux-x64 binary needs glibc's dynamic
+// loader: https://github.com/oxc-project/tsgolint/issues/1625
+#[cfg(not(target_env = "musl"))]
 #[test(tokio::test)]
 #[ignore = "requires `pnpm install` (workspace root)"]
 async fn oxlint_type_aware() -> anyhow::Result<()> {

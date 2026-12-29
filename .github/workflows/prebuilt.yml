@@ -299,6 +299,9 @@ jobs:
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs |
                 sh -s -- -y --profile minimal --default-toolchain stable
               git config --global --add safe.directory /repo
+              # Since 1.101, Cargo fetches with the git CLI, which checks the
+              # owner of /repo/.git. The entry for /repo does not cover it.
+              git config --global --add safe.directory /repo/.git
               export PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-C target-feature=-crt-static"
               node packages/tools/src/prebuilt/check.ts . "$TAG" /prebuilt "$TARGET"
             '

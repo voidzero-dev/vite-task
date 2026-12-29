@@ -1,0 +1,13 @@
+{
+  "tasks": {
+    "check": {
+      "command": "echo check",
+      "dependsOn": [
+        {
+          "task": "build",
+          "from": "dependencies"
+        }
+      ]
+    }
+  }
+}

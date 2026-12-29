@@ -4,7 +4,7 @@ Run a command and capture all the paths it tries to access.
 
 ## Linux implementation
 
-`fspy` spawns the freestanding launcher in `fspy_preload_linux` in place of the program. The launcher loads the program in-process with `fspy_elf_loader` and traps its file system syscalls with a seccomp `SIGSYS` filter, recording them into the shared-memory channel (`fspy_shared::ipc::channel`). Dynamic, static, glibc and musl programs are tracked the same way, and a traced `execve` runs the new program through the launcher again. The implementation is in `src/linux`.
+`fspy` spawns the freestanding launcher in `fspy_preload_linux` in place of the program. The launcher loads the program in-process with `fspy_elf_loader` and traps its file system syscalls with a seccomp `SIGSYS` filter, recording them into the shared-memory channel (`fspy_protocol::channel`). Dynamic, static, glibc and musl programs are tracked the same way, and a traced `execve` runs the new program through the launcher again. The implementation is in `src/linux`.
 
 When seccomp is unavailable, such as in a sandbox that blocks it, the program runs untracked and `fspy` reports `TrackingIncomplete::SeccompInstallFailed`.
 
@@ -14,11 +14,15 @@ A tracked process's `/proc/<pid>/exe` link names the launcher. The launcher poin
 
 It uses `DYLD_INSERT_LIBRARIES` to inject a shared library that intercepts file system calls. The implementation is in `src/macos`.
 
+macOS doesn't load injected libraries into the programs it ships. In place of `sh`, `bash` and the coreutils in `/bin` and `/usr/bin`, `fspy` runs its own builds, which it can track. Every other program that comes with macOS, such as `zsh`, `grep`, `sed`, `find` or `git`, runs untracked, and so does every program it starts. The same goes for programs from elsewhere that are signed to refuse injected libraries (hardened runtime without the `com.apple.security.cs.allow-dyld-environment-variables` entitlement). `fspy` does not report this yet: `Tracker::finish` succeeds without their accesses. Homebrew's builds of the tools above are tracked.
+
 ## Windows implementation
 
 It uses [Detours](https://github.com/microsoft/Detours) to intercept file system calls. The implementation is in `src/windows`.
 
 Only same-architecture processes can be injected with the preload DLL. When a tracked run launches a cross-architecture process (such as a 32-bit x86 binary on 64-bit Windows, or an emulated x64 binary from a native ARM64 process), `fspy` lets it run untracked and reports `TrackingIncomplete::UnsupportedProcessArchitecture` so the task result is not cached.
+
+When the hooks can't be installed in a process, such as one that Windows forbids to generate code (Arbitrary Code Guard), the process runs untracked and `fspy` reports `TrackingIncomplete::HookInstallFailed`.
 
 ## Unified interface
 

@@ -193,14 +193,16 @@ pub fn test_bin_path() -> &'static Path {
         sync::LazyLock,
     };
 
-    use fspy_shared_unix::is_dynamically_linked_to_libc;
+    use elf::{ElfBytes, abi::PT_INTERP, endian::AnyEndian};
 
     const TEST_BIN_CONTENT: &[u8] = include_bytes!(env!("CARGO_BIN_FILE_FSPY_TEST_BIN"));
 
     static TEST_BIN_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-        assert_eq!(
-            is_dynamically_linked_to_libc(TEST_BIN_CONTENT),
-            Ok(false),
+        let elf = ElfBytes::<AnyEndian>::minimal_parse(TEST_BIN_CONTENT)
+            .expect("the test binary is not an ELF file");
+        let segments = elf.segments().expect("the test binary has no program headers");
+        assert!(
+            segments.iter().all(|segment| segment.p_type != PT_INTERP),
             "Test binary is not a static executable"
         );
 

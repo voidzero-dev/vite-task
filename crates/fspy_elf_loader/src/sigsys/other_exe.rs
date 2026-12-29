@@ -13,7 +13,7 @@ use core::{
     slice,
 };
 
-use fspy_nostd::{
+use fspy_os::{
     BorrowedFd, CStr, Thin,
     fs::{Mode, OFlags, PATH_MAX, openat, readlinkat},
     io,

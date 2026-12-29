@@ -1084,7 +1084,8 @@ fn write_causes(buf: &mut Vec<u8>, causes: &[Str], style: Style) {
 ///   {successful}/{total} successful, {duration} saved." where `cacheable` leaves out tasks
 ///   with caching disabled, and `successful` includes cache hits. The hit count is left out
 ///   when `cacheable` is 0, and has an optional remote hit count ("({rate}%, {remote} remote)").
-///   Followed by the `--last-details` hint.
+///   Followed by the `--last-details` hint when `summary_saved`: without a saved summary,
+///   `--last-details` has nothing to show.
 ///
 /// A dry run's summary follows the same rules, with "nothing was run" in place of the
 /// successful count and saved time. Its tasks print no output, so a blank line comes before the
@@ -1093,6 +1094,7 @@ pub fn format_compact_summary(
     summary: &LastRunSummary,
     program_name: &str,
     run_kind: RunKind,
+    summary_saved: bool,
 ) -> Vec<u8> {
     if summary.tasks.is_empty() {
         return Vec::new();
@@ -1117,7 +1119,7 @@ pub fn format_compact_summary(
     let _ = writeln!(buf, "{}", "---".style(Style::new().bright_black()));
 
     let run_label = vt_str::format!("{program_name} run:");
-    let mut show_last_details_hint = run_kind == RunKind::Real;
+    let mut show_last_details_hint = run_kind == RunKind::Real && summary_saved;
     if is_single_task && stats.cache_hits > 0 {
         // Single task cache hit — no need for --last-details hint
         let hit = if stats.remote_cache_hits > 0 { "remote cache hit" } else { "cache hit" };
@@ -1318,7 +1320,12 @@ mod tests {
     }
 
     fn compact_summary(tasks: Vec<TaskSummary>) -> Str {
-        strip(&format_compact_summary(&LastRunSummary { tasks, exit_code: 0 }, "vp", RunKind::Real))
+        strip(&format_compact_summary(
+            &LastRunSummary { tasks, exit_code: 0 },
+            "vp",
+            RunKind::Real,
+            true,
+        ))
     }
 
     fn full_summary(tasks: Vec<TaskSummary>) -> Str {
@@ -1444,8 +1451,12 @@ mod tests {
     #[test]
     fn dry_run_without_caching_says_nothing_was_run() {
         let tasks = vec![cache_disabled_task("a"), cache_disabled_task("b")];
-        let summary =
-            format_compact_summary(&LastRunSummary { tasks, exit_code: 0 }, "vp", RunKind::Dry);
+        let summary = format_compact_summary(
+            &LastRunSummary { tasks, exit_code: 0 },
+            "vp",
+            RunKind::Dry,
+            false,
+        );
         assert_eq!(strip(&summary).as_str(), "\n---\nvp run: nothing was run.\n");
     }
 

@@ -1,6 +1,6 @@
 use std::{alloc::Global, io};
 
-use fspy_shared::ipc::{
+use fspy_protocol::access::{
     AccessChannelConf, AccessCloseError, AccessReader, AccessReceiver, AccessSender, PathAccess,
     access_channel,
 };
@@ -47,9 +47,8 @@ impl Tracker {
     ///
     /// Call it once the child has exited: anything recorded after it, such
     /// as by descendants that outlive the child, is not collected. It never
-    /// waits for tracked processes: closing reads one counter and shuts the
-    /// channel's gate (see [`fspy_shared::ipc::channel::Receiver::close`]),
-    /// so it runs inline however many records were reported.
+    /// waits for tracked processes, and takes the same short time however many
+    /// accesses were recorded.
     ///
     /// # Errors
     ///
@@ -63,7 +62,7 @@ impl Tracker {
             Err(AccessCloseError::Reported(report)) => {
                 // Decode into an owned `TrackingIncomplete`; `report` drops
                 // here, immediately releasing the shared-memory mapping.
-                Err(report.decode().into())
+                Err(TrackingIncomplete::from_loss(report.decode()))
             }
         }
     }
@@ -89,7 +88,7 @@ impl PathAccessIterable {
 mod tests {
     use std::{alloc::Global, path::PathBuf};
 
-    use fspy_shared::ipc::{IpcStr, TrackingLoss, access_channel};
+    use fspy_protocol::access::{IpcStr, TrackingLoss, access_channel};
 
     use super::Tracker;
     use crate::error::TrackingIncomplete;
@@ -162,5 +161,32 @@ mod tests {
             panic!("expected TrackingIncomplete");
         };
         assert_eq!(incomplete_no_path.to_string(), "cannot track 32-bit x86 process");
+    }
+
+    #[test]
+    fn finish_decodes_hook_install_failure() {
+        let program = Box::<IpcStr>::from("tool.exe");
+        for (program, expected_program, expected_message) in [
+            (
+                Some(&*program),
+                Some(PathBuf::from("tool.exe")),
+                "could not install tracking hooks in `tool.exe`: ",
+            ),
+            (None, None, "could not install tracking hooks in `<unknown>`: "),
+        ] {
+            let receiver = access_channel(1 << 30, Global).unwrap();
+            let sender = receiver.sender().unwrap();
+            sender.report_loss(&TrackingLoss::HookInstallFailed { program, error: 8 });
+            drop(sender);
+
+            let Err(incomplete) = Tracker { receiver }.finish() else {
+                panic!("expected TrackingIncomplete");
+            };
+            assert_eq!(
+                incomplete,
+                TrackingIncomplete::HookInstallFailed { program: expected_program, error: 8 }
+            );
+            assert!(incomplete.to_string().starts_with(expected_message), "{incomplete}");
+        }
     }
 }

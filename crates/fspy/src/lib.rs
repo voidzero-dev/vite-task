@@ -21,7 +21,7 @@ use std::sync::LazyLock;
 
 pub use command::Command;
 pub use error::TrackingIncomplete;
-pub use fspy_shared::ipc::{Path, PathAccess};
+pub use fspy_protocol::access::{Path, PathAccess};
 pub use ipc::{PathAccessIterable, Tracker};
 use os_impl::SpyImpl;
 

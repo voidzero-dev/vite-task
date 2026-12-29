@@ -1,6 +1,6 @@
 use core::{ptr, ptr::NonNull};
 
-use fspy_nostd::mm::{self, MapFlags, ProtFlags};
+use fspy_os::mm::{self, MapFlags, ProtFlags};
 
 pub const fn add(left: usize, right: usize) -> usize {
     left.checked_add(right).expect("ELF address overflow")

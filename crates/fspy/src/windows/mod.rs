@@ -10,9 +10,9 @@ use fspy_artifact::{Artifact, artifact};
 use fspy_detours_sys::{
     DetourCopyPayloadToProcess, DetourFindPayloadEx, DetourUpdateProcessWithDll,
 };
-use fspy_nostd_alloc::query_process_image_name_in;
-use fspy_shared::{
-    ipc::{AccessSender, IpcStr, TrackingLoss},
+use fspy_os::query_process_image_name_in;
+use fspy_protocol::{
+    access::{AccessSender, IpcStr, TrackingLoss},
     windows::{PAYLOAD_ID, Payload, unsupported_process_machine},
 };
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};
@@ -77,7 +77,7 @@ impl SpyImpl {
                 child.raw_handle().expect("a child that was just spawned has a process handle");
             // SAFETY: the child owns this valid process handle, and nothing
             // waits on the child while it is borrowed here.
-            let borrowed_process = unsafe { fspy_nostd::BorrowedHandle::borrow_raw(raw_process) };
+            let borrowed_process = unsafe { fspy_os::BorrowedHandle::borrow_raw(raw_process) };
             let raw_process = raw_process.cast::<winapi::ctypes::c_void>();
 
             // Skip DLL injection when the spawned process uses a different
@@ -97,7 +97,7 @@ impl SpyImpl {
             } else {
                 let payload = Payload {
                     channel_conf: tracker.conf(),
-                    ansi_dll_path_with_nul: ansi_dll_path_with_nul.to_bytes(),
+                    ansi_dll_path_with_nul: ansi_dll_path_with_nul.to_bytes_with_nul(),
                 };
                 let payload_bytes = wincode::serialize(&payload).unwrap();
                 let payload_len = payload_bytes.len().try_into().unwrap();

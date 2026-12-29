@@ -1,4 +1,5 @@
 mod exec;
+mod file_actions;
 mod posix_spawn;
 
 use std::ffi::CStr;

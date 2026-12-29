@@ -50,6 +50,10 @@ lint-windows:
 benchmark-fspy:
   cargo run --release -p fspy_benchmark
 
+benchmark-cache-hit *args='':
+  cargo build --release -p vt_bin
+  cargo run --release -p vt_cache_hit_benchmark -- {{args}}
+
 [unix]
 doc:
   RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --document-private-items

@@ -1,13 +1,21 @@
+//! [`IpcStr`], an OS string that processes on the same machine can send each
+//! other with [`wincode`].
+//!
+//! Build a `Box<IpcStr>` from anything that is `AsRef<OsStr>`, serialize it,
+//! and deserialize it on the other side as `&IpcStr` to borrow from the
+//! received bytes, or as `Box<IpcStr>` to own the string.
+//! [`IpcStr::to_cow_os_str`] converts it back.
+
 #![cfg_attr(target_os = "none", no_std)]
 
-#[cfg(any(windows, feature = "fspy_nostd"))]
+#[cfg(any(windows, feature = "fspy_os"))]
 extern crate alloc;
 
-#[cfg(any(windows, feature = "fspy_nostd"))]
+#[cfg(any(windows, feature = "fspy_os"))]
 use alloc::vec::Vec;
 #[cfg(windows)]
 use core::alloc::AllocError;
-#[cfg(any(unix, windows, feature = "fspy_nostd"))]
+#[cfg(any(unix, windows, feature = "fspy_os"))]
 use core::alloc::Allocator;
 use core::{fmt::Debug, mem::MaybeUninit};
 #[cfg(windows)]
@@ -23,10 +31,8 @@ use std::{borrow::Cow, ffi::OsStr};
 
 #[cfg(any(unix, target_os = "none"))]
 use bstr::BStr;
-#[cfg(feature = "fspy_nostd")]
-use fspy_nostd::Fat;
-#[cfg(feature = "fspy_nostd")]
-use fspy_nostd_alloc::OsCString;
+#[cfg(feature = "fspy_os")]
+use fspy_os::{Fat, OsCString};
 use ref_cast::{RefCastCustom, ref_cast_custom};
 use wincode::{
     SchemaRead, SchemaWrite,
@@ -35,27 +41,32 @@ use wincode::{
     io::{Reader, Writer},
 };
 
-/// A platform-native string type for lossless, zero-copy IPC.
+/// An OS string that can be serialized with [`wincode`] and read back
+/// unchanged, valid Unicode or not.
 ///
-/// Similar to [`OsStr`], but:
-/// - Can be infallibly and losslessly encoded/decoded using wincode.
-///   (`SchemaWrite`/`SchemaRead` implementations for `OsStr` require it to be valid UTF-8. This does not.)
-/// - Supports zero-copy `SchemaRead`.
+/// It is unsized, like [`str`]: use it as `&IpcStr` or `Box<IpcStr>`. Both
+/// implement [`SchemaWrite`] and [`SchemaRead`], and reading a `&IpcStr`
+/// borrows from the input.
 ///
-/// # Platform representation
+/// # Encoding
 ///
-/// - **Unix**: raw bytes of the `OsStr`.
-/// - **Windows**: UTF-8 when the string is valid UTF-16, which is nearly
-///   always, so it borrows as an [`OsStr`] without decoding. A string with an
-///   unpaired surrogate is `0xFF`, which never starts valid UTF-8, followed
-///   by its UTF-16LE code units instead. Every string has exactly one encoding, so equal strings
-///   have equal bytes.
+/// On Unix, the bytes of the [`OsStr`].
 ///
-/// # Limitations
+/// On Windows, UTF-8 if the string is valid UTF-16. A string with an unpaired
+/// surrogate has no UTF-8 form, so it is the byte `0xFF` followed by the
+/// string's UTF-16LE code units. Valid UTF-8 never starts with `0xFF`.
 ///
-/// **Not portable across platforms.** The binary representation is platform-specific.
-/// Deserializing an `IpcStr` serialized on a different platform gives garbage data or an
-/// error, but is not unsafe. Designed for same-platform IPC only.
+/// Each string has one encoding, so comparing or hashing two `IpcStr`s
+/// compares or hashes the strings.
+///
+/// The encoding is only meant to be read on the platform that wrote it.
+/// Reading it on another one is memory-safe, but returns an error or a
+/// different string.
+///
+/// # Errors when deserializing
+///
+/// On Windows, reading fails if the bytes are not the encoding of a string.
+/// On Unix, any bytes are accepted.
 #[derive(RefCastCustom, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct IpcStr {
@@ -85,19 +96,46 @@ impl IpcStr {
         unsafe { Box::from_raw_in(ptr as *mut Self, allocator) }
     }
 
+    /// Borrows the bytes of an OS string, without a terminating NUL.
+    ///
+    /// Available on Unix and on targets without an OS. To borrow from an
+    /// [`OsStr`], a path or a `str`, use `From` instead.
+    ///
+    /// ```
+    /// # #[cfg(unix)] {
+    /// use fspy_ipc_str::IpcStr;
+    ///
+    /// let from_bytes = IpcStr::from_bytes(b"/tmp/foo");
+    /// let from_str: &IpcStr = "/tmp/foo".into();
+    /// assert_eq!(from_bytes, from_str);
+    /// # }
+    /// ```
     #[cfg(any(unix, target_os = "none"))]
     #[must_use]
     pub const fn from_bytes(bytes: &[u8]) -> &Self {
         Self::wrap_ref(bytes)
     }
 
-    /// Encodes the UTF-16 string `wide` into an owned IPC string allocated in
-    /// `allocator`.
+    /// Encodes a UTF-16 string, such as a path from a Windows API, into a box
+    /// allocated in `allocator`. `wide` doesn't include a terminating NUL and
+    /// may contain unpaired surrogates.
+    ///
+    /// Available on Windows.
+    ///
+    /// ```
+    /// # #[cfg(windows)] {
+    /// use fspy_ipc_str::IpcStr;
+    ///
+    /// let wide = [0x48, 0x69]; // "Hi"
+    /// let string = IpcStr::from_wide_in(&wide, std::alloc::Global)?;
+    /// assert_eq!(string, Box::<IpcStr>::from("Hi"));
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`AllocError`] when `allocator` can't allocate storage for the
-    /// encoded string.
+    /// Returns [`AllocError`] if `allocator` can't allocate the string.
     #[cfg(windows)]
     pub fn from_wide_in<A: Allocator>(
         wide: &[u16],
@@ -185,20 +223,30 @@ impl IpcStr {
             .map(|&unit| u16::from_le_bytes(unit))
     }
 
+    /// Borrows the string as an [`OsStr`].
+    ///
+    /// Available on Unix. [`to_cow_os_str`](Self::to_cow_os_str) works on
+    /// Windows too.
     #[cfg(unix)]
     #[must_use]
     pub fn as_os_str(&self) -> &OsStr {
         OsStr::from_bytes(&self.data)
     }
 
+    /// Copies the string into an [`OsString`].
+    ///
+    /// Available on Windows. [`to_cow_os_str`](Self::to_cow_os_str) works on
+    /// Unix too, and avoids the copy for most strings.
     #[cfg(windows)]
     #[must_use]
     pub fn to_os_string(&self) -> OsString {
         self.to_cow_os_str().into_owned()
     }
 
-    /// The string as an [`OsStr`]. It borrows, except on Windows for a
-    /// string with an unpaired surrogate.
+    /// Converts the string to an [`OsStr`].
+    ///
+    /// The result is borrowed, except on Windows for a string with an unpaired
+    /// surrogate, which has to be decoded.
     #[cfg(any(unix, windows))]
     #[must_use]
     pub fn to_cow_os_str(&self) -> Cow<'_, OsStr> {
@@ -212,14 +260,13 @@ impl IpcStr {
     }
 }
 
-/// Conversions to fspy's C strings.
-#[cfg(feature = "fspy_nostd")]
+#[cfg(feature = "fspy_os")]
 impl IpcStr {
-    /// Decodes this IPC string into an owned NUL-terminated platform C
-    /// string allocated in `allocator`.
+    /// Copies the string into a NUL-terminated string allocated in
+    /// `allocator`, to pass to system calls. It is made of bytes on Unix and
+    /// UTF-16 code units on Windows.
     ///
-    /// Returns [`None`] when the contents contain an interior NUL code unit,
-    /// so they cannot name a path, or when the allocation fails.
+    /// Returns [`None`] if the string contains a NUL or the allocation fails.
     #[must_use]
     pub fn to_os_c_string_in<A: Allocator>(&self, allocator: A) -> Option<OsCString<Fat, A>> {
         #[cfg(any(unix, target_os = "none"))]
@@ -408,7 +455,7 @@ mod tests {
         assert_eq!(*Box::<IpcStr>::from(OsString::from_wide(&units)), *ipc_str);
     }
 
-    #[cfg(feature = "fspy_nostd")]
+    #[cfg(feature = "fspy_os")]
     #[test]
     fn decodes_to_c_strings() {
         for units in [wide(r"C:\foo"), vec![0xDC00, u16::from(b'x')]] {

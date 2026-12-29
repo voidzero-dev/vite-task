@@ -2,16 +2,22 @@ name: fspy benchmark
 
 permissions: {}
 
+# Runs for pushes to main, and for pull requests with the `ci: bench_fspy`
+# label.
 on:
   workflow_dispatch:
   pull_request:
-  # Runs on main keep the build cache warm and record the overhead history.
+    # `labeled` runs the benchmark when a pull request gets the label; later
+    # pushes rerun it while the label stays.
+    types: [opened, synchronize, labeled]
   push:
     branches:
       - main
+    paths-ignore:
+      - '**/*.md'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.ref_name != 'main' }}
 
 defaults:
@@ -19,13 +25,17 @@ defaults:
     shell: bash
 
 # Benchmark results are never compared across runs: runner instances disagree
-# by more than a regression worth catching. Instead, each pull request job
-# builds the benchmark launcher twice — against the fspy under review and
-# against the fspy of the merge base — and the harness interleaves both builds
-# on the same machine. See crates/fspy_benchmark/README.md.
+# by more than a regression worth catching. Instead, each job builds the
+# benchmark launcher twice — against the fspy under review and against the fspy
+# of the merge base, or against main after and before a push — and the harness
+# interleaves both builds on the same machine. See
+# crates/fspy_benchmark/README.md.
 jobs:
   benchmark:
     name: Benchmark (${{ matrix.platform }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'ci: bench_fspy')
     permissions:
       contents: read
     strategy:
@@ -55,21 +65,27 @@ jobs:
           save-cache: ${{ github.ref_name == 'main' }}
           cache-key: fspy-benchmark-${{ matrix.platform }}
 
-      - name: Check out merge base
-        if: github.event_name == 'pull_request'
+      - name: Check out baseline
         run: |
-          # The checkout is the pull request merged into the base branch, so
-          # its first parent is exactly the base tip the merge was built on.
-          git fetch --depth 2 origin "refs/pull/${{ github.event.pull_request.number }}/merge"
-          git worktree add "$BASE_DIR" "$(git rev-parse FETCH_HEAD^1)"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            # Merging a stack of pull requests pushes several commits at once,
+            # so compare with main before the push.
+            base="${{ github.event.before }}"
+            git fetch --depth 1 origin "$base"
+          else
+            # The checkout is the pull request merged into the base branch, so
+            # its first parent is exactly the base tip the merge was built on.
+            base="$GITHUB_SHA^1"
+            git fetch --depth 2 origin "$GITHUB_SHA"
+          fi
+          git worktree add "$BASE_DIR" "$base"
 
       - name: Update baseline Detours submodule
-        if: github.event_name == 'pull_request' && matrix.platform == 'windows'
+        if: matrix.platform == 'windows'
         working-directory: ${{ env.BASE_DIR }}
         run: git submodule update --init --recursive
 
       - name: Build baseline launcher
-        if: github.event_name == 'pull_request'
         working-directory: ${{ env.BASE_DIR }}
         env:
           # Share the head build's target directory so registry dependencies
@@ -100,13 +116,9 @@ jobs:
         run: |
           exe=""
           [[ "$RUNNER_OS" == "Windows" ]] && exe=.exe
-          args=()
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            args=(--base-launcher "$RUNNER_TEMP/fspy-base-launcher$exe")
-          fi
           mkdir -p .benchmark-results
           set -o pipefail
-          cargo run --release -p fspy_benchmark -- "${args[@]}" |
+          cargo run --release -p fspy_benchmark -- --base-launcher "$RUNNER_TEMP/fspy-base-launcher$exe" |
             tee ".benchmark-results/${{ matrix.platform }}.txt"
 
       - name: Add job summary
@@ -141,6 +153,7 @@ jobs:
     name: Report benchmark
     if: >-
       !cancelled() &&
+      needs.benchmark.result != 'skipped' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     needs: benchmark

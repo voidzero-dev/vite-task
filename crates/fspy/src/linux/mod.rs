@@ -1,18 +1,10 @@
-use std::{
-    ffi::{CString, OsStr},
-    fs::{File, OpenOptions},
-    io,
-    os::{
-        fd::AsRawFd as _,
-        unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
-    },
-    path::{Path, PathBuf},
-};
+use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use fspy_artifact::{Artifact, artifact};
 use fspy_exec::ExecResolveConfig;
-use fspy_shared::ipc::{self, AccessSender, PathAccess};
-use fspy_shared_unix::{
+use fspy_os::{CWD, OwnedFd};
+use fspy_protocol::{
+    access::{self, AccessSender, PathAccess},
     linux::{ExecName, LAUNCH_ENV_NAME, Launch, LaunchMode},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
@@ -65,55 +57,23 @@ impl SpyImpl {
     ) -> Result<(Child, Tracker), SpawnError> {
         // Record what resolving the program reads in the run's channel, as
         // the launcher does for the execs it traps.
-        let mut exec = command.get_exec();
-        // `Command::spawn` resolved the program in this process's working
-        // directory. Make it absolute so the command's working directory,
-        // when relative, doesn't apply to it a second time.
-        let program = std::path::absolute(Path::new(OsStr::from_bytes(&exec.program)))
-            .map_err(SpawnError::OsSpawn)?;
-        exec.program = program.as_os_str().as_bytes().to_vec();
+        let mut exec = command.get_exec().map_err(SpawnError::OsSpawn)?;
         // The kernel names the process after the path it execs, before
         // resolving `#!`.
         let exec_path = c_string(&exec.program)?;
-        // Other relative paths, such as a `#!` interpreter, resolve in the
-        // directory the program runs in. `chdir` needs only search
-        // permission there, and an `O_PATH` open never blocks on a FIFO.
-        let cwd = command
-            .get_current_dir()
-            .map(|dir| {
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-                    .open(dir)
-            })
-            .transpose()
-            .map_err(SpawnError::OsSpawn)?;
-        // Paths are reported absolute, joined onto the directory as `getcwd`
-        // names it, symlinks and `..` resolved, as the launcher reports them.
-        let report_dir = command
-            .get_current_dir()
-            .map_or_else(std::env::current_dir, std::fs::canonicalize)
-            .map_err(SpawnError::OsSpawn)?;
-        // SAFETY: `cwd` stays open until resolution returns, and `AT_FDCWD` is
-        // a reserved value the resolution's calls accept.
-        let cwd_fd = unsafe {
-            fspy_nostd::BorrowedFd::borrow_raw(cwd.as_ref().map_or(libc::AT_FDCWD, File::as_raw_fd))
-        };
+        let dir = command.open_current_dir().map_err(SpawnError::OsSpawn)?;
         // Fails as `execve` would, since the kernel only execs the launcher:
         // the launcher could no longer report an error to this spawn. The
         // launcher opens the program by path again rather than inheriting
         // this file: clearing its close-on-exec flag in the child only would
         // take a `pre_exec`, which makes std `fork` instead of `posix_spawn`.
         exec.resolve(
-            |path| {
-                let path = report_dir.join(Path::new(OsStr::from_bytes(path)));
-                sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
-            },
+            |path| sender.send(&PathAccess::Read(access::Path::from_bytes(path))),
             // `Command::spawn` has already resolved the program against `PATH`.
-            ExecResolveConfig::search_path_disabled().with_cwd(cwd_fd),
+            ExecResolveConfig::search_path_disabled()
+                .with_cwd(dir.as_ref().map_or(CWD, OwnedFd::as_fd)),
         )
-        .map_err(|errno| SpawnError::OsSpawn(io::Error::from_raw_os_error(errno.raw_os_error())))?;
-        drop(cwd);
+        .map_err(|error| SpawnError::OsSpawn(io::Error::from_raw_os_error(error.raw_os_error())))?;
         drop(sender);
 
         let bump: bump_scope::Bump = bump_scope::Bump::new();

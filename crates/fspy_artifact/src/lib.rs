@@ -1,29 +1,6 @@
-//! Materialize a compile-time–embedded file to disk on demand.
-//!
-//! Some APIs need a file on disk — `LoadLibrary` and `LD_PRELOAD` take a
-//! path, and helper binaries have to exist as actual files to be spawned —
-//! but we want to ship a single executable. `fspy_artifact` embeds
-//! the file content as a `&'static [u8]` at compile time via the
-//! [`artifact!`] macro (same as `include_bytes!`), and [`Materialize::at`]
-//! writes it out to disk when first needed — that materialization step is
-//! the value-add over a bare `include_bytes!`.
-//!
-//! Materialized files are named `{name}_{hash}{suffix}` in the caller-chosen
-//! directory, normally the current user's own folder in the system temp dir,
-//! which no other user can write to (see [`Materialize::at_user_temp_dir`]).
-//! The hash is the one a build script published for the content at compile
-//! time, if any (see [`artifact!`]). Otherwise it's the content's xxh3-128,
-//! computed when the artifact is materialized. It gives three properties
-//! without any coordination between processes:
-//!
-//! - **No repeated writes.** [`Materialize::at`] returns the existing path if
-//!   the file is already there; repeated calls and re-runs skip I/O.
-//! - **Correctness.** Two binaries with different embedded content produce
-//!   different filenames, so a stale file from an older build is never
-//!   mistaken for the current one.
-//! - **Coexistence.** Multiple versions of a materialized artifact (e.g. from
-//!   different builds of the host program on the same machine) share `dir`
-//!   without overwriting each other.
+//! Internal to [`fspy`](https://docs.rs/fspy). Its API can change in any
+//! release, so don't depend on it directly.
+#![doc(hidden)]
 
 use std::{
     borrow::Cow,
@@ -82,9 +59,30 @@ fn user_dir_in(temp_dir: &Path, name: &str) -> io::Result<PathBuf> {
 ///
 /// Construct with [`artifact!`]; materialize to disk via
 /// [`Artifact::materialize`] + [`Materialize::at_user_temp_dir`] or
-/// [`Materialize::at`]. See the [crate docs] for the design rationale.
+/// [`Materialize::at`].
 ///
-/// [crate docs]: crate
+/// Some APIs need a file on disk — `LoadLibrary` and `DYLD_INSERT_LIBRARIES`
+/// take a path, and helper binaries have to exist as actual files to be
+/// spawned — but we want to ship a single executable. [`artifact!`] embeds the
+/// content like `include_bytes!`, and [`Materialize::at`] writes it out to disk
+/// when first needed.
+///
+/// Materialized files are named `{name}_{hash}{suffix}` in the caller-chosen
+/// directory, normally the current user's own folder in the system temp dir,
+/// which no other user can write to (see [`Materialize::at_user_temp_dir`]).
+/// The hash is the one a build script published for the content at compile
+/// time, if any (see [`artifact!`]). Otherwise it's the content's xxh3-128,
+/// computed when the artifact is materialized. It gives three properties
+/// without any coordination between processes:
+///
+/// - **No repeated writes.** [`Materialize::at`] returns the existing path if
+///   the file is already there; repeated calls and re-runs skip I/O.
+/// - **Correctness.** Two binaries with different embedded content produce
+///   different filenames, so a stale file from an older build is never
+///   mistaken for the current one.
+/// - **Coexistence.** Multiple versions of a materialized artifact (e.g. from
+///   different builds of the host program on the same machine) share `dir`
+///   without overwriting each other.
 #[derive(Clone, Copy)]
 pub struct Artifact {
     name: &'static str,
@@ -108,6 +106,8 @@ pub struct Artifact {
 /// publishes can publish that too; it must differ for different content, and
 /// be valid in a filename. Cargo sets no such var for artifact dependencies,
 /// so their xxh3-128 is computed when they're materialized.
+// The crate's `doc(hidden)` doesn't cover exported macros.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! artifact {
     ($name:literal, $env_var:literal $(,)?) => {

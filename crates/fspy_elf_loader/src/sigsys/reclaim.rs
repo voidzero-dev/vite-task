@@ -24,7 +24,7 @@ use core::{
     sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering},
 };
 
-use fspy_nostd::{
+use fspy_os::{
     fs::clear_close_on_exec,
     thread::{set_tid_address, tid_address},
 };

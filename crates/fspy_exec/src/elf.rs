@@ -9,7 +9,7 @@
 use core::alloc::Allocator;
 
 use fspy_elf_loader::Elf;
-use fspy_nostd::{
+use fspy_os::{
     BorrowedFd, Result,
     fs::{AccessFlags, faccessat},
 };

@@ -1,0 +1,57 @@
+[package]
+name = "fspy_protocol"
+version = "0.0.0"
+edition = "2024"
+license.workspace = true
+publish = false
+readme.workspace = true
+exclude = ["/README.md"]
+
+[dependencies]
+bytemuck = { workspace = true, features = ["must_cast"] }
+fspy_ipc_str = { workspace = true, features = ["fspy_os"] }
+fspy_os = { workspace = true, features = ["alloc"] }
+fspy_shm = { workspace = true }
+ref-cast = { workspace = true }
+thiserror = { workspace = true }
+wincode = { workspace = true, features = ["derive"] }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(not(windows))'.dependencies]
+base64 = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+fspy_exec = { workspace = true }
+libc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+omnipath = { workspace = true }
+winapi = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+winapi = { workspace = true, features = ["winbase"] }
+
+# Scoped away from `target_os = "none"`, where `fspy_preload_linux` builds
+# this crate as an artifact dependency: Cargo unifies these dev-dependencies'
+# features into that build, and `std` features do not build there.
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+assert2 = { workspace = true }
+bstr = { workspace = true }
+ctor = { workspace = true }
+fspy_subprocess_test = { workspace = true }
+rustc-hash = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[package.metadata.cargo-shear]
+ignored = ["ctor"]

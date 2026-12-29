@@ -21,6 +21,7 @@ use std::{
 
 // Re-export display functions for convenience
 pub use display::{format_cache_status_inline, format_change};
+use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension as _};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -128,7 +129,10 @@ pub struct CacheEntryValue {
 
 #[derive(Debug)]
 pub struct ExecutionCache {
-    conn: Mutex<Connection>,
+    /// The database, opened by the first lookup or update (see [`Self::conn`]).
+    /// While it's open, Windows can't delete a folder that holds it, such as
+    /// `node_modules`, so tasks that don't use the cache must not open it.
+    conn: OnceCell<Mutex<Connection>>,
     /// The folder that holds the database and the output archives.
     dir: AbsolutePathBuf,
     remote_clients: RemoteClients,
@@ -698,7 +702,8 @@ impl ExecutionCache {
         Self::load_from_path_with_remote(path, false, TlsConfig::default)
     }
 
-    /// Load the cache at `path`. Its remote cache requests skip backoff
+    /// Load the cache at `path`, creating the folder. The database in it is
+    /// opened on first use. Remote cache requests skip backoff
     /// between retries if `no_backoff` is set, and verify certificates as the
     /// settings from `tls` configure. `tls` is called once, when the first
     /// remote cache client is created.
@@ -711,28 +716,8 @@ impl ExecutionCache {
         tracing::info!("Creating task cache directory at {}", path.as_path().display());
         std::fs::create_dir_all(path)?;
 
-        // Use file lock to prevent race conditions when multiple processes initialize the database
-        let lock_path = path.join("db_open.lock");
-        let lock_file = File::create(lock_path.as_path())?;
-        lock_file.lock()?;
-
-        let db_path = path.join("cache.db");
-        let conn = Connection::open(db_path.as_path())?;
-        enable_wal(&conn)?;
-        // The schema version is encoded in the directory name (see
-        // `cache_schema_dir_name`), so any database in this directory already has
-        // the current schema: there is nothing to migrate or version-check. Ensure
-        // the tables exist in a single round-trip. On an existing database the
-        // `IF NOT EXISTS` creates are near-free no-ops (a schema lookup, no write);
-        // on a fresh one they create the tables. This runs once per process (the
-        // cache is `OnceCell`-initialized).
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS cache_entries (key BLOB PRIMARY KEY, value BLOB);
-             CREATE TABLE IF NOT EXISTS task_fingerprints (key BLOB PRIMARY KEY, value BLOB);",
-        )?;
-        // Lock is released when lock_file is dropped
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: OnceCell::new(),
             dir: path.to_absolute_path_buf(),
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
@@ -745,6 +730,35 @@ impl ExecutionCache {
     /// and to save them.
     pub const fn fingerprint_reader(&self) -> &Arc<FingerprintReader> {
         &self.fingerprint_reader
+    }
+
+    /// The database connection, opened on first use.
+    fn conn(&self) -> anyhow::Result<&Mutex<Connection>> {
+        self.conn.get_or_try_init(|| {
+            // A task that ran before the first use may have deleted the folder.
+            std::fs::create_dir_all(&self.dir)?;
+
+            // Use file lock to prevent race conditions when multiple processes initialize the database
+            let lock_path = self.dir.join("db_open.lock");
+            let lock_file = File::create(lock_path.as_path())?;
+            lock_file.lock()?;
+
+            let db_path = self.dir.join("cache.db");
+            let conn = Connection::open(db_path.as_path())?;
+            enable_wal(&conn)?;
+            // The schema version is encoded in the directory name (see
+            // `cache_schema_dir_name`), so any database in this directory already has
+            // the current schema: there is nothing to migrate or version-check. Ensure
+            // the tables exist in a single round-trip. On an existing database the
+            // `IF NOT EXISTS` creates are near-free no-ops (a schema lookup, no write);
+            // on a fresh one they create the tables. This runs once per process.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cache_entries (key BLOB PRIMARY KEY, value BLOB);
+                 CREATE TABLE IF NOT EXISTS task_fingerprints (key BLOB PRIMARY KEY, value BLOB);",
+            )?;
+            // Lock is released when lock_file is dropped
+            Ok(Mutex::new(conn))
+        })
     }
 
     #[tracing::instrument]
@@ -1258,7 +1272,7 @@ impl ExecutionCache {
         key: &K,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let key_blob = serialize_cache(key)?;
-        let conn = self.conn.lock().await;
+        let conn = self.conn()?.lock().await;
         #[expect(
             clippy::disallowed_macros,
             reason = "SQL query string for rusqlite requires String"
@@ -1306,7 +1320,7 @@ impl ExecutionCache {
     ) -> anyhow::Result<()> {
         let key_blob = serialize_cache(key)?;
         let value_blob = serialize_cache(value)?;
-        let conn = self.conn.lock().await;
+        let conn = self.conn()?.lock().await;
         #[expect(clippy::disallowed_macros, reason = "SQL query string for rusqlite requires String")]
         let mut update_stmt = conn.prepare_cached(&format!(
             "INSERT INTO {table} (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2"
@@ -1343,7 +1357,7 @@ impl ExecutionCache {
         table: &str,
         out: &mut impl Write,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().await;
+        let conn = self.conn()?.lock().await;
         #[expect(
             clippy::disallowed_macros,
             reason = "SQL query string for rusqlite requires String"
@@ -1431,13 +1445,28 @@ mod tests {
         Connection::open(db.as_path()).unwrap()
     }
 
+    /// Loading the cache creates only its folder. The first use opens the
+    /// database, even if the folder was deleted in the meantime.
+    #[test]
+    fn database_is_opened_on_first_use() {
+        let (_tmp, base) = temp_dir();
+        let dir = base.join("cache");
+
+        let cache = ExecutionCache::load_from_path(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        std::fs::remove_dir(&dir).unwrap();
+        cache.conn().unwrap();
+        assert!(dir.join("cache.db").as_path().exists());
+    }
+
     /// Reopening the same cache directory keeps existing entries: the tables are
     /// created with `IF NOT EXISTS`, so a second open never wipes the database.
     #[test]
     fn reopening_preserves_existing_entries() {
         let (_tmp, dir) = temp_dir();
 
-        drop(ExecutionCache::load_from_path(&dir).unwrap());
+        ExecutionCache::load_from_path(&dir).unwrap().conn().unwrap();
         {
             let conn = open_raw(&dir.join("cache.db"));
             conn.execute("INSERT INTO cache_entries (key, value) VALUES (X'01', X'02')", ())
@@ -1445,7 +1474,7 @@ mod tests {
         }
 
         // Reopening must not recreate or clear the tables.
-        drop(ExecutionCache::load_from_path(&dir).unwrap());
+        ExecutionCache::load_from_path(&dir).unwrap().conn().unwrap();
 
         let count: u32 = open_raw(&dir.join("cache.db"))
             .query_one("SELECT COUNT(*) FROM cache_entries", (), |r| r.get(0))
@@ -1464,8 +1493,8 @@ mod tests {
         let dir_a = base.join("v13");
         let dir_b = base.join("v14");
 
-        drop(ExecutionCache::load_from_path(&dir_a).unwrap());
-        drop(ExecutionCache::load_from_path(&dir_b).unwrap());
+        ExecutionCache::load_from_path(&dir_a).unwrap().conn().unwrap();
+        ExecutionCache::load_from_path(&dir_b).unwrap().conn().unwrap();
 
         assert!(dir_a.join("cache.db").as_path().exists());
         assert!(dir_b.join("cache.db").as_path().exists());
@@ -1512,7 +1541,7 @@ mod tests {
         let (_tmp, dir) = temp_dir();
         let cache = ExecutionCache::load_from_path(&dir).unwrap();
         let (mode, sync): (Box<str>, _) = {
-            let conn = cache.conn.try_lock().unwrap();
+            let conn = cache.conn().unwrap().try_lock().unwrap();
             (
                 conn.query_one("PRAGMA journal_mode", (), |r| r.get(0)).unwrap(),
                 conn.query_one("PRAGMA synchronous", (), |r| r.get(0)).unwrap(),

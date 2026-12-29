@@ -1,6 +1,6 @@
 use std::slice;
 
-use fspy_shared::ipc::AccessMode;
+use fspy_protocol::access::AccessMode;
 use widestring::{U16CStr, U16Str};
 use winapi::{
     ctypes::c_long,
@@ -21,7 +21,7 @@ pub fn ck(b: BOOL) -> winsafe::SysResult<()> {
 }
 
 pub const fn ck_long(val: c_long) -> winsafe::SysResult<()> {
-    if 0 == NO_ERROR {
+    if val.cast_unsigned() == NO_ERROR {
         Ok(())
     } else {
         // SAFETY: creating an ERROR from the raw c_long value for the Windows error code
@@ -65,8 +65,9 @@ pub const fn access_mask_to_mode(desired_access: ACCESS_MASK) -> Option<AccessMo
     if desired_access & DELETE != 0 && desired_access & DATA_ACCESS == 0 {
         return None;
     }
-    let has_write = (desired_access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE)) != 0;
-    let has_read = (desired_access & (FILE_READ_DATA | GENERIC_READ)) != 0;
+    let has_write =
+        (desired_access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0;
+    let has_read = (desired_access & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL)) != 0;
     Some(if has_write {
         if has_read { AccessMode::ReadWrite } else { AccessMode::Write }
     } else {
@@ -77,8 +78,19 @@ pub const fn access_mask_to_mode(desired_access: ACCESS_MASK) -> Option<AccessMo
 #[cfg(test)]
 mod tests {
     #[test]
+    fn generic_all_reads_and_writes() {
+        use fspy_protocol::access::AccessMode;
+        use winapi::um::winnt::{GENERIC_ALL, SYNCHRONIZE};
+
+        use super::access_mask_to_mode;
+
+        assert_eq!(access_mask_to_mode(GENERIC_ALL), Some(AccessMode::ReadWrite));
+        assert_eq!(access_mask_to_mode(GENERIC_ALL | SYNCHRONIZE), Some(AccessMode::ReadWrite));
+    }
+
+    #[test]
     fn delete_only_opens_are_not_recorded() {
-        use fspy_shared::ipc::AccessMode;
+        use fspy_protocol::access::AccessMode;
         use winapi::um::winnt::{
             DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, GENERIC_READ,
             GENERIC_WRITE, SYNCHRONIZE,

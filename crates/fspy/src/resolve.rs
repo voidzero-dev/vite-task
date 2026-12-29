@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fspy_shared::ipc::{self, AccessSender, PathAccess};
+use fspy_protocol::access::{self, AccessSender, PathAccess};
 use which::sys::{RealSys, Sys};
 
 /// The variable `which` expands a leading `~` in a `PATH` entry from.
@@ -43,16 +43,17 @@ impl ProgramSearch<'_> {
         if let Ok(path) = std::path::absolute(path) {
             use std::os::unix::ffi::OsStrExt as _;
 
-            self.sender.send(&PathAccess::Read(ipc::Path::from_bytes(path.as_os_str().as_bytes())));
+            self.sender
+                .send(&PathAccess::Read(access::Path::from_bytes(path.as_os_str().as_bytes())));
         }
         #[cfg(windows)]
         if let Ok(path) = omnipath::windows::WinPathExt::to_verbatim(path) {
             use std::{alloc::Global, os::windows::ffi::OsStrExt as _};
 
             let wide = path.as_os_str().encode_wide().collect::<Vec<u16>>();
-            let path = fspy_shared::ipc::IpcStr::from_wide_in(&wide, Global)
+            let path = fspy_protocol::access::IpcStr::from_wide_in(&wide, Global)
                 .expect("the global allocator does not fail");
-            self.sender.send(&PathAccess::Read(ipc::Path::from_ipc_str(&path)));
+            self.sender.send(&PathAccess::Read(access::Path::from_ipc_str(&path)));
         }
     }
 }

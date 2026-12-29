@@ -1,10 +1,10 @@
-//! Windows shared memory backed by a sparse temporary file and identified by
-//! its path.
+//! The Windows implementation. A file has to be marked sparse before its length
+//! is set, or NTFS allocates disk space for all of it.
 
 #[cfg(test)]
 use std::{fs::File, io, os::windows::io::AsRawHandle as _};
 
-use fspy_nostd::{
+use fspy_os::{
     BorrowedHandle, OsCStr, Result, Thin,
     fs::{
         CreationDisposition, FileAccess, FileOptions, FileShare, set_end_of_file, set_posix_delete,
@@ -25,48 +25,46 @@ pub const ABOVE_CYGWIN_FIXED_LAYOUT: usize = 0x7000_0000_0000;
 
 const SHARE_ALL: FileShare = FileShare::READ.union(FileShare::WRITE).union(FileShare::DELETE);
 
-/// Opened shared memory that is not mapped yet.
+/// Shared memory that was created or opened, but isn't mapped by itself.
 ///
-/// [`map`](Self::map) can be called more than once; every call returns another
-/// view of the same bytes. Drop the handle once the mappings exist.
+/// Call [`map`](Self::map) to access the bytes. Mappings don't need the handle,
+/// so it can be dropped once they exist.
 pub struct ShmHandle {
-    file: fspy_nostd::OwnedHandle,
+    file: fspy_os::OwnedHandle,
     size: usize,
 }
 
-/// The mapped shared bytes.
+/// The bytes of the shared memory, mapped into this process for reading and
+/// writing.
 ///
-/// A `Mapping` keeps the bytes alive until it is dropped and cannot affect the
-/// shared memory's identifier.
+/// The bytes stay mapped until this is dropped, even after the [`ShmHandle`] is
+/// dropped and the file is removed. Synchronizing access to them is up to the
+/// caller.
 pub struct Mapping {
-    view: fspy_nostd::mm::MappingView,
+    view: fspy_os::mm::MappingView,
     len: usize,
 }
 
-/// Creates `size` bytes of zero-initialized shared memory backed by the file
-/// at `path`.
+/// Creates a file at `path` as `size` bytes of shared memory, all zero, and
+/// returns a handle to it.
 ///
-/// The file must not exist yet; the per-user `%TEMP%` ACL provides same-user
-/// gating when `path` sits in the temporary directory. The path is how other
-/// processes reach the shared memory, so the caller should supply an absolute
-/// path that keeps working across working-directory changes. Paths at or
-/// beyond the legacy `MAX_PATH` limit must already be in verbatim (`\\?\`)
-/// form: this crate passes paths to the OS unchanged.
+/// Nothing may exist at `path` yet. Other processes pass the same path to
+/// [`open`], so make it absolute if they may have another current directory.
+/// Paths go to Windows unchanged: one of `MAX_PATH` (260) characters or more
+/// has to start with `\\?\`, unless the process has long paths enabled.
 ///
-/// Returns an already opened [`ShmHandle`], so the creating process never has
-/// to look its own file up by path.
+/// The file gets its permissions from its directory. In the user's temporary
+/// directory, other users can't open it.
 ///
-/// Only pages that are actually written occupy memory or disk, so a large
-/// capacity is cheap.
+/// The file is sparse, so only the parts that are written take disk space.
 ///
-/// A `size` of zero is not rejected here: mapping the empty file fails with
-/// the OS's own error.
+/// A `size` of zero is accepted, but [`map`](ShmHandle::map) then fails.
 ///
 /// # Errors
 ///
-/// Returns the error reported while creating or sizing the shared memory.
-/// Creation fails on volumes without sparse-file support. A file created by
-/// the failing call is removed before it returns.
+/// Returns the error from creating the file or setting its size. Volumes
+/// without sparse files, such as FAT32, are not supported and fail here. If
+/// setting the size fails, the file is removed again.
 pub fn create(path: OsCStr<'_, Thin>, size: usize) -> Result<ShmHandle> {
     let file = open_file(
         path,
@@ -98,15 +96,15 @@ fn size_backing_file(file: BorrowedHandle<'_>, len: i64) -> Result<()> {
     set_end_of_file(file, len)
 }
 
-/// Opens the shared memory backed by the file at `path`.
+/// Opens the shared memory that [`create`] made at `path`, with its current
+/// contents.
 ///
-/// The file's size is read here but validated by [`map`](ShmHandle::map):
-/// mapping an empty or oversized file fails there with the OS's own error.
+/// This doesn't check that the file came from `create`.
 ///
 /// # Errors
 ///
-/// Returns the error reported while opening the file, which is the common
-/// case once the backing file has been removed.
+/// Returns the error from opening the file or reading its size. After
+/// [`remove`], that is [`Error::NOENT`](fspy_os::Error::NOENT).
 pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
     let file = open_file(
         path,
@@ -114,13 +112,12 @@ pub fn open(path: OsCStr<'_, Thin>) -> Result<ShmHandle> {
         CreationDisposition::OpenExisting,
         FileOptions::empty(),
     )?;
-    // If another process shrinks the file before `map`, mapping fails. If it
-    // resizes afterwards, nothing here touches the mapped pages. A concurrent
-    // resize cannot make a mapping access invalid memory.
+    // If another process shrinks the file before `map`, mapping fails. Once
+    // the file is mapped, Windows refuses to shrink it.
     //
     // A regular file's size is never negative.
     let size =
-        crate::file_size_to_len(fspy_nostd::fs::get_file_size(file.as_handle())?.cast_unsigned());
+        crate::file_size_to_len(fspy_os::fs::get_file_size(file.as_handle())?.cast_unsigned());
     Ok(ShmHandle { file, size })
 }
 
@@ -129,23 +126,20 @@ fn open_file(
     access: FileAccess,
     disposition: CreationDisposition,
     options: FileOptions,
-) -> Result<fspy_nostd::OwnedHandle> {
-    fspy_nostd::fs::create_file(path, access, SHARE_ALL, None, disposition, options, None)
+) -> Result<fspy_os::OwnedHandle> {
+    fspy_os::fs::create_file(path, access, SHARE_ALL, None, disposition, options, None)
 }
 
-/// Removes the shared memory at `path`.
+/// Removes the file at `path`, so that [`open`] fails from now on.
 ///
-/// Removal relies on POSIX delete semantics, which requires NTFS on Windows
-/// 10 1607 or newer: the name is unlinked immediately even while views of the
-/// backing file remain mapped.
+/// Existing [`ShmHandle`]s and [`Mapping`]s keep working in every process, and
+/// the memory is freed when the last of them is dropped.
 ///
-/// Removal is cleanup, not a stop signal: later opens fail, but existing
-/// [`ShmHandle`]s and [`Mapping`]s keep reading and writing. To stop them,
-/// store a flag in the shared bytes, as the fspy channel's close gate does.
+/// This needs NTFS and Windows 10 1809 or later.
 ///
 /// # Errors
 ///
-/// Returns the error reported while unlinking the path.
+/// Returns the error from removing the file.
 pub fn remove(path: OsCStr<'_, Thin>) -> Result<()> {
     // Opening the reparse point itself removes a link rather than its target.
     let file = open_file(
@@ -155,22 +149,28 @@ pub fn remove(path: OsCStr<'_, Thin>) -> Result<()> {
         FileOptions::OPEN_REPARSE_POINT,
     )?;
     // POSIX delete removes the name as soon as `file` closes below, while
-    // existing handles and mapped views keep working until they are dropped.
+    // existing handles keep working until they are dropped:
+    // https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex
+    // So do mapped views, which keep the file open:
+    // https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw
     set_posix_delete(file.as_handle())
 }
 
 impl ShmHandle {
-    /// Maps the shared bytes.
+    /// Maps the shared memory into this process.
+    ///
+    /// Each call makes another mapping of the same bytes.
     ///
     /// # Errors
     ///
-    /// Returns an error if the mapping cannot be established.
+    /// Returns the error from mapping the file. Mapping fails if the file is
+    /// empty or there is no room for it in the address space.
     pub fn map(&self) -> Result<Mapping> {
         let len = self.size;
         // Default security attributes create a non-inheritable mapping object.
         // Both maximum-size halves are zero, so Windows uses the current file
         // size and rejects an empty file with its own error.
-        let mapping = fspy_nostd::mm::create_file_mapping(
+        let mapping = fspy_os::mm::create_file_mapping(
             self.file.as_handle(),
             None,
             PageProtection::ReadWrite,
@@ -181,7 +181,7 @@ impl ShmHandle {
         // fixed address. The injected DLL maps it before msys-2.0.dll starts,
         // and a 4 GiB view placed by the system lands on Cygwin's shared
         // regions, so `sh.exe` dies with Win32 error 487 (vite-task#830).
-        let above_cygwin = fspy_nostd::mm::get_map_view_of_file3().and_then(|map_view_of_file3| {
+        let above_cygwin = fspy_os::mm::get_map_view_of_file3().and_then(|map_view_of_file3| {
             map_view_of_file3
                 .call(
                     mapping.as_handle(),
@@ -199,7 +199,7 @@ impl ShmHandle {
             // `/LARGEADDRESSAWARE`, rarely leaves room lower down either, but
             // letting the system choose costs nothing and keeps the old
             // behavior.
-            None => fspy_nostd::mm::map_view_of_file(
+            None => fspy_os::mm::map_view_of_file(
                 mapping.as_handle(),
                 MappingAccess::READ | MappingAccess::WRITE,
                 0,
@@ -214,24 +214,28 @@ impl ShmHandle {
 
 #[expect(clippy::len_without_is_empty, reason = "shared-memory mappings are always non-empty")]
 impl Mapping {
-    /// Returns the mapped length in bytes.
+    /// Returns the length in bytes, which is never zero. It is the size of the
+    /// file when it was created or opened.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
 
-    /// Returns a raw pointer to the first mapped byte.
+    /// Returns a pointer to the first byte.
+    ///
+    /// It is aligned to the page size and can be used to read and write
+    /// [`len`](Self::len) bytes until the mapping is dropped.
     #[must_use]
     pub const fn as_ptr(&self) -> *mut u8 {
         self.view.as_ptr()
     }
 
-    /// Returns the mapped bytes as a shared slice.
+    /// Returns the bytes as a slice.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that no process or thread mutates the mapping for
-    /// the lifetime of the returned slice.
+    /// No thread in any process may write to the bytes while the slice is
+    /// borrowed.
     #[must_use]
     pub const unsafe fn as_slice(&self) -> &[u8] {
         // SAFETY: The mapping is valid for its full length, which fits the

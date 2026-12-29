@@ -4,23 +4,21 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
+exclude = ["/INTERNAL_CRATES_README.md"]
 
 [dependencies]
 fspy_artifact = { workspace = true }
-fspy_shared = { workspace = true }
+fspy_protocol = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 which = { workspace = true, features = ["tracing"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-fspy_nostd = { workspace = true }
-
 [target.'cfg(unix)'.dependencies]
 bump-scope = { workspace = true, features = ["alloc"] }
 fspy_exec = { workspace = true }
-fspy_shared_unix = { workspace = true }
+fspy_os = { workspace = true }
 nix = { workspace = true, features = ["fs", "process", "socket", "feature"] }
 
 # The preload artifact deps live under `[dependencies]` — not
@@ -47,8 +45,7 @@ fspy_preload_macos = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 fspy_detours_sys = { workspace = true }
-fspy_nostd = { workspace = true }
-fspy_nostd_alloc = { workspace = true }
+fspy_os = { workspace = true, features = ["alloc"] }
 fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 omnipath = { workspace = true }
@@ -63,6 +60,7 @@ winapi = { workspace = true, features = ["synchapi"] }
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+elf = { workspace = true }
 linux-raw-sys = { workspace = true, features = ["errno", "general", "prctl", "ptrace"] }
 syscalls = { workspace = true }
 

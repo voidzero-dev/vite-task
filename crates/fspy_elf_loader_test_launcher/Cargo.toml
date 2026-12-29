@@ -9,8 +9,7 @@ rust-version.workspace = true
 
 [target.'cfg(target_os = "none")'.dependencies]
 fspy_elf_loader = { workspace = true }
-fspy_nostd = { workspace = true }
-fspy_nostd_alloc = { workspace = true }
+fspy_os = { workspace = true, features = ["alloc"] }
 syscalls = { workspace = true }
 
 [[bin]]

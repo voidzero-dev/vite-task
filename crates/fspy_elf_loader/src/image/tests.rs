@@ -3,7 +3,7 @@ use crate::headers::{EHDR_SIZE, MACHINE, PHDR_SIZE};
 
 #[test]
 fn zeroes_the_entire_last_file_page_and_anonymous_bss() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     // Exercise both direct writes and temporarily writable pages. The final
     // protections must match the ELF in either case.
     for (flags, protection) in
@@ -57,7 +57,7 @@ fn check_bss(page: usize, flags: u32, expected_protection: &str) {
 
 #[test]
 fn zeroes_spare_file_bytes_on_writable_segment_when_filesz_equals_memsz() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     let mut bytes = std::vec![0xa5; 2 * page];
     write_header(&mut bytes, 2, 0x200);
     load(&mut bytes, 0, 0, page, page, abi::PF_R | abi::PF_X, page);
@@ -77,7 +77,7 @@ fn zeroes_spare_file_bytes_on_writable_segment_when_filesz_equals_memsz() {
 
 #[test]
 fn does_not_dirty_readonly_or_exec_tail_when_filesz_equals_memsz() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     for flags in [abi::PF_R, abi::PF_R | abi::PF_X] {
         let mut bytes = std::vec![0xa5; 2 * page];
         write_header(&mut bytes, 2, 0x200);
@@ -97,7 +97,7 @@ fn does_not_dirty_readonly_or_exec_tail_when_filesz_equals_memsz() {
 
 #[test]
 fn unordered_shared_page_does_not_wipe_higher_segment() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     let mut bytes = std::vec![0xa5; 3 * page];
     write_header(&mut bytes, 3, 0x200);
     load(&mut bytes, 0, 0, page, page, abi::PF_R | abi::PF_X, page);
@@ -121,7 +121,7 @@ fn unordered_shared_page_does_not_wipe_higher_segment() {
 
 #[test]
 fn preserves_previous_load_when_bss_only_starts_mid_page() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     for memory_size in [0x180, page + 0x180] {
         let mut bytes = std::vec![0xa5; 3 * page];
         write_header(&mut bytes, 2, 0x200);
@@ -150,7 +150,7 @@ fn preserves_previous_load_when_bss_only_starts_mid_page() {
 
 #[test]
 fn maps_unordered_non_overlapping_loads() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     let mut bytes = std::vec![0; 3 * page];
     write_header(&mut bytes, 2, 0x200);
     // Higher vaddr first: Linux still loads in header order.
@@ -169,7 +169,7 @@ fn maps_unordered_non_overlapping_loads() {
 
 #[test]
 fn records_the_file_bytes_of_executable_segments_as_code() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     let mut bytes = std::vec![0; 3 * page];
     write_header(&mut bytes, 3, 0x200);
     // A writable segment above two executable ones, listed between them.
@@ -183,7 +183,7 @@ fn records_the_file_bytes_of_executable_segments_as_code() {
 
 #[test]
 fn accepts_page_congruent_segment_incongruent_with_large_p_align() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     let mut bytes = std::vec![0; 3 * page];
     write_header(&mut bytes, 2, 0x200);
     load(&mut bytes, 0, 0, page, page, abi::PF_R | abi::PF_X, page);
@@ -209,7 +209,7 @@ fn accepts_page_congruent_segment_incongruent_with_large_p_align() {
 #[test]
 #[should_panic(expected = "overlapping ELF segments")]
 fn rejects_overlapping_load_segments() {
-    let page = fspy_nostd::param::page_size();
+    let page = fspy_os::param::page_size();
     let mut bytes = std::vec![0xa5; 2 * page];
     write_header(&mut bytes, 2, 0x80);
     load(&mut bytes, 0, 0, 0x200, 0x200, abi::PF_R | abi::PF_X, page);
@@ -288,7 +288,7 @@ fn load(
 }
 
 fn map_bytes(bytes: &[u8]) -> Image {
-    File::new(open_bytes(bytes), std::alloc::Global).map(fspy_nostd::param::page_size())
+    File::new(open_bytes(bytes), std::alloc::Global).map(fspy_os::param::page_size())
 }
 
 fn open_bytes(bytes: &[u8]) -> OwnedFd {
@@ -296,5 +296,5 @@ fn open_bytes(bytes: &[u8]) -> OwnedFd {
     std::fs::write(file.path(), bytes).unwrap();
     let path = std::ffi::CString::new(file.path().as_os_str().as_encoded_bytes()).unwrap();
     let path = CStr::from_units_with_nul(path.as_bytes_with_nul()).unwrap();
-    fs::openat(fspy_nostd::CWD, path, fs::OFlags::RDONLY, fs::Mode::empty()).unwrap()
+    fs::openat(fspy_os::CWD, path, fs::OFlags::RDONLY, fs::Mode::empty()).unwrap()
 }

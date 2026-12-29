@@ -10,8 +10,8 @@
 
 use std::mem::MaybeUninit;
 
-use fspy_nostd::BorrowedFd;
-use fspy_shared::ipc::AccessMode;
+use fspy_os::BorrowedFd;
+use fspy_protocol::access::AccessMode;
 use libc::{c_char, c_int};
 
 use crate::{
@@ -44,22 +44,22 @@ const fn is_folder(result: c_int, stat: &MaybeUninit<libc::stat>) -> bool {
 ///
 /// # Safety
 ///
-/// `src` must point to a valid NUL-terminated string.
+/// `src` must be null or point to a valid NUL-terminated string.
 unsafe fn is_folder_at(src_dirfd: c_int, src: *const c_char, flags: u32) -> bool {
     let mut stat = MaybeUninit::uninit();
     let stat_flags = if flags & CLONE_NOFOLLOW == 0 { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    // SAFETY: src is a valid C string, and the struct is there to fill in.
+    // SAFETY: src is null, which fails the call, or a valid C string, and the struct is there to fill in.
     let result = unsafe { libc::fstatat(src_dirfd, src, stat.as_mut_ptr(), stat_flags) };
     is_folder(result, &stat)
 }
 
 intercept!(clonefile: unsafe extern "C" fn(src: *const c_char, dst: *const c_char, flags: u32) -> c_int);
 unsafe extern "C" fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int {
-    // SAFETY: src and dst are valid C string pointers provided by the caller of the interposed function
+    // SAFETY: src and dst are each null or a valid C string pointer provided by the caller of the interposed function
     unsafe {
         let (src_mode, dst_mode) = access_modes(is_folder_at(libc::AT_FDCWD, src, flags));
-        handle_open(fspy_nostd::CStr::from_ptr(src.cast()), src_mode);
-        handle_open(fspy_nostd::CStr::from_ptr(dst.cast()), dst_mode);
+        handle_open(fspy_os::CStr::try_from_ptr(src.cast()), src_mode);
+        handle_open(fspy_os::CStr::try_from_ptr(dst.cast()), dst_mode);
     }
     // SAFETY: calling the original libc clonefile() with the same arguments forwarded from the interposed function
     unsafe { clonefile::original()(src, dst, flags) }
@@ -73,7 +73,7 @@ unsafe extern "C" fn clonefileat(
     dst: *const c_char,
     flags: u32,
 ) -> c_int {
-    // SAFETY: each descriptor is -1 or a valid file descriptor, and src and dst are valid C strings, provided by the caller of the interposed function
+    // SAFETY: each descriptor is -1 or a valid file descriptor, and src and dst are each null or a valid C string, provided by the caller of the interposed function
     unsafe {
         let (src_mode, dst_mode) = access_modes(is_folder_at(src_dirfd, src, flags));
         handle_open(PathAt::borrow_raw(src_dirfd, src), src_mode);
@@ -94,7 +94,7 @@ unsafe extern "C" fn fclonefileat(
     // SAFETY: the struct is there to fill in; a bad descriptor fails the call.
     let result = unsafe { libc::fstat(srcfd, stat.as_mut_ptr()) };
     let (src_mode, dst_mode) = access_modes(is_folder(result, &stat));
-    // SAFETY: each descriptor is -1 or a valid file descriptor, and dst is a valid C string, provided by the caller of the interposed function
+    // SAFETY: each descriptor is -1 or a valid file descriptor, and dst is null or a valid C string, provided by the caller of the interposed function
     unsafe {
         handle_open(BorrowedFd::try_borrow_raw(srcfd), src_mode);
         handle_open(PathAt::borrow_raw(dst_dirfd, dst), dst_mode);
