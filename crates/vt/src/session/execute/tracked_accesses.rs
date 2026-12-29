@@ -5,13 +5,16 @@
 //! two configs are independent.
 #![cfg(fspy)]
 
-use std::mem::discriminant;
+use std::{fs, mem::discriminant};
 
 use fspy::{PathAccess, PathAccessIterable};
 use rustc_hash::FxHashSet;
 use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
 
-use super::{fingerprint::PathRead, ignored_paths::is_ignored_workspace_path};
+use super::{
+    fingerprint::PathRead,
+    ignored_paths::{IgnoredDirEntries, is_ignored_workspace_path},
+};
 use crate::collections::HashMap;
 
 /// Tracked file accesses from fspy, normalized to workspace-relative paths.
@@ -20,11 +23,9 @@ pub struct TrackedPathAccesses {
     /// Tracked path reads
     pub path_reads: HashMap<RelativePathBuf, PathRead>,
 
-    /// Tracked path writes
+    /// Tracked path writes, the new paths of renames among them, with the files
+    /// under a renamed folder in place of the folder
     pub path_writes: FxHashSet<RelativePathBuf>,
-
-    /// Tracked rename targets: the new paths of renamed files and folders
-    pub rename_targets: FxHashSet<RelativePathBuf>,
 
     /// Tracked mkdirs: the folders the task made, or tried to make
     pub mkdirs: FxHashSet<RelativePathBuf>,
@@ -39,6 +40,9 @@ impl TrackedPathAccesses {
     /// too.
     /// User-configured negatives are applied by the caller (see module docs).
     ///
+    /// Looks under `workspace_root` for the files in renamed folders, so it
+    /// must be called after the run.
+    ///
     /// # Panics
     ///
     /// Panics on Windows if `workspace_root` cannot be converted to a verbatim
@@ -49,7 +53,7 @@ impl TrackedPathAccesses {
         cache_root: Option<&RelativePath>,
     ) -> Self {
         // fspy reports verbatim paths on Windows.
-        let workspace_root =
+        let verbatim_root =
             workspace_root.to_verbatim().expect("workspace root has a verbatim path");
         // Programs access the same paths over and over. A repeated access
         // changes nothing, so it's skipped before its path is worked out.
@@ -66,7 +70,7 @@ impl TrackedPathAccesses {
             if !seen.insert((discriminant(&access), path)) {
                 continue;
             }
-            let Some(path) = tracked_workspace_path(&path.to_path(), &workspace_root, cache_root)
+            let Some(path) = tracked_workspace_path(&path.to_path(), &verbatim_root, cache_root)
             else {
                 continue;
             };
@@ -85,7 +89,7 @@ impl TrackedPathAccesses {
                     accesses.add_read(path).read_dir_entries = true;
                 }
                 PathAccess::RenameTarget(_) => {
-                    accesses.rename_targets.insert(path);
+                    accesses.add_target(path, workspace_root, cache_root);
                 }
                 PathAccess::Mkdir(_) => {
                     accesses.mkdirs.insert(path);
@@ -95,8 +99,63 @@ impl TrackedPathAccesses {
         accesses
     }
 
+    /// Adds the new path of a rename to the writes. A folder is put in place
+    /// without its files being opened, so it stands for writes of every file
+    /// (or symlink) under it; the folder itself and the folders in it don't
+    /// count as written. A write record on a folder is another thing: it was
+    /// only opened with write access, which writes nothing under it.
+    fn add_target(
+        &mut self,
+        target: RelativePathBuf,
+        workspace_root: &AbsolutePath,
+        cache_root: Option<&RelativePath>,
+    ) {
+        if fs::symlink_metadata(workspace_root.join(&target)).is_ok_and(|meta| meta.is_dir()) {
+            add_files_under(&target, workspace_root, cache_root, &mut self.path_writes);
+        } else {
+            self.path_writes.insert(target);
+        }
+    }
+
     fn add_read(&mut self, path: RelativePathBuf) -> &mut PathRead {
         self.path_reads.entry(path).or_insert(PathRead { read_dir_entries: false })
+    }
+}
+
+/// Adds every file (or symlink) under the folder `dir` to `files`. Built-in
+/// ignored paths (see [`super::ignored_paths`]) don't count, as in directory
+/// listing fingerprints. A symlink to a folder is a file here. Entries that
+/// can't be read or named are left out.
+fn add_files_under(
+    dir: &RelativePath,
+    workspace_root: &AbsolutePath,
+    cache_root: Option<&RelativePath>,
+    files: &mut FxHashSet<RelativePathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(workspace_root.join(dir)) else {
+        return;
+    };
+    let ignored = IgnoredDirEntries::for_dir(dir, cache_root);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if ignored.is_ignored(name) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let Ok(name) = RelativePathBuf::new(name) else {
+            continue;
+        };
+        let path = dir.join(name);
+        if file_type.is_dir() {
+            add_files_under(&path, workspace_root, cache_root, files);
+        } else {
+            files.insert(path);
+        }
     }
 }
 
@@ -207,6 +266,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn rel(path: &str) -> RelativePathBuf {
+        RelativePathBuf::new(path).unwrap()
+    }
+
+    /// The paths written by putting `target` in place, sorted, in a workspace
+    /// holding `files`.
+    fn writes_of_target(
+        files: &[&str],
+        target: &str,
+        cache_root: Option<&str>,
+    ) -> Vec<RelativePathBuf> {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = AbsolutePath::new(workspace.path()).unwrap();
+        for file in files {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        let mut accesses = TrackedPathAccesses::default();
+        accesses.add_target(rel(target), root, cache_root.map(rel).as_deref());
+        let mut writes: Vec<_> = accesses.path_writes.into_iter().collect();
+        writes.sort_unstable();
+        writes
+    }
+
+    #[test]
+    fn a_folder_put_in_place_writes_the_files_under_it() {
+        assert_eq!(
+            writes_of_target(&["deps/a.js", "deps/sub/b.js", "deps/.DS_Store"], "deps", None),
+            [rel("deps/a.js"), rel("deps/sub/b.js")]
+        );
+    }
+
+    #[test]
+    fn a_folder_put_in_place_does_not_write_built_in_ignored_files() {
+        let files = [
+            "renamed/node_modules/out.js",
+            "renamed/node_modules/.pnpm-workspace-state-v1.json",
+            "renamed/node_modules/.vite-temp/config.timestamp.mjs",
+            "renamed/cache/v24/cache.db",
+        ];
+        assert_eq!(
+            writes_of_target(&files, "renamed", Some("renamed/cache")),
+            [rel("renamed/node_modules/out.js")]
+        );
+    }
+
+    #[test]
+    fn a_file_put_in_place_is_written() {
+        assert_eq!(writes_of_target(&["a.js"], "a.js", None), [rel("a.js")]);
+        // One that is gone after the run was written too.
+        assert_eq!(writes_of_target(&[], "gone.js", None), [rel("gone.js")]);
     }
 
     #[test]

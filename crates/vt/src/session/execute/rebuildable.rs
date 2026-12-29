@@ -21,12 +21,10 @@
 //!
 //! The written paths are fspy's records before output exclusions and
 //! tool-reported `ignoreOutput` paths are applied: those decide what is
-//! archived, not what the task can rebuild. A rename target that is a folder
-//! after the run, like Vite's `deps` folder renamed into place, stands for
-//! writes of every file (and symlink) under it; the folder itself and the
-//! folders in it don't count as written. The archive takes those files like
-//! any written file. The rename's source, like Vite's `deps_temp_*` folder,
-//! isn't recorded, but a path that is gone after the run and that the task
+//! archived, not what the task can rebuild. The files under a folder renamed
+//! into place, like Vite's `deps` folder, are among them (see
+//! `tracked_accesses`). The rename's source, like Vite's `deps_temp_*` folder,
+//! plays no part, but a path that is gone after the run and that the task
 //! wrote in counts as written: the task made or removed it. It is
 //! fingerprinted as missing, which a later run must match either way, so this
 //! only tells it apart from a path the task looked for and didn't find. A
@@ -49,6 +47,10 @@ use super::{fingerprint::PathFingerprint, ignored_paths::IgnoredDirEntries};
 /// holding only what it can rebuild, relative to the workspace root.
 #[derive(Debug, Default)]
 pub struct Rebuildable {
+    /// May hold a folder, opened with write access. It stays without a stat:
+    /// nothing under it counts, folder entries are checked against the
+    /// rebuildable folders, and the archive skips folders, so only a read of
+    /// it has to tell (see [`Self::may_be_missing`]).
     written: FxHashSet<RelativePathBuf>,
     /// The folders the task made, or tried to make, inside the workspace.
     mkdirs: FxHashSet<RelativePathBuf>,
@@ -61,19 +63,10 @@ pub struct Rebuildable {
 }
 
 impl Rebuildable {
-    /// Takes the `written` paths and the `rename_targets` as written, with the
-    /// files under a renamed folder in place of the folder, by looking under
-    /// `workspace_root`, which must be done after the run, and the `mkdirs`.
-    /// No folder is rebuildable, and none of the `mkdirs` is an empty folder,
-    /// until [`Self::with_folders`] or [`Self::with_empty_folders`] finds them.
-    pub fn new(
-        written: FxHashSet<RelativePathBuf>,
-        rename_targets: FxHashSet<RelativePathBuf>,
-        mkdirs: FxHashSet<RelativePathBuf>,
-        workspace_root: &AbsolutePath,
-        cache_root: Option<&RelativePath>,
-    ) -> Self {
-        let written = files_written(written, rename_targets, workspace_root, cache_root);
+    /// Takes the `written` paths and the `mkdirs`. No folder is rebuildable,
+    /// and none of the `mkdirs` is an empty folder, until
+    /// [`Self::with_folders`] or [`Self::with_empty_folders`] finds them.
+    pub fn new(written: FxHashSet<RelativePathBuf>, mkdirs: FxHashSet<RelativePathBuf>) -> Self {
         let mut written_in = FxHashSet::default();
         for path in &written {
             let mut dir = path.parent();
@@ -129,8 +122,8 @@ impl Rebuildable {
         self
     }
 
-    /// The paths the task wrote or renamed a file to, and the files under the
-    /// folders it renamed.
+    /// The paths the task wrote, or moved or copied a file to, and the files
+    /// under the folders it moved or copied.
     pub const fn written(&self) -> &FxHashSet<RelativePathBuf> {
         &self.written
     }
@@ -184,66 +177,6 @@ impl Rebuildable {
     pub fn is_rebuildable_entry(&self, dir: &RelativePath, name: &str, is_dir: bool) -> bool {
         RelativePathBuf::new(name)
             .is_ok_and(|name| is_rebuildable(&dir.join(name), is_dir, &self.written, &self.folders))
-    }
-}
-
-/// The paths in `written`, the `rename_targets` that aren't folders under
-/// `workspace_root`, and every file (or symlink) under the rename targets that
-/// are, recursively. A symlink to a folder is a file here, as in [`holds`].
-/// Entries that can't be read or named are left out. A written path that is a
-/// folder, from opening it with write access, stays without a stat: nothing
-/// under it counts, folder entries are checked against the rebuildable
-/// folders, and the archive skips folders, so only a read of it has to tell
-/// (see [`Rebuildable::may_be_missing`]).
-fn files_written(
-    mut written: FxHashSet<RelativePathBuf>,
-    rename_targets: FxHashSet<RelativePathBuf>,
-    workspace_root: &AbsolutePath,
-    cache_root: Option<&RelativePath>,
-) -> FxHashSet<RelativePathBuf> {
-    for path in rename_targets {
-        if fs::symlink_metadata(workspace_root.join(&path)).is_ok_and(|meta| meta.is_dir()) {
-            add_files_under(&path, workspace_root, cache_root, &mut written);
-        } else {
-            written.insert(path);
-        }
-    }
-    written
-}
-
-/// Adds every file (or symlink) under the folder `dir` to `files`. Built-in
-/// ignored paths (see [`super::ignored_paths`]) don't count, as in directory
-/// listing fingerprints.
-fn add_files_under(
-    dir: &RelativePath,
-    workspace_root: &AbsolutePath,
-    cache_root: Option<&RelativePath>,
-    files: &mut FxHashSet<RelativePathBuf>,
-) {
-    let Ok(entries) = fs::read_dir(workspace_root.join(dir)) else {
-        return;
-    };
-    let ignored = IgnoredDirEntries::for_dir(dir, cache_root);
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if ignored.is_ignored(name) {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let Ok(name) = RelativePathBuf::new(name) else {
-            continue;
-        };
-        let path = dir.join(name);
-        if file_type.is_dir() {
-            add_files_under(&path, workspace_root, cache_root, files);
-        } else {
-            files.insert(path);
-        }
     }
 }
 
