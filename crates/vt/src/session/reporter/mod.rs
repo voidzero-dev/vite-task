@@ -29,6 +29,7 @@
 //! Additionally, [`plain::PlainReporter`] is a standalone [`LeafExecutionReporter`] for
 //! single-leaf synthetic executions (e.g., `execute_synthetic`).
 
+mod blocked_programs;
 mod grouped;
 mod interleaved;
 mod json;
@@ -48,13 +49,14 @@ use owo_colors::Style;
 pub use plain::PlainReporter;
 use retrying_writer::RetryingWriter;
 pub use summary_reporter::SummaryReporterBuilder;
+use vt_graph::display::TaskDisplay;
 use vt_path::AbsolutePath;
 use vt_plan::{ExecutionItemDisplay, LeafExecutionKind, execution_graph::ExecutionNodeIndex};
 use vt_str::Str;
 
 use super::{
     cache::format_cache_status_inline,
-    event::{CacheStatus, ExecutionError, LeafOutcome, RunKind},
+    event::{CacheStatus, LeafOutcome, RunKind, SpawnLeafOutcome},
 };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -321,11 +323,24 @@ fn format_error_message(message: &str) -> Str {
     )
 }
 
+/// What to print about a finished leaf execution: its error with the causes, or
+/// the programs it wasn't allowed to start if it failed. `task` is the task to
+/// name with those, if the output has several tasks to tell apart.
+fn format_failure(outcome: LeafOutcome, task: Option<&TaskDisplay>) -> Option<Str> {
+    if let LeafOutcome::Spawned {
+        outcome: SpawnLeafOutcome::Failed { blocked_programs, .. }, ..
+    } = &outcome
+    {
+        return blocked_programs::format_note(blocked_programs, task);
+    }
+    outcome.into_error().map(|error| vt_str::format!("{:#}", anyhow::Error::from(error)))
+}
+
 /// Write the trailing output for a leaf execution: optional extra content (e.g., grouped
-/// output block), error message, and a separating newline.
+/// output block), the [`format_failure`] message, and a separating newline.
 fn write_leaf_trailing_output(
     writer: &std::cell::RefCell<Box<dyn Write>>,
-    error: Option<ExecutionError>,
+    failure: Option<&str>,
     started: bool,
     extra: &[u8],
 ) {
@@ -333,9 +348,8 @@ fn write_leaf_trailing_output(
 
     buf.extend_from_slice(extra);
 
-    if let Some(error) = error {
-        let message = vt_str::format!("{:#}", anyhow::Error::from(error));
-        buf.extend_from_slice(format_error_message(&message).as_bytes());
+    if let Some(message) = failure {
+        buf.extend_from_slice(format_error_message(message).as_bytes());
     }
 
     if started {

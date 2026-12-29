@@ -109,6 +109,8 @@ impl TrackedPathAccesses {
                     }
                 }
                 PathAccess::Mkdir(path) => accesses.mkdirs.extend(tracked(path)),
+                // It touched no file.
+                PathAccess::BlockedExec(_) => {}
             }
         }
         accesses

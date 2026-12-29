@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-use fspy::{PathAccess, error::SpawnError};
+use fspy::{PathAccess, PathAccessIterable, error::SpawnError};
 use test_log::test;
 use test_utils::{assert_contains, command_for_fn, track};
 
@@ -125,6 +125,46 @@ async fn child_program() -> anyhow::Result<()> {
     .await?;
     assert_contains(&accesses, Path::new("/bin/zsh"), PathAccess::Read);
     assert_contains(&accesses, &dir.join("fallback"), PathAccess::Read);
+    assert_eq!(blocked_programs(&accesses), [Path::new("/bin/zsh"); 2]);
+    Ok(())
+}
+
+/// Every program whose exec was blocked, as recorded.
+fn blocked_programs(accesses: &PathAccessIterable) -> Vec<PathBuf> {
+    accesses
+        .iter()
+        .filter_map(|access| match access {
+            PathAccess::BlockedExec(program) => Some(program.to_path().to_path_buf()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The record names the program that would have run, by its absolute path.
+#[test(tokio::test)]
+async fn blocked_program_path() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path().canonicalize()?;
+    let script = dir.join("script");
+    fs::write(&script, "#!/bin/zsh\n")?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let program = signed_copy(&dir, "runtime", &[])?;
+
+    let accesses = track_fn!(dir.to_str().unwrap().to_owned(), |dir: String| {
+        for program in ["./script", "./program"] {
+            // `posix_spawn` with a directory to start in, then `execvp`.
+            let spawned = Command::new(program).current_dir(&dir).spawn();
+            std::env::set_current_dir(&dir).unwrap();
+            for error in [spawned.expect_err("it can't be tracked"), Command::new(program).exec()] {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+        // It fails by itself.
+        Command::new("/nonexistent").spawn().unwrap_err();
+    })
+    .await?;
+    let zsh = PathBuf::from("/bin/zsh");
+    assert_eq!(blocked_programs(&accesses), [zsh.clone(), zsh, program.clone(), program]);
     Ok(())
 }
 

@@ -16,7 +16,7 @@ It uses `DYLD_INSERT_LIBRARIES` to inject a shared library that intercepts file 
 
 macOS doesn't load injected libraries into the programs it ships. In place of `sh`, `bash` and common tools such as `ls`, `cp`, `grep`, `sed`, `find`, `xargs`, `tar` and `sha256sum` in `/bin`, `/usr/bin` and `/sbin`, `fspy` runs its own builds, which it can track: [Oils](https://github.com/wan9chi/oils-for-unix-build) for the shells, and [darwin-utils](https://github.com/wan9chi/darwin-utils), built from Apple's sources, for the tools, which `DARWIN_UTILS_TOOLS` in `fspy_protocol` lists. Homebrew's builds of these tools are tracked.
 
-Any other program that macOS doesn't load injected libraries into fails to start, so that no access goes unrecorded. `Command::spawn` returns `SpawnError::NotInjectable`. In a tracked process, the exec or `posix_spawn` fails with `EACCES`, the run goes on, and `Tracker::finish` returns its accesses as usual. These programs are:
+Any other program that macOS doesn't load injected libraries into fails to start, so that no access goes unrecorded. `Command::spawn` returns `SpawnError::NotInjectable`. In a tracked process, the exec or `posix_spawn` fails with `EACCES`, the run goes on, and `Tracker::finish` returns its accesses as usual, with a `PathAccess::BlockedExec` record that names the program. These programs are:
 
 - The others that come with macOS, such as `zsh`, `git` or `make`.
 - Programs signed to refuse injected libraries: with the hardened runtime but without both the `com.apple.security.cs.allow-dyld-environment-variables` and the `com.apple.security.cs.disable-library-validation` entitlements, such as `go`, or with the `library` or `restrict` signing option.

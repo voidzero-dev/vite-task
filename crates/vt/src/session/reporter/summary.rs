@@ -22,7 +22,7 @@ use vt_casefold::EnvName;
 use vt_path::{AbsolutePath, RelativePath};
 use vt_str::Str;
 
-use super::{CACHE_MISS_STYLE, COMMAND_STYLE, ColorizeExt};
+use super::{CACHE_MISS_STYLE, COMMAND_STYLE, ColorizeExt, blocked_programs};
 use crate::session::{
     cache::{
         BaselineDetails, BaselineOutputs, BaselinePath, CacheHitSource, CacheMiss, Change,
@@ -62,6 +62,10 @@ pub struct TaskSummary {
     pub cwd: Str,
     /// Combined cache status and execution outcome.
     pub result: TaskResult,
+    /// The programs the task wasn't allowed to start, because their file
+    /// accesses can't be tracked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_programs: Vec<Str>,
 }
 
 /// The complete result of a task execution.
@@ -389,7 +393,7 @@ impl LeafSummaryOutcome {
                     LiveSpawnCacheStatus::Disabled => SpawnedCacheStatus::Disabled,
                 };
                 let (saved_outcome, upload_error) = match outcome {
-                    SpawnLeafOutcome::Success { cache_update } => {
+                    SpawnLeafOutcome::Success { cache_update, .. } => {
                         let upload_error = match cache_update {
                             CacheUpdateOutcome::Updated { upload_error } => {
                                 Some(Arc::clone(upload_error))
@@ -405,7 +409,7 @@ impl LeafSummaryOutcome {
                             upload_error,
                         )
                     }
-                    SpawnLeafOutcome::Failed { exit_code } => {
+                    SpawnLeafOutcome::Failed { exit_code, .. } => {
                         (SpawnOutcome::Failed { exit_code: *exit_code }, None)
                     }
                     SpawnLeafOutcome::SpawnError(err) => {
@@ -915,6 +919,12 @@ pub fn format_full_summary(summary: &LastRunSummary, run_kind: RunKind) -> Vec<u
             }
         }
 
+        if let Some(line) =
+            blocked_programs::format_detail(&task.blocked_programs, task.result.is_success())
+        {
+            let _ = writeln!(buf, "      {}", line.style(Style::new().bright_black()));
+        }
+
         if let Some(error) = task.result.upload_error() {
             let style = Style::new().yellow();
             write_error_lines(
@@ -1062,10 +1072,15 @@ fn count_noun(count: usize, singular: &str, plural: &str) -> Str {
     vt_str::format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
-/// Write each cause on its own line, below a task detail line.
+/// Write each cause on its own line, below a task detail line. The other lines
+/// of a cause that has several are aligned under its first.
 fn write_causes(buf: &mut Vec<u8>, causes: &[Str], style: Style) {
     for cause in causes {
-        let _ = writeln!(buf, "        {}", vt_str::format!("↳ {cause}").style(style));
+        let mut marker = '↳';
+        for line in cause.as_str().lines() {
+            let _ = writeln!(buf, "        {}", vt_str::format!("{marker} {line}").style(style));
+            marker = ' ';
+        }
     }
 }
 
@@ -1264,6 +1279,7 @@ mod tests {
 
     fn upload_failed_task(task_name: &str, error: SavedError) -> TaskSummary {
         TaskSummary {
+            blocked_programs: Vec::new(),
             package_name: Str::from("pkg"),
             task_name: Str::from(task_name),
             command: Str::from("build"),
@@ -1283,6 +1299,7 @@ mod tests {
 
     fn cache_hit_task(task_name: &str, source: CacheHitSource) -> TaskSummary {
         TaskSummary {
+            blocked_programs: Vec::new(),
             package_name: Str::from("pkg"),
             task_name: Str::from(task_name),
             command: Str::from("build"),
@@ -1293,6 +1310,7 @@ mod tests {
 
     fn cache_miss_task(task_name: &str) -> TaskSummary {
         TaskSummary {
+            blocked_programs: Vec::new(),
             package_name: Str::from("pkg"),
             task_name: Str::from(task_name),
             command: Str::from("build"),
@@ -1306,6 +1324,7 @@ mod tests {
 
     fn cache_disabled_task(task_name: &str) -> TaskSummary {
         TaskSummary {
+            blocked_programs: Vec::new(),
             package_name: Str::from("pkg"),
             task_name: Str::from(task_name),
             command: Str::from("build"),
@@ -1678,6 +1697,7 @@ mod tests {
                 cache_miss_task("updated-ok"),
                 upload_failed_task("updated-upload-err", saved_error("unauthorized", &[])),
                 TaskSummary {
+                    blocked_programs: Vec::new(),
                     package_name: Str::from("pkg"),
                     task_name: Str::from("ipc-err"),
                     command: Str::from("build"),
@@ -1693,6 +1713,7 @@ mod tests {
                     },
                 },
                 TaskSummary {
+                    blocked_programs: Vec::new(),
                     package_name: Str::from("pkg"),
                     task_name: Str::from("update-fail"),
                     command: Str::from("build"),
@@ -1706,6 +1727,7 @@ mod tests {
                     },
                 },
                 TaskSummary {
+                    blocked_programs: Vec::new(),
                     package_name: Str::from("pkg"),
                     task_name: Str::from("dry"),
                     command: Str::from("build"),
@@ -1788,6 +1810,7 @@ mod tests {
         let updated = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
             cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
             outcome: SpawnLeafOutcome::Success {
+                blocked_programs: Vec::new(),
                 cache_update: CacheUpdateOutcome::Updated {
                     upload_error: Arc::new(OnceLock::new()),
                 },
@@ -1809,6 +1832,7 @@ mod tests {
         let cache_disabled = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
             cache_status: LiveSpawnCacheStatus::Disabled,
             outcome: SpawnLeafOutcome::Success {
+                blocked_programs: Vec::new(),
                 cache_update: CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::CacheDisabled),
             },
         });
@@ -1828,6 +1852,7 @@ mod tests {
         let update_failed = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
             cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
             outcome: SpawnLeafOutcome::Success {
+                blocked_programs: Vec::new(),
                 cache_update: CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(
                     anyhow::anyhow!("hash failed"),
                 )),
@@ -1849,7 +1874,10 @@ mod tests {
 
         let exited_non_zero = LeafSummaryOutcome::from_leaf_outcome(&LeafOutcome::Spawned {
             cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
-            outcome: SpawnLeafOutcome::Failed { exit_code: NonZeroI32::new(2).unwrap() },
+            outcome: SpawnLeafOutcome::Failed {
+                exit_code: NonZeroI32::new(2).unwrap(),
+                blocked_programs: Vec::new(),
+            },
         });
         assert!(matches!(
             exited_non_zero,
@@ -1905,6 +1933,7 @@ mod tests {
     #[test]
     fn full_summary_formats_not_updated_reasons_and_update_error() {
         let not_updated = |task_name: &str, reason: SavedCacheNotUpdatedReason| TaskSummary {
+            blocked_programs: Vec::new(),
             package_name: Str::from("pkg"),
             task_name: Str::from(task_name),
             command: Str::from("build"),
@@ -1933,6 +1962,7 @@ mod tests {
                 )),
             ),
             TaskSummary {
+                blocked_programs: Vec::new(),
                 package_name: Str::from("pkg"),
                 task_name: Str::from("update-fail"),
                 command: Str::from("build"),
@@ -1983,6 +2013,7 @@ mod tests {
             },
         );
         let summary = full_summary(vec![TaskSummary {
+            blocked_programs: Vec::new(),
             package_name: Str::from("pkg"),
             task_name: Str::from("build"),
             command: Str::from("esbuild"),
@@ -2016,6 +2047,7 @@ mod tests {
             },
         );
         let summary = full_summary(vec![TaskSummary {
+            blocked_programs: Vec::new(),
             package_name: Str::from("pkg"),
             task_name: Str::from("build"),
             command: Str::from("gpg"),

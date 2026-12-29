@@ -68,16 +68,16 @@ impl Tracker {
     }
 }
 
-/// The path accesses a tracked run recorded, returned by
-/// [`Tracker::finish`].
+/// The path accesses a tracked run recorded, and the execs fspy blocked,
+/// returned by [`Tracker::finish`].
 pub struct PathAccessIterable {
     reader: AccessReader,
 }
 
 impl PathAccessIterable {
-    /// Iterates over the path accesses in the order they were made.
+    /// Iterates over the records in the order they were made.
     ///
-    /// Accesses made at the same time by different threads or processes
+    /// Records made at the same time by different threads or processes
     /// appear in an unspecified order relative to each other.
     pub fn iter(&self) -> impl Iterator<Item = PathAccess<'_>> {
         self.reader.iter()

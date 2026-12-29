@@ -66,10 +66,10 @@ overrides:
   # exercise the real vite-task-client integration. The global `vite: catalog:`
   # override above routes vite to the Vite+ toolchain fork, which does not carry
   # the integration — so scope vite-task-tools' `vite` to a real upstream build.
-  vite-task-tools>vite: 8.3.2
+  vite-task-tools>vite: 8.4.6
   # Astro 7 needs upstream Vite 8, which the global override above would
   # replace with the Vite+ fork.
-  astro>vite: 8.3.2
+  astro>vite: 8.4.6
 peerDependencyRules:
   allowAny:
     - vite

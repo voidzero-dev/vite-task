@@ -233,3 +233,40 @@ steps = [
     ],
   ], comment = "cache miss: the declared APP_LABEL changed" },
 ]
+
+[[e2e]]
+name = "vite_build_tolerates_blocked_ps"
+cfg = 'target_os = "macos"'
+comment = """
+`vite build` runs `/bin/ps` to read its own start time for the lock that keeps two builds of a project apart, and goes on without it when that fails. `ps` can't be tracked, so it fails to start, but the build succeeds and is cached. Only the detailed summary mentions `ps`.
+"""
+ignore = true
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "--cache",
+    "build",
+  ], comment = "`ps` fails to start, and the build succeeds" },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "names `ps`" },
+  { argv = [
+    "vtt",
+    "rm",
+    "dist/assets/main.js",
+  ], comment = "remove an output" },
+  { argv = [
+    "vt",
+    "run",
+    "--cache",
+    "build",
+  ], comment = "cache hit" },
+  { argv = [
+    "vtt",
+    "stat-file",
+    "dist/assets/main.js",
+  ], comment = "restored from the cache" },
+]

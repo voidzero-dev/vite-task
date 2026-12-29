@@ -8,7 +8,7 @@ use vt_plan::{ExecutionItemDisplay, LeafExecutionKind};
 use super::{
     ColorSupport, ExitStatus, GraphExecutionReporter, GraphExecutionReporterBuilder,
     LeafExecutionReporter, LeafPath, PipeWriters, RetryingWriter, StdioConfig, StdioSuggestion,
-    format_command_with_cache_status, format_task_label, maybe_strip_writer,
+    format_command_with_cache_status, format_failure, format_task_label, maybe_strip_writer,
     write_leaf_trailing_output,
 };
 use crate::session::event::{CacheStatus, LeafOutcome, RunKind};
@@ -21,6 +21,8 @@ pub struct LabeledReporterBuilder {
     workspace_path: Arc<AbsolutePath>,
     writer: Box<dyn Write>,
     color_support: ColorSupport,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl LabeledReporterBuilder {
@@ -31,8 +33,9 @@ impl LabeledReporterBuilder {
         workspace_path: Arc<AbsolutePath>,
         writer: Box<dyn Write>,
         color_support: ColorSupport,
+        several_tasks: bool,
     ) -> Self {
-        Self { workspace_path, writer, color_support }
+        Self { workspace_path, writer, color_support, several_tasks }
     }
 }
 
@@ -42,6 +45,7 @@ impl GraphExecutionReporterBuilder for LabeledReporterBuilder {
             writer: Rc::new(RefCell::new(self.writer)),
             workspace_path: self.workspace_path,
             color_support: self.color_support,
+            several_tasks: self.several_tasks,
         })
     }
 }
@@ -50,6 +54,8 @@ struct LabeledGraphReporter {
     writer: Rc<RefCell<Box<dyn Write>>>,
     workspace_path: Arc<AbsolutePath>,
     color_support: ColorSupport,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl GraphExecutionReporter for LabeledGraphReporter {
@@ -65,6 +71,7 @@ impl GraphExecutionReporter for LabeledGraphReporter {
             workspace_path: Arc::clone(&self.workspace_path),
             started: false,
             color_support: self.color_support,
+            several_tasks: self.several_tasks,
         })
     }
 
@@ -81,6 +88,8 @@ struct LabeledLeafReporter {
     workspace_path: Arc<AbsolutePath>,
     started: bool,
     color_support: ColorSupport,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl LeafExecutionReporter for LabeledLeafReporter {
@@ -124,8 +133,9 @@ impl LeafExecutionReporter for LabeledLeafReporter {
     }
 
     fn finish(self: Box<Self>, outcome: LeafOutcome) {
-        let error = outcome.into_error();
-        write_leaf_trailing_output(&self.writer, error, self.started, &[]);
+        let task = self.several_tasks.then_some(&self.display.task_display);
+        let failure = format_failure(outcome, task);
+        write_leaf_trailing_output(&self.writer, failure.as_deref(), self.started, &[]);
     }
 }
 
@@ -158,6 +168,7 @@ mod tests {
             test_path(),
             Box::new(std::io::sink()),
             ColorSupport::uniform(false),
+            false,
         ));
         let mut reporter = builder.build();
         let mut leaf =

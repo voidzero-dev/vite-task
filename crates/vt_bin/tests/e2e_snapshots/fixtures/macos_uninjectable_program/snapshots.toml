@@ -13,6 +13,11 @@ steps = [
   { argv = [
     "vt",
     "run",
+    "--last-details",
+  ], comment = "names `zsh`" },
+  { argv = [
+    "vt",
+    "run",
     "child",
   ], comment = "cache hit" },
   { argv = [
@@ -34,7 +39,71 @@ cfg = 'target_os = "macos"'
 comment = """
 A task whose command is a program that can't be tracked fails and says why.
 """
-steps = [{ argv = ["vt", "run", "direct"], comment = "`zsh` is not started" }]
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "direct",
+  ], comment = "`zsh` is not started" },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "says why too" },
+]
+
+[[e2e]]
+name = "child_program_fails_the_task"
+cfg = 'target_os = "macos"'
+comment = """
+When a task fails after a program it started couldn't be tracked, a note under its output names the program and says what to do.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "fails-alone",
+  ], comment = "`make` fails to start" },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "names `make`" },
+]
+
+[[e2e]]
+name = "several_blocked_programs"
+cfg = 'target_os = "macos"'
+comment = """
+The note names each program once, and at most three.
+"""
+steps = [{ argv = ["vt", "run", "fails-many"], comment = "`zsh` was started twice" }]
+
+[[e2e]]
+name = "blocked_program_among_several_tasks"
+cfg = 'target_os = "macos"'
+comment = """
+When the run has several tasks, the note names the task. `child` had a program blocked too, but succeeded.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "fails",
+  ], comment = "interleaved output" },
+  { argv = [
+    "vt",
+    "run",
+    "--log=labeled",
+    "fails",
+  ], comment = "labeled output" },
+  { argv = [
+    "vt",
+    "run",
+    "--log=grouped",
+    "fails",
+  ], comment = "grouped output" },
+]
 
 [[e2e]]
 name = "manual_input_and_output_run_untracked"
@@ -54,3 +123,11 @@ steps = [
     "manual",
   ], comment = "cache hit" },
 ]
+
+[[e2e]]
+name = "killed_task_gets_no_note"
+cfg = 'target_os = "macos"'
+comment = """
+`killed` had a program blocked, but it failed because `exits-1` did, so no note is printed.
+"""
+steps = [{ argv = ["vt", "run", "one-fails"], comment = "`exits-1` fails while `killed` runs" }]

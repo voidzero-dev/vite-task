@@ -55,6 +55,9 @@ impl AccessCollector {
             PathAccess::ReadWrite(path) => relative(path).map(|path| format!("{path}: ReadWrite")),
             PathAccess::ReadDir(path) => relative(path).map(|path| format!("{path}: ReadDir")),
             PathAccess::Mkdir(path) => relative(path).map(|path| format!("{path}: Mkdir")),
+            PathAccess::BlockedExec(path) => {
+                relative(path).map(|path| format!("{path}: BlockedExec"))
+            }
         };
         self.accesses.extend(line);
     }
