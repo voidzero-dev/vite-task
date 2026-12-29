@@ -8,8 +8,9 @@ use core::{
 
 use fspy_os::{BorrowedHandle, Error, Fat, Result, WideCStr, current_process};
 use ntapi::{
-    ntobapi::NtCreateSymbolicLinkObject,
+    ntobapi::{NtClose, NtCreateSymbolicLinkObject},
     ntrtl::{RtlDosPathNameToNtPathName_U_WithStatus, RtlFreeUnicodeString, RtlNtStatusToDosError},
+    ntseapi::{NtOpenProcessToken, NtQueryInformationToken},
 };
 use winapi::{
     shared::{
@@ -18,12 +19,12 @@ use winapi::{
             HANDLE, InitializeObjectAttributes, NT_SUCCESS, NTSTATUS, OBJ_CASE_INSENSITIVE,
             OBJECT_ATTRIBUTES, UNICODE_STRING,
         },
-        winerror::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME},
+        winerror::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME, ERROR_NOT_SUPPORTED},
     },
     um::{
         handleapi::DuplicateHandle,
         processthreadsapi::GetProcessId,
-        winnt::{DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS},
+        winnt::{DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, TOKEN_QUERY, TokenIsAppContainer},
     },
 };
 
@@ -51,11 +52,14 @@ pub struct DllImportName {
 
 impl DllImportName {
     /// The name by which `process`, which must still be suspended, can import
-    /// the DLL at the absolute path `dll_path`. Call it once per process.
+    /// the DLL at the absolute path `dll_path`, which has to be verbatim if it's
+    /// long (see [`to_verbatim_if_long`](super::to_verbatim_if_long)). Call it
+    /// once per process.
     ///
     /// # Errors
     ///
-    /// Returns an error if the path needs an alias and Windows can't create it.
+    /// Returns an error if the path needs an alias and Windows can't create it,
+    /// or `process` is in an `AppContainer`.
     pub fn new_in<A: Allocator>(
         dll_path: &IpcStr,
         process: BorrowedHandle<'_>,
@@ -66,6 +70,12 @@ impl DllImportName {
             .ok_or_else(|| Error::from_raw_os_error(ERROR_INVALID_NAME))?;
         if let Some(name) = Self::direct(dll_path.as_units()) {
             return Ok(name);
+        }
+
+        // An AppContainer limits which of the user's objects a process can open.
+        // The link may not be one of them, and then the process wouldn't start.
+        if is_in_app_container(process)? {
+            return Err(Error::from_raw_os_error(ERROR_NOT_SUPPORTED));
         }
 
         // SAFETY: `process` is an open handle.
@@ -85,11 +95,12 @@ impl DllImportName {
         Ok(Self { buf: name.buf })
     }
 
-    /// The path itself, if it means the same in every code page and is short
-    /// enough for programs that don't support long paths.
+    /// The path itself, if it means the same in every code page and is a plain
+    /// one that's short enough for programs that don't support long paths.
     fn direct(dll_path: &[u16]) -> Option<Self> {
         let mut buf = [0; MAX_PATH];
-        if dll_path.len() >= buf.len() {
+        let verbatim_prefix = br"\\?\".map(u16::from);
+        if dll_path.len() >= buf.len() || dll_path.starts_with(&verbatim_prefix) {
             return None;
         }
         for (byte, &unit) in buf.iter_mut().zip(dll_path) {
@@ -177,6 +188,30 @@ fn create_link(name: &[u16], target: &mut UNICODE_STRING) -> Result<HANDLE> {
     Ok(link)
 }
 
+fn is_in_app_container(process: BorrowedHandle<'_>) -> Result<bool> {
+    let mut token = null_mut();
+    // SAFETY: `process` is an open handle, and `token` is writable.
+    nt_result(unsafe {
+        NtOpenProcessToken(process.as_raw_handle().cast(), TOKEN_QUERY, &raw mut token)
+    })?;
+    let mut is_app_container = 0_u32;
+    let mut len = 0;
+    // SAFETY: `token` is an open handle, and the outputs are writable. This class
+    // returns a `DWORD`, which has 4 bytes.
+    let result = nt_result(unsafe {
+        NtQueryInformationToken(
+            token,
+            TokenIsAppContainer,
+            (&raw mut is_app_container).cast(),
+            4,
+            &raw mut len,
+        )
+    });
+    // SAFETY: this function owns `token`, and nothing uses it from here.
+    unsafe { NtClose(token) };
+    result.map(|()| is_app_container != 0)
+}
+
 fn nt_result(status: NTSTATUS) -> Result<()> {
     if NT_SUCCESS(status) {
         return Ok(());
@@ -215,13 +250,40 @@ mod tests {
         alloc::Global,
         ffi::OsStr,
         fs, io,
-        os::windows::{io::AsRawHandle as _, process::CommandExt as _},
+        os::windows::{
+            ffi::OsStrExt as _,
+            io::{AsRawHandle as _, RawHandle},
+            process::CommandExt as _,
+        },
+        path::Path,
         process::{Child, Command},
+        ptr::null,
     };
 
-    use winapi::{shared::winerror::ERROR_ALREADY_EXISTS, um::winbase::CREATE_SUSPENDED};
+    use winapi::{
+        shared::winerror::ERROR_ALREADY_EXISTS,
+        um::{
+            handleapi::CloseHandle,
+            processthreadsapi::{
+                CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+                PROCESS_INFORMATION, TerminateProcess, UpdateProcThreadAttribute,
+            },
+            securitybaseapi::FreeSid,
+            userenv::{CreateAppContainerProfile, DeleteAppContainerProfile},
+            winbase::{CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOEXW},
+            winnt::SECURITY_CAPABILITIES,
+        },
+    };
 
     use super::*;
+    use crate::windows::to_verbatim_if_long;
+
+    fn name_of(dll_path: &OsStr, process: RawHandle) -> Result<String> {
+        // SAFETY: the tests keep the handle open.
+        let process = unsafe { BorrowedHandle::borrow_raw(process) };
+        DllImportName::new_in(&Box::<IpcStr>::from(dll_path), process, Global)
+            .map(|name| name.as_c_str().to_str().unwrap().to_owned())
+    }
 
     struct Suspended(Child);
 
@@ -231,10 +293,7 @@ mod tests {
         }
 
         fn name_of(&self, dll_path: &OsStr) -> Result<String> {
-            // SAFETY: the child's handle stays open as long as `self`.
-            let process = unsafe { BorrowedHandle::borrow_raw(self.0.as_raw_handle()) };
-            DllImportName::new_in(&Box::<IpcStr>::from(dll_path), process, Global)
-                .map(|name| name.as_c_str().to_str().unwrap().to_owned())
+            name_of(dll_path, self.0.as_raw_handle())
         }
     }
 
@@ -263,6 +322,7 @@ mod tests {
             fs::write(&path, dir.as_os_str().as_encoded_bytes()).unwrap();
 
             let child = Suspended::new();
+            let path = to_verbatim_if_long(path).unwrap();
             let name = child.name_of(path.as_os_str()).unwrap();
             assert_eq!(name, format!(r"\\.\fspy-{}.dll", child.0.id()));
             assert_eq!(fs::read(&name).unwrap(), dir.as_os_str().as_encoded_bytes());
@@ -274,5 +334,101 @@ mod tests {
             drop(child);
             assert_eq!(fs::read(&name).unwrap_err().kind(), io::ErrorKind::NotFound);
         }
+    }
+    #[test]
+    fn process_in_an_app_container_gets_no_alias() {
+        // From `WinBase.h`; winapi doesn't define it.
+        const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+
+        fn wide(str: impl AsRef<OsStr>) -> Vec<u16> {
+            str.as_ref().encode_wide().chain([0]).collect()
+        }
+
+        let container = wide(format!("fspy-test-{}", std::process::id()));
+        let system_root = std::env::var_os("SystemRoot").unwrap();
+        let program = wide(Path::new(&system_root).join(r"System32\cmd.exe").as_os_str());
+        let mut sid = null_mut();
+        // SAFETY: the strings are NUL-terminated, there are no capabilities, and
+        // `sid` is writable.
+        let created = unsafe {
+            CreateAppContainerProfile(
+                container.as_ptr(),
+                container.as_ptr(),
+                container.as_ptr(),
+                null_mut(),
+                0,
+                &raw mut sid,
+            )
+        };
+        assert_eq!(created, 0, "{created:#x}");
+
+        let mut capabilities = SECURITY_CAPABILITIES {
+            AppContainerSid: sid,
+            Capabilities: null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        let mut attributes_size = 0;
+        // SAFETY: a null list asks for the size a list of one attribute takes.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut attributes_size) };
+        let mut attributes = vec![0_u64; attributes_size.div_ceil(size_of::<u64>())];
+        // SAFETY: these structs can be all zeros.
+        let (mut startup, mut process) = unsafe {
+            (std::mem::zeroed::<STARTUPINFOEXW>(), std::mem::zeroed::<PROCESS_INFORMATION>())
+        };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>().try_into().unwrap();
+        startup.lpAttributeList = attributes.as_mut_ptr().cast();
+        // SAFETY: the list has the size asked for, and it and the capabilities
+        // outlive the call that creates the process.
+        let started = unsafe {
+            InitializeProcThreadAttributeList(
+                startup.lpAttributeList,
+                1,
+                0,
+                &raw mut attributes_size,
+            ) != 0
+                && UpdateProcThreadAttribute(
+                    startup.lpAttributeList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (&raw mut capabilities).cast(),
+                    size_of_val(&capabilities),
+                    null_mut(),
+                    null_mut(),
+                ) != 0
+                && CreateProcessW(
+                    program.as_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                    CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                    null_mut(),
+                    null(),
+                    &raw mut startup.StartupInfo,
+                    &raw mut process,
+                ) != 0
+        };
+        let start_error = io::Error::last_os_error();
+        let names = started.then(|| {
+            [r"C:\a.dll", "C:\\Jos\u{e9}\\a.dll"]
+                .map(|path| name_of(path.as_ref(), process.hProcess.cast()))
+        });
+        // SAFETY: the handles are open if the process started, and nothing uses
+        // any of these from here.
+        unsafe {
+            if started {
+                TerminateProcess(process.hProcess, 0);
+                CloseHandle(process.hThread);
+                CloseHandle(process.hProcess);
+                DeleteProcThreadAttributeList(startup.lpAttributeList);
+            }
+            FreeSid(sid);
+            DeleteAppContainerProfile(container.as_ptr());
+        }
+
+        let [direct, alias] = names.unwrap_or_else(|| panic!("{start_error}"));
+        assert_eq!(direct.unwrap(), r"C:\a.dll");
+        assert_eq!(alias.unwrap_err(), Error::from_raw_os_error(ERROR_NOT_SUPPORTED));
     }
 }

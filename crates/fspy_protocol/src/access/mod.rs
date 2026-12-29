@@ -51,8 +51,8 @@ pub enum TrackingLoss<'a> {
         error: u32,
     },
     /// The path of the Windows preload DLL needs an alias, because it isn't
-    /// ASCII or is too long, and the alias couldn't be created. So the DLL
-    /// could not be injected and the process proceeded untracked.
+    /// ASCII or is too long, and the process can't get one. So the DLL could
+    /// not be injected and the process proceeded untracked.
     PreloadAliasFailed {
         /// Path of the preload DLL.
         dll_path: &'a IpcStr,

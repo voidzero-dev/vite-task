@@ -7,7 +7,9 @@ use fspy_detours_sys::{
 use fspy_os::query_process_image_name_in;
 use fspy_protocol::{
     access::{AccessSender, IpcStr, TrackingLoss},
-    windows::{DllImportName, PAYLOAD_ID, Payload, unsupported_process_machine},
+    windows::{
+        DllImportName, PAYLOAD_ID, Payload, to_verbatim_if_long, unsupported_process_machine,
+    },
 };
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};
 use tokio::process::Child;
@@ -41,7 +43,7 @@ impl SpyImpl {
 
     fn with_dll(dll_path: PathBuf) -> io::Result<Self> {
         // Tracked processes use this path from any directory.
-        let dll_path = std::path::absolute(dll_path)?;
+        let dll_path = to_verbatim_if_long(std::path::absolute(dll_path)?)?;
         Ok(Self { dll_path: Box::<IpcStr>::from(dll_path).into() })
     }
 
@@ -162,12 +164,15 @@ mod tests {
         let system_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let cmd = system_root.join(r"System32\cmd.exe");
         let long = ["d".repeat(150), "e".repeat(150)].join(r"\");
+        let original =
+            INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("fspy").unwrap();
         // No ANSI code page other than UTF-8 has all of these letters.
         for dir in ["Jos\u{e9}", "\u{9879}\u{76ee}-\u{5d0}\u{e01}", &long] {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path().join(dir);
             fs::create_dir_all(&dir).unwrap();
-            let dll = INTERPOSE_CDYLIB.materialize().suffix(".dll").at(&dir).unwrap();
+            let dll = dir.join("fspy_preload.dll");
+            fs::copy(&original, &dll).unwrap();
             let file = temp.path().join("read-by-grandchild.txt");
             fs::write(&file, "hello").unwrap();
 

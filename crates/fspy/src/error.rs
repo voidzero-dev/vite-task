@@ -86,8 +86,7 @@ pub enum TrackingIncomplete {
     HookInstallFailed { program: Option<PathBuf>, error: i32 },
 
     /// The preload DLL's path can't be loaded in every Windows process as it
-    /// is, and an alias for it couldn't be created, so a process ran
-    /// untracked.
+    /// is, and a process couldn't get an alias for it, so it ran untracked.
     #[error(
         "could not create an alias for `{}`: {}",
         .dll_path.display(),
