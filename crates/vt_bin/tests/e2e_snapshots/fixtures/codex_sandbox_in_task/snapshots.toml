@@ -5,6 +5,8 @@ The task runs a command in Codex CLI's sandbox. On Linux without a system `bwrap
 """
 # Skipped on musl: CI's Alpine container can't create the user namespace the
 # sandbox needs. Skipped on Windows: Codex's sandbox needs a setup step there.
-cfg = 'not(any(windows, target_env = "musl"))'
+# Skipped on macOS: Codex is signed to refuse injected libraries, so it fails to
+# start (see `macos_uninjectable_program`).
+cfg = 'not(any(windows, target_os = "macos", target_env = "musl"))'
 ignore = true
 steps = [["node", "compare.mjs"]]

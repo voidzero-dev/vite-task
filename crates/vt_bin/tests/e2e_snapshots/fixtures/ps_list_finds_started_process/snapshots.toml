@@ -5,7 +5,8 @@ The task starts a process and looks it up with `ps-list`, which names each proce
 """
 # Skipped on musl: `ps-list` runs procps `ps`, and Alpine's BusyBox `ps`
 # ignores its options. Skipped on Windows on Arm: `ps-list` runs an x64-only
-# helper there.
-cfg = 'not(any(target_env = "musl", all(windows, target_arch = "aarch64")))'
+# helper there. Skipped on macOS: `ps-list` runs `/bin/ps`, which can't be
+# tracked, so it fails to start (see `macos_uninjectable_program`).
+cfg = 'not(any(target_os = "macos", target_env = "musl", all(windows, target_arch = "aarch64")))'
 ignore = true
 steps = [["vt", "run", "find"]]

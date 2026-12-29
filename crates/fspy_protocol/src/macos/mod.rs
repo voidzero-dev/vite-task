@@ -2,12 +2,13 @@
 //! program's environment, with what the library needs to do the same for the
 //! programs that process runs.
 //!
-//! macOS doesn't load the library into its own programs in `/bin`,
-//! `/usr/bin` and `/sbin`. fspy runs its own builds of `sh`, `bash` and the
-//! tools in [`DARWIN_UTILS_TOOLS`] instead.
+//! macOS doesn't load the library into its own programs. fspy runs its own
+//! builds of `sh`, `bash` and the tools in [`DARWIN_UTILS_TOOLS`] instead, and
+//! fails the exec of any other program that can't be tracked.
 
 mod env;
 mod file_actions;
+mod injectable;
 
 use std::{
     alloc::Allocator, ffi::OsStr, fmt, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path,
@@ -17,6 +18,7 @@ use env::{append_path_env, ensure_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig, absolute};
 use fspy_os::{BorrowedFd, CString, CWD, fs::PATH_MAX, to_vec_in};
+use injectable::is_injectable;
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::access::AccessChannelConf;
@@ -77,6 +79,38 @@ impl fmt::Display for FromEnvError {
     }
 }
 
+/// Why [`Injection::prepare_exec`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareExecError {
+    /// The exec would fail with this error, or can't be prepared because of it.
+    Exec(fspy_os::Error),
+    /// The program would run, but macOS doesn't load the preload library into
+    /// it, so it would run untracked.
+    NotInjectable,
+}
+
+impl PrepareExecError {
+    /// The error a tracked process gets from the exec.
+    ///
+    /// A program that can't be tracked fails with `EACCES`, as if the user
+    /// wasn't allowed to run it. Callers expect that error from an exec: a shell
+    /// exits with 126, and Node.js emits `error` on the child process, where
+    /// `EPERM` would make `spawn` throw.
+    #[must_use]
+    pub const fn os_error(self) -> fspy_os::Error {
+        match self {
+            Self::Exec(error) => error,
+            Self::NotInjectable => fspy_os::Error::ACCES,
+        }
+    }
+}
+
+impl From<fspy_os::Error> for PrepareExecError {
+    fn from(error: fspy_os::Error) -> Self {
+        Self::Exec(error)
+    }
+}
+
 impl<'a> Injection<'a> {
     /// Encodes `payload`, leaking the encoded form into `allocator`.
     #[must_use]
@@ -126,35 +160,37 @@ impl<'a> Injection<'a> {
     ///
     /// # Errors
     ///
-    /// Fails as the exec would, if it can't run the program, and with
-    /// [`Error::INVAL`](fspy_os::Error::INVAL) if the environment already
-    /// holds a different payload.
+    /// Fails as the exec would, if it can't run the program, with
+    /// [`PrepareExecError::NotInjectable`] if the program can't be tracked, and
+    /// with [`Error::INVAL`](fspy_os::Error::INVAL) if the environment already
+    /// holds a different payload. When the program can't be tracked, `exec` holds
+    /// the one that would run, such as the interpreter of a `#!` script.
     pub fn prepare_exec<A: Allocator + Clone>(
         &self,
         exec: &mut Exec<A>,
         config: ExecResolveConfig<'_>,
         on_path_read: impl FnMut(&[u8]),
-    ) -> fspy_os::Result<()> {
+    ) -> Result<(), PrepareExecError> {
         let cwd = config.cwd();
         let program_fd = exec.resolve(on_path_read, config)?;
 
-        if self.replace_program(exec, cwd, program_fd.as_fd()) {
-            // Append (don't overwrite) so a user-provided DYLD_INSERT_LIBRARIES
-            // keeps working. fspy's shim goes last so user preloads that
-            // short-circuit a libc call stay invisible to fspy — what the OS
-            // actually executed is what we want to record.
-            append_path_env(&mut exec.envs, DYLD_INSERT_LIBRARIES, self.payload.preload_path);
-            ensure_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded)?;
-        } else {
-            exec.envs.retain(|(name, _)| name != DYLD_INSERT_LIBRARIES && name != PAYLOAD_ENV_NAME);
+        if !self.replace_program(exec, cwd, program_fd.as_fd())
+            && !is_injectable(program_fd.as_fd(), exec.allocator().clone())?
+        {
+            return Err(PrepareExecError::NotInjectable);
         }
+        // Append (don't overwrite) so a user-provided DYLD_INSERT_LIBRARIES
+        // keeps working. fspy's shim goes last so user preloads that
+        // short-circuit a libc call stay invisible to fspy — what the OS
+        // actually executed is what we want to record.
+        append_path_env(&mut exec.envs, DYLD_INSERT_LIBRARIES, self.payload.preload_path);
+        ensure_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded)?;
         Ok(())
     }
 
-    /// Changes the program of `exec`, already resolved, to one that spawns and
-    /// that the preload library can be loaded into: fspy's own build in place of
-    /// the system's `sh`, `bash` and [`DARWIN_UTILS_TOOLS`]. Returns whether the
-    /// library can be loaded into the program that runs.
+    /// Changes the program of `exec`, already resolved, to one that spawns, and
+    /// to fspy's own build if it is the system's `sh`, `bash` or one of
+    /// [`DARWIN_UTILS_TOOLS`]. Returns whether fspy's own build runs.
     ///
     /// `cwd` is the open directory the program starts in, or [`CWD`] for the
     /// current one, and `program_fd` is the file [`Exec::resolve`] opened. The
@@ -199,10 +235,10 @@ impl<'a> Injection<'a> {
 
         let (Some(parent), Some(file_name)) = (program_path.parent(), program_path.file_name())
         else {
-            return true;
+            return false;
         };
         if !matches!(parent.as_os_str().as_bytes(), b"/bin" | b"/usr/bin" | b"/sbin") {
-            return true;
+            return false;
         }
         let replacement = match file_name.as_bytes() {
             b"sh" | b"bash" => self.payload.bash_path,
@@ -288,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn replaces_or_leaves_untracked_the_system_programs() {
+    fn replaces_or_refuses_the_system_programs() {
         for (program, runs) in [
             (&b"/bin/sh"[..], Some(&b"/tmp/oils"[..])),
             (b"/bin/bash", Some(b"/tmp/oils")),
@@ -299,19 +335,29 @@ mod tests {
             (b"/bin/zsh", None),
             (b"/usr/bin/git", None),
             (b"/sbin/ping", None),
+            (b"/usr/sbin/sysctl", None),
         ] {
             let injection = injection();
-            let injected = vec![
-                (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
-                (b"FSPY_PAYLOAD".to_vec(), Some(injection.encoded.to_vec())),
-            ];
             let mut exec = exec_with_program(program);
-            exec.envs.clone_from(&injected);
-            injection
-                .prepare_exec(&mut exec, ExecResolveConfig::search_path_disabled(), |_| {})
-                .unwrap();
-            assert_eq!(exec.program, runs.unwrap_or(program));
-            assert_eq!(exec.envs, if runs.is_some() { injected } else { vec![] });
+            let result = injection.prepare_exec(
+                &mut exec,
+                ExecResolveConfig::search_path_disabled(),
+                |_| {},
+            );
+            if let Some(runs) = runs {
+                assert_eq!(result, Ok(()));
+                assert_eq!(exec.program, runs);
+                assert_eq!(
+                    exec.envs,
+                    [
+                        (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
+                        (b"FSPY_PAYLOAD".to_vec(), Some(injection.encoded.to_vec())),
+                    ]
+                );
+            } else {
+                assert_eq!(result, Err(PrepareExecError::NotInjectable));
+                assert_eq!(exec.program, program);
+            }
         }
     }
 
@@ -329,7 +375,7 @@ mod tests {
         let (cwd, prog_fd) = unsafe {
             (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
         };
-        assert!(injection().replace_program(&mut exec, cwd, prog_fd));
+        assert!(!injection().replace_program(&mut exec, cwd, prog_fd));
         assert_eq!(exec.program, prog_path.as_os_str().as_bytes());
     }
 
@@ -358,10 +404,10 @@ mod tests {
         let (cwd, prog_fd) = unsafe {
             (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
         };
-        let injectable = injection().replace_program(&mut exec, cwd, prog_fd);
+        let replaced = injection().replace_program(&mut exec, cwd, prog_fd);
         fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
 
-        assert!(injectable);
+        assert!(!replaced);
         assert_eq!(exec.program, b"./tool");
     }
 
@@ -381,7 +427,7 @@ mod tests {
         let (cwd, prog_fd) = unsafe {
             (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
         };
-        assert!(injection().replace_program(&mut exec, cwd, prog_fd));
+        assert!(!injection().replace_program(&mut exec, cwd, prog_fd));
         assert_eq!(exec.program, b"./tool");
     }
 
@@ -409,7 +455,7 @@ mod tests {
         let short_abs = absolute(short_rel.as_bytes(), cwd, Global).unwrap();
         assert!(short_abs.len() < PATH_MAX);
         let mut short_exec = exec_with_program(short_rel.as_bytes());
-        assert!(injection().replace_program(&mut short_exec, cwd, prog_fd));
+        assert!(!injection().replace_program(&mut short_exec, cwd, prog_fd));
         assert_eq!(short_exec.program, short_abs);
 
         let repeats = (PATH_MAX - dir_path.as_os_str().len()) / "../sub/".len() + 2;
@@ -431,7 +477,7 @@ mod tests {
         assert_eq!(stat_res, 0);
 
         let mut long_exec = exec_with_program(long_rel.as_bytes());
-        assert!(injection().replace_program(&mut long_exec, cwd, prog_fd));
+        assert!(!injection().replace_program(&mut long_exec, cwd, prog_fd));
         assert_eq!(long_exec.program, long_rel.as_bytes());
     }
 
@@ -445,7 +491,7 @@ mod tests {
         let mut exec = exec_with_program(b"tool");
         // SAFETY: `prog` stays open for the call.
         let prog_fd = unsafe { BorrowedFd::borrow_raw(prog.as_raw_fd()) };
-        assert!(injection().replace_program(&mut exec, CWD, prog_fd));
+        assert!(!injection().replace_program(&mut exec, CWD, prog_fd));
         assert_eq!(exec.program, b"./tool");
     }
 }

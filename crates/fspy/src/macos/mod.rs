@@ -1,7 +1,7 @@
 mod file_actions;
 mod macos_artifacts;
 
-use std::{io, os::unix::ffi::OsStrExt as _, path::PathBuf};
+use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use file_actions::verify_file_actions_layout;
 use fspy_artifact::{Artifact, artifact};
@@ -9,7 +9,7 @@ use fspy_exec::ExecResolveConfig;
 use fspy_os::{CWD, OwnedFd};
 use fspy_protocol::{
     access::{self, AccessSender, PathAccess},
-    macos::{Injection, Payload},
+    macos::{Injection, Payload, PrepareExecError},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
 use tokio::process::Child;
@@ -82,8 +82,13 @@ impl SpyImpl {
                 ExecResolveConfig::search_path_disabled().with_cwd(cwd),
                 |path| sender.send(&PathAccess::Read(access::Path::from_bytes(path))),
             )
-            .map_err(|error| {
-                SpawnError::OsSpawn(io::Error::from_raw_os_error(error.raw_os_error()))
+            .map_err(|error| match error {
+                PrepareExecError::Exec(error) => {
+                    SpawnError::OsSpawn(io::Error::from_raw_os_error(error.raw_os_error()))
+                }
+                PrepareExecError::NotInjectable => {
+                    SpawnError::NotInjectable { program: OsStr::from_bytes(&exec.program).into() }
+                }
             })?;
         drop(sender);
         command.set_exec(exec);

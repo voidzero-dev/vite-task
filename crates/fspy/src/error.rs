@@ -30,6 +30,12 @@ pub enum SpawnError {
     #[error("already tracked by an outer fspy session")]
     AlreadyTraced,
 
+    /// macOS doesn't load injected libraries into the program, so it was not
+    /// started: it would have run untracked. Only on macOS. `program` is the
+    /// one that would have run, such as the interpreter of a `#!` script.
+    #[error("cannot track `{}`: macOS does not load injected libraries into it", .program.display())]
+    NotInjectable { program: PathBuf },
+
     #[error("underlying os error: {0}")]
     OsSpawn(std::io::Error),
 }

@@ -85,10 +85,9 @@ async fn spawn_shebang_with_long_interpreter_path() -> anyhow::Result<()> {
 
     let accesses = track_fn!(script_path, |script_path: String| {
         let output = Command::new(&script_path).stdin(Stdio::null()).output();
-        // On macOS, fspy only swaps the arm64e `/bin/sh` for its own shell when
-        // it's run by that path. Through the symlink, dyld refuses to load the
-        // arm64 preload into it where SIP is off (as on CI runners), so only
-        // check there that the whole interpreter path was read.
+        // On macOS, fspy only swaps `/bin/sh` for its own shell when it's run
+        // by that path. Through the symlink it can't be tracked, so it fails to
+        // start. Only check there that the whole interpreter path was read.
         if cfg!(target_os = "linux") {
             let output = output.expect("Failed to execute shebang script");
             assert_eq!(

@@ -8,7 +8,7 @@ use convert::{ToAbsolutePath, ToAccessMode};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_protocol::{
     access::{AccessMode, AccessSender, Path, PathAccess},
-    macos::Injection,
+    macos::{Injection, PrepareExecError},
 };
 
 pub struct Client<'a> {
@@ -138,7 +138,8 @@ impl<'a> Client<'a> {
     ///
     /// # Errors
     ///
-    /// See [`Injection::prepare_exec`].
+    /// Fails with the [`PrepareExecError::os_error`] of
+    /// [`Injection::prepare_exec`]'s error.
     pub unsafe fn handle_exec<A: Allocator>(
         &self,
         config: ExecResolveConfig,
@@ -148,9 +149,9 @@ impl<'a> Client<'a> {
         // SAFETY: raw_exec contains valid pointers to C strings and
         // null-terminated arrays, as provided by the caller.
         let mut exec = unsafe { raw_exec.to_exec(allocator) };
-        self.injection.prepare_exec(&mut exec, config, |path| {
-            self.send(AccessMode::Read, path);
-        })?;
+        self.injection
+            .prepare_exec(&mut exec, config, |path| self.send(AccessMode::Read, path))
+            .map_err(PrepareExecError::os_error)?;
         Ok(RawExec::from_exec(exec))
     }
 
