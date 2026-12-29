@@ -31,5 +31,5 @@ reaches @test/broken
 ```
 error: Failed to load task graph
 * Failed to load task config file for package at <workspace>/packages/broken
-* unexpected end of input on line 3 column 1
+* unexpected end of input on line 1 column 1
 ```
