@@ -281,9 +281,9 @@ conn.pragma_update(None, "synchronous", "NORMAL")?; // Balance speed/safety
 CREATE TABLE records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     key BLOB NOT NULL,            -- SHA-256 of the platform and the task identity
-    value BLOB NOT NULL,          -- Encoded CacheEntry
     archive TEXT,                 -- File name of the output archive, if it has one
-    last_used_ms INTEGER NOT NULL -- Orders the records
+    last_used_ms INTEGER NOT NULL, -- Orders the records
+    value BLOB NOT NULL           -- Encoded CacheEntry; last, as it can be large
 );
 CREATE INDEX records_by_key ON records (key);
 CREATE INDEX records_by_time ON records (last_used_ms);
@@ -296,7 +296,7 @@ A key keeps 8 records. Storing a record or hitting it sets its last-used time, a
 The limit of 8 doesn't delete the results of a task that was renamed, removed or is no longer run. So a run that stored a result also deletes, once all its tasks are done:
 
 - records that weren't used for 30 days. The results that this run hit were renewed before.
-- archives that no record names, if they are older than 24 hours: those of the deleted records, and those left by a crash or a failed deletion. A newer one may belong to another process that is about to store its record.
+- archives that no record names, if they are older than 24 hours: those of the deleted records, and those left by a crash, an unfinished download or a failed deletion. A newer one may belong to another process that is about to store its record.
 
 A run that only hits, fails or is interrupted deletes nothing. A failed or interrupted run skipped tasks, whose results the next run may need. If the cleanup itself fails, that is only logged. The database file doesn't get smaller, but new records use the freed space.
 

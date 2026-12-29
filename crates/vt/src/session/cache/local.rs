@@ -148,13 +148,16 @@ impl Local {
             //
             // With `AUTOINCREMENT`, the id of a deleted record is never used again, so a
             // hit can't touch a record that another process stored since the lookup.
+            //
+            // `value` is last because it can be large, and SQLite reads through it to
+            // get to the columns after it.
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS records (
                      id INTEGER PRIMARY KEY AUTOINCREMENT,
                      key BLOB NOT NULL,
-                     value BLOB NOT NULL,
                      archive TEXT,
-                     last_used_ms INTEGER NOT NULL
+                     last_used_ms INTEGER NOT NULL,
+                     value BLOB NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS records_by_key ON records (key);
                  CREATE INDEX IF NOT EXISTS records_by_time ON records (last_used_ms);",
@@ -288,7 +291,8 @@ impl Local {
             let file = file?;
             let name = file.file_name();
             let Some(name) = name.to_str() else { continue };
-            let id = name.strip_suffix(".tar.zst");
+            // A download that was killed leaves a `.tmp` file, which no record names.
+            let id = name.strip_suffix(".tmp").unwrap_or(name).strip_suffix(".tar.zst");
             if id.is_none_or(|id| Uuid::try_parse(id).is_err()) {
                 continue;
             }
@@ -505,8 +509,12 @@ mod tests {
         store_aged(&other_process, 2, MIN_ORPHAN_AGE * 2).await;
         write_aged(&dir, &archive(3), MIN_ORPHAN_AGE + MINUTE);
         write_aged(&dir, &archive(4), MIN_ORPHAN_AGE.saturating_sub(MINUTE));
+        let old_download = vt_str::format!("{}.tmp", archive(5));
+        let new_download = vt_str::format!("{}.tmp", archive(6));
+        write_aged(&dir, &old_download, MIN_ORPHAN_AGE + MINUTE);
+        write_aged(&dir, &new_download, MIN_ORPHAN_AGE.saturating_sub(MINUTE));
         // Not archives by name.
-        let others = ["last-summary.json", "other.tar.zst", &vt_str::format!("{}.tmp", archive(5))];
+        let others = ["last-summary.json", "other.tar.zst", "other.tmp"];
         for name in others {
             write_aged(&dir, name, MAX_UNUSED * 2);
         }
@@ -516,6 +524,8 @@ mod tests {
         assert_eq!(exists(&local, 2).await, (true, true));
         assert!(!dir.join(archive(3).as_str()).as_path().exists());
         assert!(dir.join(archive(4).as_str()).as_path().exists());
+        assert!(!dir.join(old_download.as_str()).as_path().exists());
+        assert!(dir.join(new_download.as_str()).as_path().exists());
         for name in others {
             assert!(dir.join(name).as_path().exists(), "{name}");
         }
