@@ -2,7 +2,12 @@
 
 pub mod convert;
 
-use std::{alloc::Allocator, fmt::Debug, sync::OnceLock};
+use core::{
+    alloc::Allocator,
+    fmt::Debug,
+    ptr::null_mut,
+    sync::atomic::{AtomicPtr, Ordering},
+};
 
 use convert::{ToAbsolutePath, ToAccessMode};
 use fspy_exec::{ExecResolveConfig, RawExec};
@@ -26,7 +31,7 @@ const _: () = {
 };
 
 impl Debug for Client<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Client").finish()
     }
 }
@@ -180,10 +185,13 @@ impl<'a> Client<'a> {
     }
 }
 
-static CLIENT: OnceLock<Client<'static>> = OnceLock::new();
+/// Null until [`init_client`] has run.
+static CLIENT: AtomicPtr<Client<'static>> = AtomicPtr::new(null_mut());
 
 pub fn global_client() -> Option<&'static Client<'static>> {
-    CLIENT.get()
+    // SAFETY: the pointer is null or the one that `init_client` stored, which
+    // is to a static that nothing writes to again.
+    unsafe { CLIENT.load(Ordering::Acquire).as_ref() }
 }
 
 // The handler needs no re-entry guard: dyld never applies `__interpose`
@@ -247,11 +255,12 @@ fn init_client() {
     // Sync, so this handle cannot be stored globally by any safe code, and
     // the Send/Sync assertion on Client proves the client keeps no handle.
     static BUMP: static_cell::StaticCell<fspy_os::PageBump> = static_cell::StaticCell::new();
+    static STORAGE: static_cell::StaticCell<Client<'static>> = static_cell::StaticCell::new();
 
     // SAFETY: the ctor only reads the process environment while constructing
     // the client and does not retain borrowed environment views.
     let current = unsafe { fspy_os::env::current() }.unwrap();
     let bump: &'static fspy_os::PageBump = BUMP.init(fspy_os::page_bump());
     let client = Client::from_env(current.envs(), bump);
-    CLIENT.set(client).unwrap();
+    CLIENT.store(STORAGE.init(client), Ordering::Release);
 }

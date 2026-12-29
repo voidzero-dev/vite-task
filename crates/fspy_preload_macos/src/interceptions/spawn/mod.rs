@@ -2,7 +2,7 @@ mod exec;
 mod file_actions;
 mod posix_spawn;
 
-use std::ffi::CStr;
+use core::ffi::CStr;
 
 /// The caller's `PATH`, which `execvp`, `execlp`, `execvpe` and
 /// `posix_spawnp` search.
