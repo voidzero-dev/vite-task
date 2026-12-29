@@ -6,19 +6,16 @@ use fspy_artifact::Artifact;
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
-/// The `$schema` URL of a document whose JSON Schema is `artifact`. The schema is copied into
-/// the user's own folder in the system temp dir, at a path named by a hash of its content,
-/// unless an earlier run already did.
+/// The `$schema` URL of a document whose JSON Schema is `artifact`.
 pub fn schema_url(artifact: Artifact) -> io::Result<Str> {
     Ok(file_url(&materialize(artifact)?))
 }
 
-/// Copies the JSON Schema `artifact` into the user's own folder in the system temp dir,
-/// unless an earlier run already did, and returns its path.
+/// The path of the JSON Schema `artifact` on disk.
 pub fn materialize(artifact: Artifact) -> io::Result<AbsolutePathBuf> {
-    let path = artifact.materialize().suffix(".json").at_user_temp_dir("vp_run")?;
+    let path = artifact.path("vp_run")?;
     AbsolutePathBuf::new(path)
-        .ok_or_else(|| io::Error::other("the system temp directory isn't an absolute path"))
+        .ok_or_else(|| io::Error::other("the path of the JSON Schema isn't absolute"))
 }
 
 /// `file://`, then the path with `/` separators, not percent-encoded, which both

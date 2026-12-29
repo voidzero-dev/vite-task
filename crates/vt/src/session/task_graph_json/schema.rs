@@ -8,11 +8,9 @@ use vt_str::Str;
 use crate::session::json;
 
 /// The task graph's JSON Schema, `schemas/task-graph.json`.
-const SCHEMA: Artifact = artifact!("task-graph", "VT_TASK_GRAPH_SCHEMA");
+const SCHEMA: Artifact = artifact!("task-graph.json", "VT_TASK_GRAPH_SCHEMA");
 
-/// The `$schema` URL of the task graph document. Its JSON Schema is copied into the user's own
-/// folder in the system temp dir, at a path named by a hash of its content, unless an earlier
-/// run already did.
+/// The `$schema` URL of the task graph document. See [`json::schema_url`].
 pub fn schema_url() -> io::Result<Str> {
     json::schema_url(SCHEMA)
 }

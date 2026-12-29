@@ -33,7 +33,7 @@ pub fn is_traced_by_outer_fspy() -> bool {
 }
 
 const INTERPOSE_CDYLIB: Artifact =
-    artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_WINDOWS");
+    artifact!("fspy_preload.dll", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_WINDOWS");
 
 #[derive(Debug, Clone)]
 pub struct SpyImpl {
@@ -41,10 +41,9 @@ pub struct SpyImpl {
 }
 
 impl SpyImpl {
-    /// Initialize the fs access spy by writing the interpose DLL on disk, in the
-    /// current user's own `fspy` folder in the system temp dir.
+    /// Initialize the fs access spy with the path of the interpose DLL on disk.
     pub fn init() -> io::Result<Self> {
-        let dll_path = INTERPOSE_CDYLIB.materialize().suffix(".dll").at_user_temp_dir("fspy")?;
+        let dll_path = INTERPOSE_CDYLIB.path("fspy")?;
 
         let wide_dll_path = dll_path.as_os_str().encode_wide().collect::<Vec<u16>>();
         let mut ansi_dll_path =

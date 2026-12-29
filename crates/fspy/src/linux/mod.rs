@@ -18,7 +18,8 @@ fn c_string(path: &[u8]) -> Result<CString, SpawnError> {
     CString::new(path).map_err(|_| SpawnError::OsSpawn(io::Error::from_raw_os_error(libc::EINVAL)))
 }
 
-const LAUNCHER: Artifact = artifact!("fspy_preload", "CARGO_BIN_FILE_FSPY_PRELOAD_LINUX");
+const LAUNCHER: Artifact =
+    artifact!("fspy_preload", "CARGO_BIN_FILE_FSPY_PRELOAD_LINUX", executable);
 
 /// Returns whether the current process is already traced by an outer fspy
 /// session, whose `SIGSYS` handler answers the probe.
@@ -41,10 +42,9 @@ pub struct SpyImpl {
 }
 
 impl SpyImpl {
-    /// Initialize the fs access spy by writing the launcher on disk, in the
-    /// current user's own `fspy` folder in the system temp dir.
+    /// Initialize the fs access spy with the path of the launcher on disk.
     pub fn init() -> io::Result<Self> {
-        let launcher_path = LAUNCHER.materialize().executable().at_user_temp_dir("fspy")?;
+        let launcher_path = LAUNCHER.path("fspy")?;
         // Tracked processes exec the launcher by this path from any directory.
         Ok(Self { launcher_path: std::path::absolute(launcher_path.as_path())? })
     }

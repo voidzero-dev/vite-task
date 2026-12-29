@@ -1,31 +1,23 @@
-//! The `vt_client_napi` cdylib is embedded into the `vp` binary and
-//! materialized to disk on first use so tools can `require()` it at runtime.
+//! The `vt_client_napi` cdylib, on disk so tools can `require()` it at runtime.
 
 use std::sync::LazyLock;
 
 use fspy_artifact::artifact;
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 
-/// Path to the materialized `vt_client_napi` `.node` addon.
-///
-/// The file is written to the user's own folder in the system temp dir on first
-/// call and reused on every subsequent call (content-addressed filename; no
-/// re-writes).
+/// Path to the `vt_client_napi` `.node` addon.
 ///
 /// # Panics
 ///
-/// Panics if the materialization fails on first call — this mirrors fspy's
-/// `SPY_IMPL` and the same reasoning applies: if we can't write into the
-/// system temp dir, the runner can't run tasks anyway.
+/// Panics if the file isn't available on first call — this mirrors fspy's
+/// `SPY_IMPL`, which gets its own files the same way.
 #[must_use]
 pub fn napi_client_path() -> &'static AbsolutePath {
     static PATH: LazyLock<AbsolutePathBuf> = LazyLock::new(|| {
-        let path = artifact!("vt_client_napi", "CARGO_CDYLIB_FILE_VT_CLIENT_NAPI")
-            .materialize()
-            .suffix(".node")
-            .at_user_temp_dir("vp_run")
-            .expect("materialize vt_client_napi");
-        AbsolutePathBuf::new(path).expect("system temp dir yields an absolute path")
+        let path = artifact!("vt_client_napi.node", "CARGO_CDYLIB_FILE_VT_CLIENT_NAPI")
+            .path("vp_run")
+            .expect("get the path of vt_client_napi");
+        AbsolutePathBuf::new(path).expect("the path of vt_client_napi is absolute")
     });
     PATH.as_absolute_path()
 }
