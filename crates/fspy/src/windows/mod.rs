@@ -209,8 +209,8 @@ mod tests {
 
         let output = child.wait_with_output().unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
-        // STATUS_STACK_BUFFER_OVERRUN, which every fast fail ends with.
-        assert_eq!(output.status.code(), Some(0xC000_0409_u32.cast_signed()), "{stderr}");
+        // STATUS_FAIL_FAST_EXCEPTION
+        assert_eq!(output.status.code(), Some(0xC000_0602_u32.cast_signed()), "{stderr}");
         assert!(
             stderr.contains("the payload that fspy gave this process is invalid"),
             "unexpected stderr: {stderr}"

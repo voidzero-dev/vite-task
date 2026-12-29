@@ -1,5 +1,5 @@
 #[cfg(windows)]
-use core::ptr::null_mut;
+use core::ptr::{null, null_mut};
 use core::{
     fmt::Write as _,
     panic::PanicInfo,
@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::WriteFile,
     System::{
         Console::{GetStdHandle, STD_ERROR_HANDLE},
-        SystemServices::FAST_FAIL_FATAL_APP_EXIT,
+        Diagnostics::Debug::RaiseFailFastException,
     },
 };
 
@@ -23,8 +23,8 @@ use windows_sys::Win32::{
 ///
 /// A panic prints its message to stderr and ends the process, without running
 /// destructors: with status 101 on Linux, by calling `abort` on macOS, and with
-/// a fast fail on Windows, as `std` does when it aborts, which ends it with
-/// status `0xC0000409`. Errors from printing are ignored. A panic while another
+/// `RaiseFailFastException` on Windows, which no exception handler catches and
+/// which ends it with status `0xC0000602`. Errors from printing are ignored. A panic while another
 /// one is being printed ends the process at once. All of this is
 /// async-signal-safe on Linux and macOS, and works in `DllMain` on Windows.
 ///
@@ -92,15 +92,11 @@ impl core::fmt::Write for Stderr {
     }
 }
 
-/// What `__fastfail` in the Windows SDK compiles to.
 #[cfg(windows)]
 fn end_process() -> ! {
-    // SAFETY: ends the process without returning or unwinding.
-    unsafe {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        core::arch::asm!("int 0x29", in("ecx") FAST_FAIL_FATAL_APP_EXIT, options(noreturn, nostack));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("brk 0xf003", in("w0") FAST_FAIL_FATAL_APP_EXIT, options(noreturn, nostack));
+    loop {
+        // SAFETY: without a record and a context, Windows makes them itself.
+        unsafe { RaiseFailFastException(null(), null(), 0) };
     }
 }
 
