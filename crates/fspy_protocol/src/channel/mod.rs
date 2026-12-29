@@ -11,18 +11,18 @@
 mod shm_io;
 
 use core::{alloc::Allocator, fmt, marker::PhantomData, mem::MaybeUninit, num::NonZeroUsize};
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 use std::{env::temp_dir, ffi::OsStr, io, iter::FusedIterator, path::PathBuf};
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 use fspy_os::{Fat, OsCString};
 use fspy_shm::Mapping;
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 use fspy_shm::ShmHandle;
 use shm_io::ShmWriter;
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 use shm_io::{AbortFrame, SealError, ShmReader};
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 use uuid::Uuid;
 use wincode::{
     SchemaRead, SchemaWrite, Serialize as _,
@@ -57,7 +57,7 @@ pub trait ChannelProtocol {
 /// The files sit directly in the temporary directory. A shared subdirectory
 /// would belong to whichever user created it first and block everyone else;
 /// uniquely named `0o600` files in the sticky-bit temp directory avoid that.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 const SHM_BACKING_PREFIX: &str = "fspy-";
 
 /// Descriptor slots in every channel, one per record.
@@ -125,7 +125,7 @@ unsafe impl<'de, C: Config, P> SchemaRead<'de, C> for ChannelConf<'de, P> {
 /// Creates a typed mpsc IPC channel and returns its receiver. [`Receiver::conf`]
 /// derives the serializable configuration that other processes use to create
 /// senders.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub fn channel<P: ChannelProtocol, A: Allocator>(
     capacity: usize,
     allocator: A,
@@ -155,7 +155,7 @@ pub fn channel<P: ChannelProtocol, A: Allocator>(
 }
 
 /// Encodes `path` as an owned NUL-terminated platform C string.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 fn os_c_string<A: Allocator>(path: &OsStr, allocator: A) -> io::Result<OsCString<Fat, A>> {
     let mut units = os_units(path, allocator);
     units.push(0);
@@ -163,7 +163,7 @@ fn os_c_string<A: Allocator>(path: &OsStr, allocator: A) -> io::Result<OsCString
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u8, A> {
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -183,7 +183,7 @@ fn os_units<A: Allocator>(path: &OsStr, allocator: A) -> Vec<u16, A> {
     units
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 fn shm_error_to_io(error: fspy_os::Error) -> io::Error {
     io::Error::from_raw_os_error(error.raw_os_error())
 }
@@ -194,7 +194,7 @@ fn shm_error_to_io(error: fspy_os::Error) -> io::Error {
 }
 
 /// Returns a fresh absolute path for a shared-memory backing file.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 fn shm_backing_path() -> io::Result<PathBuf> {
     // `temp_dir` reflects `TMPDIR` verbatim, which may be relative. The path
     // travels to processes with other working directories, so resolve it
@@ -231,12 +231,12 @@ fn to_verbatim_if_long(path: PathBuf) -> io::Result<PathBuf> {
 ///
 /// Removal is cleanup, not a stop signal: later opens fail, but existing
 /// handles and mappings keep reading and writing; see [`fspy_shm::remove`].
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 struct ShmKeeper<A: Allocator> {
     path: OsCString<Fat, A>,
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<A: Allocator> Drop for ShmKeeper<A> {
     fn drop(&mut self) {
         let _ = fspy_shm::remove(self.path.as_c_str().as_thin());
@@ -380,20 +380,20 @@ unsafe impl<P> Sync for Sender<P> {}
 /// committed frame on demand straight out of the shared mapping.
 ///
 /// The shared mapping stays alive (and mapped) until this value drops.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub struct RecordReader<P> {
     inner: ShmReader<Mapping>,
     _protocol: PhantomData<fn() -> P>,
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<P> fmt::Debug for RecordReader<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordReader").field("inner", &self.inner).finish()
     }
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<P: ChannelProtocol> RecordReader<P> {
     /// Iterates over every committed record in claim order, deserializing
     /// directly from the shared mapping without copying.
@@ -404,13 +404,13 @@ impl<P: ChannelProtocol> RecordReader<P> {
 }
 
 /// Iterator over a [`RecordReader`]'s committed records in claim order.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub struct RecordIter<'a, P> {
     inner: shm_io::Iter<'a>,
     _protocol: PhantomData<fn() -> P>,
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<'a, P: ChannelProtocol> Iterator for RecordIter<'a, P> {
     type Item = P::Record<'a>;
 
@@ -427,10 +427,10 @@ impl<'a, P: ChannelProtocol> Iterator for RecordIter<'a, P> {
     }
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<P: ChannelProtocol> FusedIterator for RecordIter<'_, P> {}
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<'a, P: ChannelProtocol> IntoIterator for &'a RecordReader<P> {
     type IntoIter = RecordIter<'a, P>;
     type Item = P::Record<'a>;
@@ -444,7 +444,7 @@ impl<'a, P: ChannelProtocol> IntoIterator for &'a RecordReader<P> {
 ///
 /// Holds the shared memory and its backing file alive for as long as senders
 /// may attach; [`Receiver::close`] (or dropping) removes the backing file.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub struct Receiver<P, A: Allocator> {
     /// Keeps the shared memory's backing file alive for as long as senders
     /// may attach.
@@ -461,14 +461,14 @@ pub struct Receiver<P, A: Allocator> {
 // accesses the mapping exclusively through the `shm_io` protocol in `close`,
 // which synchronizes with senders via atomic operations. The mapping's
 // address is stable and independently owned.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 unsafe impl<P, A: Allocator + Send> Send for Receiver<P, A> {}
 
 // SAFETY: see the `Send` impl.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 unsafe impl<P, A: Allocator + Sync> Sync for Receiver<P, A> {}
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
     /// Returns the serializable configuration other processes pass to
     /// [`ChannelConf::sender`], borrowing this receiver's storage.
@@ -558,20 +558,20 @@ impl<P: ChannelProtocol, A: Allocator> Receiver<P, A> {
 /// borrowed views directly in place without copying; drop this value once the
 /// decoded reason has been inspected or converted to owned data to release the
 /// mapping.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub struct LossReport<P> {
     frame: AbortFrame<Mapping>,
     _protocol: PhantomData<fn() -> P>,
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<P> fmt::Debug for LossReport<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LossReport").field("frame", &self.frame).finish()
     }
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<P: ChannelProtocol> LossReport<P> {
     /// Decodes the wincode-encoded loss payload straight out of shared memory.
     ///
@@ -588,7 +588,7 @@ impl<P: ChannelProtocol> LossReport<P> {
 
 /// Why [`Receiver::close`] could not hand back a complete set of records.
 #[derive(thiserror::Error)]
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub enum CloseError<P> {
     /// A sender ran out of room in the shared-memory region (descriptor slots,
     /// payload bytes, or the 32-bit single-frame limit).
@@ -600,7 +600,7 @@ pub enum CloseError<P> {
     Reported(LossReport<P>),
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 impl<P> fmt::Debug for CloseError<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

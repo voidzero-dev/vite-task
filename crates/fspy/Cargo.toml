@@ -13,7 +13,7 @@ sidecar-artifacts = ["fspy_artifact/sidecar"]
 
 [dependencies]
 fspy_artifact = { workspace = true }
-fspy_protocol = { workspace = true }
+fspy_protocol = { workspace = true, features = ["std"] }
 libc = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }

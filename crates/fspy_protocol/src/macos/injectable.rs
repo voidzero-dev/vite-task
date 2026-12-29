@@ -10,7 +10,8 @@
 //! in the child of `fork()`, and the second needs the whole signature in
 //! memory, which is over 1 MB in Node.js.
 
-use std::{alloc::Allocator, mem::MaybeUninit};
+use alloc::vec::Vec;
+use core::{alloc::Allocator, mem::MaybeUninit};
 
 use fspy_os::{BorrowedFd, Error, Result, io::pread};
 use object::{

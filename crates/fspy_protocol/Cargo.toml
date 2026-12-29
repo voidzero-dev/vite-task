@@ -17,7 +17,7 @@ thiserror = { workspace = true }
 wincode = { workspace = true, features = ["derive"] }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4"], optional = true }
 
 [target.'cfg(not(windows))'.dependencies]
 base64 = { workspace = true }
@@ -56,6 +56,11 @@ ctor = { workspace = true }
 fspy_subprocess_test = { workspace = true }
 rustc-hash = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[features]
+default = ["std"]
+# The supervisor's side: creating channels and reading records from them.
+std = ["dep:uuid", "fspy_ipc_str/std"]
 
 [lints]
 workspace = true

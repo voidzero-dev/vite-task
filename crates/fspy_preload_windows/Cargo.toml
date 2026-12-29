@@ -13,7 +13,7 @@ wincode = { workspace = true }
 constcat = { workspace = true }
 fspy_detours_sys = { workspace = true }
 fspy_os = { workspace = true, features = ["alloc"] }
-fspy_protocol = { workspace = true }
+fspy_protocol = { workspace = true, features = ["std"] }
 ntapi = { workspace = true }
 widestring = { workspace = true }
 winapi = { workspace = true, features = [

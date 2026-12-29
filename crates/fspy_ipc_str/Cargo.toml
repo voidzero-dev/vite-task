@@ -13,6 +13,9 @@ ref-cast = { workspace = true }
 wincode = { workspace = true }
 
 [features]
+default = ["std"]
+# Conversions between `IpcStr` and the standard library's OS strings.
+std = []
 # Conversions from `IpcStr` to fspy's C strings. Off by default because
 # fspy_os builds only on the platforms fspy supports, while `IpcStr` is
 # used on every platform.
