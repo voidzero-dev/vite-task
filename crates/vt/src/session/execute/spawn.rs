@@ -92,9 +92,9 @@ impl ChildOutcome {
     /// The programs fspy didn't let the task start, because it can't track
     /// them, each once. Empty if the task wasn't tracked, or not completely.
     pub fn blocked_programs(&self) -> Vec<Str> {
-        let mut programs: Vec<Str> = Vec::new();
         #[cfg(fspy)]
         if let Some(TrackedAccesses::Recorded(accesses)) = &self.path_accesses {
+            let mut programs: Vec<Str> = Vec::new();
             for access in accesses.iter() {
                 if let PathAccess::BlockedExec(program) = access {
                     let program = vt_str::format!("{}", program.to_path().display());
@@ -103,8 +103,9 @@ impl ChildOutcome {
                     }
                 }
             }
+            return programs;
         }
-        programs
+        Vec::new()
     }
 }
 
