@@ -237,7 +237,7 @@ fn observe_fspy(
 
         path_accesses.map(|raw| {
             let tracked = TrackedPathAccesses::from_raw(
-                raw,
+                raw.iter(),
                 workspace_root,
                 cache_root,
                 metadata.input_config.includes_auto,

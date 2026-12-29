@@ -7,9 +7,9 @@
 
 use std::fs;
 
-use fspy::{PathAccess, PathAccessIterable};
+use fspy::PathAccess;
 use rustc_hash::FxHashSet;
-use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
+use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePath, RelativePathBuf};
 
 use super::{
     fingerprint::PathRead,
@@ -33,7 +33,7 @@ pub struct TrackedPathAccesses {
 }
 
 impl TrackedPathAccesses {
-    /// Build from fspy's raw iterable by resolving `..` components and then
+    /// Build from the accesses fspy reports by resolving `..` components and then
     /// stripping the workspace prefix, so paths outside the workspace are
     /// skipped. Built-in ignored paths (see [`super::ignored_paths`]),
     /// including `.git/*`, pnpm's workspace state files, Vite's `.vite-temp`,
@@ -49,8 +49,8 @@ impl TrackedPathAccesses {
     ///
     /// Panics on Windows if `workspace_root` cannot be converted to a verbatim
     /// path.
-    pub fn from_raw(
-        raw: &PathAccessIterable,
+    pub fn from_raw<'a>(
+        raw: impl IntoIterator<Item = PathAccess<'a>>,
         workspace_root: &AbsolutePath,
         cache_root: Option<&RelativePath>,
         infers_inputs: bool,
@@ -61,9 +61,11 @@ impl TrackedPathAccesses {
         // Programs access the same paths over and over. A repeated access
         // changes nothing, so it's skipped before its path is worked out.
         let mut seen = FxHashSet::default();
+        // One source can be copied to many targets.
+        let mut copied = FxHashSet::default();
 
         let mut accesses = Self::default();
-        for access in raw.iter() {
+        for access in raw {
             if !seen.insert(access) {
                 continue;
             }
@@ -95,7 +97,11 @@ impl TrackedPathAccesses {
                     }
                 }
                 PathAccess::Copy { source, target } => {
-                    if infers_inputs && let Some(source) = tracked(source) {
+                    if infers_inputs
+                        && let Some(source) =
+                            tracked_copy_source(&source.to_path(), &verbatim_root, cache_root)
+                        && copied.insert(source.clone())
+                    {
                         accesses.add_copy_source(source, workspace_root, cache_root);
                     }
                     if let Some(target) = tracked(target) {
@@ -160,38 +166,87 @@ impl TrackedPathAccesses {
 /// Calls `visit` with every entry under the folder `dir`, recursively, and
 /// whether it is a folder. A symlink to a folder isn't one, and isn't entered.
 /// Built-in ignored paths (see [`super::ignored_paths`]) don't count, as in
-/// directory listing fingerprints. Entries that can't be read or named are
-/// left out.
+/// directory listing fingerprints. That goes for the real paths of the entries
+/// too: `dir` can be a symlink to the workspace root, which has `.git` and the
+/// task cache in it. Entries that can't be read or named are left out.
 fn visit_entries_under(
     dir: &RelativePath,
     workspace_root: &AbsolutePath,
     cache_root: Option<&RelativePath>,
     visit: &mut impl FnMut(RelativePathBuf, bool),
 ) {
-    let Ok(entries) = fs::read_dir(workspace_root.join(dir)) else {
-        return;
+    // Some Windows drives can't resolve paths. They're taken as they are there.
+    let real_path = |path: AbsolutePathBuf| {
+        fs::canonicalize(&path).ok().and_then(AbsolutePathBuf::new).unwrap_or(path)
     };
-    let ignored = IgnoredDirEntries::for_dir(dir, cache_root);
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
+    let walk = EntryWalk {
+        workspace: workspace_root,
+        real_workspace: &real_path(workspace_root.to_absolute_path_buf()),
+        cache_root,
+    };
+    walk.visit_under(dir, &real_path(workspace_root.join(dir)), visit);
+}
+
+struct EntryWalk<'a> {
+    workspace: &'a AbsolutePath,
+    /// `workspace` with symlinks resolved.
+    real_workspace: &'a AbsolutePath,
+    cache_root: Option<&'a RelativePath>,
+}
+
+impl EntryWalk<'_> {
+    /// See [`visit_entries_under`]. `real_dir` is `dir` with symlinks resolved.
+    fn visit_under(
+        &self,
+        dir: &RelativePath,
+        real_dir: &AbsolutePath,
+        visit: &mut impl FnMut(RelativePathBuf, bool),
+    ) {
+        let Ok(entries) = fs::read_dir(self.workspace.join(dir)) else {
+            return;
         };
-        if ignored.is_ignored(name) {
-            continue;
+        let ignored = IgnoredDirEntries::for_dir(dir, self.cache_root);
+        let real_relative = real_dir.strip_prefix(self.real_workspace).ok().flatten();
+        let real_ignored =
+            real_relative.as_deref().map(|dir| IgnoredDirEntries::for_dir(dir, self.cache_root));
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if ignored.is_ignored(name)
+                || real_ignored.as_ref().is_some_and(|ignored| ignored.is_ignored(name))
+            {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let Ok(name) = RelativePathBuf::new(name) else {
+                continue;
+            };
+            let path = dir.join(&name);
+            if file_type.is_dir() {
+                self.visit_under(&path, &real_dir.join(&name), visit);
+            }
+            visit(path, file_type.is_dir());
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let Ok(name) = RelativePathBuf::new(name) else {
-            continue;
-        };
-        let path = dir.join(name);
-        if file_type.is_dir() {
-            visit_entries_under(&path, workspace_root, cache_root, visit);
-        }
-        visit(path, file_type.is_dir());
     }
+}
+
+/// The workspace-relative path of the source of a copy, like
+/// [`tracked_workspace_path`]. For a folder that contains the workspace, it's
+/// the workspace root, the part of the folder that can be an input.
+#[expect(clippy::disallowed_types, reason = "fspy reports tracked paths as std::path::Path")]
+fn tracked_copy_source(
+    path: &std::path::Path,
+    workspace_root: &AbsolutePath,
+    cache_root: Option<&RelativePath>,
+) -> Option<RelativePathBuf> {
+    tracked_workspace_path(path, workspace_root, cache_root).or_else(|| {
+        let source = AbsolutePath::new(path)?.clean()?;
+        workspace_root.as_path().starts_with(source.as_path()).then(RelativePathBuf::default)
+    })
 }
 
 /// The workspace-relative path of the tracked `path`, or `None` if it's
@@ -245,6 +300,8 @@ fn normalize_tracked_workspace_path(
 
 #[cfg(test)]
 mod tests {
+    use fspy_ipc_str::IpcStr;
+
     use super::*;
 
     /// The workspace-relative path of `path` under the workspace root `/repo`
@@ -407,13 +464,20 @@ mod tests {
         assert_eq!(reads_of_copy(&workspace_with_src(), "gone"), [(rel("gone"), false)]);
     }
 
+    /// Makes a symlink to the folder `target`.
+    fn symlink_dir(target: &str, link: &AbsolutePath) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    }
+
     /// A symlink in a copied folder is copied as a link, so what it names isn't
     /// read. A copied symlink itself may have been followed.
-    #[cfg(unix)]
     #[test]
     fn only_the_copied_symlink_is_followed() {
         let workspace = workspace_with_src();
-        std::os::unix::fs::symlink("sub", workspace.path().join("src/link")).unwrap();
+        symlink_dir("sub", &AbsolutePath::new(workspace.path()).unwrap().join("src/link"));
         let reads = reads_of_copy(&workspace, "src");
         assert!(reads.contains(&(rel("src/link"), false)));
         assert!(!reads.iter().any(|(path, _)| path.as_str().starts_with("src/link/")));
@@ -421,6 +485,88 @@ mod tests {
             reads_of_copy(&workspace, "src/link"),
             [(rel("src/link"), true), (rel("src/link/b"), false), (rel("src/link/empty"), true),]
         );
+    }
+
+    #[test]
+    fn built_in_ignored_files_are_not_read_through_a_copied_symlink() {
+        let workspace = workspace_with_src();
+        let root = AbsolutePath::new(workspace.path()).unwrap();
+        for file in [".git/HEAD", "node_modules/cache/cache.db", "node_modules/a.js"] {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        symlink_dir("..", &root.join("src/root"));
+
+        let mut accesses = TrackedPathAccesses::default();
+        accesses.add_copy_source(rel("src/root"), root, Some(&rel("node_modules/cache")));
+        let reads = |path: &str| accesses.path_reads.contains_key(&rel(path));
+        assert!(reads("src/root/src/a"));
+        assert!(reads("src/root/node_modules/a.js"));
+        assert!(!reads("src/root/.git"));
+        assert!(!reads("src/root/.git/HEAD"));
+        assert!(!reads("src/root/node_modules/cache"));
+        assert!(!reads("src/root/node_modules/cache/cache.db"));
+    }
+
+    /// What [`TrackedPathAccesses::from_raw`] makes of copies in `workspace`,
+    /// each from a source to a target relative to the workspace root.
+    fn accesses_of_copies(
+        workspace: &tempfile::TempDir,
+        copies: &[(&str, &str)],
+        infers_inputs: bool,
+    ) -> TrackedPathAccesses {
+        let root = AbsolutePath::new(workspace.path()).unwrap();
+        let verbatim_root = root.to_verbatim().unwrap();
+        let paths: Vec<_> = copies
+            .iter()
+            .map(|(source, target)| {
+                [source, target].map(|path| Box::<IpcStr>::from(verbatim_root.join(path).as_path()))
+            })
+            .collect();
+        let raw = paths.iter().map(|[source, target]| PathAccess::Copy {
+            source: fspy::Path::from_ipc_str(source),
+            target: fspy::Path::from_ipc_str(target),
+        });
+        TrackedPathAccesses::from_raw(raw, root, None, infers_inputs)
+    }
+
+    #[test]
+    fn a_copy_reads_its_source_and_writes_its_target() {
+        let workspace = workspace_with_src();
+        // The second copy of the same source adds its target.
+        let copies = [("src/sub", "out"), ("src/sub", "out2")];
+        let accesses = accesses_of_copies(&workspace, &copies, true);
+        let reads: FxHashSet<_> = accesses.path_reads.into_keys().collect();
+        assert_eq!(reads, ["src/sub", "src/sub/b", "src/sub/empty"].map(rel).into_iter().collect());
+        assert_eq!(accesses.path_writes, ["out", "out2"].map(rel).into_iter().collect());
+    }
+
+    #[test]
+    fn a_copy_reads_nothing_unless_the_task_infers_inputs() {
+        let accesses = accesses_of_copies(&workspace_with_src(), &[("src", "out")], false);
+        assert!(accesses.path_reads.is_empty());
+        assert_eq!(accesses.path_writes, std::iter::once(rel("out")).collect());
+    }
+
+    #[test]
+    fn one_end_of_a_copy_can_be_outside_the_workspace() {
+        let workspace = workspace_with_src();
+        let from_inside = accesses_of_copies(&workspace, &[("src/a", "../out")], true);
+        assert!(from_inside.path_reads.contains_key(&rel("src/a")));
+        assert!(from_inside.path_writes.is_empty());
+
+        let from_outside = accesses_of_copies(&workspace, &[("../a", "out")], true);
+        assert!(from_outside.path_reads.is_empty());
+        assert_eq!(from_outside.path_writes, std::iter::once(rel("out")).collect());
+    }
+
+    #[test]
+    fn copying_a_folder_around_the_workspace_reads_the_workspace() {
+        let accesses = accesses_of_copies(&workspace_with_src(), &[("..", "../../out")], true);
+        assert!(accesses.path_reads[&rel("")].read_dir_entries);
+        assert!(accesses.path_reads.contains_key(&rel("src/sub/b")));
+        assert!(accesses.path_writes.is_empty());
     }
 
     #[test]
