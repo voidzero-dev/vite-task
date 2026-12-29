@@ -20,7 +20,8 @@ use crate::collections::HashMap;
 /// Tracked file accesses from fspy, normalized to workspace-relative paths.
 #[derive(Default, Debug)]
 pub struct TrackedPathAccesses {
-    /// Tracked path reads
+    /// Tracked path reads, the sources of copies among them, with everything
+    /// under a copied folder
     pub path_reads: HashMap<RelativePathBuf, PathRead>,
 
     /// Tracked path writes, the targets of moves and copies among them, with
@@ -41,7 +42,8 @@ impl TrackedPathAccesses {
     /// User-configured negatives are applied by the caller (see module docs).
     ///
     /// Looks under `workspace_root` for the files in moved and copied folders,
-    /// so it must be called after the run.
+    /// so it must be called after the run. The sources of copies are left out
+    /// unless the task `infers_inputs`, since only inputs need them.
     ///
     /// # Panics
     ///
@@ -51,6 +53,7 @@ impl TrackedPathAccesses {
         raw: &PathAccessIterable,
         workspace_root: &AbsolutePath,
         cache_root: Option<&RelativePath>,
+        infers_inputs: bool,
     ) -> Self {
         // fspy reports verbatim paths on Windows.
         let verbatim_root =
@@ -64,38 +67,42 @@ impl TrackedPathAccesses {
             if !seen.insert(access) {
                 continue;
             }
-            let (PathAccess::Read(path)
-            | PathAccess::Write(path)
-            | PathAccess::ReadWrite(path)
-            | PathAccess::ReadDir(path)
-            | PathAccess::Mkdir(path)
-            | PathAccess::Move { source: _, target: path }
-            | PathAccess::Copy { source: _, target: path }) = access;
-            let Some(path) = tracked_workspace_path(&path.to_path(), &verbatim_root, cache_root)
-            else {
-                continue;
+            let tracked = |path: &fspy::Path| {
+                tracked_workspace_path(&path.to_path(), &verbatim_root, cache_root)
             };
             match access {
-                PathAccess::Read(_) => {
-                    accesses.add_read(path);
+                PathAccess::Read(path) => {
+                    if let Some(path) = tracked(path) {
+                        accesses.add_read(path);
+                    }
                 }
-                PathAccess::Write(_) => {
-                    accesses.path_writes.insert(path);
+                PathAccess::Write(path) => accesses.path_writes.extend(tracked(path)),
+                PathAccess::ReadWrite(path) => {
+                    if let Some(path) = tracked(path) {
+                        accesses.add_read(path.clone());
+                        accesses.path_writes.insert(path);
+                    }
                 }
-                PathAccess::ReadWrite(_) => {
-                    accesses.add_read(path.clone());
-                    accesses.path_writes.insert(path);
-                }
-                PathAccess::ReadDir(_) => {
-                    accesses.add_read(path).read_dir_entries = true;
+                PathAccess::ReadDir(path) => {
+                    if let Some(path) = tracked(path) {
+                        accesses.add_read(path).read_dir_entries = true;
+                    }
                 }
                 // Nothing is left at the source of a move.
-                PathAccess::Move { .. } | PathAccess::Copy { .. } => {
-                    accesses.add_target(path, workspace_root, cache_root);
+                PathAccess::Move { source: _, target } => {
+                    if let Some(target) = tracked(target) {
+                        accesses.add_target(target, workspace_root, cache_root);
+                    }
                 }
-                PathAccess::Mkdir(_) => {
-                    accesses.mkdirs.insert(path);
+                PathAccess::Copy { source, target } => {
+                    if infers_inputs && let Some(source) = tracked(source) {
+                        accesses.add_copy_source(source, workspace_root, cache_root);
+                    }
+                    if let Some(target) = tracked(target) {
+                        accesses.add_target(target, workspace_root, cache_root);
+                    }
                 }
+                PathAccess::Mkdir(path) => accesses.mkdirs.extend(tracked(path)),
             }
         }
         accesses
@@ -113,10 +120,36 @@ impl TrackedPathAccesses {
         cache_root: Option<&RelativePath>,
     ) {
         if fs::symlink_metadata(workspace_root.join(&target)).is_ok_and(|meta| meta.is_dir()) {
-            add_files_under(&target, workspace_root, cache_root, &mut self.path_writes);
+            visit_entries_under(&target, workspace_root, cache_root, &mut |path, is_dir| {
+                if !is_dir {
+                    self.path_writes.insert(path);
+                }
+            });
         } else {
             self.path_writes.insert(target);
         }
+    }
+
+    /// Adds the reads that copying `source` one file at a time would make: of
+    /// each file (or symlink) copied, and of the entries of each folder copied.
+    /// Built-in ignored paths under a copied folder (see
+    /// [`super::ignored_paths`]), such as `.DS_Store`, are left out. A source
+    /// that is gone after the run is a read of a missing path.
+    fn add_copy_source(
+        &mut self,
+        source: RelativePathBuf,
+        workspace_root: &AbsolutePath,
+        cache_root: Option<&RelativePath>,
+    ) {
+        // fspy doesn't say whether the call followed a source that is a symlink
+        // to a folder, so it's taken to have.
+        let is_dir = fs::metadata(workspace_root.join(&source)).is_ok_and(|meta| meta.is_dir());
+        if is_dir {
+            visit_entries_under(&source, workspace_root, cache_root, &mut |path, is_dir| {
+                self.add_read(path).read_dir_entries |= is_dir;
+            });
+        }
+        self.add_read(source).read_dir_entries |= is_dir;
     }
 
     fn add_read(&mut self, path: RelativePathBuf) -> &mut PathRead {
@@ -124,15 +157,16 @@ impl TrackedPathAccesses {
     }
 }
 
-/// Adds every file (or symlink) under the folder `dir` to `files`. Built-in
-/// ignored paths (see [`super::ignored_paths`]) don't count, as in directory
-/// listing fingerprints. A symlink to a folder is a file here. Entries that
-/// can't be read or named are left out.
-fn add_files_under(
+/// Calls `visit` with every entry under the folder `dir`, recursively, and
+/// whether it is a folder. A symlink to a folder isn't one, and isn't entered.
+/// Built-in ignored paths (see [`super::ignored_paths`]) don't count, as in
+/// directory listing fingerprints. Entries that can't be read or named are
+/// left out.
+fn visit_entries_under(
     dir: &RelativePath,
     workspace_root: &AbsolutePath,
     cache_root: Option<&RelativePath>,
-    files: &mut FxHashSet<RelativePathBuf>,
+    visit: &mut impl FnMut(RelativePathBuf, bool),
 ) {
     let Ok(entries) = fs::read_dir(workspace_root.join(dir)) else {
         return;
@@ -154,10 +188,9 @@ fn add_files_under(
         };
         let path = dir.join(name);
         if file_type.is_dir() {
-            add_files_under(&path, workspace_root, cache_root, files);
-        } else {
-            files.insert(path);
+            visit_entries_under(&path, workspace_root, cache_root, visit);
         }
+        visit(path, file_type.is_dir());
     }
 }
 
@@ -322,6 +355,72 @@ mod tests {
         assert_eq!(writes_of_target(&["a.js"], "a.js", None), [rel("a.js")]);
         // One that is gone after the run was written too.
         assert_eq!(writes_of_target(&[], "gone.js", None), [rel("gone.js")]);
+    }
+
+    /// A workspace holding the folder `src`.
+    fn workspace_with_src() -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = AbsolutePath::new(workspace.path()).unwrap();
+        fs::create_dir_all(root.join("src/sub/empty")).unwrap();
+        for file in ["src/a", "src/.DS_Store", "src/sub/b", "src/sub/.DS_Store"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        workspace
+    }
+
+    /// The paths read by copying `source` in `workspace`, sorted, each with
+    /// whether its entries were read.
+    fn reads_of_copy(workspace: &tempfile::TempDir, source: &str) -> Vec<(RelativePathBuf, bool)> {
+        let mut accesses = TrackedPathAccesses::default();
+        let root = AbsolutePath::new(workspace.path()).unwrap();
+        accesses.add_copy_source(rel(source), root, None);
+        let mut reads: Vec<_> = accesses
+            .path_reads
+            .into_iter()
+            .map(|(path, read)| (path, read.read_dir_entries))
+            .collect();
+        reads.sort();
+        reads
+    }
+
+    #[test]
+    fn copying_a_folder_reads_everything_in_it_but_ds_store() {
+        assert_eq!(
+            reads_of_copy(&workspace_with_src(), "src"),
+            [
+                (rel("src"), true),
+                (rel("src/a"), false),
+                (rel("src/sub"), true),
+                (rel("src/sub/b"), false),
+                (rel("src/sub/empty"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn copying_a_file_reads_it() {
+        assert_eq!(reads_of_copy(&workspace_with_src(), "src/a"), [(rel("src/a"), false)]);
+    }
+
+    #[test]
+    fn copying_from_a_path_that_is_gone_reads_a_missing_path() {
+        assert_eq!(reads_of_copy(&workspace_with_src(), "gone"), [(rel("gone"), false)]);
+    }
+
+    /// A symlink in a copied folder is copied as a link, so what it names isn't
+    /// read. A copied symlink itself may have been followed.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_copied_symlink_is_followed() {
+        let workspace = workspace_with_src();
+        std::os::unix::fs::symlink("sub", workspace.path().join("src/link")).unwrap();
+        let reads = reads_of_copy(&workspace, "src");
+        assert!(reads.contains(&(rel("src/link"), false)));
+        assert!(!reads.iter().any(|(path, _)| path.as_str().starts_with("src/link/")));
+        assert_eq!(
+            reads_of_copy(&workspace, "src/link"),
+            [(rel("src/link"), true), (rel("src/link/b"), false), (rel("src/link/empty"), true),]
+        );
     }
 
     #[test]

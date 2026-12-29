@@ -210,6 +210,7 @@ pub(super) async fn update_cache(
 ///
 /// `path_reads` is gated on `input_config.includes_auto`, filtered by
 /// user-configured input negatives, and by tool-reported `ignoreInput` paths.
+/// It includes the files and folders the task copied without opening them.
 /// `rebuildable` takes every write and mkdir unfiltered, since what the task
 /// can rebuild doesn't depend on what is archived. `path_writes` and
 /// `empty_folders` are its written files and empty folders filtered by
@@ -235,7 +236,12 @@ fn observe_fspy(
         use super::tracked_accesses::TrackedPathAccesses;
 
         path_accesses.map(|raw| {
-            let tracked = TrackedPathAccesses::from_raw(raw, workspace_root, cache_root);
+            let tracked = TrackedPathAccesses::from_raw(
+                raw,
+                workspace_root,
+                cache_root,
+                metadata.input_config.includes_auto,
+            );
             let mut rebuildable = Rebuildable::new(tracked.path_writes, tracked.mkdirs);
             let filtered_path_reads: HashMap<RelativePathBuf, PathRead> =
                 // fspy can be attached for auto-output-only tasks. In that
