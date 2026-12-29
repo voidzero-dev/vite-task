@@ -12,7 +12,6 @@ use std::{
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::{Deserialize, Serialize};
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
 use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
@@ -29,9 +28,7 @@ use crate::{
     session::cache::{Change, EnvMismatch, EnvSource, FileCheck, InputChangeKind},
 };
 
-#[derive(
-    SchemaWrite, SchemaRead, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
-)]
+#[derive(SchemaWrite, SchemaRead, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrackedEnvQuery {
     Glob(Str),
     Prefix(Str),
@@ -45,7 +42,7 @@ pub struct PathRead {
 
 /// Post-run fingerprint capturing file state after execution.
 /// Used to validate whether cached outputs are still valid.
-#[derive(SchemaWrite, SchemaRead, Debug, Default, Serialize)]
+#[derive(SchemaWrite, SchemaRead, Debug, Default)]
 pub struct PostRunFingerprint {
     /// Paths inferred from fspy during execution, fingerprinted as the task
     /// left them. Only populated when `input_config.includes_auto` is true.
@@ -72,7 +69,7 @@ pub struct PostRunFingerprint {
 }
 
 /// A path the task read, as the task left it.
-#[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
+#[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Debug, Clone)]
 pub struct InferredInput {
     pub fingerprint: PathFingerprint,
     /// The task wrote the path, so a later run may find it missing, as on a
@@ -81,7 +78,7 @@ pub struct InferredInput {
 }
 
 /// Fingerprint for a single path (file or directory)
-#[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
+#[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Debug, Clone)]
 pub enum PathFingerprint {
     /// Path was not found when fingerprinting
     NotFound,
@@ -95,7 +92,7 @@ pub enum PathFingerprint {
 }
 
 /// The entries of a listed directory.
-#[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
+#[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Debug, Clone)]
 pub struct DirListing {
     /// The entries sorted by name, without those in `ignored_entries`,
     /// built-in ignored paths (see [`super::ignored_paths`]), and those the
@@ -113,7 +110,7 @@ pub struct DirListing {
 }
 
 /// Kind of directory entry
-#[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
+#[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Debug, Clone)]
 pub enum DirEntryKind {
     File,
     Dir,

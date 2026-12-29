@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod display;
+mod local;
 pub mod remote;
 mod validation;
 
@@ -9,10 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt::Display,
-    fs::File,
-    future,
-    io::Write,
-    mem,
+    future, mem,
     panic::{self, AssertUnwindSafe},
     sync::{Arc, OnceLock},
     task::{Context, Poll, Waker},
@@ -21,16 +19,15 @@ use std::{
 
 // Re-export display functions for convenience
 pub use display::{format_cache_status_inline, format_change};
-use once_cell::sync::OnceCell;
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::OptionalExtension as _;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
 use vt_graph::config::ResolvedGlobConfig;
-use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
+use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_plan::{
     cache_metadata::{CacheMetadata, ExecutionCacheKey, SpawnFingerprint},
     remote_cache::{RemoteCacheAccess, ResolvedRemoteCacheConfig},
@@ -44,7 +41,10 @@ use wincode::{
 };
 
 pub use self::remote::NO_BACKOFF_ENV as REMOTE_CACHE_NO_BACKOFF_ENV;
-use self::remote::{ReadError, RemoteClients, RemoteUploads, Restore, UploadError};
+use self::{
+    local::Local,
+    remote::{ReadError, RemoteClients, RemoteUploads, Restore, UploadError},
+};
 use super::{
     event::RunKind,
     execute::{
@@ -79,7 +79,7 @@ where
 ///
 /// Entries are stored under the config of their execution, so reverting an env
 /// change can still hit the old entry.
-#[derive(Debug, SchemaWrite, SchemaRead, Serialize, PartialEq, Eq, Clone)]
+#[derive(Debug, SchemaWrite, SchemaRead, PartialEq, Eq, Clone)]
 pub struct ExecutionConfig {
     /// The spawn fingerprint (command, args, cwd, envs)
     pub spawn_fingerprint: SpawnFingerprint,
@@ -105,7 +105,7 @@ impl ExecutionConfig {
 ///
 /// Contains the post-run fingerprint (from fspy), captured outputs,
 /// execution duration, and explicit input file hashes.
-#[derive(Debug, SchemaWrite, SchemaRead, Serialize)]
+#[derive(Debug, SchemaWrite, SchemaRead)]
 pub struct CacheEntryValue {
     pub post_run_fingerprint: PostRunFingerprint,
     pub std_outputs: Arc<[StdOutput]>,
@@ -122,12 +122,7 @@ pub struct CacheEntryValue {
 
 #[derive(Debug)]
 pub struct ExecutionCache {
-    /// The database, opened by the first lookup or update (see [`Self::conn`]).
-    /// While it's open, Windows can't delete a folder that holds it, such as
-    /// `node_modules`, so tasks that don't use the cache must not open it.
-    conn: OnceCell<Mutex<Connection>>,
-    /// The folder that holds the database and the output archives.
-    dir: AbsolutePathBuf,
+    local: Local,
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
     finish_order: Arc<FinishOrder>,
@@ -482,26 +477,6 @@ pub fn cache_schema_dir_name() -> Str {
     vt_str::format!("v{CACHE_SCHEMA_VERSION}")
 }
 
-/// Switches `conn` to WAL mode and, if that worked, sets `synchronous=NORMAL`.
-///
-/// With `NORMAL`, commits don't wait for a sync; SQLite syncs the WAL at checkpoints instead.
-/// In WAL mode, a power loss can roll back the latest commits (their entries become cache
-/// misses) but can't corrupt the database.
-///
-/// `PRAGMA journal_mode=WAL` doesn't return an error when SQLite can't use WAL. It keeps the
-/// current mode, usually a rollback journal, and returns that mode's name. With a rollback
-/// journal, `NORMAL` has a small chance of corrupting the database after a power loss, so
-/// `synchronous` stays `FULL` unless the result is `wal`.
-fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
-    let is_wal = conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| {
-        Ok(row.get_ref(0)?.as_str()?.eq_ignore_ascii_case("wal"))
-    })?;
-    if is_wal {
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-    }
-    Ok(())
-}
-
 impl ExecutionCache {
     /// Run `work` on rayon's global thread pool, in the current span, and wait
     /// for it until `cancel_token` is cancelled.
@@ -710,8 +685,7 @@ impl ExecutionCache {
         std::fs::create_dir_all(path)?;
 
         Ok(Self {
-            conn: OnceCell::new(),
-            dir: path.to_absolute_path_buf(),
+            local: Local::new(path.to_absolute_path_buf()),
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
@@ -723,35 +697,6 @@ impl ExecutionCache {
     /// and to save them.
     pub const fn fingerprint_reader(&self) -> &Arc<FingerprintReader> {
         &self.fingerprint_reader
-    }
-
-    /// The database connection, opened on first use.
-    fn conn(&self) -> anyhow::Result<&Mutex<Connection>> {
-        self.conn.get_or_try_init(|| {
-            // A task that ran before the first use may have deleted the folder.
-            std::fs::create_dir_all(&self.dir)?;
-
-            // Use file lock to prevent race conditions when multiple processes initialize the database
-            let lock_path = self.dir.join("db_open.lock");
-            let lock_file = File::create(lock_path.as_path())?;
-            lock_file.lock()?;
-
-            let db_path = self.dir.join("cache.db");
-            let conn = Connection::open(db_path.as_path())?;
-            enable_wal(&conn)?;
-            // The schema version is encoded in the directory name (see
-            // `cache_schema_dir_name`), so any database in this directory already has
-            // the current schema: there is nothing to migrate or version-check. Ensure
-            // the tables exist in a single round-trip. On an existing database the
-            // `IF NOT EXISTS` creates are near-free no-ops (a schema lookup, no write);
-            // on a fresh one they create the tables. This runs once per process.
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS cache_entries (key BLOB PRIMARY KEY, value BLOB);
-                 CREATE TABLE IF NOT EXISTS task_fingerprints (key BLOB PRIMARY KEY, value BLOB);",
-            )?;
-            // Lock is released when lock_file is dropped
-            Ok(Mutex::new(conn))
-        })
     }
 
     #[tracing::instrument]
@@ -886,8 +831,11 @@ impl ExecutionCache {
 
         // Try to find the cache entry by key (spawn fingerprint + input config)
         if let Some(value_blob) = self.get_cache_entry_blob(execution_config).await? {
-            let (validation, config, dir) =
-                (validation.clone(), execution_config.clone(), self.dir.clone());
+            let (validation, config, dir) = (
+                validation.clone(),
+                execution_config.clone(),
+                self.local.dir().to_absolute_path_buf(),
+            );
             let Some(checked) = self
                 .run_off_thread(cancel_token, move || {
                     let cache_value: CacheEntryValue = deserialize_cache(&value_blob)?;
@@ -978,7 +926,7 @@ impl ExecutionCache {
             "fetched from the remote cache"
         );
         let (execution_config, validation, dir) =
-            (execution_config.clone(), validation.clone(), self.dir.clone());
+            (execution_config.clone(), validation.clone(), self.local.dir().to_absolute_path_buf());
         let check = move || {
             remote::resolve(
                 fetched,
@@ -1274,7 +1222,7 @@ impl ExecutionCache {
         key: &K,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let key_blob = serialize_cache(key)?;
-        let conn = self.conn()?.lock().await;
+        let conn = self.local.conn()?.lock().await;
         #[expect(
             clippy::disallowed_macros,
             reason = "SQL query string for rusqlite requires String"
@@ -1322,7 +1270,7 @@ impl ExecutionCache {
     ) -> anyhow::Result<()> {
         let key_blob = serialize_cache(key)?;
         let value_blob = serialize_cache(value)?;
-        let conn = self.conn()?.lock().await;
+        let conn = self.local.conn()?.lock().await;
         #[expect(clippy::disallowed_macros, reason = "SQL query string for rusqlite requires String")]
         let mut update_stmt = conn.prepare_cached(&format!(
             "INSERT INTO {table} (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2"
@@ -1346,49 +1294,6 @@ impl ExecutionCache {
     ) -> anyhow::Result<()> {
         self.upsert("task_fingerprints", execution_cache_key, cache_entry_key).await
     }
-
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "lock guard must be held while iterating over query rows"
-    )]
-    async fn list_table<
-        K: SchemaReadOwned<TaskCacheConfig, Dst = K> + Serialize,
-        V: SchemaReadOwned<TaskCacheConfig, Dst = V> + Serialize,
-    >(
-        &self,
-        table: &str,
-        out: &mut impl Write,
-    ) -> anyhow::Result<()> {
-        let conn = self.conn()?.lock().await;
-        #[expect(
-            clippy::disallowed_macros,
-            reason = "SQL query string for rusqlite requires String"
-        )]
-        let mut select_stmt = conn.prepare_cached(&format!("SELECT key, value FROM {table}"))?;
-        let mut rows = select_stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let key_blob: Vec<u8> = row.get(0)?;
-            let value_blob: Vec<u8> = row.get(1)?;
-            let key: K = deserialize_cache(&key_blob)?;
-            let value: V = deserialize_cache(&value_blob)?;
-            writeln!(
-                out,
-                "{} => {}",
-                serde_json::to_string_pretty(&key)?,
-                serde_json::to_string_pretty(&value)?
-            )?;
-        }
-        Ok(())
-    }
-
-    pub async fn list(&self, mut out: impl Write) -> anyhow::Result<()> {
-        out.write_all(b"------- task_fingerprints -------\n")?;
-        self.list_table::<ExecutionCacheKey, ExecutionConfig>("task_fingerprints", &mut out)
-            .await?;
-        out.write_all(b"------- cache_entries -------\n")?;
-        self.list_table::<ExecutionConfig, CacheEntryValue>("cache_entries", &mut out).await?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1399,7 +1304,6 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use rusqlite::Connection;
     use tempfile::TempDir;
     use vt_path::AbsolutePathBuf;
 
@@ -1438,80 +1342,19 @@ mod tests {
         assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Some(2)));
     }
 
-    fn temp_dir() -> (TempDir, AbsolutePathBuf) {
-        let tmp = TempDir::new().unwrap();
-        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
-        (tmp, dir)
-    }
-
-    fn open_raw(db: &AbsolutePath) -> Connection {
-        Connection::open(db.as_path()).unwrap()
-    }
-
     /// Loading the cache creates only its folder. The first use opens the
     /// database, even if the folder was deleted in the meantime.
     #[test]
     fn database_is_opened_on_first_use() {
-        let (_tmp, base) = temp_dir();
-        let dir = base.join("cache");
+        let tmp = TempDir::new().unwrap();
+        let dir = AbsolutePathBuf::new(tmp.path().join("cache")).unwrap();
 
         let cache = ExecutionCache::load_from_path(&dir).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
         std::fs::remove_dir(&dir).unwrap();
-        cache.conn().unwrap();
+        cache.local.conn().unwrap();
         assert!(dir.join("cache.db").as_path().exists());
-    }
-
-    /// Reopening the same cache directory keeps existing entries: the tables are
-    /// created with `IF NOT EXISTS`, so a second open never wipes the database.
-    #[test]
-    fn reopening_preserves_existing_entries() {
-        let (_tmp, dir) = temp_dir();
-
-        ExecutionCache::load_from_path(&dir).unwrap().conn().unwrap();
-        {
-            let conn = open_raw(&dir.join("cache.db"));
-            conn.execute("INSERT INTO cache_entries (key, value) VALUES (X'01', X'02')", ())
-                .unwrap();
-        }
-
-        // Reopening must not recreate or clear the tables.
-        ExecutionCache::load_from_path(&dir).unwrap().conn().unwrap();
-
-        let count: u32 = open_raw(&dir.join("cache.db"))
-            .query_one("SELECT COUNT(*) FROM cache_entries", (), |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    /// Regression test for vite-plus#1785: two different schema-version
-    /// directories under the same cache base are fully independent, so caches
-    /// from different Vite+ versions never collide (each version reads and
-    /// writes only its own directory).
-    #[test]
-    fn version_directories_are_isolated() {
-        let (_tmp, base) = temp_dir();
-
-        let dir_a = base.join("v13");
-        let dir_b = base.join("v14");
-
-        ExecutionCache::load_from_path(&dir_a).unwrap().conn().unwrap();
-        ExecutionCache::load_from_path(&dir_b).unwrap().conn().unwrap();
-
-        assert!(dir_a.join("cache.db").as_path().exists());
-        assert!(dir_b.join("cache.db").as_path().exists());
-
-        // A row written into A is invisible to B.
-        {
-            let conn = open_raw(&dir_a.join("cache.db"));
-            conn.execute("INSERT INTO cache_entries (key, value) VALUES (X'01', X'02')", ())
-                .unwrap();
-        }
-        let count_b: u32 = open_raw(&dir_b.join("cache.db"))
-            .query_one("SELECT COUNT(*) FROM cache_entries", (), |r| r.get(0))
-            .unwrap();
-        assert_eq!(count_b, 0);
     }
 
     fn tracked_env_changed(name: &str) -> Change {
@@ -1536,28 +1379,5 @@ mod tests {
             false,
         );
         assert_eq!(comparison.changes.len(), if cfg!(windows) { 1 } else { 2 });
-    }
-
-    /// `synchronous` is `NORMAL` only when the database is in WAL mode (see `enable_wal` for why).
-    #[test]
-    fn sync_is_relaxed_only_in_wal_mode() {
-        let (_tmp, dir) = temp_dir();
-        let cache = ExecutionCache::load_from_path(&dir).unwrap();
-        let (mode, sync): (Box<str>, _) = {
-            let conn = cache.conn().unwrap().try_lock().unwrap();
-            (
-                conn.query_one("PRAGMA journal_mode", (), |r| r.get(0)).unwrap(),
-                conn.query_one("PRAGMA synchronous", (), |r| r.get(0)).unwrap(),
-            )
-        };
-        assert_eq!((&*mode, sync), ("wal", 1)); // 1 = NORMAL
-
-        // An in-memory database can't use WAL: `journal_mode=WAL` leaves it in `memory` mode,
-        // and `synchronous` keeps the SQLite default, FULL.
-        let memory = Connection::open_in_memory().unwrap();
-        enable_wal(&memory).unwrap();
-        let mode: Box<str> = memory.query_one("PRAGMA journal_mode", (), |r| r.get(0)).unwrap();
-        let sync = memory.query_one("PRAGMA synchronous", (), |r| r.get(0)).unwrap();
-        assert_eq!((&*mode, sync), ("memory", 2)); // 2 = FULL
     }
 }
