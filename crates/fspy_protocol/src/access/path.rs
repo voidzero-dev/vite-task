@@ -1,5 +1,5 @@
 use core::{fmt::Debug, mem::MaybeUninit};
-#[cfg(any(unix, windows))]
+#[cfg(feature = "std")]
 use std::borrow::Cow;
 
 use fspy_ipc_str::IpcStr;
@@ -76,7 +76,7 @@ impl Path {
     /// On Windows, this is a verbatim path (`\\?\…`) naming exactly what the
     /// traced process opened. To compare it with a path of your own, put
     /// yours in verbatim form too, as [`std::fs::canonicalize`] returns it.
-    #[cfg(any(unix, windows))]
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn to_path(&self) -> Cow<'_, std::path::Path> {
         match self.inner.to_cow_os_str() {

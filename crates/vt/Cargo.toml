@@ -78,7 +78,7 @@ wax = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
-fspy_ipc_str = { workspace = true }
+fspy_ipc_str = { workspace = true, features = ["std"] }
 # `preserve_order` keeps the schema's properties in declaration order, as the document prints them.
 schemars = { workspace = true, features = ["preserve_order"] }
 tempfile = { workspace = true }

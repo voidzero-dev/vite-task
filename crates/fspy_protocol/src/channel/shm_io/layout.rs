@@ -175,11 +175,8 @@ pub enum SlotState {
     /// yet, or died or gave it up before finishing. The receiver ignores
     /// such slots.
     #[cfg_attr(
-        target_os = "none",
-        expect(
-            dead_code,
-            reason = "target-none builds only the writer; the hosted reader uses it"
-        )
+        not(feature = "std"),
+        expect(dead_code, reason = "only the reader, which needs `std`, uses it")
     )]
     Unfinished,
     /// A payload is committed: the receiver may read its span, once
@@ -198,11 +195,8 @@ impl SlotState {
     /// Decodes a slot value into its state. The two processes sharing a
     /// value run on one machine, so native byte order is fine.
     #[cfg_attr(
-        target_os = "none",
-        expect(
-            dead_code,
-            reason = "target-none builds only the writer; the hosted reader uses it"
-        )
+        not(feature = "std"),
+        expect(dead_code, reason = "only the reader, which needs `std`, uses it")
     )]
     pub const fn decode(slot_value: u64) -> Self {
         let [offset, len] = bytemuck::must_cast::<u64, [u32; 2]>(slot_value);
@@ -234,11 +228,8 @@ const EMPTY_ABORT_SLOT: u64 = bytemuck::must_cast::<[u32; 2], u64>([u32::MAX, 0]
 pub enum AbortSlotState {
     /// No abort payload has been committed yet.
     #[cfg_attr(
-        target_os = "none",
-        expect(
-            dead_code,
-            reason = "target-none builds only the writer; the hosted reader uses it"
-        )
+        not(feature = "std"),
+        expect(dead_code, reason = "only the reader, which needs `std`, uses it")
     )]
     Empty,
     /// A 0-byte abort payload has been committed.
@@ -255,11 +246,8 @@ pub enum AbortSlotState {
 impl AbortSlotState {
     /// Decodes a raw `abort_slot` value into its state.
     #[cfg_attr(
-        target_os = "none",
-        expect(
-            dead_code,
-            reason = "target-none builds only the writer; the hosted reader uses it"
-        )
+        not(feature = "std"),
+        expect(dead_code, reason = "only the reader, which needs `std`, uses it")
     )]
     pub const fn decode(slot_value: u64) -> Self {
         if slot_value == 0 {

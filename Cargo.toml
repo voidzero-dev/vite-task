@@ -90,11 +90,11 @@ fspy_benchmark_target = { path = "crates/fspy_benchmark_target", artifact = "bin
 fspy_detours_sys = { path = "crates/fspy_detours_sys" }
 fspy_elf_loader = { path = "crates/fspy_elf_loader" }
 fspy_exec = { path = "crates/fspy_exec" }
-fspy_ipc_str = { path = "crates/fspy_ipc_str" }
+fspy_ipc_str = { path = "crates/fspy_ipc_str", default-features = false }
 fspy_os = { path = "crates/fspy_os" }
 fspy_preload_macos = { path = "crates/fspy_preload_macos", artifact = "cdylib" }
 fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdylib" }
-fspy_protocol = { path = "crates/fspy_protocol" }
+fspy_protocol = { path = "crates/fspy_protocol", default-features = false }
 fspy_shm = { path = "crates/fspy_shm" }
 fspy_subprocess_test = { path = "crates/fspy_subprocess_test" }
 futures = "0.3.34"

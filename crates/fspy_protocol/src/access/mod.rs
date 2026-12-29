@@ -3,7 +3,7 @@
 
 mod path;
 
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 use core::alloc::Allocator;
 
 pub use fspy_ipc_str::IpcStr;
@@ -76,19 +76,19 @@ pub type AccessChannelConf<'a> = channel::ChannelConf<'a, AccessProtocol>;
 pub type AccessSender = channel::Sender<AccessProtocol>;
 
 /// Receiver for [`PathAccess`] records.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub type AccessReceiver<A> = channel::Receiver<AccessProtocol, A>;
 
 /// Reader iterating over committed [`PathAccess`] records.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub type AccessReader = channel::RecordReader<AccessProtocol>;
 
 /// Error returned when closing an [`AccessReceiver`] fails.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub type AccessCloseError = channel::CloseError<AccessProtocol>;
 
 /// Creates an IPC channel carrying [`PathAccess`] records.
-#[cfg(not(target_os = "none"))]
+#[cfg(feature = "std")]
 pub fn access_channel<A: Allocator>(
     capacity: usize,
     allocator: A,
