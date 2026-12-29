@@ -22,6 +22,8 @@ It uses [Detours](https://github.com/microsoft/Detours) to intercept file system
 
 Only same-architecture processes can be injected with the preload DLL. When a tracked run launches a cross-architecture process (such as a 32-bit x86 binary on 64-bit Windows, or an emulated x64 binary from a native ARM64 process), `fspy` lets it run untracked and reports `TrackingIncomplete::UnsupportedProcessArchitecture` so the task result is not cached.
 
+The loader reads the path of the preload DLL in the ANSI code page of each process, so a path that isn't ASCII, or is too long, gets an alias, `\\.\fspy-<pid>.dll`, which Windows removes when the process ends. If the alias can't be created, or the process is in an AppContainer, which may not be allowed to use it, the process runs untracked and `fspy` reports `TrackingIncomplete::PreloadAliasFailed`.
+
 When the hooks can't be installed in a process, such as one that Windows forbids to generate code (Arbitrary Code Guard), the process runs untracked and `fspy` reports `TrackingIncomplete::HookInstallFailed`.
 
 ## Unified interface

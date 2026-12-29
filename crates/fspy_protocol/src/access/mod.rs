@@ -50,6 +50,15 @@ pub enum TrackingLoss<'a> {
         /// Win32 error code of the step that failed.
         error: u32,
     },
+    /// The path of the Windows preload DLL needs an alias, because it isn't
+    /// ASCII or is too long, and the process can't get one. So the DLL could
+    /// not be injected and the process proceeded untracked.
+    PreloadAliasFailed {
+        /// Path of the preload DLL.
+        dll_path: &'a IpcStr,
+        /// Win32 error code of the step that failed.
+        error: u32,
+    },
 }
 
 /// Channel protocol for fspy file-access tracing.

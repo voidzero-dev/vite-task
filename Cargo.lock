@@ -1505,7 +1505,6 @@ dependencies = [
  "which",
  "winapi",
  "wincode",
- "winsafe",
 ]
 
 [[package]]
@@ -1708,6 +1707,7 @@ dependencies = [
  "fspy_shm",
  "fspy_subprocess_test",
  "libc",
+ "ntapi",
  "omnipath",
  "ref-cast",
  "rustc-hash",
