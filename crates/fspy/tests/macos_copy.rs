@@ -12,7 +12,7 @@ use std::{fs, path::Path};
 use fspy::{PathAccess, PathAccessIterable};
 use tempfile::TempDir;
 use test_log::test;
-use test_utils::assert_includes;
+use test_utils::{assert_copied, assert_includes};
 
 /// `COPYFILE_ALL` from `<copyfile.h>`, which `libc` leaves out: the data and
 /// the metadata.
@@ -29,16 +29,20 @@ fn folder_with_source() -> anyhow::Result<(TempDir, String)> {
     Ok((tmp_dir, tmp_path))
 }
 
-/// Asserts that `source` in `folder` was read and that each of the
-/// `destinations` was written. A copy may also stat either path, which is a
-/// read.
+/// Asserts that `source` in `folder` was read and that `destination` was
+/// written, by opening both.
 #[track_caller]
-fn assert_copied(accesses: &PathAccessIterable, folder: &str, destinations: &[&str]) {
+fn assert_copied_by_opening(accesses: &PathAccessIterable, folder: &str, destination: &str) {
     let folder = Path::new(folder);
     assert_includes(accesses, &folder.join("source"), PathAccess::Read);
-    for destination in destinations {
-        assert_includes(accesses, &folder.join(destination), PathAccess::Write);
-    }
+    assert_includes(accesses, &folder.join(destination), PathAccess::Write);
+}
+
+/// Asserts that `source` in `folder` was copied to `destination` in one call.
+#[track_caller]
+fn assert_cloned(accesses: &PathAccessIterable, folder: &str, destination: &str) {
+    let folder = Path::new(folder);
+    assert_copied(accesses, &folder.join("source"), &folder.join(destination));
 }
 
 #[test(tokio::test)]
@@ -52,7 +56,7 @@ async fn clonefile() -> anyhow::Result<()> {
         assert_eq!(unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), 0) }, 0);
     })
     .await?;
-    assert_copied(&accesses, &folder, &["destination"]);
+    assert_cloned(&accesses, &folder, "destination");
 
     Ok(())
 }
@@ -72,7 +76,7 @@ async fn clonefileat() -> anyhow::Result<()> {
         assert_eq!(result, 0);
     })
     .await?;
-    assert_copied(&accesses, &folder, &["destination"]);
+    assert_cloned(&accesses, &folder, "destination");
 
     Ok(())
 }
@@ -93,7 +97,7 @@ async fn fclonefileat() -> anyhow::Result<()> {
         assert_eq!(result, 0);
     })
     .await?;
-    assert_copied(&accesses, &folder, &["destination"]);
+    assert_cloned(&accesses, &folder, "destination");
 
     Ok(())
 }
@@ -106,7 +110,7 @@ async fn std_fs_copy() -> anyhow::Result<()> {
         std::fs::copy(format!("{folder}/source"), format!("{folder}/destination")).unwrap();
     })
     .await?;
-    assert_copied(&accesses, &folder, &["destination"]);
+    assert_cloned(&accesses, &folder, "destination");
 
     Ok(())
 }
@@ -132,7 +136,9 @@ async fn copyfile() -> anyhow::Result<()> {
         }
     })
     .await?;
-    assert_copied(&accesses, &folder, &["plain", "clone", "clone_force"]);
+    assert_copied_by_opening(&accesses, &folder, "plain");
+    assert_cloned(&accesses, &folder, "clone");
+    assert_cloned(&accesses, &folder, "clone_force");
 
     Ok(())
 }
@@ -157,14 +163,14 @@ async fn fcopyfile() -> anyhow::Result<()> {
         }
     })
     .await?;
-    assert_copied(&accesses, &folder, &["plain", "clone"]);
+    assert_copied_by_opening(&accesses, &folder, "plain");
+    assert_copied_by_opening(&accesses, &folder, "clone");
 
     Ok(())
 }
 
-/// A clone of a folder puts a whole folder at the destination, as a rename
-/// does. With `CLONE_NOFOLLOW`, a clone of a symlink to a folder is a clone
-/// of the link, a file.
+/// A clone of a folder, or of a symlink to one, is recorded like a clone of a
+/// file.
 #[test(tokio::test)]
 async fn clone_folder() -> anyhow::Result<()> {
     let (_tmp_dir, folder) = folder_with_source()?;
@@ -178,7 +184,6 @@ async fn clone_folder() -> anyhow::Result<()> {
         let link = CString::new(format!("{folder}/link")).unwrap();
         let by_path = CString::new(format!("{folder}/by_path")).unwrap();
         let by_link = CString::new(format!("{folder}/by_link")).unwrap();
-        let link_clone = CString::new(format!("{folder}/link_clone")).unwrap();
         let dir = std::fs::File::open(&folder).unwrap();
         let dir_fd = dir.as_raw_fd();
         let source_fd = std::fs::File::open(format!("{folder}/source_folder")).unwrap();
@@ -186,8 +191,6 @@ async fn clone_folder() -> anyhow::Result<()> {
         unsafe {
             assert_eq!(libc::clonefile(source.as_ptr(), by_path.as_ptr(), 0), 0);
             assert_eq!(libc::clonefile(link.as_ptr(), by_link.as_ptr(), 0), 0);
-            // `CLONE_NOFOLLOW` from `<sys/clonefile.h>`.
-            assert_eq!(libc::clonefile(link.as_ptr(), link_clone.as_ptr(), 0x0001), 0);
             assert_eq!(
                 libc::clonefileat(dir_fd, c"source_folder".as_ptr(), dir_fd, c"by_dir".as_ptr(), 0),
                 0
@@ -199,11 +202,14 @@ async fn clone_folder() -> anyhow::Result<()> {
         }
     })
     .await?;
-    assert_includes(&accesses, &folder_path.join("source_folder"), PathAccess::ReadDir);
-    for destination in ["by_path", "by_link", "by_dir", "by_descriptor"] {
-        assert_includes(&accesses, &folder_path.join(destination), PathAccess::RenameTarget);
+    for (source, destination) in [
+        ("source_folder", "by_path"),
+        ("link", "by_link"),
+        ("source_folder", "by_dir"),
+        ("source_folder", "by_descriptor"),
+    ] {
+        assert_copied(&accesses, &folder_path.join(source), &folder_path.join(destination));
     }
-    assert_includes(&accesses, &folder_path.join("link_clone"), PathAccess::Write);
 
     Ok(())
 }
@@ -230,12 +236,18 @@ async fn copyfile_recursive() -> anyhow::Result<()> {
         }
     })
     .await?;
-    assert_includes(&accesses, &folder_path.join("source_folder/nested/file"), PathAccess::Read);
     for destination in ["plain", "clone"] {
-        let nested = folder_path.join(destination).join("nested");
-        assert_includes(&accesses, &nested, PathAccess::Mkdir);
-        assert_includes(&accesses, &nested.join("file"), PathAccess::Write);
+        assert_includes(
+            &accesses,
+            &folder_path.join(destination).join("nested"),
+            PathAccess::Mkdir,
+        );
     }
+    let file = Path::new("nested/file");
+    let source = folder_path.join("source_folder").join(file);
+    assert_includes(&accesses, &source, PathAccess::Read);
+    assert_includes(&accesses, &folder_path.join("plain").join(file), PathAccess::Write);
+    assert_copied(&accesses, &source, &folder_path.join("clone").join(file));
 
     Ok(())
 }

@@ -1,0 +1,56 @@
+[[e2e]]
+name = "copied_folder"
+comment = """
+The task copies the folder `src` to `out`. On macOS, it does so with one `clonefile` call, which opens nothing in either folder. The files in `out` are still outputs, and those in `src` inputs.
+"""
+steps = [
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  { argv = [
+    "vtt",
+    "rm",
+    "-r",
+    "out",
+  ], comment = "remove the copy, as on a clean checkout" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/nested/.DS_Store",
+    "",
+  ], comment = "Finder leaves these files behind; they are not inputs" },
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  { argv = [
+    "vtt",
+    "print-file",
+    "out/nested/b.txt",
+  ], comment = "the cache hit restored the copy" },
+  [
+    "vtt",
+    "rm",
+    "-r",
+    "out",
+  ],
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/nested/b.txt",
+    "changed",
+  ], comment = "change a file in the copied folder" },
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vtt",
+    "print-file",
+    "out/nested/b.txt",
+  ],
+]

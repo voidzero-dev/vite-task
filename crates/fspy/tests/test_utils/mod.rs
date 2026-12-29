@@ -132,6 +132,31 @@ pub fn assert_moved(accesses: &PathAccessIterable, source: &Path, target: &Path)
     );
 }
 
+/// Asserts that `source` was copied to `target` in one call, whatever other
+/// accesses to them there were.
+///
+/// # Panics
+///
+/// Panics if there was no such copy.
+#[expect(
+    clippy::allow_attributes,
+    reason = "allow attribute required for conditionally-used helper"
+)]
+#[allow(dead_code, reason = "not all test files use this helper")]
+#[track_caller]
+pub fn assert_copied(accesses: &PathAccessIterable, source: &Path, target: &Path) {
+    assert!(
+        accesses.iter().any(|access| {
+            matches!(access, PathAccess::Copy { source: from, target: to }
+                if is_path(from, source) && is_path(to, target))
+        }),
+        "Expected a copy from {} to {}. All accesses: {:?}",
+        source.display(),
+        target.display(),
+        accesses.iter().collect::<Vec<_>>()
+    );
+}
+
 /// Asserts that `unexpected_path` was not accessed in any way.
 ///
 /// # Panics

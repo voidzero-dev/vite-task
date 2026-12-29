@@ -18,7 +18,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn copy_dir_recursive(
+pub fn copy_dir_recursive(
     src: &std::path::Path,
     dst: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
