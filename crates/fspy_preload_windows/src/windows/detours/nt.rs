@@ -104,6 +104,7 @@ static DETOUR_NT_CREATE_USER_PROCESS: Detour<
 unsafe fn handle_process_image(attribute_list: PPS_ATTRIBUTE_LIST) {
     // SAFETY: NtCreateUserProcess requires its attribute list to remain valid for this call.
     if let Some(image_path) = unsafe { read_process_image_attribute(attribute_list) } {
+        #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
         let bump = pooled_bump();
         let mut verbatim_buf = Vec::new_in(&bump);
         let path = to_verbatim_in(image_path, &mut verbatim_buf)
@@ -303,6 +304,7 @@ unsafe fn handle_set_information(
     if !is_rename && !is_link {
         return;
     }
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let bump = pooled_bump();
     // SAFETY: the caller passes the call's source handle and information buffer,
     // and `with_destination` passes valid object attributes
@@ -538,8 +540,10 @@ static DETOUR_NT_QUERY_ATTRIBUTES_FILE: Detour<
 ///
 /// `path` must be valid for the duration of the intercepted call.
 unsafe fn handle_open(access_mode: impl ToAccessMode, path: impl ToAbsolutePath) {
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+    let bump = pooled_bump();
     // SAFETY: the caller passes a valid path
-    unsafe { handle_open_in(access_mode, path, &pooled_bump()) };
+    unsafe { handle_open_in(access_mode, path, &bump) };
 }
 
 /// [`handle_open`], with everything it allocates in `allocator`.

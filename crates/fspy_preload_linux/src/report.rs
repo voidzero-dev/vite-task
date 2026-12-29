@@ -155,6 +155,7 @@ const fn open_mode(flags: u32) -> AccessMode {
 ///
 /// `args` must be the arguments the traced program passed for `sysno`.
 pub unsafe fn syscall(sysno: Sysno, args: [usize; 6]) {
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let bump = pooled_bump();
     let dirfd = |index: usize| arg_i32(args[index]);
     let (dir, path, mode) = match sysno {

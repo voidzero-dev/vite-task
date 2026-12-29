@@ -83,14 +83,18 @@ fn dll_main(_hinstance: HINSTANCE, reason: u32) -> winsafe::SysResult<()> {
     let payload_bytes = unsafe {
         slice::from_raw_parts::<'static, u8>(payload_ptr, payload_len.try_into().unwrap())
     };
-    let client = Client::from_payload_bytes(payload_bytes, fspy_os::pooled_bump());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs when the DLL loads, not in an interception"
+    )]
+    let bump = fspy_os::pooled_bump();
+    let client = Client::from_payload_bytes(payload_bytes, &bump);
     // SAFETY: setting the global client during single-threaded DLL_PROCESS_ATTACH
     unsafe { set_global_client(client) };
 
     if let Err(error) = install_hooks() {
         // Failing here would make Windows end the process. Let the program
         // run without hooks, and report that it does before it starts.
-        let bump = fspy_os::pooled_bump();
         let program = query_process_image_name_in(current_process(), &bump)
             .ok()
             .and_then(|path| IpcStr::from_wide_in(path.as_units(), &bump).ok());
