@@ -5,7 +5,7 @@
 //! two configs are independent.
 #![cfg(fspy)]
 
-use std::{fs, mem::discriminant};
+use std::fs;
 
 use fspy::{PathAccess, PathAccessIterable};
 use rustc_hash::FxHashSet;
@@ -23,8 +23,8 @@ pub struct TrackedPathAccesses {
     /// Tracked path reads
     pub path_reads: HashMap<RelativePathBuf, PathRead>,
 
-    /// Tracked path writes, the new paths of renames among them, with the files
-    /// under a renamed folder in place of the folder
+    /// Tracked path writes, the targets of moves and copies among them, with
+    /// the files under a moved or copied folder in place of the folder
     pub path_writes: FxHashSet<RelativePathBuf>,
 
     /// Tracked mkdirs: the folders the task made, or tried to make
@@ -40,8 +40,8 @@ impl TrackedPathAccesses {
     /// too.
     /// User-configured negatives are applied by the caller (see module docs).
     ///
-    /// Looks under `workspace_root` for the files in renamed folders, so it
-    /// must be called after the run.
+    /// Looks under `workspace_root` for the files in moved and copied folders,
+    /// so it must be called after the run.
     ///
     /// # Panics
     ///
@@ -61,15 +61,16 @@ impl TrackedPathAccesses {
 
         let mut accesses = Self::default();
         for access in raw.iter() {
+            if !seen.insert(access) {
+                continue;
+            }
             let (PathAccess::Read(path)
             | PathAccess::Write(path)
             | PathAccess::ReadWrite(path)
             | PathAccess::ReadDir(path)
-            | PathAccess::RenameTarget(path)
-            | PathAccess::Mkdir(path)) = access;
-            if !seen.insert((discriminant(&access), path)) {
-                continue;
-            }
+            | PathAccess::Mkdir(path)
+            | PathAccess::Move { source: _, target: path }
+            | PathAccess::Copy { source: _, target: path }) = access;
             let Some(path) = tracked_workspace_path(&path.to_path(), &verbatim_root, cache_root)
             else {
                 continue;
@@ -88,7 +89,8 @@ impl TrackedPathAccesses {
                 PathAccess::ReadDir(_) => {
                     accesses.add_read(path).read_dir_entries = true;
                 }
-                PathAccess::RenameTarget(_) => {
+                // Nothing is left at the source of a move.
+                PathAccess::Move { .. } | PathAccess::Copy { .. } => {
                     accesses.add_target(path, workspace_root, cache_root);
                 }
                 PathAccess::Mkdir(_) => {
@@ -99,11 +101,11 @@ impl TrackedPathAccesses {
         accesses
     }
 
-    /// Adds the new path of a rename to the writes. A folder is put in place
-    /// without its files being opened, so it stands for writes of every file
-    /// (or symlink) under it; the folder itself and the folders in it don't
-    /// count as written. A write record on a folder is another thing: it was
-    /// only opened with write access, which writes nothing under it.
+    /// Adds the target of a move or a copy to the writes. A folder is put in
+    /// place without its files being opened, so it stands for writes of every
+    /// file (or symlink) under it; the folder itself and the folders in it
+    /// don't count as written. A write record on a folder is another thing: it
+    /// was only opened with write access, which writes nothing under it.
     fn add_target(
         &mut self,
         target: RelativePathBuf,

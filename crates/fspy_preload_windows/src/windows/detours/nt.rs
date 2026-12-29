@@ -1,4 +1,7 @@
-use std::mem::{offset_of, size_of, size_of_val};
+use std::{
+    alloc::Allocator,
+    mem::{offset_of, size_of, size_of_val},
+};
 
 use fspy_os::{BorrowedHandle, fs::get_final_path_name_in, pooled_bump};
 use fspy_protocol::access::{AccessMode, IpcStr, Path, PathAccess};
@@ -237,8 +240,8 @@ static DETOUR_NT_CREATE_FILE: Detour<
 // Rename and hard link destinations. `MoveFileExW`, `CreateHardLinkW` and
 // `SetFileInformationByHandle` with `FileRenameInfo(Ex)` all end here. The
 // destination is recorded before the call, so a failed call is recorded too:
-// as a rename target for a rename, which may move a whole folder, and as a
-// write for a hard link, always to a file. The source needs no record.
+// as a move for a rename, which may move a whole folder, and as a write for a
+// hard link, always to a file.
 static DETOUR_NT_SET_INFORMATION_FILE: Detour<
     unsafe extern "system" fn(
         file_handle: HANDLE,
@@ -258,22 +261,24 @@ static DETOUR_NT_SET_INFORMATION_FILE: Detour<
                 length: ULONG,
                 file_information_class: FILE_INFORMATION_CLASS,
             ) -> NTSTATUS {
-                let destination_mode = if [FileRenameInformation, FileRenameInformationEx]
+                if [FileRenameInformation, FileRenameInformationEx]
                     .contains(&file_information_class)
                 {
-                    Some(AccessMode::RenameTarget)
-                } else if [FileLinkInformation, FileLinkInformationEx]
-                    .contains(&file_information_class)
-                {
-                    Some(AccessMode::Write)
-                } else {
-                    None
-                };
-                if let Some(access_mode) = destination_mode {
                     // SAFETY: the handle and the information buffer are the caller's,
                     // and the buffer is valid for `length` bytes during this call
                     unsafe {
-                        handle_destination(access_mode, file_handle, file_information, length);
+                        with_destination(file_handle, file_information, length, |destination| {
+                            handle_move(file_handle, destination);
+                        });
+                    };
+                } else if [FileLinkInformation, FileLinkInformationEx]
+                    .contains(&file_information_class)
+                {
+                    // SAFETY: as for a rename
+                    unsafe {
+                        with_destination(file_handle, file_information, length, |destination| {
+                            handle_open(AccessMode::Write, destination);
+                        });
                     };
                 }
                 // SAFETY: calling the original NtSetInformationFile with all original arguments
@@ -291,8 +296,8 @@ static DETOUR_NT_SET_INFORMATION_FILE: Detour<
         })
     };
 
-/// Records the destination of a rename or hard link, as `access_mode`, from
-/// its `FILE_RENAME_INFORMATION`. `FILE_LINK_INFORMATION` and the `Ex` variants
+/// Calls `record` with the destination of a rename or hard link, from its
+/// `FILE_RENAME_INFORMATION`. `FILE_LINK_INFORMATION` and the `Ex` variants
 /// (a `ULONG` of flags in place of the `BOOLEAN`) share its layout. The name
 /// is relative to `RootDirectory` when that handle is set. Otherwise Win32
 /// callers such as `MoveFileExW` pass a full NT path, and a bare name, with no
@@ -302,11 +307,11 @@ static DETOUR_NT_SET_INFORMATION_FILE: Detour<
 ///
 /// `file_handle` must be the call's source handle, and `file_information`
 /// null or valid for `length` bytes, for the duration of the intercepted call.
-unsafe fn handle_destination(
-    access_mode: AccessMode,
+unsafe fn with_destination(
     file_handle: HANDLE,
     file_information: PVOID,
     length: ULONG,
+    record: impl FnOnce(POBJECT_ATTRIBUTES),
 ) {
     #[expect(clippy::cast_possible_truncation, reason = "the structure is a few dozen bytes")]
     const OBJECT_ATTRIBUTES_LENGTH: ULONG = size_of::<OBJECT_ATTRIBUTES>() as ULONG;
@@ -376,8 +381,7 @@ unsafe fn handle_destination(
         SecurityQualityOfService: std::ptr::null_mut(),
     };
 
-    // SAFETY: the object attributes and the name they point to are valid for this call
-    unsafe { handle_open(access_mode, &raw mut object_attributes) };
+    record(&raw mut object_attributes);
 }
 
 // A reparse point set on a file or folder, which makes it a link, is recorded
@@ -544,6 +548,57 @@ unsafe fn handle_open(access_mode: impl ToAccessMode, path: impl ToAbsolutePath)
         })
     }
     .unwrap();
+}
+
+/// Records a move of the file or folder open as `source`. A target that can't
+/// be resolved is not recorded. A source that can't be is recorded as empty, so
+/// the target still is.
+///
+/// # Safety
+///
+/// `source` must be the call's source handle, and `target` valid object
+/// attributes, for the duration of the intercepted call.
+unsafe fn handle_move(source: HANDLE, target: POBJECT_ATTRIBUTES) {
+    let bump = pooled_bump();
+    // SAFETY: the caller passes valid object attributes
+    let Some(target) = (unsafe { tracked_path_in(target, &bump) }) else {
+        return;
+    };
+    // SAFETY: the caller passes the call's source handle
+    let source = unsafe { tracked_path_in(source, &bump) }.unwrap_or_else(|| {
+        IpcStr::from_wide_in(&[], &bump).expect("an empty string needs no allocation")
+    });
+    // SAFETY: accessing the global client which was initialized during DLL_PROCESS_ATTACH
+    unsafe { global_client() }.send(PathAccess::Move {
+        source: Path::from_ipc_str(&source),
+        target: Path::from_ipc_str(&target),
+    });
+}
+
+/// The path to record for `path`, in `allocator`, or `None` if it can't be
+/// resolved.
+///
+/// # Safety
+///
+/// `path` must be valid for the duration of the intercepted call.
+unsafe fn tracked_path_in<A: Allocator>(
+    path: impl ToAbsolutePath,
+    allocator: A,
+) -> Option<Box<IpcStr, A>> {
+    // SAFETY: the caller passes a valid path
+    unsafe {
+        path.to_absolute_path(|path| {
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            let mut verbatim_buf = Vec::new_in(pooled_bump());
+            to_verbatim_in(path.as_slice(), &mut verbatim_buf)
+                .and_then(|path| IpcStr::from_wide_in(path, allocator))
+                .map(Some)
+                .map_err(|_| winsafe::co::ERROR::NOT_ENOUGH_MEMORY)
+        })
+    }
+    .unwrap()
 }
 
 static DETOUR_NT_FULL_QUERY_ATTRIBUTES_FILE: Detour<
