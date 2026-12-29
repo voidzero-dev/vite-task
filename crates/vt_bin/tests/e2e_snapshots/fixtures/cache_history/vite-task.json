@@ -12,6 +12,12 @@
         "input": ["src/**"]
       }
     },
+    "copy-and-wait": {
+      "command": "vtt cp src/y.txt copy-y.txt && vtt exit-on-ctrlc",
+      "cache": {
+        "input": ["src/**"]
+      }
+    },
     "print": {
       "command": "vtt print-file src/x.txt",
       "cache": true

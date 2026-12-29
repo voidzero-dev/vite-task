@@ -452,7 +452,7 @@ steps = [
 [[e2e]]
 name = "archives_without_a_result_are_deleted"
 comment = """
-A crash can leave an output archive that no result in the database names. Deleting the database leaves one too. A run that stores a result deletes such an archive once it's a day old, unless the run failed: it may have skipped tasks whose results are still needed.
+A crash can leave an output archive that no result in the database names. Deleting the database leaves one too. A run that stores a result deletes such an archive once it's a day old, unless the run failed or was interrupted: it may have skipped tasks whose results are still needed.
 """
 steps = [
   [
@@ -487,6 +487,22 @@ steps = [
     ".tar.zst",
     "--recursive",
   ], comment = "the old archive is still there, next to the new one" },
+  { argv = [
+    "vt",
+    "run",
+    "copy-and-wait",
+  ], interactions = [
+    { "expect-milestone" = "ready" },
+    { "write-key" = "ctrl-c" },
+  ], comment = "stores the result of its first command, then is interrupted" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite/task-cache",
+    "--ext",
+    ".tar.zst",
+    "--recursive",
+  ], comment = "the old archive is still there, next to the two new ones" },
   [
     "vtt",
     "replace-file-content",
@@ -506,5 +522,5 @@ steps = [
     "--ext",
     ".tar.zst",
     "--recursive",
-  ], comment = "the old archive is gone, and those of the two results are there" },
+  ], comment = "the old archive is gone, and those of the three results are there" },
 ]

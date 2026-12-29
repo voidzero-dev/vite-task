@@ -245,27 +245,26 @@ impl Local {
             return Ok(());
         }
         let start = Instant::now();
-        let conn = self.conn()?.lock().await;
         let max_unused_ms = i64::try_from(MAX_UNUSED.as_millis())?;
         // One statement, so a record that another process uses meanwhile is
         // either renewed first and kept, or gone when `touch` looks for it.
-        let records = conn.execute(
+        let records = self.conn()?.lock().await.execute(
             "DELETE FROM records
              WHERE last_used_ms < CAST(unixepoch('subsec') * 1000 AS INTEGER) - ?1",
             [max_unused_ms],
         )?;
 
         // The files are listed before the names are read, so a record stored in
-        // between keeps its archive.
+        // between keeps its archive. They are read from the database that is in
+        // the folder now: if a task replaced the folder, as with `node_modules`
+        // from an archive, the open one doesn't know the new folder's archives.
         let mut orphans = self.old_archives()?;
+        let conn = Connection::open(self.dir.join("cache.db").as_path())?;
         let mut select = conn.prepare("SELECT archive FROM records WHERE archive IS NOT NULL")?;
         let mut rows = select.query(())?;
         while let Some(row) = rows.next()? {
             orphans.remove(row.get_ref(0)?.as_str()?);
         }
-        drop(rows);
-        drop(select);
-        drop(conn);
         for archive in &orphans {
             if let Err(err) = std::fs::remove_file(self.dir.join(archive.as_str()).as_path()) {
                 // The next cleanup tries again. Another process may have
@@ -530,6 +529,29 @@ mod tests {
             assert!(dir.join(name).as_path().exists(), "{name}");
         }
         assert!(dir.join("cache.db").as_path().exists());
+    }
+
+    /// If the cache folder was replaced while its database was open, the new
+    /// folder's records keep their archives. Windows can't replace the folder
+    /// while the database is open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_up_keeps_the_archives_of_a_replaced_folder() {
+        let (_tmp, base) = temp_dir();
+        let (dir, new_dir) = (base.join("cache"), base.join("new"));
+        for dir in [&dir, &new_dir] {
+            std::fs::create_dir(dir.as_path()).unwrap();
+        }
+        let local = Local::new(dir.clone());
+        store_aged(&local, 1, Duration::ZERO).await;
+        store_aged(&Local::new(new_dir.clone()), 2, MIN_ORPHAN_AGE * 2).await;
+        std::fs::remove_dir_all(dir.as_path()).unwrap();
+        std::fs::rename(new_dir.as_path(), dir.as_path()).unwrap();
+
+        // Whether the deletion of records fails then depends on SQLite.
+        let _ = local.clean_up().await;
+
+        assert_eq!(exists(&Local::new(dir), 2).await, (true, true));
     }
 
     /// Without a new record since the last cleanup, nothing is deleted, and

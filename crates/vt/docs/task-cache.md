@@ -295,10 +295,10 @@ A key keeps 8 records. Storing a record or hitting it sets its last-used time, a
 
 The limit of 8 doesn't delete the results of a task that was renamed, removed or is no longer run. So a run that stored a result also deletes, once all its tasks are done:
 
-- records that weren't used for 30 days. The results that this run hit were renewed before.
+- records that weren't used for 30 days. The results that this run hit were renewed before, but another `vp run` that finishes earlier, in parallel or in a task's script, can delete old results that this run hasn't reached yet.
 - archives that no record names, if they are older than 24 hours: those of the deleted records, and those left by a crash, an unfinished download or a failed deletion. A newer one may belong to another process that is about to store its record.
 
-A run that only hits, fails or is interrupted deletes nothing. A failed or interrupted run skipped tasks, whose results the next run may need. If the cleanup itself fails, that is only logged. The database file doesn't get smaller, but new records use the freed space.
+A run that only hits the local cache, fails or is interrupted deletes nothing. A remote hit is stored locally, so it counts as a stored result. A failed or interrupted run skipped tasks, whose results the next run may need. If the cleanup itself fails, that is only logged. The database file doesn't get smaller, but new records use the freed space.
 
 ### Serialization
 

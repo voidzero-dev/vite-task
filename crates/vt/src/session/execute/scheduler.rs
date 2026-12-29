@@ -381,9 +381,9 @@ impl Session<'_> {
         // tracked internally by the reporter.
         let result = reporter.finish();
 
-        // Last, so that nothing waits for it. An interrupted or failed run
-        // skipped tasks, whose results would count as unused although the next
-        // run needs them.
+        // The summary is printed already, so only the exit waits for this. An
+        // interrupted or failed run skipped tasks, whose results would count as
+        // unused although the next run needs them.
         if !failed && !interrupt_token.is_cancelled() {
             cache.clean_up().await;
         }

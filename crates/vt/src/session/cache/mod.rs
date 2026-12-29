@@ -1084,6 +1084,7 @@ mod tests {
 
     use tempfile::TempDir;
     use vt_path::AbsolutePathBuf;
+    use vt_plan::cache_metadata::ExecutionCacheKey;
 
     use super::*;
 
@@ -1133,6 +1134,40 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
         cache.local.conn().unwrap();
         assert!(dir.join("cache.db").as_path().exists());
+    }
+
+    /// A hit whose record another process deletes before it's renewed is a
+    /// miss, so the task runs instead of failing to restore the outputs.
+    #[tokio::test]
+    async fn hit_deleted_by_another_process_is_a_miss() {
+        let tmp = TempDir::new().unwrap();
+        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let cache = ExecutionCache::load_from_path(&dir).unwrap();
+        let validation = validation::tests::validation(BTreeMap::new());
+        let config = ExecutionConfig::clone(&validation.config);
+        let metadata = CacheMetadata {
+            spawn_fingerprint: config.spawn_fingerprint.clone(),
+            execution_cache_key: ExecutionCacheKey::ExecAPI(Arc::from([])),
+            input_config: config.input_config.clone(),
+            output_config: config.output_config.clone(),
+            remote_cache: None,
+            unfiltered_envs: Arc::default(),
+        };
+        let entry = CacheEntry { config, value: entries::tests::cache_value() };
+        cache.record(&metadata, &entry, None).await.unwrap();
+        let token = CancellationToken::new();
+        let try_hit = || cache.try_hit_local(&metadata, &validation, RunKind::Real, &token);
+        assert!(matches!(try_hit().await.unwrap(), Some(Lookup::Hit { .. })));
+
+        // While this earlier result waits to be taken, the lookup can't go on
+        // after it has read the records.
+        let earlier = Finished::new(Arc::clone(&cache.finish_order), ());
+        let mut lookup = pin!(try_hit());
+        assert!(futures_util::poll!(lookup.as_mut()).is_pending());
+        cache.local.conn().unwrap().lock().await.execute("DELETE FROM records", ()).unwrap();
+        drop(earlier);
+
+        assert!(matches!(lookup.await.unwrap(), Some(Lookup::Miss(CacheMiss::NotFound))));
     }
 
     fn tracked_env_changed(name: &str) -> Change {
