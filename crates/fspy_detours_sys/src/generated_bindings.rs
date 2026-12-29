@@ -7,7 +7,7 @@ use winapi::shared::guiddef::*;
 use winapi::shared::windef::*;
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug)]
 pub struct _DETOUR_TRAMPOLINE {
     _unused: [u8; 0],
 }

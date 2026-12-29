@@ -63,21 +63,22 @@ async fn null_paths_fail_with_efault() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn open_dprotected_np(
+        path: *const c_char,
+        flags: c_int,
+        class: c_int,
+        dpflags: c_int,
+        ...
+    ) -> c_int;
+}
+
 /// The calls that only macOS has: the clones, and the `open` that
 /// `copyfile(3)` uses.
 #[cfg(target_os = "macos")]
 #[test(tokio::test)]
 async fn null_paths_of_macos_copies_fail_with_efault() -> anyhow::Result<()> {
-    unsafe extern "C" {
-        fn open_dprotected_np(
-            path: *const c_char,
-            flags: c_int,
-            class: c_int,
-            dpflags: c_int,
-            ...
-        ) -> c_int;
-    }
-
     let tmp_dir = tempfile::tempdir()?;
     let source = tmp_dir.path().join("source");
     std::fs::write(&source, "")?;

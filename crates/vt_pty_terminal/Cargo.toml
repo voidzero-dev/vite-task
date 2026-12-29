@@ -21,7 +21,7 @@ terminal_size = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true, features = ["signal"] }
-signal-hook = "0.4"
+signal-hook = "0.4.7"
 
 [lints]
 workspace = true

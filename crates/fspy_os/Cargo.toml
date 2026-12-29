@@ -26,7 +26,7 @@ bstr = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "none"))'.dependencies]
 # Parsing remains allocation-free and no-std; `atoi` enables `std` by default.
-atoi = { version = "3.1.0", default-features = false }
+atoi = { version = "3.1.1", default-features = false }
 itoa = { workspace = true, optional = true }
 linux-raw-sys = { workspace = true, features = ["errno", "general", "no_std", "prctl"] }
 syscalls = { workspace = true }
