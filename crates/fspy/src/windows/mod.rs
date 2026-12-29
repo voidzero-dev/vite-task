@@ -1,4 +1,6 @@
-use std::{alloc::Global, ffi::c_char, io, path::PathBuf, sync::Arc};
+use std::{
+    alloc::Global, ffi::c_char, io, os::windows::ffi::OsStrExt as _, path::PathBuf, sync::Arc,
+};
 
 use fspy_artifact::{Artifact, artifact};
 use fspy_detours_sys::{
@@ -7,14 +9,16 @@ use fspy_detours_sys::{
 use fspy_os::query_process_image_name_in;
 use fspy_protocol::{
     access::{AccessSender, IpcStr, TrackingLoss},
-    windows::{
-        DllImportName, PAYLOAD_ID, Payload, to_verbatim_if_long, unsupported_process_machine,
-    },
+    windows::{DllImportName, PAYLOAD_ID, Payload, unsupported_process_machine},
 };
 use ntapi::{ntpsapi::NtResumeProcess, ntrtl::RtlNtStatusToDosError};
+use omnipath::windows::WinPathExt as _;
 use tokio::process::Child;
 use winapi::{
-    shared::{minwindef::TRUE, ntdef::NT_SUCCESS},
+    shared::{
+        minwindef::{MAX_PATH, TRUE},
+        ntdef::NT_SUCCESS,
+    },
     um::{winbase::CREATE_SUSPENDED, winnt::HANDLE},
 };
 
@@ -43,7 +47,13 @@ impl SpyImpl {
 
     fn with_dll(dll_path: PathBuf) -> io::Result<Self> {
         // Tracked processes use this path from any directory.
-        let dll_path = to_verbatim_if_long(std::path::absolute(dll_path)?)?;
+        let mut dll_path = std::path::absolute(dll_path)?;
+        // Lifting the limit for other paths takes an opt-in of both the system
+        // and the program, which tracked processes can't count on. A shorter
+        // path stays as it is, since processes may import it directly.
+        if dll_path.as_os_str().encode_wide().count() >= MAX_PATH {
+            dll_path = dll_path.to_verbatim()?;
+        }
         Ok(Self { dll_path: Box::<IpcStr>::from(dll_path).into() })
     }
 
@@ -155,8 +165,21 @@ mod tests {
 
     use fspy_protocol::access::PathAccess;
 
-    use super::{INTERPOSE_CDYLIB, SpyImpl};
+    use super::{INTERPOSE_CDYLIB, MAX_PATH, SpyImpl};
     use crate::{Command, Tracker};
+
+    #[test]
+    fn only_a_dll_path_over_the_limit_becomes_verbatim() {
+        let dll_path = |len: usize| {
+            let path = format!(r"C:\{}", "a".repeat(len - 3));
+            let spy = SpyImpl::with_dll(path.clone().into()).unwrap();
+            (path, spy.dll_path.to_os_string().into_string().unwrap())
+        };
+        let (path, stored) = dll_path(MAX_PATH - 1);
+        assert_eq!(stored, path);
+        let (path, stored) = dll_path(MAX_PATH);
+        assert_eq!(stored, format!(r"\\?\{path}"));
+    }
 
     /// Processes load the DLL from any path, and so do the ones they start.
     #[tokio::test]

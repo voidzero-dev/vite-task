@@ -202,7 +202,28 @@ fn shm_backing_path() -> io::Result<PathBuf> {
     let path = std::path::absolute(temp_dir())?
         .join(format!("{SHM_BACKING_PREFIX}{}.shm", Uuid::new_v4().simple()));
     #[cfg(windows)]
-    let path = crate::windows::to_verbatim_if_long(path)?;
+    let path = to_verbatim_if_long(path)?;
+    Ok(path)
+}
+
+/// Converts long paths to verbatim (`\\?\`) form up front, so every later use
+/// of the path — creation here, opening in any process, removal — stays clear
+/// of the legacy `MAX_PATH` limit without relying on the system's long-path
+/// opt-in, which the arbitrary processes opening shared memory could not
+/// count on anyway.
+#[cfg(windows)]
+fn to_verbatim_if_long(path: PathBuf) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    use omnipath::windows::WinPathExt as _;
+
+    // The length at which std's own Windows path conversion switches to a
+    // verbatim path.
+    const VERBATIM_THRESHOLD: usize = 248;
+
+    if path.as_os_str().encode_wide().count() >= VERBATIM_THRESHOLD {
+        return path.to_verbatim();
+    }
     Ok(path)
 }
 

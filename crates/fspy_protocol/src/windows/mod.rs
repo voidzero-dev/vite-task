@@ -6,13 +6,11 @@ use core::{
     ptr::NonNull,
     sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering},
 };
-use std::{io, os::windows::ffi::OsStrExt as _, path::PathBuf};
 
 use fspy_os::{
     BorrowedHandle, IsWow64Process2, current_process, get_is_wow64_process2, get_process_machine,
     is_wow64_process,
 };
-use omnipath::windows::WinPathExt as _;
 use winapi::DEFINE_GUID;
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -45,26 +43,6 @@ pub struct Payload<'a> {
     /// The absolute path of the preload DLL. Processes import it by its
     /// [`DllImportName`].
     pub dll_path: &'a IpcStr,
-}
-
-/// Converts a long path to verbatim (`\\?\`) form.
-///
-/// Every later use of it, in any process, then stays clear of the legacy
-/// `MAX_PATH` limit. Lifting the limit takes an opt-in of both the system and the
-/// program, which arbitrary tracked processes can't count on.
-///
-/// # Errors
-///
-/// Returns an error if the path can't be made absolute.
-pub fn to_verbatim_if_long(path: PathBuf) -> io::Result<PathBuf> {
-    // The length at which std's own Windows path conversion switches to a
-    // verbatim path.
-    const VERBATIM_THRESHOLD: usize = 248;
-
-    if path.as_os_str().encode_wide().count() >= VERBATIM_THRESHOLD {
-        return path.to_verbatim();
-    }
-    Ok(path)
 }
 
 /// The PE machine architecture (`IMAGE_FILE_MACHINE_*`) of this binary.

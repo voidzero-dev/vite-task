@@ -52,9 +52,8 @@ pub struct DllImportName {
 
 impl DllImportName {
     /// The name by which `process`, which must still be suspended, can import
-    /// the DLL at the absolute path `dll_path`, which has to be verbatim if it's
-    /// long (see [`to_verbatim_if_long`](super::to_verbatim_if_long)). Call it
-    /// once per process.
+    /// the DLL at the absolute path `dll_path`, which has to be verbatim if
+    /// it's `MAX_PATH` or longer. Call it once per process.
     ///
     /// # Errors
     ///
@@ -260,6 +259,7 @@ mod tests {
         ptr::null,
     };
 
+    use omnipath::windows::WinPathExt as _;
     use winapi::{
         shared::winerror::ERROR_ALREADY_EXISTS,
         um::{
@@ -276,7 +276,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::windows::to_verbatim_if_long;
 
     fn name_of(dll_path: &OsStr, process: RawHandle) -> Result<String> {
         // SAFETY: the tests keep the handle open.
@@ -322,7 +321,8 @@ mod tests {
             fs::write(&path, dir.as_os_str().as_encoded_bytes()).unwrap();
 
             let child = Suspended::new();
-            let path = to_verbatim_if_long(path).unwrap();
+            let path =
+                if dir.as_os_str().len() > MAX_PATH { path.to_verbatim().unwrap() } else { path };
             let name = child.name_of(path.as_os_str()).unwrap();
             assert_eq!(name, format!(r"\\.\fspy-{}.dll", child.0.id()));
             assert_eq!(fs::read(&name).unwrap(), dir.as_os_str().as_encoded_bytes());
