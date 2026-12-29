@@ -56,9 +56,10 @@ jobs:
         with:
           save-cache: ${{ github.ref_name == 'main' }}
           cache-key: clippy
-          components: clippy
+          # llvm-tools is for cargo-xwin, as in `build-windows-tests`.
+          components: clippy llvm-tools
 
-      - run: rustup target add x86_64-unknown-linux-musl
+      - run: rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin
       - run: pipx install cargo-zigbuild
       # pipx isolates cargo-zigbuild in its own venv, so its ziglang dependency
       # (which bundles zig) isn't on PATH. Install zig separately.
@@ -71,6 +72,32 @@ jobs:
       - run: |
           cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher -p fspy_preload_linux --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher -p fspy_preload_linux --target aarch64-unknown-none-softfloat -- -D warnings
+
+      # The code for macOS and Windows, which the commands above skip. Zig has
+      # the macOS headers and linker that building it needs.
+      - name: Clippy for macOS
+        run: |
+          cargo-zigbuild clippy --locked --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
+          cargo-zigbuild clippy --locked -p fspy_artifact --all-targets --target aarch64-apple-darwin -- -D warnings
+
+      - uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        with:
+          tool: cargo-xwin
+
+      # `build-windows-tests` saves this cache.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cargo-xwin
+          key: cargo-xwin-msvc-17
+
+      - name: Clippy for Windows
+        env:
+          XWIN_ACCEPT_LICENSE: '1'
+          # See `build-windows-tests`.
+          CXXFLAGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+        run: |
+          cargo-xwin clippy --locked --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings
+          cargo-xwin clippy --locked -p fspy_artifact --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
   # fspy builds only on Windows, macOS, and Linux, but vp must still build
   # without it on other platforms. Cross-building `vt_bin` for FreeBSD catches

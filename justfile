@@ -51,6 +51,10 @@ lint-windows:
   cargo-xwin clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- --deny warnings
   cargo-xwin clippy -p fspy_artifact --all-targets --target x86_64-pc-windows-msvc -- --deny warnings
 
+lint-macos:
+  cargo-zigbuild clippy --workspace --all-targets --all-features --target aarch64-apple-darwin -- --deny warnings
+  cargo-zigbuild clippy -p fspy_artifact --all-targets --target aarch64-apple-darwin -- --deny warnings
+
 benchmark-fspy:
   cargo run --release -p fspy_benchmark
 
