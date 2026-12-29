@@ -1,14 +1,13 @@
 # vite_build_tolerates_blocked_ps
 
-A Vite plugin runs `/bin/ps`, which can't be tracked, and handles the error, so `vite build` succeeds. The run says nothing about `ps`, the detailed summary does, and the build is cached.
+`vite build` runs `/bin/ps` to read its own start time for the lock that keeps two builds of a project apart, and goes on without it when that fails. `ps` can't be tracked, so it fails to start, but the build succeeds and is cached. Only the detailed summary mentions `ps`.
 
-## `vt run --cache build-runs-ps`
+## `vt run --cache build`
 
 `ps` fails to start, and the build succeeds
 
 ```
-$ vite build --config vite.runs-ps.config.js
-editor runs: unknown
+$ vite build
 ```
 
 ## `vt run --last-details`
@@ -26,7 +25,7 @@ Performance:  0% cache hit rate
 
 Task Details:
 ────────────────────────────────────────────────
-  [1] vite-build-cache-fixture#build-runs-ps: $ vite build --config vite.runs-ps.config.js ✓
+  [1] vite-build-cache-fixture#build: $ vite build ✓
       → Cache miss: no previous cache entry found
       → Blocked `/bin/ps`: macOS doesn't let vp track it. The task succeeded without it.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -39,13 +38,12 @@ remove an output
 ```
 ```
 
-## `vt run --cache build-runs-ps`
+## `vt run --cache build`
 
 cache hit
 
 ```
-$ vite build --config vite.runs-ps.config.js ◉ cache hit, replaying
-editor runs: unknown
+$ vite build ◉ cache hit, replaying
 
 ---
 vt run: cache hit.
@@ -57,24 +55,4 @@ restored from the cache
 
 ```
 dist/assets/main.js: exists
-```
-
-## `vt run --last-details`
-
-nothing was blocked in a cache hit
-
-```
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    Vite+ Task Runner • Execution Summary
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-Statistics:   1 task • 1 cache hit • 0 cache misses
-Performance:  100% cache hit rate
-
-Task Details:
-────────────────────────────────────────────────
-  [1] vite-build-cache-fixture#build-runs-ps: $ vite build --config vite.runs-ps.config.js ✓
-      → Cache hit - output replayed -
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```

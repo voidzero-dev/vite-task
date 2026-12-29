@@ -10,10 +10,6 @@
     "build-load-all-env": {
       "command": "vite build --config vite.load-all-env.config.js",
       "cache": { "env": ["APP_LABEL"] }
-    },
-    "build-runs-ps": {
-      "command": "vite build --config vite.runs-ps.config.js",
-      "cache": true
     }
   }
 }

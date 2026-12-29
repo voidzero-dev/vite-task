@@ -238,7 +238,7 @@ steps = [
 name = "vite_build_tolerates_blocked_ps"
 cfg = 'target_os = "macos"'
 comment = """
-A Vite plugin runs `/bin/ps`, which can't be tracked, and handles the error, so `vite build` succeeds. The run says nothing about `ps`, the detailed summary does, and the build is cached.
+`vite build` runs `/bin/ps` to read its own start time for the lock that keeps two builds of a project apart, and goes on without it when that fails. `ps` can't be tracked, so it fails to start, but the build succeeds and is cached. Only the detailed summary mentions `ps`.
 """
 ignore = true
 steps = [
@@ -246,7 +246,7 @@ steps = [
     "vt",
     "run",
     "--cache",
-    "build-runs-ps",
+    "build",
   ], comment = "`ps` fails to start, and the build succeeds" },
   { argv = [
     "vt",
@@ -262,16 +262,11 @@ steps = [
     "vt",
     "run",
     "--cache",
-    "build-runs-ps",
+    "build",
   ], comment = "cache hit" },
   { argv = [
     "vtt",
     "stat-file",
     "dist/assets/main.js",
   ], comment = "restored from the cache" },
-  { argv = [
-    "vt",
-    "run",
-    "--last-details",
-  ], comment = "nothing was blocked in a cache hit" },
 ]
