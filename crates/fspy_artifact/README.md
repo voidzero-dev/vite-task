@@ -23,7 +23,8 @@ same either way, so the crate that builds the binary turns the feature on:
    fspy_artifact = { git = "https://github.com/voidzero-dev/vite-task", tag = "prebuilt-<commit>", features = ["sidecar"] }
    ```
 
-   For a build in this workspace, pass `--features fspy_artifact/sidecar`.
+   For a build in this workspace, select `fspy_artifact` too, as in
+   `cargo build -p vt_bin -p fspy_artifact --features fspy_artifact/sidecar`.
 
 2. Build the binary. Right after that, on the same machine, extract its files:
 
