@@ -31,6 +31,13 @@ pub fn extract(binary: &Path, output_dir: &Path) -> io::Result<Vec<PathBuf>> {
     let binary_name = binary.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, format!("{} isn't a file", binary.display()))
     })?;
+    if content.starts_with(&UNIVERSAL_MACH_O) {
+        return Err(io::Error::other(format!(
+            "{} is a universal binary, whose architectures need different artifacts: extract each \
+             architecture's binary, then join them, and their artifacts, with `lipo`",
+            binary.display()
+        )));
+    }
     let slots = find_slots(&content)
         .map_err(|err| io::Error::other(format!("{}: {err}", binary.display())))?;
 
@@ -178,9 +185,12 @@ fn write_file(
     temp.persist(path).map_err(|err| err.error)
 }
 
+/// The start of a file with the Mach-O binaries of several architectures.
+const UNIVERSAL_MACH_O: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
+
 fn is_mach_o(content: &[u8]) -> bool {
-    // 64-bit little-endian, and a universal binary.
-    content.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || content.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+    // 64-bit little-endian.
+    content.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
 }
 
 /// Replaces the signature of the Mach-O file at `path`, which will be moved to
@@ -244,6 +254,16 @@ mod tests {
         let content =
             [bytes(&Slot::new("a", SOURCE, true)), bytes(&Slot::new("a", other, true))].concat();
         assert!(error(&content).starts_with("it has two artifacts named a: "));
+    }
+
+    #[test]
+    fn universal_binaries_are_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("app");
+        let slot = Slot::new("a", SOURCE, true);
+        fs::write(&binary, [&UNIVERSAL_MACH_O, bytes(&slot)].concat()).unwrap();
+        let error = extract(&binary, temp.path()).unwrap_err().to_string();
+        assert!(error.contains("app is a universal binary"), "{error}");
     }
 
     #[test]

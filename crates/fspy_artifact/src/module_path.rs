@@ -120,7 +120,7 @@ mod unix {
 mod windows {
     use std::{
         ffi::{OsString, c_void},
-        io,
+        fs, io,
         os::windows::ffi::OsStringExt as _,
         path::PathBuf,
         ptr,
@@ -132,7 +132,12 @@ mod windows {
     };
 
     /// The path of the executable or DLL that has `address` in its constant
-    /// data, as Windows returns it.
+    /// data.
+    ///
+    /// Windows returns the path that the file was loaded by. If that's a
+    /// symlink, this is the path of the file it links to. Node.js loads addons
+    /// by a `\\?\` path, which not every API takes, so this isn't one unless it
+    /// has to be.
     pub fn module_path(address: *const c_void) -> io::Result<PathBuf> {
         let mut module = ptr::null_mut();
         // SAFETY: with `FROM_ADDRESS`, the second argument is any address in
@@ -162,7 +167,13 @@ mod windows {
             }
             if len < capacity {
                 path.truncate(len as usize);
-                return Ok(PathBuf::from(OsString::from_wide(&path)));
+                let path = PathBuf::from(OsString::from_wide(&path));
+                // Other paths aren't resolved: that fails on some volumes.
+                return if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink()) {
+                    dunce::canonicalize(&path)
+                } else {
+                    Ok(dunce::simplified(&path).to_path_buf())
+                };
             }
             path.resize(path.len() * 2, 0);
         }

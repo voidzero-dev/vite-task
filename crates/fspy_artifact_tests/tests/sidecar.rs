@@ -1,10 +1,16 @@
 //! Extracts the artifacts of the binaries of `fspy_artifact_test_fixture`, then
 //! checks that the binaries find them.
 
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "a test holds `RUNNING`, which is in `Build`, until its end"
+)]
+
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use fspy_artifact::{Slot, extract::extract};
@@ -34,16 +40,24 @@ fn with_source(binary: &[u8], source: &Path) -> Vec<u8> {
     binary
 }
 
+/// Held by each test. Linux doesn't run a file that any process has open for
+/// writing, and a process that another test starts meanwhile has, for a moment,
+/// every file open that this one is writing.
+static RUNNING: Mutex<()> = Mutex::new(());
+
 struct Build {
     /// Canonical, like the paths that binaries report on Unix.
     root: PathBuf,
     binary: PathBuf,
     source: PathBuf,
     _temp: TempDir,
+    _running: MutexGuard<'static, ()>,
 }
 
 /// Puts `binary` in a folder like a build's, with an artifact elsewhere.
 fn build(name: &str, binary: &[u8]) -> Build {
+    // A test that failed doesn't affect the others.
+    let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     let temp = tempfile::tempdir().unwrap();
     let root =
         if cfg!(windows) { temp.path().to_owned() } else { fs::canonicalize(temp.path()).unwrap() };
@@ -58,7 +72,7 @@ fn build(name: &str, binary: &[u8]) -> Build {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    Build { root, binary: path, source, _temp: temp }
+    Build { root, binary: path, source, _temp: temp, _running: running }
 }
 
 fn build_executable() -> Build {
@@ -184,15 +198,26 @@ fn executable_started_by_a_relative_path_finds_its_artifact() {
     assert_eq!(Path::new(&found), output_dir.join("from_executable.txt"));
 }
 
-#[cfg(unix)]
 #[test]
 fn symlink_to_the_executable_finds_the_artifact_next_to_the_file() {
     let build = build_executable();
     let output_dir = build.root.join("dist");
     extract(&build.binary, &output_dir).unwrap();
-    let link = build.root.join("link");
-    std::os::unix::fs::symlink(output_dir.join("app"), &link).unwrap();
-    assert_eq!(Path::new(&run(&link)), output_dir.join("from_executable.txt"));
+    let name = build.binary.file_name().unwrap();
+    let executable = output_dir.join(name);
+    // In a folder of its own, since a link next to the artifact finds it anyway.
+    let links = build.root.join("links");
+    fs::create_dir(&links).unwrap();
+    let link = links.join(name);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(executable, &link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(executable, &link).unwrap();
+    let found = run(&link);
+    assert_eq!(
+        fs::canonicalize(&found).expect(&found),
+        fs::canonicalize(output_dir.join("from_executable.txt")).unwrap()
+    );
 }
 
 /// The path of the artifact that the shared library at `path` gets.
@@ -253,4 +278,18 @@ fn shared_library_finds_its_artifact_in_a_long_path() {
     let found = load(&output_dir.join("library.node"));
     assert_eq!(fs::canonicalize(&found).expect(&found), fs::canonicalize(&artifact).unwrap());
     assert!(found.len() > 600);
+}
+
+/// Node.js loads addons by a `\\?\` path.
+#[cfg(windows)]
+#[test]
+fn shared_library_loaded_by_a_verbatim_path_finds_its_artifact_by_a_plain_one() {
+    let build = build("library.node", CDYLIB);
+    let output_dir = fs::canonicalize(&build.root).unwrap().join("dist");
+    let artifact = output_dir.join("from_cdylib.txt");
+    extract(&build.binary, &output_dir).unwrap();
+    let found = load(&output_dir.join("library.node"));
+    assert!(output_dir.to_str().unwrap().starts_with(r"\\?\"));
+    assert!(!found.starts_with(r"\\?\"), "{found}");
+    assert_eq!(fs::canonicalize(&found).expect(&found), fs::canonicalize(&artifact).unwrap());
 }
