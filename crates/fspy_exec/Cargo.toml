@@ -19,7 +19,7 @@ elf = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+temp-dir = { workspace = true }
 
 [lints]
 workspace = true

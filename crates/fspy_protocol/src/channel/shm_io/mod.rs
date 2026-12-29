@@ -61,7 +61,6 @@ mod tests {
         thread,
     };
 
-    use assert2::assert;
     use bstr::BStr;
 
     use super::*;
@@ -156,7 +155,7 @@ mod tests {
         assert!(iter.next().unwrap() == b"hello");
         assert!(iter.next().unwrap() == b"world");
         assert!(iter.next().unwrap() == b"this is a test");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -170,7 +169,7 @@ mod tests {
         let frames = collect_frames(&shm);
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == b"hello");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -184,7 +183,7 @@ mod tests {
         let frames = collect_frames(&shm);
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == pattern.as_slice());
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -200,9 +199,9 @@ mod tests {
         assert!(!writer.try_write_frame(&vec![0u8; 2048]));
         // The refused reservation stays counted: four bytes of "test"
         // plus the 2048 that did not fit.
-        assert!(shm.peek_u64(8) == 4 + 2048);
+        assert_eq!(shm.peek_u64(8), 4 + 2048);
         // The overflow gate is OR'd in, preserving the claim count.
-        assert!(shm.peek_u64(0) == (layout::GATE_OVERFLOW | 1));
+        assert_eq!(shm.peek_u64(0), (layout::GATE_OVERFLOW | 1));
 
         // "test" did land, but a lost record means the frames are not all
         // of them, so the seal hands back none of them.
@@ -241,7 +240,7 @@ mod tests {
 
         assert!(writer.try_abort(b"seccomp denied"));
         assert!(writer.is_closed());
-        assert!(writer.claim_frame(5.try_into().unwrap()).unwrap_err() == ClaimError::Closed);
+        assert_eq!(writer.claim_frame(5.try_into().unwrap()).unwrap_err(), ClaimError::Closed);
         assert!(!writer.try_abort(b"second abort ignored"));
 
         // SAFETY: see `collect_frames`.
@@ -258,13 +257,13 @@ mod tests {
         let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
         assert!(writer.try_abort(b""));
         assert!(writer.is_closed());
-        assert!(shm.peek_u64(8) == 0);
+        assert_eq!(shm.peek_u64(8), 0);
 
         // SAFETY: see `collect_frames`.
         let Err(SealError::Aborted(frame)) = (unsafe { ShmReader::seal(shm, S) }) else {
             panic!("expected SealError::Aborted");
         };
-        assert!(frame.as_bytes().is_empty());
+        assert_eq!(frame.as_bytes(), []);
     }
 
     #[test]
@@ -285,7 +284,7 @@ mod tests {
         assert!(writer.try_write_frame(b"bar"));
 
         let frames = collect_frames(&shm);
-        assert!(frames.iter().collect::<Vec<_>>() == [b"foo".as_slice(), b"bar".as_slice()]);
+        assert_eq!(frames.iter().collect::<Vec<_>>(), [b"foo".as_slice(), b"bar".as_slice()]);
     }
 
     #[test]
@@ -293,7 +292,7 @@ mod tests {
         let shm = MockedShm::alloc(1024);
         // SAFETY: see `single_thread_basic`.
         let writer = unsafe { ShmWriter::new(shm.clone(), S) }.unwrap();
-        assert!(writer.claim_abort(2048).unwrap_err() == ClaimError::Capacity);
+        assert_eq!(writer.claim_abort(2048).unwrap_err(), ClaimError::Capacity);
         assert!(writer.is_closed());
 
         // SAFETY: see `collect_frames`.
@@ -315,7 +314,7 @@ mod tests {
         let frames = collect_frames(&shm);
         abort.finish();
 
-        assert!(frames.iter().collect::<Vec<_>>() == [b"before".as_slice()]);
+        assert_eq!(frames.iter().collect::<Vec<_>>(), [b"before".as_slice()]);
         // A second seal still reports AlreadySealed.
         // SAFETY: see `collect_frames`.
         let second = unsafe { ShmReader::seal(shm, S) };
@@ -357,7 +356,7 @@ mod tests {
                 panic!("expected SealError::Aborted");
             };
             let bytes = frame.as_bytes();
-            assert!(bytes.len() == 32);
+            assert_eq!(bytes.len(), 32);
             let winner = bytes[0];
             assert!((1..=4).contains(&winner));
             assert!(bytes.iter().all(|&b| b == winner));
@@ -395,7 +394,7 @@ mod tests {
                 Ok(reader) => assert!(reader.iter().next().is_none()),
                 Err(SealError::Aborted(frame)) => {
                     let bytes = frame.as_bytes();
-                    assert!(bytes.len() == 24);
+                    assert_eq!(bytes.len(), 24);
                     let winner = bytes[0];
                     assert!(winner == 1 || winner == 2);
                     assert!(bytes.iter().all(|&b| b == winner));
@@ -417,7 +416,7 @@ mod tests {
         let mut abort = writer.claim_abort(4).unwrap();
         abort.copy_from_slice(b"loss");
         // Set `GATE_OVERFLOW` before `abort.finish()` sets `GATE_ABORTED`.
-        assert!(writer.claim_frame(2048.try_into().unwrap()).unwrap_err() == ClaimError::Capacity);
+        assert_eq!(writer.claim_frame(2048.try_into().unwrap()).unwrap_err(), ClaimError::Capacity);
         abort.finish();
         assert!(shm.peek_u64(0) & layout::GATE_OVERFLOW != 0);
         assert!(shm.peek_u64(0) & layout::GATE_ABORTED != 0);
@@ -454,7 +453,7 @@ mod tests {
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == b"foo");
         assert!(iter.next().unwrap() == b"bar");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
         // Death loses no performed operation, so the channel stays complete.
     }
 
@@ -478,7 +477,7 @@ mod tests {
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == b"foo");
         assert!(iter.next().unwrap() == b"bar");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -506,7 +505,7 @@ mod tests {
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == b"foo");
         assert!(iter.next().unwrap() == b"bar");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -523,7 +522,7 @@ mod tests {
         let frames = collect_frames(&shm);
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == b"foo");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -536,9 +535,9 @@ mod tests {
         for _ in 0..15 {
             assert!(writer.try_write_frame(b"x"));
         }
-        assert!(writer.claim_frame(1.try_into().unwrap()).unwrap_err() == ClaimError::Capacity);
+        assert_eq!(writer.claim_frame(1.try_into().unwrap()).unwrap_err(), ClaimError::Capacity);
         // The overflow gate is OR'd in, preserving the claim count (15 + 1 refused).
-        assert!(shm.peek_u64(0) == (layout::GATE_OVERFLOW | 16));
+        assert_eq!(shm.peek_u64(0), (layout::GATE_OVERFLOW | 16));
 
         // Fifteen frames landed, but the sixteenth was lost.
         // SAFETY: see `collect_frames`.
@@ -557,7 +556,7 @@ mod tests {
         let frames = collect_frames(&shm);
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == b"foo");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
 
         // The seal set the gate: a late writer's claim fails cleanly without
         // bumping either counter or marking the channel incomplete, since
@@ -566,14 +565,14 @@ mod tests {
         let claims_before = shm.peek_u64(0);
         let payload_before = shm.peek_u64(8);
         for _ in 0..100 {
-            assert!(writer.claim_frame(5.try_into().unwrap()).unwrap_err() == ClaimError::Closed);
+            assert_eq!(writer.claim_frame(5.try_into().unwrap()).unwrap_err(), ClaimError::Closed);
         }
-        assert!(shm.peek_u64(0) == claims_before);
-        assert!(shm.peek_u64(8) == payload_before);
+        assert_eq!(shm.peek_u64(0), claims_before);
+        assert_eq!(shm.peek_u64(8), payload_before);
         // Even an oversized late frame is rejected as Closed rather than
         // reporting capacity loss after the seal.
-        assert!(writer.claim_frame(2048.try_into().unwrap()).unwrap_err() == ClaimError::Closed);
-        assert!(shm.peek_u64(8) == payload_before);
+        assert_eq!(writer.claim_frame(2048.try_into().unwrap()).unwrap_err(), ClaimError::Closed);
+        assert_eq!(shm.peek_u64(8), payload_before);
     }
 
     #[test]
@@ -589,12 +588,12 @@ mod tests {
         // to show yet, and nothing lost either, since the writer has not
         // performed the operation this record describes.
         let frames = collect_frames(&shm);
-        assert!(frames.iter().count() == 0);
+        assert_eq!(frames.iter().count(), 0);
 
         // The reader reads the table when asked, so a commit that lands
         // after the seal shows up in the very same reader.
         frame.finish();
-        assert!(frames.iter().count() == 1);
+        assert_eq!(frames.iter().count(), 1);
 
         // A second seal fails: the first one set the seal gate, and a re-seal
         // cannot say what was refused since then.
@@ -634,7 +633,7 @@ mod tests {
             let frame = BStr::new(frame);
             assert!(frame == b"hello" || frame == b"foo" || frame == b"this is a test");
         }
-        assert!(count == 120);
+        assert_eq!(count, 120);
     }
 
     #[test]
@@ -733,7 +732,7 @@ mod tests {
         let frames = collect_frames(&shm);
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == b"hello");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -822,7 +821,7 @@ mod tests {
         // and accessed only through the protocol.
         let frames = unsafe { ShmReader::seal(mapping, S) }.unwrap();
         let collected = frames.iter().map(BStr::new).collect::<FxHashSet<&BStr>>();
-        assert!(collected.len() == CHILD_COUNT * FRAME_COUNT_EACH_CHILD);
+        assert_eq!(collected.len(), CHILD_COUNT * FRAME_COUNT_EACH_CHILD);
         for child_index in 0..CHILD_COUNT {
             for i in 0..FRAME_COUNT_EACH_CHILD {
                 let frame_data = format!("{child_index} {i}");
@@ -879,7 +878,7 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        assert!(line.trim() == "claimed");
+        assert_eq!(line.trim(), "claimed");
         child.kill().unwrap();
         child.wait().unwrap();
 
@@ -893,7 +892,7 @@ mod tests {
         let frames = unsafe { ShmReader::seal(mapping, S) }.unwrap();
         let mut iter = frames.iter();
         assert!(iter.next().unwrap() == b"alive");
-        assert!(iter.next() == None);
+        assert!(iter.next().is_none());
         // The killed writer left only an unfinished slot; the counters
         // stayed within their limits, so the channel is complete.
     }
