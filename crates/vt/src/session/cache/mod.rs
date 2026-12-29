@@ -77,12 +77,8 @@ where
 /// How an execution is configured: the command it spawns, and its input and
 /// output configuration.
 ///
-/// The cache stores each entry under the config of its execution, so each
-/// distinct config has its own entry (e.g., reverting an env change can still
-/// hit the old entry). What an execution depends on besides its config, such
-/// as the hashes of its input files, is in the entry's [`CacheEntryValue`]
-/// instead: a change there overwrites the entry, and a miss can report exactly
-/// *which file* changed.
+/// Entries are stored under the config of their execution, so reverting an env
+/// change can still hit the old entry.
 #[derive(Debug, SchemaWrite, SchemaRead, Serialize, PartialEq, Eq, Clone)]
 pub struct ExecutionConfig {
     /// The spawn fingerprint (command, args, cwd, envs)

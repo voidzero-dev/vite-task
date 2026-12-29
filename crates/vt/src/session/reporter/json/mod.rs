@@ -400,8 +400,8 @@ fn cache_of(status: &CacheStatus) -> Option<Cache> {
 }
 
 /// A step that differs from its cached run. After a command, config or env
-/// change, only the key of the task's previous run is compared, so there's
-/// no `baseline`.
+/// change, only the execution config of the task's previous cached run is
+/// compared, so there's no `baseline`.
 fn changed(comparison: &Comparison) -> Cache {
     let mut changes: Vec<Change> = comparison.changes.iter().map(change_of).collect();
     // Untracked env names are one `untrackedEnv` setting.
@@ -711,10 +711,11 @@ mod tests {
         );
     }
 
-    /// After a config change, only the previous run's key is compared: the
-    /// step is changed, with no `baseline`, and other files may have changed.
+    /// After a config change, only the previous run's execution config is
+    /// compared: the step is changed, with no `baseline`, and other files may
+    /// have changed.
     #[test]
-    fn key_changes_have_no_baseline() {
+    fn config_changes_have_no_baseline() {
         let comparison = Comparison {
             changes: vec![cache::Change::InputConfig],
             baseline_duration: None,
