@@ -4,9 +4,10 @@
 # release-reads starts, which depends on other, and the scheduler can only
 # start release-reads once it sees other finish. If the check ran on the
 # scheduler's thread, it would wait there for release-reads forever, and the
-# step would time out. Once the reads are released, read hits while
-# hold-reads and release-reads finish, in any order. Each task that finishes
-# ends its output with a blank line, so those steps leave blank lines out.
+# step would time out. Once the reads are released, read misses, since
+# hold-reads leaves input.txt changed, and runs while hold-reads and
+# release-reads finish, in any order. Each task that finishes ends its output
+# with a blank line, so those steps leave blank lines out.
 
 [[e2e]]
 name = "checking_local_entry_doesnt_block_other_tasks"
@@ -21,7 +22,7 @@ steps = [
     "vt",
     "run",
     "test",
-  ], comment = "Other tasks run while read's local entry is checked, and then it hits.", redact = { '\n\n+' = "\n" } },
+  ], comment = "Other tasks run while read's local entry is checked, and then it misses because input.txt changed.", redact = { '\n\n+' = "\n" } },
 ]
 
 [[e2e]]
@@ -67,7 +68,7 @@ steps = [
       "VP_REMOTE_CACHE",
       "read",
     ],
-  ], comment = "Other tasks run while read's remote entry is checked, and then it hits.", redact = { '\n\n+' = "\n" } },
+  ], comment = "Other tasks run while read's remote entry is checked, and then it misses because input.txt changed.", redact = { '\n\n+' = "\n" } },
   [
     "remote-cache-server",
     "stop",
