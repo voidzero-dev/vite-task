@@ -6,6 +6,11 @@ license.workspace = true
 publish = false
 exclude = ["/INTERNAL_CRATES_README.md"]
 
+[features]
+# Ships the files that fspy needs at runtime next to the binary instead of
+# embedding them. See the README of `fspy_artifact`.
+sidecar = ["fspy_artifact/sidecar"]
+
 [dependencies]
 fspy_artifact = { workspace = true }
 fspy_protocol = { workspace = true }

@@ -12,19 +12,17 @@ never mistaken for current ones.
 ## Shipping the files next to the binary
 
 With the `sidecar` feature, the files ship next to the binary instead, which can
-be an executable or a shared library such as a Node.js addon. Nothing is written
-to disk at runtime. The crates that use `artifact!`, such as `fspy`, work the
-same either way, so the crate that builds the binary turns the feature on:
+be an executable or a shared library such as a Node.js addon. None of them are
+written to disk at runtime.
 
-1. Depend on `fspy_artifact` from the same source as `fspy`. Cargo then builds
-   it once, with the feature, for every crate in the binary:
+1. Turn on the `sidecar` feature of `fspy`, or of `vt`, which turns on `fspy`'s:
 
    ```toml
-   fspy_artifact = { git = "https://github.com/voidzero-dev/vite-task", tag = "prebuilt-<commit>", features = ["sidecar"] }
+   fspy = { git = "https://github.com/voidzero-dev/vite-task", tag = "prebuilt-<commit>", features = ["sidecar"] }
    ```
 
-   For a build in this workspace, select `fspy_artifact` too, as in
-   `cargo build -p vt_bin -p fspy_artifact --features fspy_artifact/sidecar`.
+   It applies to all files of the binary, no matter which of its crates turns it
+   on. In this workspace, run `cargo build -p vt_bin --features vt/sidecar`.
 
 2. Build the binary. Right after that, on the same machine, extract its files:
 
