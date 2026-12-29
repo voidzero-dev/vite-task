@@ -55,7 +55,6 @@ ntapi = { workspace = true }
 omnipath = { workspace = true }
 winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleapi"] }
 wincode = { workspace = true }
-winsafe = { workspace = true, features = ["kernel"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 winapi = { workspace = true, features = ["synchapi"] }

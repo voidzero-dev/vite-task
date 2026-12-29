@@ -84,6 +84,16 @@ pub enum TrackingIncomplete {
         std::io::Error::from_raw_os_error(*.error)
     )]
     HookInstallFailed { program: Option<PathBuf>, error: i32 },
+
+    /// The preload DLL's path can't be loaded in every Windows process as it
+    /// is, and an alias for it couldn't be created, so a process ran
+    /// untracked.
+    #[error(
+        "could not create an alias for `{}`: {}",
+        .dll_path.display(),
+        std::io::Error::from_raw_os_error(*.error)
+    )]
+    PreloadAliasFailed { dll_path: PathBuf, error: i32 },
 }
 
 struct UnsupportedArchDisplay<'a>(Option<&'a std::path::Path>, u16);
@@ -125,6 +135,9 @@ impl TrackingIncomplete {
                 program: program.map(to_path),
                 error: error.cast_signed(),
             },
+            TrackingLoss::PreloadAliasFailed { dll_path, error } => {
+                Self::PreloadAliasFailed { dll_path: to_path(dll_path), error: error.cast_signed() }
+            }
         }
     }
 }

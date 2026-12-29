@@ -1,8 +1,8 @@
-use std::{alloc::Allocator, cell::UnsafeCell, ffi::CStr, mem::MaybeUninit};
+use std::{alloc::Allocator, cell::UnsafeCell, mem::MaybeUninit};
 
 use fspy_detours_sys::DetourCopyPayloadToProcess;
 use fspy_protocol::{
-    access::{AccessSender, PathAccess, TrackingLoss},
+    access::{AccessSender, IpcStr, PathAccess, TrackingLoss},
     windows::{PAYLOAD_ID, Payload},
 };
 use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
@@ -50,9 +50,8 @@ impl<'a> Client<'a> {
         }
     }
 
-    pub const fn ansi_dll_path(&self) -> &'a CStr {
-        // SAFETY: payload.ansi_dll_path_with_nul is guaranteed to be a valid null-terminated byte string
-        unsafe { CStr::from_bytes_with_nul_unchecked(self.payload.ansi_dll_path_with_nul) }
+    pub const fn dll_path(&self) -> &'a IpcStr {
+        self.payload.dll_path
     }
 }
 

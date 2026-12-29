@@ -8,7 +8,7 @@ use fspy_detours_sys::DetourUpdateProcessWithDll;
 use fspy_os::{BorrowedHandle, query_process_image_name_in};
 use fspy_protocol::{
     access::{IpcStr, TrackingLoss},
-    windows::unsupported_process_machine,
+    windows::{DllImportName, unsupported_process_machine},
 };
 use winapi::{
     shared::{
@@ -151,7 +151,9 @@ impl Drop for PendingChild {
 /// Shared implementation for the `CreateProcessW` and `CreateProcessA` detours.
 ///
 /// Spawns the child suspended, then either:
-/// - injects our DLL and payload when the child's architecture matches ours, or
+/// - injects our DLL and payload when the child's architecture matches ours,
+/// - reports [`TrackingLoss::PreloadAliasFailed`] and lets the child run
+///   untracked when it has no [`DllImportName`] for our DLL, or
 /// - reports [`TrackingLoss::UnsupportedProcessArchitecture`] and lets the
 ///   child run untracked when the child uses another architecture (for example,
 ///   a 32-bit x86 subprocess spawned by a 64-bit process).
@@ -187,11 +189,26 @@ unsafe fn create_process_with_tracking(
     let borrowed_process = child.borrowed_process_handle();
     let prepared = unsupported_process_machine(borrowed_process).map_or_else(
         || {
-            let mut dll_path = client.ansi_dll_path().as_ptr().cast::<c_char>();
+            let name = match DllImportName::new_in(
+                client.dll_path(),
+                borrowed_process,
+                fspy_os::pooled_bump(),
+            ) {
+                Ok(name) => name,
+                Err(error) => {
+                    // Injecting a name that the child can't load would keep it
+                    // from starting.
+                    client.report_loss(TrackingLoss::PreloadAliasFailed {
+                        dll_path: client.dll_path(),
+                        error: error.raw_os_error(),
+                    });
+                    return true;
+                }
+            };
+            let mut name = name.as_c_str().as_ptr().cast::<c_char>();
             // SAFETY: `process_handle` is a valid handle to the suspended child
-            // and `dll_path` points to a valid NUL-terminated ANSI string.
-            let updated =
-                unsafe { DetourUpdateProcessWithDll(process_handle, &raw mut dll_path, 1) };
+            // and `name` points to a valid NUL-terminated ANSI string.
+            let updated = unsafe { DetourUpdateProcessWithDll(process_handle, &raw mut name, 1) };
             // SAFETY: `process_handle` is a valid handle to the suspended child.
             updated != FALSE && unsafe { client.prepare_child_process(process_handle) } != FALSE
         },

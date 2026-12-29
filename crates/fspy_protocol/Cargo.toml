@@ -30,10 +30,19 @@ libc = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+ntapi = { workspace = true }
 omnipath = { workspace = true }
-winapi = { workspace = true, features = ["std"] }
+winapi = { workspace = true, features = [
+  "handleapi",
+  "ntdef",
+  "processthreadsapi",
+  "std",
+  "winerror",
+  "winnt",
+] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+tempfile = { workspace = true }
 winapi = { workspace = true, features = ["winbase"] }
 
 # Scoped away from `target_os = "none"`, where `fspy_preload_linux` builds
