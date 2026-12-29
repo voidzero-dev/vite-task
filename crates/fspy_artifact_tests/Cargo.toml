@@ -12,10 +12,7 @@ rust-version.workspace = true
 # parse at `prebuilt-*` tags.
 [dev-dependencies]
 fspy_artifact = { workspace = true }
-fspy_artifact_test_fixture = { path = "../fspy_artifact_test_fixture", artifact = [
-  "bin",
-  "cdylib",
-] }
+fspy_artifact_test_fixture = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

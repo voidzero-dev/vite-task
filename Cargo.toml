@@ -81,6 +81,10 @@ elsa = "1.11.2"
 flate2 = "1.0.35"
 fspy = { path = "crates/fspy" }
 fspy_artifact = { path = "crates/fspy_artifact" }
+fspy_artifact_test_fixture = { path = "crates/fspy_artifact_test_fixture", artifact = [
+  "bin",
+  "cdylib",
+] }
 fspy_benchmark_launcher = { path = "crates/fspy_benchmark_launcher", artifact = "bin" }
 fspy_benchmark_target = { path = "crates/fspy_benchmark_target", artifact = "bin" }
 fspy_detours_sys = { path = "crates/fspy_detours_sys" }
