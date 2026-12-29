@@ -17,7 +17,7 @@ mod retry;
 
 use std::{
     fs::File,
-    io::{self, Read as _, Write as _},
+    io::{self, Write as _},
     sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::Instant,
 };
@@ -45,8 +45,11 @@ use wincode::{
 
 use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableError};
 use super::{
-    BaselineDetails, CACHE_SCHEMA_VERSION, CacheEntryValue, CacheMiss, Checked, Comparison,
-    ExecutionConfig, TaskCacheConfig, archive, deserialize_cache, serialize_cache,
+    CACHE_SCHEMA_VERSION, CacheEntryValue, CacheHit, CacheHitSource, CacheMiss, Comparison,
+    ExecutionConfig, TaskCacheConfig, archive, deserialize_cache,
+    entries::{DecodeValueError, EncodeValueError, decode_value, encode_value},
+    serialize_cache,
+    validation::{Validation, first_valid},
 };
 
 /// If set, remote cache retries use zero backoff delay while keeping
@@ -69,11 +72,8 @@ pub enum UploadError {
     Remote(#[from] vt_remote_cache::Error),
     #[error("failed to encode the cache entry")]
     Encode(#[from] WriteError),
-    #[error("failed to compress the cache entry")]
-    Compress(#[source] io::Error),
-    /// The entry's value is larger than any client reads back.
-    #[error("cache entry is larger than {} MiB", MAX_VALUE_SIZE >> 20)]
-    TooLarge,
+    #[error(transparent)]
+    EncodeValue(#[from] EncodeValueError),
     /// Ctrl-C cancelled the upload before it finished.
     #[error("interrupted")]
     Interrupted,
@@ -88,7 +88,7 @@ impl RetryableError for UploadError {
         match self {
             Self::Remote(err) => RetryAction::Failed(err.retry_hint()),
             Self::Interrupted => RetryAction::Cancelled,
-            Self::Encode(_) | Self::Compress(_) | Self::TooLarge | Self::Unavailable => {
+            Self::Encode(_) | Self::EncodeValue(_) | Self::Unavailable => {
                 RetryAction::Failed(RetryHint::Local)
             }
         }
@@ -170,42 +170,17 @@ impl ReadError {
     }
 }
 
-/// Why a fetched value is corrupt.
-#[derive(Debug, thiserror::Error)]
-pub enum DecodeValueError {
-    #[error(transparent)]
-    Decompress(io::Error),
-    #[error("value decompresses to more than {} MiB", MAX_VALUE_SIZE >> 20)]
-    TooLarge,
-    #[error(transparent)]
-    Decode(wincode::error::ReadError),
-}
-
-/// An exact entry that passed validation. It's a hit once its blob, if any,
-/// is downloaded.
-#[derive(Debug)]
-pub(super) struct Restore {
-    pub value: CacheEntryValue,
-    pub blob_id: Option<Str>,
-    /// With `vp run -vv`, what the entry depends on.
-    pub baseline: Option<Arc<BaselineDetails>>,
-}
-
-/// Turn the result of a fetch into an entry to restore or a miss. An exact
-/// match's entries are checked newest first, and the first that passes is
-/// restored. `validate` checks an entry against the current execution, and
-/// `describe` describes it for `vp run -vv`. If no entry passes, the miss is
-/// the newest entry's: the changes it found, or a read failure if it doesn't
-/// decode, its blob doesn't match its value, or it can't be validated. A
-/// fallback's miss reason compares the config in its key with
-/// `execution_config`, and no match is a miss without an entry. A failed fetch
-/// is a read failure.
+/// Turn the result of a fetch into a hit, with the blob to download, or a
+/// miss. An exact match's entries are checked with `validation`, newest first,
+/// as [`first_valid`] does. An entry that doesn't decode, whose blob doesn't
+/// match its value, or that can't be validated is a read failure. A fallback's
+/// miss reason compares the config in its key with `execution_config`, and no
+/// match is a miss without an entry. A failed fetch is a read failure.
 pub(super) fn resolve(
     fetched: Result<Option<Fetched>, ReadError>,
     execution_config: &ExecutionConfig,
-    mut validate: impl FnMut(&CacheEntryValue) -> anyhow::Result<Checked>,
-    mut describe: impl FnMut(&CacheEntryValue) -> Option<Arc<BaselineDetails>>,
-) -> Result<Restore, CacheMiss> {
+    validation: &Validation,
+) -> Result<(CacheHit, Option<Str>), CacheMiss> {
     let entries = match fetched.map_err(ReadError::into_miss)? {
         Some(Fetched::Exact { entries }) => entries,
         Some(Fetched::Fallback { key }) => {
@@ -214,11 +189,10 @@ pub(super) fn resolve(
         }
         None => return Err(CacheMiss::NotFound),
     };
-    let mut newest_miss = None;
-    for (index, entry) in entries.into_iter().enumerate() {
+    first_valid(entries.into_iter().enumerate().map(|(index, entry)| {
         let start = Instant::now();
         let value_bytes = entry.value.len();
-        let checked = check_entry(entry, &mut validate, &mut describe);
+        let checked = check_entry(entry, execution_config, validation);
         tracing::debug!(
             index,
             value_bytes,
@@ -226,38 +200,25 @@ pub(super) fn resolve(
             elapsed = ?start.elapsed(),
             "checked a remote cache entry"
         );
-        match checked {
-            Ok(restore) => return Ok(restore),
-            Err(miss) => {
-                newest_miss.get_or_insert(miss);
-            }
-        }
-    }
-    // An exact match has at least one entry, so there is a newest miss.
-    Err(newest_miss.unwrap_or(CacheMiss::NotFound))
+        checked
+    }))
 }
 
 /// Check one entry of an exact match, as [`resolve`] describes.
 fn check_entry(
     Entry { value, blob_id }: Entry,
-    validate: &mut impl FnMut(&CacheEntryValue) -> anyhow::Result<Checked>,
-    describe: &mut impl FnMut(&CacheEntryValue) -> Option<Arc<BaselineDetails>>,
-) -> Result<Restore, CacheMiss> {
-    let value = decode_value(&value).map_err(|err| ReadError::CorruptValue(err).into_miss())?;
+    execution_config: &ExecutionConfig,
+    validation: &Validation,
+) -> Result<(CacheHit, Option<Str>), CacheMiss> {
+    let value: CacheEntryValue =
+        decode_value(&value).map_err(|err| ReadError::CorruptValue(err).into_miss())?;
     if value.output_archive.is_some() != blob_id.is_some() {
         return Err(ReadError::MismatchedBlob.into_miss());
     }
-    match validate(&value) {
-        Ok(checked) if checked.changes.is_empty() => {
-            let baseline = describe(&value);
-            Ok(Restore { value, blob_id, baseline })
-        }
-        Ok(checked) => {
-            let baseline = describe(&value);
-            Err(CacheMiss::Changed(Comparison::of_value(&value, checked).with_baseline(baseline)))
-        }
-        Err(err) => Err(ReadError::Validate(err).into_miss()),
-    }
+    let hit = validation
+        .check(execution_config, value, CacheHitSource::Remote)
+        .map_err(|err| ReadError::Validate(err).into_miss())??;
+    Ok((hit, blob_id))
 }
 
 /// An endpoint, its auth, and its custom headers. Each has its own client.
@@ -722,41 +683,6 @@ impl io::Read for DownloadReader {
     }
 }
 
-/// The zstd level values are compressed at: the default, as for output
-/// archives. A value is compressed when its task finishes, and this level
-/// shrinks even the largest about 7x in milliseconds. Higher levels shrink
-/// values only about a fifth more, at several times the cost.
-const VALUE_COMPRESSION_LEVEL: i32 = zstd::DEFAULT_COMPRESSION_LEVEL;
-
-/// The most bytes a value may take before compression. Values are at most a
-/// few MB, so this only stops a value from a broken or hostile server, such as
-/// a zstd bomb, from exhausting memory. Larger values aren't uploaded, since
-/// no client would read them back.
-const MAX_VALUE_SIZE: u64 = 32 << 20;
-
-/// Encode a value as it's stored in the remote cache.
-fn encode_value(value: &CacheEntryValue) -> Result<Vec<u8>, UploadError> {
-    let serialized = serialize_cache(value)?;
-    if u64::try_from(serialized.len()).map_or(true, |len| len > MAX_VALUE_SIZE) {
-        return Err(UploadError::TooLarge);
-    }
-    zstd::bulk::compress(&serialized, VALUE_COMPRESSION_LEVEL).map_err(UploadError::Compress)
-}
-
-/// Decode a value stored in the remote cache. It's decompressed through a
-/// reader that stops after [`MAX_VALUE_SIZE`] bytes, whatever size its frame
-/// declares.
-fn decode_value(bytes: &[u8]) -> Result<CacheEntryValue, DecodeValueError> {
-    let decoder = zstd::Decoder::with_buffer(bytes).map_err(DecodeValueError::Decompress)?;
-    let mut reader = decoder.take(MAX_VALUE_SIZE + 1);
-    let mut decompressed = Vec::new();
-    reader.read_to_end(&mut decompressed).map_err(DecodeValueError::Decompress)?;
-    if reader.limit() == 0 {
-        return Err(DecodeValueError::TooLarge);
-    }
-    deserialize_cache(&decompressed).map_err(DecodeValueError::Decode)
-}
-
 /// Bump this whenever the remote value encoding changes incompatibly. Both
 /// keys carry it, so clients that encode values differently never share
 /// entries, and never push out each other's.
@@ -798,13 +724,13 @@ fn decode_key(bytes: &[u8]) -> Result<ExecutionConfig, ReadError> {
 mod tests {
     use std::{
         collections::BTreeMap,
+        io::Read as _,
         net::TcpListener,
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
 
     use tokio::sync::oneshot;
-    use vt_glob::path::PathGlobSet;
     use vt_graph::config::ResolvedGlobConfig;
     use vt_path::{AbsolutePathBuf, RelativePathBuf};
     use vt_plan::{
@@ -814,12 +740,10 @@ mod tests {
 
     use super::{retry::RetryPolicy, *};
     use crate::session::{
-        cache::{Change, FileCheck, InputChangeKind},
-        execute::{
-            fingerprint::{PostRunFingerprint, TrackedEnvQuery},
-            fingerprint_reader::FingerprintReader,
-            pipe::{OutputKind, StdOutput},
+        cache::{
+            Change, InputChangeKind, entries::tests::cache_value, validation::tests::validation,
         },
+        execute::fingerprint::TrackedEnvQuery,
     };
 
     /// Zero-delay retry config with production attempt counts so tests
@@ -868,19 +792,6 @@ mod tests {
         }
     }
 
-    fn cache_value() -> CacheEntryValue {
-        CacheEntryValue {
-            post_run_fingerprint: PostRunFingerprint::default(),
-            std_outputs: Arc::new([StdOutput {
-                kind: OutputKind::StdOut,
-                content: b"built\n".to_vec(),
-            }]),
-            duration: Duration::from_millis(5),
-            globbed_inputs: BTreeMap::new(),
-            output_archive: Some(Str::from("uploader.tar.zst")),
-        }
-    }
-
     /// An entry with `value`, encoded as uploads encode it, and the blob
     /// `blob_id`.
     fn entry(value: &CacheEntryValue, blob_id: &str) -> Entry {
@@ -913,33 +824,6 @@ mod tests {
         }
     }
 
-    /// Validate as `try_hit_remote` does, with no envs and `globbed_inputs` as
-    /// the current inputs.
-    fn validate_against(
-        globbed_inputs: BTreeMap<RelativePathBuf, u64>,
-    ) -> impl FnMut(&CacheEntryValue) -> anyhow::Result<Checked> {
-        move |value| {
-            let workspace_root = vt_path::current_dir().unwrap();
-            value.validate(
-                &FingerprintReader::default(),
-                &FxHashMap::default(),
-                &globbed_inputs,
-                &PathGlobSet::default(),
-                &workspace_root,
-                None,
-                FileCheck::First,
-            )
-        }
-    }
-
-    const fn no_baseline(_: &CacheEntryValue) -> Option<Arc<BaselineDetails>> {
-        None
-    }
-
-    fn not_validated(_: &CacheEntryValue) -> anyhow::Result<Checked> {
-        panic!("only exact entries that decode and match their blob are validated")
-    }
-
     fn read_failure(miss: CacheMiss) -> Str {
         match miss {
             CacheMiss::RemoteReadFailed(error) => vt_str::format!("{error}"),
@@ -947,33 +831,15 @@ mod tests {
         }
     }
 
-    /// The read failure of an exact match whose only entry is `value`, without
-    /// a blob. It must be "remote cache value is corrupt".
-    fn corrupt_value(value: Vec<u8>) -> Arc<ReadError> {
-        let config = execution_config(ResolvedGlobConfig::default_auto());
-        let fetched = Ok(Some(Fetched::Exact { entries: vec![Entry { value, blob_id: None }] }));
-        match resolve(fetched, &config, not_validated, no_baseline).unwrap_err() {
-            CacheMiss::RemoteReadFailed(error) => {
-                assert_eq!(vt_str::format!("{error}"), "remote cache value is corrupt");
-                error
-            }
-            miss => panic!("expected a read failure, got {miss:?}"),
-        }
-    }
-
     #[test]
     fn exact_entry_that_validates_is_restored() {
         let config = execution_config(ResolvedGlobConfig::default_auto());
-        let restore = resolve(
-            Ok(Some(exact(&cache_value()))),
-            &config,
-            validate_against(BTreeMap::new()),
-            no_baseline,
-        )
-        .unwrap();
-        assert_eq!(restore.blob_id.as_deref(), Some("1"));
-        assert_eq!(restore.value.std_outputs[0].content, b"built\n");
-        assert_eq!(restore.value.duration, Duration::from_millis(5));
+        let (hit, blob_id) =
+            resolve(Ok(Some(exact(&cache_value()))), &config, &validation(BTreeMap::new()))
+                .unwrap();
+        assert_eq!(blob_id.as_deref(), Some("1"));
+        assert_eq!(hit.value.std_outputs[0].content, b"built\n");
+        assert_eq!(hit.value.duration, Duration::from_millis(5));
     }
 
     #[test]
@@ -982,8 +848,7 @@ mod tests {
         let miss = resolve(
             Ok(Some(exact(&cache_value()))),
             &execution_config(ResolvedGlobConfig::default_auto()),
-            validate_against(current_inputs),
-            no_baseline,
+            &validation(current_inputs),
         )
         .unwrap_err();
         let CacheMiss::Changed(comparison) = &miss else { panic!("{miss:?}") };
@@ -1000,14 +865,10 @@ mod tests {
     fn newest_entry_that_validates_is_restored() {
         let config = execution_config(ResolvedGlobConfig::default_auto());
         let entries = vec![entry(&cache_value(), "2"), entry(&cache_value(), "1")];
-        let restore = resolve(
-            Ok(Some(Fetched::Exact { entries })),
-            &config,
-            validate_against(BTreeMap::new()),
-            no_baseline,
-        )
-        .unwrap();
-        assert_eq!(restore.blob_id.as_deref(), Some("2"));
+        let (_, blob_id) =
+            resolve(Ok(Some(Fetched::Exact { entries })), &config, &validation(BTreeMap::new()))
+                .unwrap();
+        assert_eq!(blob_id.as_deref(), Some("2"));
     }
 
     #[test]
@@ -1019,22 +880,9 @@ mod tests {
             entry(&with_inputs(&["src/a.txt"]), "2"),
             entry(&with_inputs(&["src/a.txt"]), "1"),
         ];
-        let mut validated = 0;
-        let mut validate = validate_against(inputs(&["src/a.txt"]));
-        let restore = resolve(
-            Ok(Some(Fetched::Exact { entries })),
-            &config,
-            |value| {
-                validated += 1;
-                validate(value)
-            },
-            no_baseline,
-        )
-        .unwrap();
-        assert_eq!(restore.blob_id.as_deref(), Some("2"));
-        // The corrupt entry isn't validated, and the entry after the restored
-        // one isn't checked.
-        assert_eq!(validated, 2);
+        let fetched = Ok(Some(Fetched::Exact { entries }));
+        let (_, blob_id) = resolve(fetched, &config, &validation(inputs(&["src/a.txt"]))).unwrap();
+        assert_eq!(blob_id.as_deref(), Some("2"));
     }
 
     #[test]
@@ -1044,8 +892,7 @@ mod tests {
         let miss = resolve(
             Ok(Some(Fetched::Exact { entries })),
             &config,
-            validate_against(inputs(&["src/a.txt"])),
-            no_baseline,
+            &validation(inputs(&["src/a.txt"])),
         )
         .unwrap_err();
         assert_eq!(added_input(&miss), "src/a.txt");
@@ -1057,8 +904,7 @@ mod tests {
         let miss = resolve(
             Ok(Some(Fetched::Exact { entries })),
             &config,
-            validate_against(inputs(&["src/a.txt"])),
-            no_baseline,
+            &validation(inputs(&["src/a.txt"])),
         )
         .unwrap_err();
         assert_eq!(read_failure(miss), "remote cache value is corrupt");
@@ -1075,8 +921,7 @@ mod tests {
         let miss = resolve(
             Ok(Some(exact(&value))),
             &execution_config(ResolvedGlobConfig::default_auto()),
-            validate_against(BTreeMap::new()),
-            no_baseline,
+            &validation(BTreeMap::new()),
         )
         .unwrap_err();
         assert_eq!(read_failure(miss), "remote cache entry couldn't be validated");
@@ -1090,8 +935,7 @@ mod tests {
         let miss = resolve(
             Ok(Some(Fetched::Fallback { key: stored_key })),
             &execution_config(input_config),
-            not_validated,
-            no_baseline,
+            &validation(BTreeMap::new()),
         )
         .unwrap_err();
         // Only the configs are compared, so the files may have changed too, and
@@ -1110,7 +954,7 @@ mod tests {
     #[test]
     fn no_match_is_a_miss_without_an_entry() {
         let config = execution_config(ResolvedGlobConfig::default_auto());
-        let miss = resolve(Ok(None), &config, not_validated, no_baseline).unwrap_err();
+        let miss = resolve(Ok(None), &config, &validation(BTreeMap::new())).unwrap_err();
         assert!(matches!(miss, CacheMiss::NotFound), "{miss:?}");
     }
 
@@ -1118,74 +962,21 @@ mod tests {
     fn failed_fetch_is_a_read_failure() {
         let config = execution_config(ResolvedGlobConfig::default_auto());
         let fetched = Err(ReadError::Fetch(vt_remote_cache::Error::InvalidEndpoint(None)));
-        let miss = resolve(fetched, &config, not_validated, no_baseline).unwrap_err();
+        let miss = resolve(fetched, &config, &validation(BTreeMap::new())).unwrap_err();
         assert_eq!(read_failure(miss), "remote cache fetch failed");
-    }
-
-    #[test]
-    fn uploaded_value_round_trips() {
-        let value = cache_value();
-        let encoded = encode_value(&value).unwrap();
-        let serialized = serialize_cache(&value).unwrap();
-        assert_eq!(zstd::decode_all(encoded.as_slice()).unwrap(), serialized);
-        assert_eq!(serialize_cache(&decode_value(&encoded).unwrap()).unwrap(), serialized);
-    }
-
-    #[test]
-    fn value_that_is_not_zstd_is_corrupt() {
-        let uncompressed = serialize_cache(&cache_value()).unwrap();
-        let encoded = encode_value(&cache_value()).unwrap();
-        let truncated = encoded[..encoded.len() - 1].to_vec();
-        let trailing = [encoded.as_slice(), b"\0"].concat();
-        for value in [b"not a cache value".to_vec(), uncompressed, truncated, trailing] {
-            let error = corrupt_value(value);
-            assert!(
-                matches!(*error, ReadError::CorruptValue(DecodeValueError::Decompress(_))),
-                "{error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn value_past_the_limit_is_not_uploaded_and_reads_as_corrupt() {
-        let content = vec![b'a'; usize::try_from(MAX_VALUE_SIZE).unwrap()];
-        let value = CacheEntryValue {
-            std_outputs: Arc::new([StdOutput { kind: OutputKind::StdOut, content }]),
-            output_archive: None,
-            ..cache_value()
-        };
-        assert!(matches!(encode_value(&value), Err(UploadError::TooLarge)));
-        // As a broken server could send it. It would decode if it weren't too
-        // large.
-        let compressed =
-            zstd::bulk::compress(&serialize_cache(&value).unwrap(), VALUE_COMPRESSION_LEVEL)
-                .unwrap();
-        let error = corrupt_value(compressed);
-        assert!(matches!(*error, ReadError::CorruptValue(DecodeValueError::TooLarge)), "{error:?}");
-    }
-
-    #[test]
-    fn compressed_bytes_that_are_not_a_cache_value_are_corrupt() {
-        let mut trailing = serialize_cache(&cache_value()).unwrap();
-        trailing.push(0);
-        for bytes in [b"not a cache value".as_slice(), &trailing] {
-            let value = zstd::bulk::compress(bytes, VALUE_COMPRESSION_LEVEL).unwrap();
-            let error = corrupt_value(value);
-            assert!(
-                matches!(*error, ReadError::CorruptValue(DecodeValueError::Decode(_))),
-                "{error:?}"
-            );
-        }
     }
 
     #[test]
     fn blob_that_does_not_match_the_value_is_a_read_failure() {
         let config = execution_config(ResolvedGlobConfig::default_auto());
         let without_archive = CacheEntryValue { output_archive: None, ..cache_value() };
+        // Validating the entry would find a changed input, but the blob is checked
+        // first.
+        let validation = validation(inputs(&["src/a.txt"]));
         for (value, blob_id) in [(cache_value(), None), (without_archive, Some(Str::from("1")))] {
             let value = encode_value(&value).unwrap();
             let fetched = Ok(Some(Fetched::Exact { entries: vec![Entry { value, blob_id }] }));
-            let miss = resolve(fetched, &config, not_validated, no_baseline).unwrap_err();
+            let miss = resolve(fetched, &config, &validation).unwrap_err();
             assert_eq!(read_failure(miss), "remote cache entry's blob doesn't match its value");
         }
     }
@@ -1210,7 +1001,7 @@ mod tests {
         garbage.extend(b"not a cache key");
         for stored_key in [b"not a cache key".to_vec(), other_schema, other_format, garbage] {
             let fetched = Ok(Some(Fetched::Fallback { key: stored_key }));
-            let miss = resolve(fetched, &config, not_validated, no_baseline).unwrap_err();
+            let miss = resolve(fetched, &config, &validation(BTreeMap::new())).unwrap_err();
             assert_eq!(read_failure(miss), "remote cache key is corrupt");
         }
     }

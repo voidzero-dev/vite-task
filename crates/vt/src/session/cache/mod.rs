@@ -2,13 +2,13 @@
 
 pub mod archive;
 pub mod display;
+mod entries;
 mod local;
 pub mod remote;
 mod validation;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fmt::Display,
     future, mem,
     panic::{self, AssertUnwindSafe},
@@ -20,7 +20,6 @@ use std::{
 // Re-export display functions for convenience
 pub use display::{format_cache_status_inline, format_change};
 use rusqlite::OptionalExtension as _;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -43,15 +42,14 @@ use wincode::{
 pub use self::remote::NO_BACKOFF_ENV as REMOTE_CACHE_NO_BACKOFF_ENV;
 use self::{
     local::Local,
-    remote::{ReadError, RemoteClients, RemoteUploads, Restore, UploadError},
+    remote::{ReadError, RemoteClients, RemoteUploads, UploadError},
+    validation::Validation,
 };
 use super::{
     event::RunKind,
     execute::{
-        fingerprint::{PathFingerprint, PostRunFingerprint},
-        fingerprint_reader::FingerprintReader,
-        ignored_paths::relative_cache_root,
-        pipe::StdOutput,
+        fingerprint::PostRunFingerprint, fingerprint_reader::FingerprintReader,
+        ignored_paths::relative_cache_root, pipe::StdOutput,
     },
 };
 
@@ -633,38 +631,6 @@ impl<T> Drop for Finished<T> {
     }
 }
 
-/// What a lookup validates entries against: the execution's current envs and
-/// explicit inputs, and the files under the workspace root. It owns all of
-/// them, so that entries can be checked off the scheduler's thread.
-#[derive(Clone)]
-struct Validation {
-    reader: Arc<FingerprintReader>,
-    /// The execution's `CacheMetadata::unfiltered_envs`.
-    unfiltered_envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
-    globbed_inputs: Arc<BTreeMap<RelativePathBuf, u64>>,
-    input_negative_globs: Arc<PathGlobSet<'static>>,
-    workspace_root: Arc<AbsolutePath>,
-    /// Workspace-relative task cache root, left out of directory listings.
-    cache_root: Option<RelativePathBuf>,
-    /// How many changed files to look for.
-    file_check: FileCheck,
-}
-
-impl Validation {
-    /// Validate `cache_value` as [`CacheEntryValue::validate`] does.
-    fn validate(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
-        cache_value.validate(
-            &self.reader,
-            &self.unfiltered_envs,
-            &self.globbed_inputs,
-            &self.input_negative_globs,
-            &self.workspace_root,
-            self.cache_root.as_deref(),
-            self.file_check,
-        )
-    }
-}
-
 impl ExecutionCache {
     pub fn load_from_path(path: &AbsolutePath) -> anyhow::Result<Self> {
         Self::load_from_path_with_remote(path, false, TlsConfig::default)
@@ -749,6 +715,7 @@ impl ExecutionCache {
             workspace_root: Arc::clone(workspace_root),
             cache_root: relative_cache_root(cache_dir, workspace_root),
             file_check,
+            dir: self.local.dir().to_absolute_path_buf(),
         };
 
         let start = Instant::now();
@@ -831,43 +798,23 @@ impl ExecutionCache {
 
         // Try to find the cache entry by key (spawn fingerprint + input config)
         if let Some(value_blob) = self.get_cache_entry_blob(execution_config).await? {
-            let (validation, config, dir) = (
-                validation.clone(),
-                execution_config.clone(),
-                self.local.dir().to_absolute_path_buf(),
-            );
+            let (validation, config) = (validation.clone(), execution_config.clone());
             let Some(checked) = self
                 .run_off_thread(cancel_token, move || {
-                    let cache_value: CacheEntryValue = deserialize_cache(&value_blob)?;
-                    let checked = validation.validate(&cache_value)?;
-                    let baseline = Self::describe(
-                        validation.file_check,
-                        &config,
-                        &cache_value,
-                        CacheHitSource::Local,
-                        &dir,
-                    );
-                    anyhow::Ok((cache_value, checked, baseline))
+                    let value = deserialize_cache(&value_blob)?;
+                    validation.check(&config, value, CacheHitSource::Local)
                 })
                 .await
             else {
                 return Ok(None);
             };
-            let (cache_value, checked, baseline) = checked?;
-            if !checked.changes.is_empty() {
-                let comparison = Comparison::of_value(&cache_value, checked);
-                return Ok(Some(Err(CacheMiss::Changed(comparison.with_baseline(baseline)))));
-            }
+            let checked = checked?;
             // Associate the execution key to the cache entry key if not already,
             // so that next time we can find it and report what changed
-            if run_kind == RunKind::Real {
+            if checked.is_ok() && run_kind == RunKind::Real {
                 self.upsert_task_fingerprint(execution_cache_key, execution_config).await?;
             }
-            return Ok(Some(Ok(CacheHit {
-                value: cache_value,
-                source: CacheHitSource::Local,
-                baseline,
-            })));
+            return Ok(Some(checked));
         }
 
         // No cache found with the current cache entry key,
@@ -925,27 +872,12 @@ impl ExecutionCache {
             elapsed = ?start.elapsed(),
             "fetched from the remote cache"
         );
-        let (execution_config, validation, dir) =
-            (execution_config.clone(), validation.clone(), self.local.dir().to_absolute_path_buf());
-        let check = move || {
-            remote::resolve(
-                fetched,
-                &execution_config,
-                |cache_value| validation.validate(cache_value),
-                |cache_value| {
-                    Self::describe(
-                        validation.file_check,
-                        &execution_config,
-                        cache_value,
-                        CacheHitSource::Remote,
-                        &dir,
-                    )
-                },
-            )
-        };
-        let resolved = self.run_off_thread(cancel_token, check).await;
-        let Restore { value: cache_value, blob_id, baseline } = match resolved {
-            Some(Ok(restore)) => restore,
+        let (config, validation) = (execution_config.clone(), validation.clone());
+        let resolved = self
+            .run_off_thread(cancel_token, move || remote::resolve(fetched, &config, &validation))
+            .await;
+        let (hit, blob_id) = match resolved {
+            Some(Ok(valid)) => valid,
             Some(Err(miss)) => return Ok(Err(miss)),
             None => return Ok(Err(ReadError::Cancelled.into_miss())),
         };
@@ -953,11 +885,7 @@ impl ExecutionCache {
         // blob to download, so the hit a dry run shows says whether it restores
         // outputs.
         if run_kind == RunKind::Dry {
-            return Ok(Ok(CacheHit {
-                value: cache_value,
-                source: CacheHitSource::Remote,
-                baseline,
-            }));
+            return Ok(Ok(hit));
         }
 
         let output_archive = match blob_id {
@@ -975,7 +903,7 @@ impl ExecutionCache {
         };
         // Now that the archive is here, `-vv` lists its files, as for a local
         // hit. If the run is cancelled meanwhile, it isn't reported.
-        let baseline = match (baseline, &output_archive) {
+        let baseline = match (hit.baseline, &output_archive) {
             (Some(details), Some(archive)) => {
                 let archive_path = cache_dir.join(archive.as_str());
                 let outputs = self
@@ -986,68 +914,8 @@ impl ExecutionCache {
             }
             (baseline, _) => baseline,
         };
-        let value = CacheEntryValue { output_archive, ..cache_value };
-        Ok(Ok(CacheHit { value, source: CacheHitSource::Remote, baseline }))
-    }
-
-    /// With [`FileCheck::AllAndBaseline`], what `vp run -vv` shows of the
-    /// cached run `value`, run with `config`, in the cache `source`. A local
-    /// run's outputs are listed from its archive in `dir`, the local cache's
-    /// folder. A remote run's archive isn't downloaded yet, so its outputs are
-    /// [`BaselineOutputs::NotDownloaded`] until a real run downloads it. It
-    /// reads the archive, so lookups call it off the scheduler's thread.
-    fn describe(
-        file_check: FileCheck,
-        config: &ExecutionConfig,
-        value: &CacheEntryValue,
-        source: CacheHitSource,
-        dir: &AbsolutePath,
-    ) -> Option<Arc<BaselineDetails>> {
-        if file_check != FileCheck::AllAndBaseline {
-            return None;
-        }
-        let fingerprint = &value.post_run_fingerprint;
-        // Env names compare by the platform's rules, so on Windows `FOO` in
-        // `cache.env` and a tool's `getEnv('foo')` are one name.
-        let mut envs: Vec<Str> = config
-            .spawn_fingerprint
-            .env_fingerprints()
-            .fingerprinted_envs
-            .keys()
-            .chain(fingerprint.tracked_envs.keys())
-            .chain(fingerprint.tracked_env_queries.values().flat_map(BTreeMap::keys))
-            .cloned()
-            .collect();
-        envs.sort_by(|a, b| EnvName::new(a.as_str()).cmp(&EnvName::new(b.as_str())));
-        envs.dedup_by(|a, b| EnvName::new(a.as_str()) == EnvName::new(b.as_str()));
-        let mut inputs: BTreeMap<RelativePathBuf, BaselinePath> = value
-            .globbed_inputs
-            .iter()
-            .map(|(path, hash)| {
-                (path.clone(), BaselinePath::File { hash: *hash, may_be_missing: false })
-            })
-            .collect();
-        for (path, input) in &fingerprint.inferred_inputs {
-            let recorded = match &input.fingerprint {
-                PathFingerprint::FileContentHash(hash) => {
-                    BaselinePath::File { hash: *hash, may_be_missing: input.may_be_missing }
-                }
-                PathFingerprint::Folder(listing) => BaselinePath::Dir {
-                    entries: listing
-                        .as_ref()
-                        .map(|listing| listing.entries.keys().cloned().collect()),
-                    may_be_missing: input.may_be_missing,
-                },
-                PathFingerprint::NotFound => BaselinePath::Missing,
-            };
-            inputs.insert(path.clone(), recorded);
-        }
-        let outputs = match (source, &value.output_archive) {
-            (_, None) => Some(BaselineOutputs::Listed(Vec::new())),
-            (CacheHitSource::Remote, Some(_)) => Some(BaselineOutputs::NotDownloaded),
-            (CacheHitSource::Local, Some(archive)) => list_outputs(&dir.join(archive.as_str())),
-        };
-        Some(Arc::new(BaselineDetails { envs, inputs, outputs }))
+        let value = CacheEntryValue { output_archive, ..hit.value };
+        Ok(Ok(CacheHit { value, baseline, ..hit }))
     }
 
     /// Record an entry locally.
