@@ -187,6 +187,7 @@ unsafe fn create_process_with_tracking(
 
     let process_handle = child.process_handle();
     let borrowed_process = child.borrowed_process_handle();
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let bump = fspy_os::pooled_bump();
     let prepared = unsupported_process_machine(borrowed_process).map_or_else(
         || {

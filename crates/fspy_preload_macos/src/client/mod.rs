@@ -191,21 +191,33 @@ pub fn global_client() -> Option<&'static Client<'static>> {
 // `original()` forward relies on.
 pub fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
     if let Some(client) = global_client() {
-        preserve_errno(|| client.handle_open(path, mode, fspy_os::pooled_bump()));
+        preserve_errno(|| {
+            #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+            let bump = fspy_os::pooled_bump();
+            client.handle_open(path, mode, &bump);
+        });
     }
 }
 
 /// Reports a move, as [`handle_open`] reports an access of one path.
 pub fn handle_move(source: impl ToAbsolutePath, target: impl ToAbsolutePath) {
     if let Some(client) = global_client() {
-        preserve_errno(|| client.handle_move(source, target, fspy_os::pooled_bump()));
+        preserve_errno(|| {
+            #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+            let bump = fspy_os::pooled_bump();
+            client.handle_move(source, target, &bump);
+        });
     }
 }
 
 /// Reports a copy, as [`handle_open`] reports an access of one path.
 pub fn handle_copy(source: impl ToAbsolutePath, target: impl ToAbsolutePath) {
     if let Some(client) = global_client() {
-        preserve_errno(|| client.handle_copy(source, target, fspy_os::pooled_bump()));
+        preserve_errno(|| {
+            #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+            let bump = fspy_os::pooled_bump();
+            client.handle_copy(source, target, &bump);
+        });
     }
 }
 

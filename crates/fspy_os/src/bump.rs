@@ -107,6 +107,12 @@ pub const fn page_bump() -> PageBump {
 /// handlers, in the child of `fork()`, and under the Windows loader lock
 /// (see `ChunkPool` and the platform page allocators in this crate's source
 /// for why).
+///
+/// In the preload libraries, each interception creates at most one, at the
+/// top, and passes it down, so it holds one chunk rather than several. Clippy
+/// disallows this function in the fspy crates to enforce that: a function that
+/// allocates takes an [`Allocator`], and the call that creates an
+/// interception's bump is marked with `#[expect(clippy::disallowed_methods)]`.
 #[cfg(any(target_os = "linux", target_os = "none", target_os = "macos", windows))]
 #[must_use]
 pub const fn pooled_bump() -> impl BumpAllocator {

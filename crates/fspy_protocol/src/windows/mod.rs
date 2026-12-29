@@ -261,8 +261,10 @@ mod tests {
             query_process_image_name_in(process, Global).expect("expected image name (Global)");
         assert_ends_with_syswow64_cmd(image_global.as_units());
 
-        let image_pooled = query_process_image_name_in(process, fspy_os::pooled_bump())
-            .expect("expected image name (pooled_bump)");
+        #[expect(clippy::disallowed_methods, reason = "a test, not an interception")]
+        let bump = fspy_os::pooled_bump();
+        let image_pooled =
+            query_process_image_name_in(process, &bump).expect("expected image name (pooled_bump)");
         assert_eq!(image_pooled.as_units_with_nul(), image_global.as_units_with_nul());
     }
 }

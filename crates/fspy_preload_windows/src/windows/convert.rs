@@ -108,9 +108,9 @@ impl ToAbsolutePath for POBJECT_ATTRIBUTES {
             fname_buf.try_reserve_exact(fname_cap).map_err(|_| to_sys_error(Error::NOMEM))?;
             fname_buf.extend_from_slice(fname_slice);
             fname_buf.push(0);
-            let fname_cstr = WideCStr::<Fat>::from_units_with_nul(&fname_buf)
+            let relative_name = WideCStr::<Fat>::from_units_with_nul(&fname_buf)
                 .expect("get_u16_str strips interior NULs and a trailing NUL was pushed");
-            let abs_path = combine_paths_in(root_dir.as_c_str(), fname_cstr, allocator)
+            let abs_path = combine_paths_in(root_dir.as_c_str(), relative_name, allocator)
                 .map_err(to_sys_error)?;
             f(Some(U16Str::from_slice(abs_path.as_units())))
         }
