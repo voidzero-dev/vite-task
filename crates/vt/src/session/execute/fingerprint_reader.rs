@@ -54,7 +54,8 @@ struct LastRead {
 /// Why a path couldn't be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
-    /// It couldn't be opened, for example because nothing is there.
+    /// It couldn't be opened, for example because nothing is there, or it's
+    /// neither a file nor a folder.
     #[error(transparent)]
     Open(io::Error),
     #[error(transparent)]
@@ -69,7 +70,7 @@ impl Default for FingerprintReader {
 
 impl FingerprintReader {
     /// The fingerprint of the file or folder at `path`. One that can't be
-    /// opened counts as missing, except that on Windows, where opening a folder
+    /// opened counts as missing, as do pipes, sockets and devices, except that on Windows, where opening a folder
     /// as a file fails, one that fails that way is read as a folder.
     ///
     /// # Errors
@@ -130,8 +131,13 @@ impl FingerprintReader {
             return Ok(last_read.get().fingerprint.clone());
         }
 
-        let file = File::open(path.as_path()).map_err(ReadError::Open)?;
+        let file = open_without_waiting(path).map_err(ReadError::Open)?;
         let version = FileVersion::of_file(&file);
+        // Files and folders mostly have a version, so few are looked up here.
+        #[cfg(unix)]
+        if version.is_none() {
+            check_is_file_or_folder(&file).map_err(ReadError::Open)?;
+        }
         let fingerprint = read_opened(&file, path, path_read).map_err(ReadError::Read)?;
         // If the file changed while it was read, the fingerprint belongs to
         // neither version. An older read can stay: its version doesn't match
@@ -143,6 +149,41 @@ impl FingerprintReader {
         }
         Ok(fingerprint)
     }
+}
+
+/// Open `path` for reading. Unlike `File::open`, this returns right away for a
+/// named pipe that no program is writing to.
+#[cfg(unix)]
+fn open_without_waiting(path: &AbsolutePath) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    use nix::fcntl::OFlag;
+
+    let opened =
+        File::options().read(true).custom_flags(OFlag::O_NONBLOCK.bits()).open(path.as_path());
+    match opened {
+        // On Linux, another program has a lease on the file, which only regular
+        // files can have. It gives the lease up once asked, so wait for that.
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => File::open(path.as_path()),
+        opened => opened,
+    }
+}
+
+/// Open `path` for reading. Windows has no named pipes among its files.
+#[cfg(windows)]
+fn open_without_waiting(path: &AbsolutePath) -> io::Result<File> {
+    File::open(path.as_path())
+}
+
+/// Fail for a pipe or a device. Reading one may never end, and takes away what
+/// another program was meant to read.
+#[cfg(unix)]
+fn check_is_file_or_folder(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if metadata.is_file() || metadata.is_dir() {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "neither a file nor a folder"))
 }
 
 /// Fingerprint what was opened at `path`.
@@ -394,5 +435,25 @@ mod tests {
 
         assert!(reader.hash_file(&dir).is_err());
         assert_eq!(reader.fingerprint_path(&dir, CONTENT).unwrap(), PathFingerprint::Folder(None));
+    }
+
+    /// Opening the pipe as a file would wait forever for a program to write to
+    /// it, and reading the device would never end.
+    #[cfg(unix)]
+    #[test]
+    fn pipes_and_devices_are_not_read() {
+        let dir = TempDir::new().unwrap();
+        let (pipe, device) = (path_in(&dir, "pipe"), path_in(&dir, "device"));
+        nix::unistd::mkfifo(pipe.as_path(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &*device).unwrap();
+
+        let reader = FingerprintReader::default();
+        for path in [pipe, device] {
+            for path_read in [CONTENT, ENTRIES] {
+                let fingerprint = reader.fingerprint_path(&path, path_read).unwrap();
+                assert_eq!(fingerprint, PathFingerprint::NotFound);
+            }
+            assert!(matches!(reader.hash_file(&path), Err(ReadError::Open(_))));
+        }
     }
 }
