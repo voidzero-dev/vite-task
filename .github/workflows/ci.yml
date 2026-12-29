@@ -169,6 +169,11 @@ jobs:
           # Fails if anything was left there.
           rmdir "$RUNNER_TEMP/sidecar-temp"
 
+      # Artifact slots are changed after the build. Only an optimized build can
+      # break that, by compiling a slot's original value into the code.
+      - name: Run artifact tests (release)
+        run: $TEST_CARGO_CMD test --release -p fspy_artifact_tests --target $TEST_BUILD_TARGET
+
       - name: Run ELF loader tests (release)
         if: ${{ env.TEST_TARGET == 'x86_64-unknown-linux-gnu' }}
         run: $TEST_CARGO_CMD test --release -p fspy_elf_loader_tests --target $TEST_BUILD_TARGET
