@@ -746,13 +746,7 @@ mod tests {
             PostRunFingerprint::create(
                 &FingerprintReader::default(),
                 &path_reads,
-                &Rebuildable::new(
-                    written,
-                    FxHashSet::default(),
-                    FxHashSet::default(),
-                    &workspace_root,
-                    None,
-                ),
+                &Rebuildable::new(written, FxHashSet::default()),
                 &PathGlobSet::default(),
                 &FxHashSet::default(),
                 &workspace_root,
@@ -812,14 +806,8 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &path_reads,
-            &Rebuildable::new(
-                written.into_iter().map(rel).collect(),
-                FxHashSet::default(),
-                FxHashSet::default(),
-                &workspace_root,
-                None,
-            )
-            .with_folders(&workspace_root, None),
+            &Rebuildable::new(written.into_iter().map(rel).collect(), FxHashSet::default())
+                .with_folders(&workspace_root, None),
             &PathGlobSet::default(),
             &FxHashSet::default(),
             &workspace_root,
@@ -849,9 +837,6 @@ mod tests {
         let rebuildable = Rebuildable::new(
             ["out/a.txt", "out/tmp/b.txt"].into_iter().map(rel).collect(),
             FxHashSet::default(),
-            FxHashSet::default(),
-            &workspace_root,
-            None,
         )
         .with_folders(&workspace_root, None);
         assert!(rebuildable.is_rebuildable_folder(&rel("out")));
@@ -875,13 +860,10 @@ mod tests {
         let new = || {
             Rebuildable::new(
                 ["out/a.txt", "out/tmp/b.txt", "out/drained/c.txt"].into_iter().map(rel).collect(),
-                FxHashSet::default(),
                 ["out", "out/empty", "out/tmp", "out/drained", "mixed/made"]
                     .into_iter()
                     .map(rel)
                     .collect(),
-                &workspace_root,
-                None,
             )
         };
         let empty_folders = FxHashSet::from_iter([rel("out/empty"), rel("out/drained")]);
@@ -914,54 +896,6 @@ mod tests {
     }
 
     #[test]
-    fn files_under_a_renamed_folder_count_as_written() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let workspace_root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
-        let rel = |path: &str| RelativePathBuf::new(path).unwrap();
-        std::fs::create_dir_all(workspace_root.join("deps/sub").as_path()).unwrap();
-        for file in ["deps/a.js", "deps/sub/b.js", "deps/.DS_Store"] {
-            std::fs::write(workspace_root.join(file).as_path(), "x").unwrap();
-        }
-
-        // `deps` was renamed into place, so only the folder was recorded. Its
-        // `.DS_Store` doesn't count.
-        let rebuildable = Rebuildable::new(
-            FxHashSet::default(),
-            FxHashSet::from_iter([rel("deps")]),
-            FxHashSet::default(),
-            &workspace_root,
-            None,
-        )
-        .with_folders(&workspace_root, None);
-        let mut written: Vec<&str> =
-            rebuildable.written().iter().map(|path| path.as_str()).collect();
-        written.sort_unstable();
-        assert_eq!(written, ["deps/a.js", "deps/sub/b.js"]);
-
-        let path_reads = HashMap::from([
-            (rel("deps"), PathRead { read_dir_entries: true }),
-            (rel("deps/a.js"), PathRead { read_dir_entries: false }),
-        ]);
-        let fingerprint = PostRunFingerprint::create(
-            &FingerprintReader::default(),
-            &path_reads,
-            &rebuildable,
-            &PathGlobSet::default(),
-            &FxHashSet::default(),
-            &workspace_root,
-            None,
-            &BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-        .unwrap();
-        let fingerprinted: Vec<&str> =
-            fingerprint.inferred_inputs.keys().map(|path| path.as_str()).collect();
-        assert_eq!(fingerprinted, ["deps/a.js"]);
-        assert!(fingerprint.inferred_inputs[&rel("deps/a.js")].may_be_missing);
-    }
-
-    #[test]
     fn a_gone_folder_the_task_wrote_in_counts_as_written() {
         let tmp = tempfile::TempDir::new().unwrap();
         let workspace_root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
@@ -969,8 +903,7 @@ mod tests {
         // Vite's dependency optimizer probes a fresh folder name, makes the
         // folder, writes in it, and renames it into place. fspy records the
         // probe as a read, the folder as made, the file as a write, and
-        // `.vite/deps` as the rename target, but nothing for the rename's
-        // source.
+        // the rename's new path, which stands for a write of the file there.
         let full_path = |path: &str| workspace_root.join(rel(path));
         std::fs::create_dir_all(full_path(".vite/deps_temp_1a2b").as_path()).unwrap();
         std::fs::write(full_path(".vite/deps_temp_1a2b/package.json").as_path(), "{}").unwrap();
@@ -987,11 +920,11 @@ mod tests {
             &FingerprintReader::default(),
             &HashMap::from(path_reads),
             &Rebuildable::new(
-                FxHashSet::from_iter([rel(".vite/deps_temp_1a2b/package.json")]),
-                FxHashSet::from_iter([rel(".vite/deps")]),
+                FxHashSet::from_iter([
+                    rel(".vite/deps_temp_1a2b/package.json"),
+                    rel(".vite/deps/package.json"),
+                ]),
                 FxHashSet::from_iter([rel(".vite/deps_temp_1a2b")]),
-                &workspace_root,
-                None,
             )
             .with_folders(&workspace_root, None),
             &PathGlobSet::default(),
@@ -1022,14 +955,9 @@ mod tests {
 
         // An open of `deps` with write access puts nothing under it, and a read
         // of it must still find it.
-        let rebuildable = Rebuildable::new(
-            FxHashSet::from_iter([rel("deps")]),
-            FxHashSet::default(),
-            FxHashSet::default(),
-            &workspace_root,
-            None,
-        )
-        .with_folders(&workspace_root, None);
+        let rebuildable =
+            Rebuildable::new(FxHashSet::from_iter([rel("deps")]), FxHashSet::default())
+                .with_folders(&workspace_root, None);
         let file = PathFingerprint::FileContentHash(0);
         assert!(!rebuildable.may_be_missing(&rel("deps/a.js"), &file, &workspace_root));
         assert!(!rebuildable.may_be_missing(
@@ -1072,14 +1000,8 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &path_reads,
-            &Rebuildable::new(
-                written.into_iter().map(rel).collect(),
-                FxHashSet::default(),
-                FxHashSet::default(),
-                &workspace_root,
-                None,
-            )
-            .with_folders(&workspace_root, None),
+            &Rebuildable::new(written.into_iter().map(rel).collect(), FxHashSet::default())
+                .with_folders(&workspace_root, None),
             &PathGlobSet::default(),
             &FxHashSet::default(),
             &workspace_root,
@@ -1301,7 +1223,6 @@ mod tests {
             "node_modules/.vite/deps",
             "node_modules/.vite/task-cache/v24",
             "node_modules/.vite-temp",
-            "renamed/node_modules/.vite-temp",
         ] {
             std::fs::create_dir_all(workspace_root.join(dir).as_path()).unwrap();
         }
@@ -1309,30 +1230,18 @@ mod tests {
             "node_modules/.vite/deps/a.js",
             "node_modules/.vite/task-cache/v24/cache.db",
             "node_modules/.pnpm-workspace-state-v1.json",
-            "renamed/node_modules/out.js",
-            "renamed/node_modules/.pnpm-workspace-state-v1.json",
-            "renamed/node_modules/.vite-temp/config.timestamp.mjs",
         ] {
             std::fs::write(workspace_root.join(file).as_path(), "x").unwrap();
         }
 
         let rebuildable = Rebuildable::new(
             FxHashSet::from_iter([rel("node_modules/.vite/deps/a.js")]),
-            FxHashSet::from_iter([rel("renamed")]),
             FxHashSet::from_iter([rel("node_modules/.vite")]),
-            &workspace_root,
-            Some(&cache_root),
         )
         .with_folders(&workspace_root, Some(&cache_root));
 
         assert!(rebuildable.is_rebuildable_folder(&rel("node_modules/.vite/deps")));
         assert!(rebuildable.is_rebuildable_folder(&rel("node_modules/.vite")));
         assert!(rebuildable.is_rebuildable_folder(&rel("node_modules")));
-
-        // Renamed folders don't pull built-in ignored files into the archive.
-        let mut written: Vec<&str> =
-            rebuildable.written().iter().map(|path| path.as_str()).collect();
-        written.sort_unstable();
-        assert_eq!(written, ["node_modules/.vite/deps/a.js", "renamed/node_modules/out.js"]);
     }
 }
