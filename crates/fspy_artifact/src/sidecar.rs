@@ -35,6 +35,9 @@ impl Slot {
     pub(crate) const FILE_NAME_OFFSET: usize = offset_of!(Self, file_name);
     /// Marks the start of a slot. A binary with artifacts has it nowhere else,
     /// as long as it doesn't use `extract`: `new` only runs at compile time.
+    ///
+    /// The name is there to recognize it in a hex dump. The other bytes are
+    /// arbitrary, except that they aren't valid UTF-8, so no text contains it.
     pub const MAGIC: [u8; 16] = *b"\x91fspy-artifact\xe2\x07";
     pub(crate) const NOT_EXTRACTED: u8 = 1;
     pub const SOURCE_CAPACITY: usize = 4096;
