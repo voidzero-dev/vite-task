@@ -1,9 +1,8 @@
-use std::fmt::Debug;
+use std::{alloc::Allocator, fmt::Debug};
 
 use fspy_os::{
     BorrowedHandle, Error, Fat, WideCStr,
     fs::{combine_paths_in, get_final_path_name_in},
-    pooled_bump,
 };
 use fspy_protocol::access::AccessMode;
 use widestring::U16Str;
@@ -32,29 +31,47 @@ impl ToAccessMode for ACCESS_MASK {
 }
 
 pub trait ToAbsolutePath {
-    unsafe fn to_absolute_path<R, F: FnOnce(Option<&U16Str>) -> winsafe::SysResult<R>>(
+    /// Calls `f` with the absolute path of this argument, or `None` if it has
+    /// none that can be read. A path that has to be resolved is allocated in
+    /// `allocator`.
+    unsafe fn to_absolute_path<
+        R,
+        A: Allocator,
+        F: FnOnce(Option<&U16Str>) -> winsafe::SysResult<R>,
+    >(
         self,
+        allocator: &A,
         f: F,
     ) -> winsafe::SysResult<R>;
 }
 
 impl ToAbsolutePath for HANDLE {
-    unsafe fn to_absolute_path<R, F: FnOnce(Option<&U16Str>) -> winsafe::SysResult<R>>(
+    unsafe fn to_absolute_path<
+        R,
+        A: Allocator,
+        F: FnOnce(Option<&U16Str>) -> winsafe::SysResult<R>,
+    >(
         self,
+        allocator: &A,
         f: F,
     ) -> winsafe::SysResult<R> {
         // SAFETY: caller guarantees `self` stays open for the duration of the
         // intercepted call (or is a Win32 sentinel rejected by the kernel).
         let handle = unsafe { BorrowedHandle::borrow_raw(self.cast()) };
-        let resolved = get_final_path_name_in(handle, pooled_bump()).ok();
+        let resolved = get_final_path_name_in(handle, allocator).ok();
         let resolved = resolved.as_ref().map(|p| U16Str::from_slice(p.as_units()));
         f(resolved)
     }
 }
 
 impl ToAbsolutePath for POBJECT_ATTRIBUTES {
-    unsafe fn to_absolute_path<R, F: FnOnce(Option<&U16Str>) -> winsafe::SysResult<R>>(
+    unsafe fn to_absolute_path<
+        R,
+        A: Allocator,
+        F: FnOnce(Option<&U16Str>) -> winsafe::SysResult<R>,
+    >(
         self,
+        allocator: &A,
         f: F,
     ) -> winsafe::SysResult<R> {
         // SAFETY: dereferencing POBJECT_ATTRIBUTES to read ObjectName field from Windows API struct
@@ -77,8 +94,7 @@ impl ToAbsolutePath for POBJECT_ATTRIBUTES {
             // SAFETY: `RootDirectory` stays open for the duration of the
             // intercepted call (or is null, which Windows rejects cleanly).
             let root_handle = unsafe { BorrowedHandle::borrow_raw(root_handle.cast()) };
-            let bump = pooled_bump();
-            let Ok(root_dir) = get_final_path_name_in(root_handle, &bump) else {
+            let Ok(root_dir) = get_final_path_name_in(root_handle, allocator) else {
                 return f(None);
             };
             // If filename is empty, just use root_dir directly
@@ -88,14 +104,14 @@ impl ToAbsolutePath for POBJECT_ATTRIBUTES {
             let Some(fname_cap) = fname_slice.len().checked_add(1) else {
                 return Err(to_sys_error(Error::NOMEM));
             };
-            let mut fname_buf = Vec::new_in(&bump);
+            let mut fname_buf = Vec::new_in(allocator);
             fname_buf.try_reserve_exact(fname_cap).map_err(|_| to_sys_error(Error::NOMEM))?;
             fname_buf.extend_from_slice(fname_slice);
             fname_buf.push(0);
             let fname_cstr = WideCStr::<Fat>::from_units_with_nul(&fname_buf)
                 .expect("get_u16_str strips interior NULs and a trailing NUL was pushed");
-            let abs_path =
-                combine_paths_in(root_dir.as_c_str(), fname_cstr, &bump).map_err(to_sys_error)?;
+            let abs_path = combine_paths_in(root_dir.as_c_str(), fname_cstr, allocator)
+                .map_err(to_sys_error)?;
             f(Some(U16Str::from_slice(abs_path.as_units())))
         }
     }
