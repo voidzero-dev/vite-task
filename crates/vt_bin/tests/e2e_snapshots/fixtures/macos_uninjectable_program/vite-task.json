@@ -1,0 +1,19 @@
+{
+  "tasks": {
+    "child": {
+      "command": "sh -c '/bin/zsh -c : 2> /dev/null || cat input.txt'",
+      "cache": true
+    },
+    "direct": {
+      "command": "/bin/zsh -c 'echo from-zsh'",
+      "cache": true
+    },
+    "manual": {
+      "command": "/bin/zsh -c 'cat input.txt'",
+      "cache": {
+        "input": ["input.txt"],
+        "output": []
+      }
+    }
+  }
+}

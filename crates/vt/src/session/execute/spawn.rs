@@ -117,6 +117,11 @@ pub fn spawn_piped(
                     );
                     Some(Tracking::Nested)
                 }
+                Err(err @ fspy::error::SpawnError::NotInjectable { .. }) => {
+                    return Err(anyhow::anyhow!(
+                        "{err}. Configure `input` and `output` manually to run it without automatic file tracking."
+                    ));
+                }
                 Err(err) => return Err(err.into()),
             }
         }

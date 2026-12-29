@@ -1,0 +1,56 @@
+[[e2e]]
+name = "child_program_fails_to_start"
+cfg = 'target_os = "macos"'
+comment = """
+macOS doesn't load the preload library into the programs it ships, and there is no replacement for `zsh`. A tracked task that starts it gets an error, as if `zsh` weren't executable. The task goes on without it, so everything it did was tracked, and it is cached.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "child",
+  ], comment = "`zsh` fails to start, so `cat` runs" },
+  { argv = [
+    "vt",
+    "run",
+    "child",
+  ], comment = "cache hit" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "input.txt",
+    "changed",
+  ], comment = "change what `cat` read" },
+  { argv = [
+    "vt",
+    "run",
+    "child",
+  ], comment = "cache miss" },
+]
+
+[[e2e]]
+name = "direct_program_fails_to_start"
+cfg = 'target_os = "macos"'
+comment = """
+A task whose command is a program that can't be tracked fails and says why.
+"""
+steps = [{ argv = ["vt", "run", "direct"], comment = "`zsh` is not started" }]
+
+[[e2e]]
+name = "manual_input_and_output_run_untracked"
+cfg = 'target_os = "macos"'
+comment = """
+With `input` and `output` configured manually, nothing is tracked, so the same program runs and the task is cached.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "manual",
+  ], comment = "`zsh` runs" },
+  { argv = [
+    "vt",
+    "run",
+    "manual",
+  ], comment = "cache hit" },
+]
