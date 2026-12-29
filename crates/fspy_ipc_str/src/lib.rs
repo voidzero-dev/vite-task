@@ -6,7 +6,7 @@
 //! received bytes, or as `Box<IpcStr>` to own the string.
 //! [`IpcStr::to_cow_os_str`] converts it back.
 
-#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(any(windows, feature = "fspy_os"))]
 extern crate alloc;
@@ -20,13 +20,13 @@ use core::alloc::Allocator;
 use core::{fmt::Debug, mem::MaybeUninit};
 #[cfg(windows)]
 use std::ffi::OsString;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 use std::os::unix::ffi::OsStrExt as _;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt as _;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStringExt as _;
-#[cfg(any(unix, windows))]
+#[cfg(feature = "std")]
 use std::{borrow::Cow, ffi::OsStr};
 
 #[cfg(any(unix, target_os = "none"))]
@@ -87,7 +87,7 @@ impl IpcStr {
     const fn wrap_ref(data: &[u8]) -> &Self;
 
     /// Wraps owned bytes that are a valid encoding (see the type docs).
-    #[cfg(any(unix, windows))]
+    #[cfg(feature = "std")]
     fn wrap_box<A: Allocator>(data: Box<[u8], A>) -> Box<Self, A> {
         let (ptr, allocator) = Box::into_raw_with_allocator(data);
         // SAFETY: `IpcStr` is `repr(transparent)` over `[u8]`, so both have
@@ -227,7 +227,7 @@ impl IpcStr {
     ///
     /// Available on Unix. [`to_cow_os_str`](Self::to_cow_os_str) works on
     /// Windows too.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "std"))]
     #[must_use]
     pub fn as_os_str(&self) -> &OsStr {
         OsStr::from_bytes(&self.data)
@@ -247,7 +247,7 @@ impl IpcStr {
     ///
     /// The result is borrowed, except on Windows for a string with an unpaired
     /// surrogate, which has to be decoded.
-    #[cfg(any(unix, windows))]
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn to_cow_os_str(&self) -> Cow<'_, OsStr> {
         #[cfg(windows)]
@@ -331,7 +331,7 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for &'de IpcStr {
 }
 
 // SAFETY: Delegates to `IpcStr`'s SchemaWrite impl, preserving its invariants.
-#[cfg(any(unix, windows))]
+#[cfg(feature = "std")]
 unsafe impl<C: Config> SchemaWrite<C> for Box<IpcStr> {
     type Src = Self;
 
@@ -346,7 +346,7 @@ unsafe impl<C: Config> SchemaWrite<C> for Box<IpcStr> {
 
 // SchemaRead for Box<IpcStr>: owned decode
 // SAFETY: Delegates to `&[u8]`'s SchemaRead impl; dst is initialized on Ok.
-#[cfg(any(unix, windows))]
+#[cfg(feature = "std")]
 unsafe impl<'de, C: Config> SchemaRead<'de, C> for Box<IpcStr> {
     type Dst = Self;
 
@@ -359,14 +359,14 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for Box<IpcStr> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 impl<'a, S: AsRef<OsStr> + ?Sized> From<&'a S> for &'a IpcStr {
     fn from(value: &'a S) -> Self {
         IpcStr::from_bytes(value.as_ref().as_bytes())
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(feature = "std")]
 impl<S: AsRef<OsStr>> From<S> for Box<IpcStr> {
     #[cfg(unix)]
     fn from(value: S) -> Self {

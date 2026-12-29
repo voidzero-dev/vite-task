@@ -13,7 +13,7 @@ sidecar-artifacts = ["fspy_artifact/sidecar"]
 
 [dependencies]
 fspy_artifact = { workspace = true }
-fspy_protocol = { workspace = true }
+fspy_protocol = { workspace = true, features = ["std"] }
 libc = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
@@ -44,8 +44,14 @@ fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target = "aarch64-unknown-none-softfloat" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-fspy_preload_macos = { workspace = true }
+# `target` names the target that fspy itself is built for, so that Cargo
+# resolves the features of the preload's dependencies apart from fspy's. The
+# preload doesn't link `std`, which fspy's features of the same crates need.
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+fspy_preload_macos = { path = "../fspy_preload_macos", artifact = "cdylib", default-features = false, target = "x86_64-apple-darwin" }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+fspy_preload_macos = { path = "../fspy_preload_macos", artifact = "cdylib", default-features = false, target = "aarch64-apple-darwin" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 fspy_detours_sys = { workspace = true }

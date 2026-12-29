@@ -10,7 +10,8 @@
 //! in the child of `fork()`, and the second needs the whole signature in
 //! memory, which is over 1 MB in Node.js.
 
-use std::{alloc::Allocator, mem::MaybeUninit};
+use alloc::vec::Vec;
+use core::{alloc::Allocator, mem::MaybeUninit};
 
 use fspy_os::{BorrowedFd, Error, Result, io::pread};
 use object::{
@@ -322,7 +323,13 @@ mod tests {
     }
 
     fn check_bytes(bytes: &[u8]) -> bool {
-        let mut file = tempfile::tempfile().unwrap();
+        let dir = fspy_test_dir::tempdir().unwrap();
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("program"))
+            .unwrap();
         file.write_all(bytes).unwrap();
         check(&file)
     }

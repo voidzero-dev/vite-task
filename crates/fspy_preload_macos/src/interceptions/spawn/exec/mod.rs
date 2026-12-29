@@ -1,4 +1,5 @@
-use std::{alloc::Allocator, ffi::VaList, ptr::null};
+use alloc::vec::Vec;
+use core::{alloc::Allocator, ffi::VaList, ptr::null};
 
 use fspy_exec::{ExecResolveConfig, RawExec};
 use libc::{c_char, c_int};

@@ -69,7 +69,7 @@ cow-utils = "0.1.3"
 cp_r = "0.5.2"
 crossterm = "0.29.0"
 csv-async = "1.3.1"
-ctor = "1.0"
+ctor = { version = "1.0", default-features = false, features = ["priority", "proc_macro"] }
 ctrlc = "3.5.2"
 dashmap = "6.2.1"
 derive_more = "2.0.1"
@@ -90,13 +90,13 @@ fspy_benchmark_target = { path = "crates/fspy_benchmark_target", artifact = "bin
 fspy_detours_sys = { path = "crates/fspy_detours_sys" }
 fspy_elf_loader = { path = "crates/fspy_elf_loader" }
 fspy_exec = { path = "crates/fspy_exec" }
-fspy_ipc_str = { path = "crates/fspy_ipc_str" }
+fspy_ipc_str = { path = "crates/fspy_ipc_str", default-features = false }
 fspy_os = { path = "crates/fspy_os" }
-fspy_preload_macos = { path = "crates/fspy_preload_macos", artifact = "cdylib" }
 fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdylib" }
-fspy_protocol = { path = "crates/fspy_protocol" }
+fspy_protocol = { path = "crates/fspy_protocol", default-features = false }
 fspy_shm = { path = "crates/fspy_shm" }
 fspy_subprocess_test = { path = "crates/fspy_subprocess_test" }
+fspy_test_dir = { path = "crates/fspy_test_dir" }
 futures = "0.3.31"
 futures-util = "0.3.31"
 globset = "0.4.18"
@@ -202,7 +202,6 @@ zstd = "0.14"
 [workspace.metadata.cargo-shear]
 ignored = [
   # These are artifact dependencies. They are not directly `use`d in Rust code.
-  "fspy_preload_macos",
   "fspy_preload_windows",
   "vt_client_napi",
 ]

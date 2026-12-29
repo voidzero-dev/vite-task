@@ -10,9 +10,7 @@ mod env;
 mod file_actions;
 mod injectable;
 
-use std::{
-    alloc::Allocator, ffi::OsStr, fmt, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path,
-};
+use core::{alloc::Allocator, fmt, mem::MaybeUninit};
 
 use env::{append_path_env, ensure_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
@@ -231,16 +229,13 @@ impl<'a> Injection<'a> {
             }
         }
         let program_path = absolute_program.unwrap_or_else(|_| exec.program.clone());
-        let program_path = Path::new(OsStr::from_bytes(&program_path));
-
-        let (Some(parent), Some(file_name)) = (program_path.parent(), program_path.file_name())
-        else {
+        let Some((parent, file_name)) = split_file_name(&program_path) else {
             return false;
         };
-        if !matches!(parent.as_os_str().as_bytes(), b"/bin" | b"/usr/bin" | b"/sbin") {
+        if !matches!(parent, b"/bin" | b"/usr/bin" | b"/sbin") {
             return false;
         }
-        let replacement = match file_name.as_bytes() {
+        let replacement = match file_name {
             b"sh" | b"bash" => self.payload.bash_path,
             name if DARWIN_UTILS_TOOLS.contains(&name) => self.payload.darwin_utils_path,
             _ => return false,
@@ -248,6 +243,19 @@ impl<'a> Injection<'a> {
         exec.program = to_vec_in(replacement, exec.allocator().clone());
         true
     }
+}
+
+/// Splits a path into its directory and file name.
+///
+/// Like [`Path::parent`](std::path::Path::parent), leaves out extra slashes
+/// and `.` components between the two.
+fn split_file_name(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    let slash = path.iter().rposition(|&byte| byte == b'/')?;
+    let (mut parent, file_name) = (&path[..slash], &path[slash + 1..]);
+    while let Some(rest) = parent.strip_suffix(b"/").or_else(|| parent.strip_suffix(b"/.")) {
+        parent = rest;
+    }
+    Some((parent, file_name))
 }
 
 /// Returns whether `path` resolves to the same file as the open descriptor `fd`.
@@ -296,7 +304,7 @@ mod tests {
     use std::{
         alloc::Global,
         fs::{self, File},
-        os::fd::AsRawFd as _,
+        os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _},
     };
 
     use super::*;
@@ -328,6 +336,8 @@ mod tests {
         for (program, runs) in [
             (&b"/bin/sh"[..], Some(&b"/tmp/oils"[..])),
             (b"/bin/bash", Some(b"/tmp/oils")),
+            (b"/bin//bash", Some(b"/tmp/oils")),
+            (b"/bin/./bash", Some(b"/tmp/oils")),
             (b"/bin/cat", Some(b"/tmp/darwin-utils")),
             (b"/usr/bin/env", Some(b"/tmp/darwin-utils")),
             (b"/usr/bin/grep", Some(b"/tmp/darwin-utils")),
@@ -363,7 +373,7 @@ mod tests {
 
     #[test]
     fn rewrites_relative_program_when_cwd_changed_and_same_file() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let dir_path = tmp.path().canonicalize().unwrap();
         let prog_path = dir_path.join("tool");
         fs::write(&prog_path, b"").unwrap();
@@ -389,7 +399,7 @@ mod tests {
             return;
         }
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let parent = tmp.path().join("parent");
         let dir_path = parent.join("dir");
         fs::create_dir_all(&dir_path).unwrap();
@@ -413,7 +423,7 @@ mod tests {
 
     #[test]
     fn keeps_relative_program_when_path_points_to_different_file() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let dir_path = tmp.path().canonicalize().unwrap();
         let prog_path = dir_path.join("tool");
         let other_path = dir_path.join("other");
@@ -433,7 +443,7 @@ mod tests {
 
     #[test]
     fn keeps_relative_program_when_absolute_would_exceed_path_max() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let mut dir_path = tmp.path().canonicalize().unwrap();
         while dir_path.as_os_str().len() < PATH_MAX - 100 {
             dir_path.push("d".repeat(80));
@@ -483,7 +493,7 @@ mod tests {
 
     #[test]
     fn prepends_dot_slash_for_bare_program_when_not_rewritten() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let prog_path = tmp.path().join("tool");
         fs::write(&prog_path, b"").unwrap();
         let prog = File::open(&prog_path).unwrap();

@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn queries_final_path_name_into_caller_buffer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fspy_test_dir::tempdir().unwrap();
         let expected = dir.path().canonicalize().unwrap().join("sample.txt");
         let file = File::create(&expected).unwrap();
         // SAFETY: `file` stays open for the duration of this test.

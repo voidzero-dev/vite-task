@@ -241,7 +241,7 @@ mod tests {
         };
 
         for name in ["foo".to_owned(), "a".repeat(255)] {
-            let tmpdir = tempfile::tempdir().unwrap();
+            let tmpdir = fspy_test_dir::tempdir().unwrap();
             let expected = tmpdir.path().canonicalize().unwrap().join(&name);
             let file = File::create(&expected).unwrap();
             // SAFETY: `file` stays open for the duration of this loop body.

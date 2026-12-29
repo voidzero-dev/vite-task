@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn replays_chained_chdir_fchdir_and_moved_object() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let first = root.join("first");
         let second = root.join("second");
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn earlier_failing_chdir_is_not_masked_by_later_fchdir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let valid_dir = File::open(tmp.path()).unwrap();
         let missing = tmp.path().join("does-not-exist");
 
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn validates_fchdir_descriptors() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let file_path = tmp.path().join("regular");
         fs::write(&file_path, b"").unwrap();
         let reg = File::open(&file_path).unwrap();
@@ -315,7 +315,7 @@ mod tests {
             )
         };
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fspy_test_dir::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let first = root.join("first");
         let second = root.join("second");
