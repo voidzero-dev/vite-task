@@ -29,7 +29,7 @@ use vt_graph::{
 };
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_plan::{
-    ExecutionGraph,
+    ExecutionGraph, ExecutionItemKind,
     plan_request::{
         PlanOptions, PlanRequest, QueryPlanRequest, ScriptCommand, SyntheticPlanRequest,
     },
@@ -360,11 +360,16 @@ impl<'a> Session<'a> {
                     RunMode::Dry | RunMode::DryJson => RunKind::Dry,
                 };
                 let builder = match run_command.mode {
-                    RunMode::Real { log } => self.text_reporter(&run_command, log, run_kind),
-                    // A dry run's lines are the interleaved reporter's.
-                    RunMode::Dry => {
-                        self.text_reporter(&run_command, crate::cli::LogMode::Interleaved, run_kind)
+                    RunMode::Real { log } => {
+                        self.text_reporter(&run_command, &graph, log, run_kind)
                     }
+                    // A dry run's lines are the interleaved reporter's.
+                    RunMode::Dry => self.text_reporter(
+                        &run_command,
+                        &graph,
+                        crate::cli::LogMode::Interleaved,
+                        run_kind,
+                    ),
                     RunMode::DryJson => {
                         let stdout = std::io::stdout();
                         let pretty = stdout.is_terminal();
@@ -854,11 +859,12 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// The reporters of a run that prints text: the lines of the `log` reporter,
+    /// The reporters of a run of `graph` that prints text: the lines of the `log` reporter,
     /// as a real or dry run (`run_kind`) prints them, and the summary.
     fn text_reporter(
         &self,
         run_command: &ResolvedRunCommand,
+        graph: &ExecutionGraph,
         log: crate::cli::LogMode,
         run_kind: RunKind,
     ) -> Box<dyn reporter::GraphExecutionReporterBuilder> {
@@ -873,22 +879,26 @@ impl<'a> Session<'a> {
         let color_support =
             ColorSupport { stdout: stdout_supports_color(), stderr: stderr_supports_color() };
 
+        let several_tasks = count_tasks(graph) > 1;
         let inner: Box<dyn reporter::GraphExecutionReporterBuilder> = match log {
             crate::cli::LogMode::Interleaved => Box::new(InterleavedReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
                 color_support,
                 run_kind,
+                several_tasks,
             )),
             crate::cli::LogMode::Labeled => Box::new(LabeledReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
                 color_support,
+                several_tasks,
             )),
             crate::cli::LogMode::Grouped => Box::new(GroupedReporterBuilder::new(
                 Arc::clone(&workspace_path),
                 writer,
                 color_support,
+                several_tasks,
             )),
         };
 
@@ -1040,6 +1050,23 @@ fn stderr_supports_color() -> bool {
     use std::sync::OnceLock;
     static CACHE: OnceLock<bool> = OnceLock::new();
     *CACHE.get_or_init(|| supports_color::on(supports_color::Stream::Stderr).is_some())
+}
+
+/// How many tasks of `graph` run a command, with those that a nested `vp run`
+/// adds. The task that runs only that `vp run` doesn't count.
+fn count_tasks(graph: &ExecutionGraph) -> usize {
+    let mut count = 0;
+    for task in graph.graph.node_weights() {
+        let mut runs_command = false;
+        for item in &task.items {
+            match &item.kind {
+                ExecutionItemKind::Leaf(_) => runs_command = true,
+                ExecutionItemKind::Expanded(nested) => count += count_tasks(nested),
+            }
+        }
+        count += usize::from(runs_command);
+    }
+    count
 }
 
 #[cfg(test)]

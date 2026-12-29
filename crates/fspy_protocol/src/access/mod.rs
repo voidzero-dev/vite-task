@@ -125,7 +125,8 @@ impl AccessMode {
     }
 }
 
-/// A file system access made by a traced process, with the paths it touched.
+/// What a traced process did: a file system access, with the paths it touched,
+/// or an exec that fspy blocked.
 // TODO: add follow_symlinks (O_NOFOLLOW)
 #[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[wincode(tag_encoding = "u8")]
@@ -153,22 +154,28 @@ pub enum PathAccess<'a> {
     /// A folder made by `mkdir`, recorded whether or not the call succeeded,
     /// so the folder may have been there already.
     Mkdir(&'a Path),
+    /// An exec of this program that fspy made fail, because the program would
+    /// have run untracked. Only on macOS. `#!` scripts are resolved, so it's
+    /// their interpreter. The files read to resolve it have their own records.
+    BlockedExec(&'a Path),
 }
 
 impl<'a> PathAccess<'a> {
     /// The paths this access touched: the source and the target of a move or
-    /// a copy, and the one path of any other access.
+    /// a copy, and the one path of any other access. A blocked exec touched
+    /// none.
     pub fn paths(self) -> impl Iterator<Item = &'a Path> {
-        let (path, target) = match self {
+        let paths = match self {
             PathAccess::Read(path)
             | PathAccess::Write(path)
             | PathAccess::ReadWrite(path)
             | PathAccess::ReadDir(path)
-            | PathAccess::Mkdir(path) => (path, None),
+            | PathAccess::Mkdir(path) => [Some(path), None],
             PathAccess::Move { source, target } | PathAccess::Copy { source, target } => {
-                (source, Some(target))
+                [Some(source), Some(target)]
             }
+            PathAccess::BlockedExec(_) => [None, None],
         };
-        [Some(path), target].into_iter().flatten()
+        paths.into_iter().flatten()
     }
 }

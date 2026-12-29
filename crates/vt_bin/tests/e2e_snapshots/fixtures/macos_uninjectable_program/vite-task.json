@@ -4,6 +4,31 @@
       "command": "sh -c '/bin/zsh -c : 2> /dev/null || cat input.txt'",
       "cache": true
     },
+    "fails": {
+      "command": "sh -c '/usr/bin/make; /usr/bin/make'",
+      "dependsOn": ["child"],
+      "cache": true
+    },
+    "fails-alone": {
+      "command": "sh -c /usr/bin/make",
+      "cache": true
+    },
+    "fails-many": {
+      "command": "sh -c '(/bin/zsh; /bin/ksh; /bin/zsh; /bin/csh; /bin/dash; /bin/ps) 2> /dev/null; exit 1'",
+      "cache": true
+    },
+    "one-fails": {
+      "command": [],
+      "dependsOn": ["exits-1", "killed"]
+    },
+    "exits-1": {
+      "command": "vtt barrier .barrier sync 2 --exit=1",
+      "cache": true
+    },
+    "killed": {
+      "command": "sh -c '/usr/bin/make 2> /dev/null; exec vtt barrier .barrier sync 2 --hang'",
+      "cache": true
+    },
     "direct": {
       "command": "/bin/zsh -c 'echo from-zsh'",
       "cache": true

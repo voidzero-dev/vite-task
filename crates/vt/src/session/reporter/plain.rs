@@ -7,7 +7,7 @@ use std::io::Write;
 
 use super::{
     ColorSupport, LeafExecutionReporter, PipeWriters, RetryingWriter, StdioConfig, StdioSuggestion,
-    format_cache_hit_message, format_error_message, maybe_strip_writer,
+    format_cache_hit_message, format_error_message, format_failure, maybe_strip_writer,
 };
 // `maybe_strip_writer` is used for the child-process pipe writers; reporter
 // output decides colour-vs-plain at format time via the `ColorizeExt` helpers
@@ -98,9 +98,7 @@ impl LeafExecutionReporter for PlainReporter {
                 let _ = self.writer.write_all(line.as_bytes());
                 let _ = self.writer.flush();
             }
-        } else if let Some(error) = outcome.into_error() {
-            // Handle errors — format the full error chain and print inline.
-            let message = vt_str::format!("{:#}", anyhow::Error::from(error));
+        } else if let Some(message) = format_failure(outcome, None) {
             let line = format_error_message(&message);
             let _ = self.writer.write_all(line.as_bytes());
             let _ = self.writer.flush();

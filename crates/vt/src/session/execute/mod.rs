@@ -312,9 +312,9 @@ enum RunOutcome<'a> {
 }
 
 impl RunOutcome<'_> {
-    const fn exit_status(&self) -> std::process::ExitStatus {
+    const fn child(&self) -> &ChildOutcome {
         match self {
-            Self::Cached { outcome, .. } | Self::Uncached { outcome } => outcome.exit_status,
+            Self::Cached { outcome, .. } | Self::Uncached { outcome } => outcome,
         }
     }
 }
@@ -357,7 +357,7 @@ impl SpawnReport {
             Self::Spawned { cache_status, outcome } => {
                 let spawn_outcome = match &outcome {
                     SpawnLeafOutcome::Success { .. } => SpawnOutcome::SpawnedSuccess,
-                    SpawnLeafOutcome::Failed { exit_code } => {
+                    SpawnLeafOutcome::Failed { exit_code, .. } => {
                         SpawnOutcome::SpawnedFailed(*exit_code)
                     }
                     SpawnLeafOutcome::SpawnError(_) => SpawnOutcome::InfraError,
@@ -551,11 +551,19 @@ async fn run(
     let duration = start.elapsed();
 
     // Non-zero exit: cache is never updated.
-    let exit_status = run_outcome.exit_status();
+    let exit_status = run_outcome.child().exit_status;
+    let mut blocked_programs = run_outcome.child().blocked_programs();
     if !exit_status.success() {
+        if stop_token.is_cancelled() {
+            // The process was interrupted or killed, so they aren't why it failed.
+            blocked_programs.clear();
+        }
         return Ok(SpawnReport::Spawned {
             cache_status: spawn_cache_status,
-            outcome: SpawnLeafOutcome::Failed { exit_code: non_zero_exit_code(exit_status) },
+            outcome: SpawnLeafOutcome::Failed {
+                exit_code: non_zero_exit_code(exit_status),
+                blocked_programs,
+            },
         });
     }
 
@@ -582,6 +590,7 @@ async fn run(
                             cache_update: CacheUpdateOutcome::NotUpdated(
                                 CacheNotUpdatedReason::IpcServerError(err),
                             ),
+                            blocked_programs,
                         },
                     });
                 }
@@ -607,7 +616,7 @@ async fn run(
 
     Ok(SpawnReport::Spawned {
         cache_status: spawn_cache_status,
-        outcome: SpawnLeafOutcome::Success { cache_update },
+        outcome: SpawnLeafOutcome::Success { cache_update, blocked_programs },
     })
 }
 

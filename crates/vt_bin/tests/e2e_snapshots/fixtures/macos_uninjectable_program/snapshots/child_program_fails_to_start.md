@@ -11,6 +11,27 @@ $ sh -c '/bin/zsh -c : 2> /dev/null || cat input.txt'
 hello
 ```
 
+## `vt run --last-details`
+
+names `zsh`
+
+```
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    Vite+ Task Runner • Execution Summary
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Statistics:   1 task • 0 cache hits • 1 cache miss
+Performance:  0% cache hit rate
+
+Task Details:
+────────────────────────────────────────────────
+  [1] macos-uninjectable-program#child: $ sh -c '/bin/zsh -c : 2> /dev/null || cat input.txt' ✓
+      → Cache miss: no previous cache entry found
+      → Blocked `/bin/zsh`: macOS doesn't let vp track it. The task succeeded without it.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+```
+
 ## `vt run child`
 
 cache hit

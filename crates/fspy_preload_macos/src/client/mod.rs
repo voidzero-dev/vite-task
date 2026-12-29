@@ -128,7 +128,8 @@ impl<'a> Client<'a> {
     }
 
     /// Resolves and reports an exec, returning the transformed arguments to
-    /// forward.
+    /// forward. One that fails because the program can't be tracked is
+    /// reported as [`PathAccess::BlockedExec`] too.
     ///
     /// # Safety
     ///
@@ -151,7 +152,14 @@ impl<'a> Client<'a> {
         let mut exec = unsafe { raw_exec.to_exec(allocator) };
         self.injection
             .prepare_exec(&mut exec, config, |path| self.send(AccessMode::Read, path))
-            .map_err(PrepareExecError::os_error)?;
+            .map_err(|error| {
+                if error == PrepareExecError::NotInjectable {
+                    let absolute = fspy_exec::absolute(&exec.program, config.cwd(), allocator);
+                    let program = absolute.as_ref().unwrap_or(&exec.program);
+                    self.sender.send(&PathAccess::BlockedExec(Path::from_bytes(program)));
+                }
+                error.os_error()
+            })?;
         Ok(RawExec::from_exec(exec))
     }
 
