@@ -56,6 +56,22 @@ mod macos_only {
         // SAFETY: calling the original libc __getdirentries64() with the same arguments forwarded from the interposed function
         unsafe { __getdirentries64::original()(fd, buf, buf_len, basep) }
     }
+
+    // How libc's `fts_read` lists directories, and with it `ls`, `find`, `cp -R`
+    // and `grep -r`.
+    intercept!(getattrlistbulk: unsafe extern "C" fn(c_int, *mut c_void, *mut c_void, usize, u64) -> c_int);
+    unsafe extern "C" fn getattrlistbulk(
+        dirfd: c_int,
+        attr_list: *mut c_void,
+        attr_buf: *mut c_void,
+        attr_buf_size: usize,
+        options: u64,
+    ) -> c_int {
+        // SAFETY: dirfd is -1 or a valid file descriptor provided by the caller of the interposed function
+        unsafe { handle_open(BorrowedFd::try_borrow_raw(dirfd), AccessMode::ReadDir) };
+        // SAFETY: calling the original libc getattrlistbulk() with the same arguments forwarded from the interposed function
+        unsafe { getattrlistbulk::original()(dirfd, attr_list, attr_buf, attr_buf_size, options) }
+    }
 }
 
 intercept!(getdirentries(64): unsafe extern "C" fn (fd: c_int, buf: *mut c_char, nbytes: c_int, basep: *mut c_long) -> c_int);

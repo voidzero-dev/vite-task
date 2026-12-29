@@ -3,8 +3,8 @@
 //! programs that process runs.
 //!
 //! macOS doesn't load the library into its own programs in `/bin` and
-//! `/usr/bin`. fspy runs its own builds of `sh`, `bash` and the coreutils
-//! instead.
+//! `/usr/bin`. fspy runs its own builds of `sh`, `bash` and the tools
+//! in [`DARWIN_UTILS_TOOLS`] instead.
 
 mod env;
 mod file_actions;
@@ -34,8 +34,8 @@ pub struct Payload<'a> {
     pub preload_path: &'a [u8],
     /// Runs in place of the system's `sh` and `bash`.
     pub bash_path: &'a [u8],
-    /// Runs in place of the system's coreutils.
-    pub coreutils_path: &'a [u8],
+    /// Runs in place of the system's tools in [`DARWIN_UTILS_TOOLS`].
+    pub darwin_utils_path: &'a [u8],
     /// Whether this macOS version's `posix_spawn_file_actions_t` has the
     /// layout [`chdir_actions`] reads, which the supervisor checks once.
     pub spawn_file_actions_layout_verified: bool,
@@ -153,8 +153,8 @@ impl<'a> Injection<'a> {
 
     /// Changes the program of `exec`, already resolved, to one that spawns and
     /// that the preload library can be loaded into: fspy's own build in place of
-    /// the system's `sh`, `bash` and coreutils. Returns whether the library can be
-    /// loaded into the program that runs.
+    /// the system's `sh`, `bash` and [`DARWIN_UTILS_TOOLS`]. Returns whether the
+    /// library can be loaded into the program that runs.
     ///
     /// `cwd` is the open directory the program starts in, or [`CWD`] for the
     /// current one, and `program_fd` is the file [`Exec::resolve`] opened. The
@@ -206,7 +206,7 @@ impl<'a> Injection<'a> {
         }
         let replacement = match file_name.as_bytes() {
             b"sh" | b"bash" => self.payload.bash_path,
-            name if COREUTILS_FUNCTIONS.contains(&name) => self.payload.coreutils_path,
+            name if DARWIN_UTILS_TOOLS.contains(&name) => self.payload.darwin_utils_path,
             _ => return false,
         };
         exec.program = to_vec_in(replacement, exec.allocator().clone());
@@ -235,23 +235,24 @@ fn same_file<A: Allocator>(path: &[u8], fd: BorrowedFd<'_>, allocator: A) -> boo
     }
 }
 
-/// The programs in fspy's coreutils build.
+/// The tools in [darwin-utils](https://github.com/wan9chi/darwin-utils), macOS's
+/// own command line tools built from Apple's sources.
 #[rustfmt::skip]
-pub const COREUTILS_FUNCTIONS: &[&[u8]] = &[
-    b"[", b"arch", b"b2sum", b"base32", b"base64", b"basename", b"basenc", b"cat",
-    b"chgrp", b"chmod", b"chown", b"chroot", b"cksum", b"comm", b"cp", b"csplit",
-    b"cut", b"date", b"dd", b"df", b"dir", b"dircolors", b"dirname", b"du", b"echo",
-    b"env", b"expand", b"expr", b"factor", b"false", b"fmt", b"fold", b"groups",
-    b"hashsum", b"head", b"hostid", b"hostname", b"id", b"install", b"join", b"kill",
-    b"link", b"ln", b"logname", b"ls", b"md5sum", b"mkdir", b"mkfifo", b"mknod",
-    b"mktemp", b"more", b"mv", b"nice", b"nl", b"nohup", b"nproc", b"numfmt", b"od",
-    b"paste", b"pathchk", b"pinky", b"pr", b"printenv", b"printf", b"ptx", b"pwd",
-    b"readlink", b"realpath", b"rm", b"rmdir", b"seq", b"sha1sum", b"sha224sum",
-    b"sha256sum", b"sha384sum", b"sha512sum", b"shred", b"shuf", b"sleep", b"sort",
-    b"split", b"stat", b"stdbuf", b"stty", b"sum", b"sync", b"tac", b"tail", b"tee",
-    b"test", b"timeout", b"touch", b"tr", b"true", b"truncate", b"tsort", b"tty",
-    b"uname", b"unexpand", b"uniq", b"unlink", b"uptime", b"users", b"vdir", b"wc",
-    b"who", b"whoami", b"yes",
+pub const DARWIN_UTILS_TOOLS: &[&[u8]] = &[
+    b"[", b"awk", b"base64", b"basename", b"bsdtar", b"bzegrep", b"bzfgrep",
+    b"bzgrep", b"cat", b"chgrp", b"chmod", b"cksum", b"comm", b"cp", b"csplit",
+    b"cut", b"date", b"dd", b"df", b"dirname", b"du", b"echo", b"egrep", b"env",
+    b"expand", b"expr", b"false", b"fgrep", b"find", b"fmt", b"fold", b"grep",
+    b"groups", b"head", b"hostname", b"id", b"install", b"join", b"kill", b"link",
+    b"ln", b"logname", b"ls", b"md5sum", b"mkdir", b"mkfifo", b"mknod", b"mktemp",
+    b"more", b"mv", b"nice", b"nl", b"nohup", b"od", b"paste", b"pathchk", b"pr",
+    b"printenv", b"printf", b"pwd", b"readlink", b"realpath", b"rm", b"rmdir",
+    b"rsync", b"sed", b"seq", b"sha1sum", b"sha224sum", b"sha256sum", b"sha384sum",
+    b"sha512sum", b"sleep", b"sort", b"split", b"stat", b"stdbuf", b"stty", b"sum",
+    b"sync", b"tail", b"tar", b"tee", b"test", b"touch", b"tr", b"true",
+    b"truncate", b"tsort", b"tty", b"uname", b"unexpand", b"uniq", b"unlink",
+    b"unzip", b"users", b"wc", b"who", b"whoami", b"xargs", b"yes", b"zegrep",
+    b"zfgrep", b"zgrep", b"zip", b"zipinfo",
 ];
 
 #[cfg(test)]
@@ -275,7 +276,7 @@ mod tests {
                 channel,
                 preload_path: b"/tmp/preload.dylib",
                 bash_path: b"/tmp/oils",
-                coreutils_path: b"/tmp/coreutils",
+                darwin_utils_path: b"/tmp/darwin-utils",
                 spawn_file_actions_layout_verified: true,
             },
             Global,
@@ -291,10 +292,11 @@ mod tests {
         for (program, runs) in [
             (&b"/bin/sh"[..], Some(&b"/tmp/oils"[..])),
             (b"/bin/bash", Some(b"/tmp/oils")),
-            (b"/bin/cat", Some(b"/tmp/coreutils")),
-            (b"/usr/bin/env", Some(b"/tmp/coreutils")),
+            (b"/bin/cat", Some(b"/tmp/darwin-utils")),
+            (b"/usr/bin/env", Some(b"/tmp/darwin-utils")),
+            (b"/usr/bin/grep", Some(b"/tmp/darwin-utils")),
             (b"/bin/zsh", None),
-            (b"/usr/bin/grep", None),
+            (b"/usr/bin/git", None),
         ] {
             let injection = injection();
             let injected = vec![
