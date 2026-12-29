@@ -261,16 +261,25 @@ static DETOUR_NT_SET_INFORMATION_FILE: Detour<
                 length: ULONG,
                 file_information_class: FILE_INFORMATION_CLASS,
             ) -> NTSTATUS {
-                // SAFETY: the handle and the information buffer are the caller's,
-                // and the buffer is valid for `length` bytes during this call
-                unsafe {
-                    handle_set_information(
-                        file_handle,
-                        file_information,
-                        length,
-                        file_information_class,
-                    );
-                };
+                let is_rename = [FileRenameInformation, FileRenameInformationEx]
+                    .contains(&file_information_class);
+                let is_link =
+                    [FileLinkInformation, FileLinkInformationEx].contains(&file_information_class);
+                if is_rename || is_link {
+                    // Dropped before the original call, which may block.
+                    let bump = pooled_bump();
+                    // SAFETY: the handle and the information buffer are the caller's,
+                    // and the buffer is valid for `length` bytes during this call
+                    unsafe {
+                        with_destination(file_handle, file_information, length, &bump, |target| {
+                            if is_rename {
+                                handle_move(file_handle, target, &bump);
+                            } else {
+                                handle_open_in(AccessMode::Write, target, &bump);
+                            }
+                        });
+                    };
+                }
                 // SAFETY: calling the original NtSetInformationFile with all original arguments
                 unsafe {
                     (DETOUR_NT_SET_INFORMATION_FILE.real())(
@@ -285,37 +294,6 @@ static DETOUR_NT_SET_INFORMATION_FILE: Detour<
             new_fn
         })
     };
-
-/// Records a rename or hard link. Other kinds of information aren't recorded.
-///
-/// # Safety
-///
-/// As for [`with_destination`].
-unsafe fn handle_set_information(
-    file_handle: HANDLE,
-    file_information: PVOID,
-    length: ULONG,
-    file_information_class: FILE_INFORMATION_CLASS,
-) {
-    let is_rename =
-        [FileRenameInformation, FileRenameInformationEx].contains(&file_information_class);
-    let is_link = [FileLinkInformation, FileLinkInformationEx].contains(&file_information_class);
-    if !is_rename && !is_link {
-        return;
-    }
-    let bump = pooled_bump();
-    // SAFETY: the caller passes the call's source handle and information buffer,
-    // and `with_destination` passes valid object attributes
-    unsafe {
-        with_destination(file_handle, file_information, length, &bump, |destination| {
-            if is_rename {
-                handle_move(file_handle, destination, &bump);
-            } else {
-                handle_open_in(AccessMode::Write, destination, &bump);
-            }
-        });
-    }
-}
 
 /// Calls `record` with the destination of a rename or hard link, from its
 /// `FILE_RENAME_INFORMATION`. `FILE_LINK_INFORMATION` and the `Ex` variants
