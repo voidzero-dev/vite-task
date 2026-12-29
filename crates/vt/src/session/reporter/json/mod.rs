@@ -35,7 +35,7 @@ use crate::session::{
 };
 
 /// The run plan's JSON Schema, `schemas/run-plan.json`.
-pub const RUN_PLAN_SCHEMA: Artifact = artifact!("run-plan", "VT_RUN_PLAN_SCHEMA");
+pub const RUN_PLAN_SCHEMA: Artifact = artifact!("run-plan.json", "VT_RUN_PLAN_SCHEMA");
 
 pub struct JsonReporterBuilder(JsonGraphReporter);
 

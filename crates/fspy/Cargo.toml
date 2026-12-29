@@ -10,7 +10,6 @@ exclude = ["/INTERNAL_CRATES_README.md"]
 fspy_artifact = { workspace = true }
 fspy_protocol = { workspace = true }
 libc = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 which = { workspace = true, features = ["tracing"] }
@@ -56,9 +55,6 @@ winsafe = { workspace = true, features = ["kernel"] }
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 winapi = { workspace = true, features = ["synchapi"] }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-tempfile = { workspace = true }
-
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 elf = { workspace = true }
 linux-raw-sys = { workspace = true, features = ["errno", "general", "prctl", "ptrace"] }
@@ -70,6 +66,7 @@ csv-async = { workspace = true, features = ["tokio"] }
 ctor = { workspace = true }
 fspy_subprocess_test = { workspace = true, features = ["fspy"] }
 ntest = { workspace = true }
+tempfile = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std"] }
 

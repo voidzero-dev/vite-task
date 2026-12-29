@@ -35,20 +35,15 @@ pub struct SpyImpl {
 }
 
 impl SpyImpl {
-    /// Initialize the fs access spy by writing the preload library on disk, in
-    /// the current user's own `fspy` folder in the system temp dir.
+    /// Initialize the fs access spy with the paths of the preload library, the
+    /// shell and coreutils on disk.
     pub fn init() -> io::Result<Self> {
         const PRELOAD_CDYLIB: Artifact =
-            artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS");
+            artifact!("fspy_preload.dylib", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS");
 
-        let preload_path =
-            PRELOAD_CDYLIB.materialize().suffix(".dylib").at_user_temp_dir("fspy")?;
-        let bash_path =
-            macos_artifacts::OILS_BINARY.materialize().executable().at_user_temp_dir("fspy")?;
-        let coreutils_path = macos_artifacts::COREUTILS_BINARY
-            .materialize()
-            .executable()
-            .at_user_temp_dir("fspy")?;
+        let preload_path = PRELOAD_CDYLIB.path("fspy")?;
+        let bash_path = macos_artifacts::OILS_BINARY.path("fspy")?;
+        let coreutils_path = macos_artifacts::COREUTILS_BINARY.path("fspy")?;
         Ok(Self {
             preload_path,
             bash_path,
