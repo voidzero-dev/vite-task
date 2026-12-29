@@ -167,6 +167,23 @@ fn problems_are_reported() {
     assert!(!output_dir.join(build.binary.file_name().unwrap()).exists());
 }
 
+/// The executable changes the current folder before it looks for its artifact.
+#[cfg(unix)]
+#[test]
+fn executable_started_by_a_relative_path_finds_its_artifact() {
+    let build = build_executable();
+    let output_dir = build.root.join("dist");
+    extract(&build.binary, &output_dir).unwrap();
+    let output = Command::new("/bin/sh")
+        .args(["-c", "cd \"$1\" && ./app", "sh"])
+        .arg(&output_dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let found = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(Path::new(&found), output_dir.join("from_executable.txt"));
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_to_the_executable_finds_the_artifact_next_to_the_file() {

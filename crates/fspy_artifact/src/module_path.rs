@@ -99,6 +99,9 @@ mod unix {
 
     /// The path of the executable or shared library that has `address` in its
     /// constant data, with symlinks resolved.
+    ///
+    /// macOS makes the path that `dladdr` returns absolute when it loads the
+    /// file, so changing the current folder later doesn't matter.
     pub fn module_path(address: *const c_void) -> io::Result<PathBuf> {
         let mut info = MaybeUninit::<libc::Dl_info>::uninit();
         // SAFETY: `dladdr` accepts any address, and `info` is writable.

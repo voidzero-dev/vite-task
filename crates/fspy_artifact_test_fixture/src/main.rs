@@ -10,6 +10,8 @@ const ARTIFACT: Artifact =
 
 #[expect(clippy::print_stdout, reason = "the tests read it")]
 fn main() {
+    // The path must not depend on the folder that the artifact is used from.
+    std::env::set_current_dir("/").expect("the root folder exists");
     match ARTIFACT.path("unused") {
         Ok(path) => print!("{}", path.to_str().expect("the path is UTF-8")),
         Err(err) => print!("error: {err}"),
