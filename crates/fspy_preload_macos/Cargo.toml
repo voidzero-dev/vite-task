@@ -16,7 +16,7 @@ fspy_os = { workspace = true, features = ["alloc"] }
 static_cell = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-tempfile = { workspace = true }
+temp-dir = { workspace = true }
 
 [lints]
 workspace = true

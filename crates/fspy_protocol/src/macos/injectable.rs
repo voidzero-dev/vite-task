@@ -322,7 +322,13 @@ mod tests {
     }
 
     fn check_bytes(bytes: &[u8]) -> bool {
-        let mut file = tempfile::tempfile().unwrap();
+        let dir = temp_dir::TempDir::new().unwrap();
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("program"))
+            .unwrap();
         file.write_all(bytes).unwrap();
         check(&file)
     }

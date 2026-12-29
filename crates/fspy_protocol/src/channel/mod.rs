@@ -614,7 +614,6 @@ impl<P> fmt::Debug for CloseError<P> {
 mod tests {
     use std::{alloc::Global, ffi::OsString, fs, num::NonZeroUsize};
 
-    use assert2::assert;
     use bstr::B;
     use fspy_subprocess_test::command_for_fn;
 
@@ -652,7 +651,7 @@ mod tests {
         let Err(error) = channel::<U16Protocol, _>(8, Global) else {
             panic!("a region too small for the protocol made a channel");
         };
-        assert!(error.kind() == io::ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     /// The shared-memory path is generated absolute, so a sender in a process
@@ -679,7 +678,7 @@ mod tests {
         assert!(succeeded);
 
         let records = receiver.close().unwrap();
-        assert!(records.iter().collect::<Vec<_>>() == [42]);
+        assert_eq!(records.iter().collect::<Vec<_>>(), [42]);
     }
 
     /// `Sender::send` and `RecordReader::iter` round-trip borrowed `PathAccess`
@@ -711,7 +710,7 @@ mod tests {
         let records = receiver.close().unwrap();
         let mut iter = records.iter();
         for access in accesses {
-            assert!(iter.next().unwrap() == access);
+            assert_eq!(iter.next().unwrap(), access);
         }
         assert!(iter.next().is_none());
     }
@@ -727,7 +726,7 @@ mod tests {
         let Err(CloseError::Reported(report)) = receiver.close() else {
             panic!("expected CloseError::Reported");
         };
-        assert!(report.decode() == "unsupported child");
+        assert_eq!(report.decode(), "unsupported child");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -745,7 +744,7 @@ mod tests {
         let Err(CloseError::Reported(report)) = receiver.close() else {
             panic!("expected CloseError::Reported");
         };
-        assert!(report.decode() == "cross-process loss");
+        assert_eq!(report.decode(), "cross-process loss");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -756,7 +755,7 @@ mod tests {
         let Err(CloseError::Reported(report)) = receiver.close() else {
             panic!("expected CloseError::Reported");
         };
-        assert!(report.decode() == ());
+        assert_eq!(report.decode(), ());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -796,7 +795,7 @@ mod tests {
         let records = receiver.close().unwrap();
         let mut iter = records.iter();
 
-        assert!(iter.next().unwrap() == 42);
+        assert_eq!(iter.next().unwrap(), 42);
         assert!(iter.next().is_none());
     }
 
@@ -845,11 +844,11 @@ mod tests {
         sender.send(&42);
 
         let records = receiver.close().unwrap();
-        assert!(records.iter().next().unwrap() == 42);
+        assert_eq!(records.iter().next().unwrap(), 42);
 
-        assert!(
-            sender.writer.as_ref().unwrap().claim_frame(NonZeroUsize::new(2).unwrap()).unwrap_err()
-                == shm_io::ClaimError::Closed
+        assert_eq!(
+            sender.writer.as_ref().unwrap().claim_frame(NonZeroUsize::new(2).unwrap()).unwrap_err(),
+            shm_io::ClaimError::Closed
         );
     }
 
@@ -871,16 +870,16 @@ mod tests {
         assert!(std::process::Command::from(cmd).status().unwrap().success());
 
         let records = receiver.close().unwrap();
-        assert!(records.iter().collect::<Vec<_>>() == [42, 24]);
+        assert_eq!(records.iter().collect::<Vec<_>>(), [42, 24]);
 
-        assert!(
+        assert_eq!(
             local_sender
                 .writer
                 .as_ref()
                 .unwrap()
                 .claim_frame(NonZeroUsize::new(2).unwrap())
-                .unwrap_err()
-                == shm_io::ClaimError::Closed
+                .unwrap_err(),
+            shm_io::ClaimError::Closed
         );
     }
 
@@ -905,6 +904,6 @@ mod tests {
         let records = receiver.close().unwrap();
         let mut received_values: Vec<u16> = records.iter().collect();
         received_values.sort_unstable();
-        assert!(received_values == (0u16..200).collect::<Vec<u16>>());
+        assert_eq!(received_values, (0u16..200).collect::<Vec<u16>>());
     }
 }

@@ -1328,7 +1328,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1634,7 +1634,7 @@ dependencies = [
  "fspy_os",
  "itoa",
  "libc",
- "tempfile",
+ "temp-dir",
 ]
 
 [[package]]
@@ -1659,7 +1659,7 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "syscalls",
- "tempfile",
+ "temp-dir",
  "wincode",
  "windows-sys 0.101.0",
 ]
@@ -1687,7 +1687,7 @@ dependencies = [
  "fspy_protocol",
  "libc",
  "static_cell",
- "tempfile",
+ "temp-dir",
 ]
 
 [[package]]
@@ -1710,7 +1710,6 @@ dependencies = [
 name = "fspy_protocol"
 version = "0.0.0"
 dependencies = [
- "assert2",
  "base64 0.23.1",
  "bstr",
  "bytemuck",
@@ -1726,7 +1725,7 @@ dependencies = [
  "omnipath",
  "ref-cast",
  "rustc-hash",
- "tempfile",
+ "temp-dir",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
@@ -1742,7 +1741,7 @@ dependencies = [
  "ctor",
  "fspy_os",
  "fspy_subprocess_test",
- "tempfile",
+ "temp-dir",
  "windows-sys 0.101.0",
 ]
 
@@ -2307,7 +2306,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3970,7 +3969,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4552,16 +4551,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "temp-dir"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "016ef9739649996fcc983b9c588fe3d557cf216d4d98503ce1b057ab5a66d689"
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5982,7 +5987,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

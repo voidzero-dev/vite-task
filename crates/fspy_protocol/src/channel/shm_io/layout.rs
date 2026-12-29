@@ -368,7 +368,6 @@ impl MappedLayout {
 
 #[cfg(test)]
 mod tests {
-    use assert2::assert;
 
     use super::*;
 
@@ -407,19 +406,19 @@ mod tests {
 
     #[test]
     fn abort_slot_codec_roundtrips() {
-        assert!(AbortSlotState::decode(0) == AbortSlotState::Empty);
-        assert!(AbortSlotState::Empty.encode() == 0);
+        assert_eq!(AbortSlotState::decode(0), AbortSlotState::Empty);
+        assert_eq!(AbortSlotState::Empty.encode(), 0);
 
         let empty_encoded = AbortSlotState::CommittedEmpty.encode();
         assert!(empty_encoded != 0);
-        assert!(AbortSlotState::decode(empty_encoded) == AbortSlotState::CommittedEmpty);
+        assert_eq!(AbortSlotState::decode(empty_encoded), AbortSlotState::CommittedEmpty);
 
         for (offset, len) in [(0, 1), (3, 5), (u32::MAX - 1, 1), (0, u32::MAX)] {
             let len = NonZeroU32::new(len).unwrap();
             let state = AbortSlotState::Committed { offset, len };
             let encoded = state.encode();
             assert!(encoded != 0 && encoded != empty_encoded);
-            assert!(AbortSlotState::decode(encoded) == state);
+            assert_eq!(AbortSlotState::decode(encoded), state);
         }
     }
 

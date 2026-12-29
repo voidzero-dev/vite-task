@@ -9,7 +9,7 @@ use super::*;
 /// name a file with the opposite exec permission between the lookup and the
 /// check.
 fn open_while_replaced(mode: u32) -> Result<()> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir::TempDir::new().unwrap();
     let path = dir.path().join("file");
     std::fs::write(&path, b"").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -29,7 +29,7 @@ fn checks_exec_permission_on_the_open_file() {
 
 #[test]
 fn fails_a_socket_it_may_not_run_with_eacces() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir::TempDir::new().unwrap();
     let path = dir.path().join("socket");
     let _listener = UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
