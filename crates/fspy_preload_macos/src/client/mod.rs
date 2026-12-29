@@ -7,7 +7,7 @@ use std::{alloc::Allocator, fmt::Debug, sync::OnceLock};
 use convert::{ToAbsolutePath, ToAccessMode};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_protocol::{
-    access::{AccessMode, AccessSender, Path},
+    access::{AccessMode, AccessSender, Path, PathAccess},
     macos::Injection,
 };
 
@@ -75,6 +75,32 @@ impl<'a> Client<'a> {
         self.sender.send(&mode.with_path(Path::from_bytes(path)));
     }
 
+    /// Reports one intercepted move of a file or folder.
+    ///
+    /// A target that has no absolute form is not reported, as in
+    /// [`Self::handle_open`]. A source that has none is reported as empty, so
+    /// the target still is.
+    pub fn handle_move(
+        &self,
+        source: impl ToAbsolutePath,
+        target: impl ToAbsolutePath,
+        allocator: impl Allocator,
+    ) {
+        let Some(target) = target.to_absolute_path(&allocator) else {
+            return;
+        };
+        let target = target.as_units();
+        if target.starts_with(b"/dev/") {
+            return;
+        }
+        let source = source.to_absolute_path(&allocator);
+        let source = source.as_ref().map_or(&[][..], |source| source.as_units());
+        self.sender.send(&PathAccess::Move {
+            source: Path::from_bytes(source),
+            target: Path::from_bytes(target),
+        });
+    }
+
     /// Resolves and reports an exec, returning the transformed arguments to
     /// forward.
     ///
@@ -131,6 +157,13 @@ pub fn global_client() -> Option<&'static Client<'static>> {
 pub fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
     if let Some(client) = global_client() {
         preserve_errno(|| client.handle_open(path, mode, fspy_os::pooled_bump()));
+    }
+}
+
+/// Reports a move, as [`handle_open`] reports an access of one path.
+pub fn handle_move(source: impl ToAbsolutePath, target: impl ToAbsolutePath) {
+    if let Some(client) = global_client() {
+        preserve_errno(|| client.handle_move(source, target, fspy_os::pooled_bump()));
     }
 }
 

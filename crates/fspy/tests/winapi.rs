@@ -5,7 +5,7 @@ use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::Path, ptr::null_mut};
 
 use fspy::PathAccess;
 use test_log::test;
-use test_utils::assert_contains;
+use test_utils::{assert_contains, assert_moved};
 use winapi::um::processthreadsapi::{
     CreateProcessA, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOA, STARTUPINFOW,
 };
@@ -136,7 +136,7 @@ async fn rename_destination_relative_to_root_directory() -> anyhow::Result<()> {
         assert_eq!(status, 0, "STATUS_SUCCESS");
     })
     .await?;
-    assert_contains(&accesses, &tmp_path.join("destination"), PathAccess::RenameTarget);
+    assert_moved(&accesses, &tmp_path.join("source"), &tmp_path.join("destination"));
 
     Ok(())
 }
@@ -198,7 +198,7 @@ async fn rename_destination_bare_name_in_source_folder() -> anyhow::Result<()> {
         assert_eq!(status, 0, "STATUS_SUCCESS");
     })
     .await?;
-    assert_contains(&accesses, &tmp_path.join("destination"), PathAccess::RenameTarget);
+    assert_moved(&accesses, &tmp_path.join("source"), &tmp_path.join("destination"));
 
     Ok(())
 }

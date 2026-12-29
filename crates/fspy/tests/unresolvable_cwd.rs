@@ -16,7 +16,7 @@ use std::{
 
 use fspy::PathAccess;
 use test_log::test;
-use test_utils::assert_contains;
+use test_utils::{assert_contains, assert_moved};
 
 /// Without read permission, a directory can be entered and its files used by
 /// name. fspy can still get its path.
@@ -111,5 +111,26 @@ async fn cwd_longer_than_path_max() -> anyhow::Result<()> {
         unsafe { libc::closedir(dir) };
     })
     .await?;
+    Ok(())
+}
+
+/// A file moved out of a directory whose path fspy can't get is still recorded
+/// at its new path.
+#[test(tokio::test)]
+async fn move_out_of_cwd_longer_than_path_max() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::tempdir()?;
+    let tmp_path = tmp_dir.path().canonicalize()?;
+    let accesses = track_fn!(tmp_path.to_str().unwrap().to_owned(), |dir: String| {
+        set_current_dir(&dir).unwrap();
+        let name = "d".repeat(200);
+        for _ in 0..=usize::try_from(libc::PATH_MAX).unwrap() / name.len() {
+            fs::create_dir(&name).unwrap();
+            set_current_dir(&name).unwrap();
+        }
+        fs::write("file", "").unwrap();
+        fs::rename("file", std::path::Path::new(&dir).join("moved")).unwrap();
+    })
+    .await?;
+    assert_moved(&accesses, std::path::Path::new(""), &tmp_path.join("moved"));
     Ok(())
 }

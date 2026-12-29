@@ -21,9 +21,9 @@
 //!
 //! The written paths are fspy's records before output exclusions and
 //! tool-reported `ignoreOutput` paths are applied: those decide what is
-//! archived, not what the task can rebuild. The files under a folder renamed
-//! into place, like Vite's `deps` folder, are among them (see
-//! `tracked_accesses`). The rename's source, like Vite's `deps_temp_*` folder,
+//! archived, not what the task can rebuild. The files under a folder moved or
+//! copied into place, like Vite's `deps` folder, are among them (see
+//! `tracked_accesses`). The source of a move, like Vite's `deps_temp_*` folder,
 //! plays no part, but a path that is gone after the run and that the task
 //! wrote in counts as written: the task made or removed it. It is
 //! fingerprinted as missing, which a later run must match either way, so this
