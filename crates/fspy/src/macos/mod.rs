@@ -29,25 +29,25 @@ pub fn is_traced_by_outer_fspy() -> bool {
 #[derive(Debug)]
 pub struct SpyImpl {
     bash_path: PathBuf,
-    coreutils_path: PathBuf,
+    darwin_utils_path: PathBuf,
     preload_path: PathBuf,
     spawn_file_actions_layout_verified: bool,
 }
 
 impl SpyImpl {
     /// Initialize the fs access spy with the paths of the preload library, the
-    /// shell and coreutils on disk.
+    /// shell and the command line tools on disk.
     pub fn init() -> io::Result<Self> {
         const PRELOAD_CDYLIB: Artifact =
             artifact!("fspy_preload.dylib", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS");
 
         let preload_path = PRELOAD_CDYLIB.path("fspy")?;
         let bash_path = macos_artifacts::OILS_BINARY.path("fspy")?;
-        let coreutils_path = macos_artifacts::COREUTILS_BINARY.path("fspy")?;
+        let darwin_utils_path = macos_artifacts::DARWIN_UTILS_BINARY.path("fspy")?;
         Ok(Self {
             preload_path,
             bash_path,
-            coreutils_path,
+            darwin_utils_path,
             spawn_file_actions_layout_verified: verify_file_actions_layout(),
         })
     }
@@ -65,7 +65,7 @@ impl SpyImpl {
             channel: tracker.conf(),
             preload_path: self.preload_path.as_os_str().as_bytes(),
             bash_path: self.bash_path.as_os_str().as_bytes(),
-            coreutils_path: self.coreutils_path.as_os_str().as_bytes(),
+            darwin_utils_path: self.darwin_utils_path.as_os_str().as_bytes(),
             spawn_file_actions_layout_verified: self.spawn_file_actions_layout_verified,
         };
         let injection = Injection::new(payload, &bump);
