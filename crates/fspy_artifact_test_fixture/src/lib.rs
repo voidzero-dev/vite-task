@@ -3,11 +3,12 @@
 
 use std::slice;
 
-use fspy_artifact::{Artifact, sidecar_artifact};
+use fspy_artifact::{Artifact, Slot};
 
-/// The tests replace the source path in the built library, so any env var with
-/// a path does.
-const ARTIFACT: Artifact = sidecar_artifact!("from_cdylib.txt", "CARGO_MANIFEST_DIR");
+/// What `artifact!` makes with the `sidecar` feature, which isn't on here because
+/// it would apply to every crate that Cargo builds with this one. The tests
+/// replace the source path in the built library, so any path does.
+static SLOT: Slot = Slot::new("from_cdylib.txt", env!("CARGO_MANIFEST_DIR"), false);
 
 /// Writes the path of the artifact, or the error, as UTF-8 into the `capacity`
 /// bytes at `buffer`, and returns its length.
@@ -21,7 +22,7 @@ const ARTIFACT: Artifact = sidecar_artifact!("from_cdylib.txt", "CARGO_MANIFEST_
 /// `buffer` must be valid for writes of `capacity` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn artifact_path(buffer: *mut u8, capacity: usize) -> usize {
-    let result = match ARTIFACT.path("unused") {
+    let result = match Artifact::sidecar(&SLOT).path("unused") {
         Ok(path) => path.into_os_string().into_string().expect("the path is UTF-8"),
         Err(err) => format!("error: {err}"),
     };

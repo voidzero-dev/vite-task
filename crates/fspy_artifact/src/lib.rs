@@ -92,66 +92,51 @@ impl Artifact {
 /// so their xxh3-128 is computed when they're written.
 // The crate's `doc(hidden)` doesn't cover exported macros.
 #[doc(hidden)]
-#[cfg(not(feature = "sidecar"))]
 #[macro_export]
 macro_rules! artifact {
-    ($($args:tt)*) => { $crate::embedded_artifact!($($args)*) };
-}
-
-/// See the definition without the `sidecar` feature.
-#[doc(hidden)]
-#[cfg(feature = "sidecar")]
-#[macro_export]
-macro_rules! artifact {
-    ($($args:tt)*) => { $crate::sidecar_artifact!($($args)*) };
-}
-
-/// [`artifact!`] without the `sidecar` feature.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! embedded_artifact {
     ($file_name:literal, $env_var:literal $(,)?) => {
-        $crate::embedded_artifact!(@ $file_name, $env_var, false)
+        $crate::__artifact!($file_name, $env_var, false)
     };
     ($file_name:literal, $env_var:literal, executable $(,)?) => {
-        $crate::embedded_artifact!(@ $file_name, $env_var, true)
+        $crate::__artifact!($file_name, $env_var, true)
     };
-    (@ $file_name:literal, $env_var:literal, $executable:literal) => {
+}
+
+/// The part of [`artifact!`] that depends on the `sidecar` feature. The feature
+/// is checked here, not in the crate that uses the macro.
+#[doc(hidden)]
+#[cfg(not(feature = "sidecar"))]
+#[macro_export]
+macro_rules! __artifact {
+    ($file_name:literal, $env_var:literal, $executable:literal) => {
         $crate::Artifact::embedded(
             $file_name,
-            ::core::include_bytes!($crate::artifact_file!($env_var)),
+            ::core::include_bytes!(::core::env!(
+                $env_var,
+                "declare the artifact as a Cargo artifact dependency under `[dependencies]`, \
+                 or publish its path from a build script via `cargo:rustc-env`"
+            )),
             ::core::option_env!(::core::concat!($env_var, "_HASH")),
             $executable,
         )
     };
 }
 
-/// [`artifact!`] with the `sidecar` feature.
+/// See the definition without the `sidecar` feature.
 #[doc(hidden)]
+#[cfg(feature = "sidecar")]
 #[macro_export]
-macro_rules! sidecar_artifact {
-    ($file_name:literal, $env_var:literal $(,)?) => {
-        $crate::sidecar_artifact!(@ $file_name, $env_var, false)
-    };
-    ($file_name:literal, $env_var:literal, executable $(,)?) => {
-        $crate::sidecar_artifact!(@ $file_name, $env_var, true)
-    };
-    (@ $file_name:literal, $env_var:literal, $executable:literal) => {{
-        static SLOT: $crate::Slot =
-            $crate::Slot::new($file_name, $crate::artifact_file!($env_var), $executable);
+macro_rules! __artifact {
+    ($file_name:literal, $env_var:literal, $executable:literal) => {{
+        static SLOT: $crate::Slot = $crate::Slot::new(
+            $file_name,
+            ::core::env!(
+                $env_var,
+                "declare the artifact as a Cargo artifact dependency under `[dependencies]`, \
+                 or publish its path from a build script via `cargo:rustc-env`"
+            ),
+            $executable,
+        );
         $crate::Artifact::sidecar(&SLOT)
     }};
-}
-
-/// The path that `$env_var` holds at compile time.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! artifact_file {
-    ($env_var:literal) => {
-        ::core::env!(
-            $env_var,
-            "declare the artifact as a Cargo artifact dependency under `[dependencies]`, \
-             or publish its path from a build script via `cargo:rustc-env`"
-        )
-    };
 }
