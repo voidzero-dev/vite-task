@@ -44,7 +44,7 @@ for access in tracker.finish()?.iter() {
 
 `DYLD_INSERT_LIBRARIES` and `Detours` require a shared library to be injected. The shared library of macOS is in the `fspy_preload_macos` crate, and the shared library of Windows is in the `fspy_preload_windows` crate. The Linux launcher is in the `fspy_preload_linux` crate.
 
-By default, these files are embedded into the binary that uses `fspy`, and written to the system temp dir when first needed. With the `sidecar` feature, they ship next to the binary instead, which takes a step after the build: see the [README of `fspy_artifact`](../fspy_artifact/README.md#shipping-the-files-next-to-the-binary).
+By default, these files are embedded into the binary that uses `fspy`, and written to the system temp dir when first needed. With the `sidecar-artifacts` feature, they ship next to the binary instead, which takes a step after the build: see the [README of `fspy_artifact`](../fspy_artifact/README.md#shipping-the-files-next-to-the-binary).
 
 ## Stable Rust
 

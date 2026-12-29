@@ -11,7 +11,7 @@ rust-version.workspace = true
 [features]
 # Ships the files that vt and fspy need at runtime next to the binary instead of
 # embedding them. See the README of `fspy_artifact`.
-sidecar = ["fspy/sidecar", "fspy_artifact/sidecar"]
+sidecar-artifacts = ["fspy/sidecar-artifacts", "fspy_artifact/sidecar"]
 
 [lints]
 workspace = true

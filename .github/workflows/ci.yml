@@ -159,7 +159,7 @@ jobs:
       - name: Test fspy with its files next to the binary
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/sidecar-target"
-          $TEST_CARGO_CMD build -p fspy --example cli --features sidecar --target $TEST_BUILD_TARGET
+          $TEST_CARGO_CMD build -p fspy --example cli --features sidecar-artifacts --target $TEST_BUILD_TARGET
           cargo run -p fspy_artifact --bin fspy_extract_artifacts -- \
             "$CARGO_TARGET_DIR/$TEST_TARGET/debug/examples/cli" "$RUNNER_TEMP/sidecar"
           mkdir "$RUNNER_TEMP/sidecar-temp"
@@ -301,7 +301,7 @@ jobs:
           eval "$(cargo xwin env --target "$WINDOWS_TARGET" | grep '^export ')"
           unset RUSTFLAGS
           export CARGO_TARGET_DIR="$RUNNER_TEMP/sidecar-target"
-          cargo build -p fspy --example cli --features sidecar --target "$WINDOWS_TARGET"
+          cargo build -p fspy --example cli --features sidecar-artifacts --target "$WINDOWS_TARGET"
           cargo run -p fspy_artifact --bin fspy_extract_artifacts -- \
             "$CARGO_TARGET_DIR/$WINDOWS_TARGET/debug/examples/cli.exe" "$RUNNER_TEMP/sidecar"
 

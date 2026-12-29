@@ -1,6 +1,6 @@
 //! Internal to [`fspy`](https://docs.rs/fspy). Its API can change in any
 //! release, so don't use it directly. To ship its files next to the binary, turn
-//! on `fspy`'s `sidecar` feature, as the README of this crate describes.
+//! on `fspy`'s `sidecar-artifacts` feature, as the README of this crate describes.
 #![doc(hidden)]
 
 use std::{io, path::PathBuf};
