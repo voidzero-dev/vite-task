@@ -21,6 +21,10 @@ pub struct TaskParsedCommand {
     pub envs: BTreeMap<EnvName<Str>, Str>,
     pub program: Str,
     pub args: Vec<Str>,
+    /// Whether the program or an argument has an unquoted glob, which a POSIX
+    /// shell would expand. `program` and `args` hold the pattern itself.
+    #[serde(default)]
+    pub has_unquoted_glob: bool,
 }
 
 impl Display for TaskParsedCommand {
@@ -92,6 +96,40 @@ fn flatten_pieces(pieces: &[WordPieceWithSource], result: &mut Str) -> Option<()
     Some(())
 }
 
+/// Finds globs that a POSIX shell would expand in one word.
+///
+/// This may report a word that isn't quite a glob, such as `[a/b]`. That is
+/// harmless, because the shell then leaves the word as it is.
+#[derive(Default)]
+struct GlobDetector {
+    in_bracket: bool,
+}
+
+impl GlobDetector {
+    fn has_unquoted_glob(word: &Word) -> bool {
+        brush_parser::word::parse(word.value.as_str(), &PARSER_OPTIONS).is_ok_and(|pieces| {
+            let mut detector = Self::default();
+            // Quoted and escaped characters are separate pieces, never `Text`.
+            pieces.iter().any(|piece| match &piece.piece {
+                WordPiece::Text(text) => detector.push(text),
+                _ => false,
+            })
+        })
+    }
+
+    fn push(&mut self, text: &str) -> bool {
+        for char in text.chars() {
+            match char {
+                '*' | '?' => return true,
+                '[' => self.in_bracket = true,
+                ']' if self.in_bracket => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 fn pipeline_to_command(pipeline: &Pipeline) -> Option<(TaskParsedCommand, Range<usize>)> {
     let location = pipeline.location()?;
     // brush-parser reports UTF-8 byte offsets into the parsed command string.
@@ -126,16 +164,19 @@ fn pipeline_to_command(pipeline: &Pipeline) -> Option<(TaskParsedCommand, Range<
             envs.insert(EnvName::new(Str::from(name.as_str())), unquote(value)?);
         }
     }
+    // Assignment values aren't checked: a shell doesn't expand globs in them.
+    let mut has_unquoted_glob = GlobDetector::has_unquoted_glob(program);
     let mut args = Vec::<Str>::new();
     if let Some(CommandSuffix(suffix_items)) = suffix {
         for suffix_item in suffix_items {
             let CommandPrefixOrSuffixItem::Word(word) = suffix_item else {
                 return None;
             };
+            has_unquoted_glob |= GlobDetector::has_unquoted_glob(word);
             args.push(unquote(word)?);
         }
     }
-    Some((TaskParsedCommand { envs, program: unquote(program)?, args }, range))
+    Some((TaskParsedCommand { envs, program: unquote(program)?, args, has_unquoted_glob }, range))
 }
 
 /// Parses `cmd` as simple commands joined by `&&`.
@@ -185,6 +226,7 @@ mod tests {
                 envs: [(env("A"), "B".into())].into(),
                 program: "hello".into(),
                 args: vec!["world".into()],
+                has_unquoted_glob: false
             }
         );
     }
@@ -202,13 +244,20 @@ mod tests {
                     envs: [(env("A"), "B".into())].into(),
                     program: "hello".into(),
                     args: vec!["world".into()],
+                    has_unquoted_glob: false
                 },
                 &TaskParsedCommand {
                     envs: [(env("FOO"), "BE\"R".into())].into(),
                     program: "program".into(),
                     args: vec!["arg1".into(), "arg\"2".into()],
+                    has_unquoted_glob: false
                 },
-                &TaskParsedCommand { envs: [].into(), program: "zzz".into(), args: vec![] }
+                &TaskParsedCommand {
+                    envs: [].into(),
+                    program: "zzz".into(),
+                    args: vec![],
+                    has_unquoted_glob: false
+                }
             ]
         );
 
@@ -243,6 +292,7 @@ mod tests {
             .into(),
             program: "test".into(),
             args: vec![],
+            has_unquoted_glob: false,
         };
 
         // Convert to string multiple times and verify it's always the same
@@ -303,6 +353,40 @@ mod tests {
 
         // DoubleQuotedSequence bails on command substitution inside
         assert!(parse_and_flatten(r#""hello $(cmd)""#).is_none());
+    }
+
+    #[test]
+    fn finds_unquoted_globs() {
+        for (cmd, expected) in [
+            ("rm *.txt", true),
+            ("tool packages/?/src", true),
+            ("tool packages/[ab]/src", true),
+            ("tool packages/[!ab]/src", true),
+            ("tool [\"a b\"]", true),
+            ("tool --include=*", true),
+            ("tool 'packages'/*", true),
+            ("packages/*/bin --help", true),
+            ("tool plain", false),
+            ("tool '*.txt'", false),
+            (r#"tool "packages/*/src""#, false),
+            (r"tool \*.txt", false),
+            (r"tool \[ab\]", false),
+            ("tool a[b", false),
+            ("tool a]b", false),
+            ("tool a[ b]", false),
+            ("PATTERN=* tool", false),
+        ] {
+            let list = try_parse_as_and_list(cmd).unwrap();
+            assert_eq!(list[0].0.has_unquoted_glob, expected, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn unquoted_globs_are_reported_per_command() {
+        let list = try_parse_as_and_list("tool a && tool *.txt && tool b").unwrap();
+        let globs = list.iter().map(|(cmd, _)| cmd.has_unquoted_glob).collect::<Vec<_>>();
+        assert_eq!(globs, [false, true, false]);
+        assert_eq!(list[1].0.args, ["*.txt"]);
     }
 
     #[test]

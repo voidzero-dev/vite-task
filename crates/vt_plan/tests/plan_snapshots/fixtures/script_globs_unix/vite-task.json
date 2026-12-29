@@ -1,0 +1,8 @@
+{
+  "cache": true,
+  "tasks": {
+    "cd-in-list": {
+      "command": ["cd packages/*", "vtt print-cwd"]
+    }
+  }
+}

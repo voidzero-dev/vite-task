@@ -1,0 +1,59 @@
+[[e2e]]
+name = "unquoted_glob_expands_on_unix"
+cfg = "unix"
+comment = """
+The shell expands an unquoted glob, as it does under a package manager. Adding a matching file misses the cache.
+"""
+steps = [
+  [
+    "vt",
+    "run",
+    "print",
+  ],
+  [
+    "vt",
+    "run",
+    "print",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "c.txt",
+    "c",
+  ],
+  [
+    "vt",
+    "run",
+    "print",
+  ],
+]
+
+[[e2e]]
+name = "unquoted_glob_stays_literal_on_windows"
+cfg = "windows"
+comment = """
+`cmd.exe` doesn't expand globs, so the program gets the pattern.
+"""
+steps = [["vt", "run", "print"]]
+
+[[e2e]]
+name = "removes_files_matching_glob_on_unix"
+cfg = "unix"
+comment = """
+A cleanup script removes the files its glob matches.
+"""
+steps = [["vt", "run", "clean"], ["vtt", "list-dir", "."]]
+
+[[e2e]]
+name = "quoted_glob_stays_literal"
+comment = """
+A quoted glob reaches the program as it is on every platform.
+"""
+steps = [["vt", "run", "quoted"]]
+
+[[e2e]]
+name = "nested_run_filter_glob_selects_packages"
+comment = """
+A nested run matches an unquoted `--filter` glob itself on every platform. If a shell expanded it, the second folder would be read as the task name.
+"""
+steps = [["vt", "run", "filter"]]
