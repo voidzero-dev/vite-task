@@ -74,20 +74,17 @@ where
     wincode::config::deserialize_exact(bytes, TASK_CACHE_CONFIG)
 }
 
-/// Cache lookup key identifying a task's execution configuration.
+/// How an execution is configured: the command it spawns, and its input and
+/// output configuration.
 ///
-/// # Key vs value design
-///
-/// Put a field in the **key** if each distinct value should have its own
-/// cache entry (e.g., different env values → different entries, so
-/// reverting an env change can still hit the old entry).
-///
-/// Put a field in the **value** ([`CacheEntryValue`]) if changes should
-/// overwrite the existing entry (e.g., input file hashes — there's no
-/// reason to keep the old hash around, and storing them in the value
-/// lets us report exactly *which file* changed).
+/// The cache stores each entry under the config of its execution, so each
+/// distinct config has its own entry (e.g., reverting an env change can still
+/// hit the old entry). What an execution depends on besides its config, such
+/// as the hashes of its input files, is in the entry's [`CacheEntryValue`]
+/// instead: a change there overwrites the entry, and a miss can report exactly
+/// *which file* changed.
 #[derive(Debug, SchemaWrite, SchemaRead, Serialize, PartialEq, Eq, Clone)]
-pub struct CacheEntryKey {
+pub struct ExecutionConfig {
     /// The spawn fingerprint (command, args, cwd, envs)
     pub spawn_fingerprint: SpawnFingerprint,
     /// Resolved input configuration that affects cache behavior.
@@ -98,7 +95,7 @@ pub struct CacheEntryKey {
     pub output_config: ResolvedGlobConfig,
 }
 
-impl CacheEntryKey {
+impl ExecutionConfig {
     fn from_metadata(cache_metadata: &CacheMetadata) -> Self {
         Self {
             spawn_fingerprint: cache_metadata.spawn_fingerprint.clone(),
@@ -227,8 +224,8 @@ pub struct Comparison {
     /// file is listed.
     pub changes: Vec<Change>,
     /// How long the cached run took. `None` when the command, config or env
-    /// changed: then only the key of the task's previous cached run is
-    /// compared, not the run itself.
+    /// changed: then only the execution config of the task's previous
+    /// cached run is compared, not the run itself.
     pub baseline_duration: Option<Duration>,
     /// Other files may have changed too: the file check stopped at the first
     /// changed file or couldn't check some of them, or, after a command,
@@ -236,7 +233,7 @@ pub struct Comparison {
     pub changes_partial: bool,
     /// With `vp run -vv`, what the cached run depends on and its outputs.
     /// `None` after a command, config or env change, when only the previous
-    /// run's key is compared.
+    /// run's execution config is compared.
     pub baseline: Option<Arc<BaselineDetails>>,
 }
 
@@ -259,11 +256,11 @@ impl Comparison {
         Self::new(checked.changes, Some(value.duration), checked.partial)
     }
 
-    /// The miss for a task whose previous cached run is stored under
-    /// `old_key`: only the keys are compared, so the files and tracked envs
-    /// aren't checked.
-    fn of_key(old_key: &CacheEntryKey, current_key: &CacheEntryKey) -> Self {
-        Self::new(old_key.changes_to(current_key), None, true)
+    /// The miss for a task whose previous cached run was configured as
+    /// `old_config`: only the configs are compared, so the files and tracked
+    /// envs aren't checked.
+    fn of_config(old_config: &ExecutionConfig, current_config: &ExecutionConfig) -> Self {
+        Self::new(old_config.changes_to(current_config), None, true)
     }
 
     /// The comparison, with `baseline` describing the cached run.
@@ -799,7 +796,7 @@ impl ExecutionCache {
         file_check: FileCheck,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
-        let cache_key = CacheEntryKey::from_metadata(cache_metadata);
+        let execution_config = ExecutionConfig::from_metadata(cache_metadata);
         let validation = Validation {
             reader: Arc::clone(&self.fingerprint_reader),
             unfiltered_envs: Arc::clone(&cache_metadata.unfiltered_envs),
@@ -815,7 +812,7 @@ impl ExecutionCache {
 
         let start = Instant::now();
         let Some(local_lookup) = self
-            .try_hit_local(cache_metadata, &cache_key, &validation, run_kind, cancel_token)
+            .try_hit_local(cache_metadata, &execution_config, &validation, run_kind, cancel_token)
             .await?
         else {
             return Ok(None);
@@ -851,7 +848,7 @@ impl ExecutionCache {
             .try_hit_remote(
                 remote_config,
                 cache_metadata,
-                &cache_key,
+                &execution_config,
                 &validation,
                 cache_dir,
                 run_kind,
@@ -878,13 +875,13 @@ impl ExecutionCache {
         })))
     }
 
-    /// Look up the local entry under `cache_key` and validate it with
+    /// Look up the local entry under `execution_config` and validate it with
     /// `validation`. Returns `None` if `cancel_token` is cancelled while the
     /// entry is checked.
     async fn try_hit_local(
         &self,
         cache_metadata: &CacheMetadata,
-        cache_key: &CacheEntryKey,
+        execution_config: &ExecutionConfig,
         validation: &Validation,
         run_kind: RunKind,
         cancel_token: &CancellationToken,
@@ -892,15 +889,16 @@ impl ExecutionCache {
         let execution_cache_key = &cache_metadata.execution_cache_key;
 
         // Try to find the cache entry by key (spawn fingerprint + input config)
-        if let Some(value_blob) = self.get_cache_entry_blob(cache_key).await? {
-            let (validation, key, dir) = (validation.clone(), cache_key.clone(), self.dir.clone());
+        if let Some(value_blob) = self.get_cache_entry_blob(execution_config).await? {
+            let (validation, config, dir) =
+                (validation.clone(), execution_config.clone(), self.dir.clone());
             let Some(checked) = self
                 .run_off_thread(cancel_token, move || {
                     let cache_value: CacheEntryValue = deserialize_cache(&value_blob)?;
                     let checked = validation.validate(&cache_value)?;
                     let baseline = Self::describe(
                         validation.file_check,
-                        &key,
+                        &config,
                         &cache_value,
                         CacheHitSource::Local,
                         &dir,
@@ -919,7 +917,7 @@ impl ExecutionCache {
             // Associate the execution key to the cache entry key if not already,
             // so that next time we can find it and report what changed
             if run_kind == RunKind::Real {
-                self.upsert_task_fingerprint(execution_cache_key, cache_key).await?;
+                self.upsert_task_fingerprint(execution_cache_key, execution_config).await?;
             }
             return Ok(Some(Ok(CacheHit {
                 value: cache_value,
@@ -930,14 +928,12 @@ impl ExecutionCache {
 
         // No cache found with the current cache entry key,
         // check if execution key maps to a different cache entry key
-        if let Some(old_cache_key) =
-            self.get_cache_key_by_execution_key(execution_cache_key).await?
-        {
+        if let Some(old_config) = self.get_cache_key_by_execution_key(execution_cache_key).await? {
             // `get_cache_entry_blob` above returned None for the *current*
             // cache key, so the associated key must differ.
-            return Ok(Some(Err(CacheMiss::Changed(Comparison::of_key(
-                &old_cache_key,
-                cache_key,
+            return Ok(Some(Err(CacheMiss::Changed(Comparison::of_config(
+                &old_config,
+                execution_config,
             )))));
         }
 
@@ -956,7 +952,7 @@ impl ExecutionCache {
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
         cache_metadata: &CacheMetadata,
-        cache_key: &CacheEntryKey,
+        execution_config: &ExecutionConfig,
         validation: &Validation,
         cache_dir: &AbsolutePath,
         run_kind: RunKind,
@@ -965,7 +961,12 @@ impl ExecutionCache {
         let start = Instant::now();
         let fetched = self
             .remote_clients
-            .fetch(remote_config, cache_key, &cache_metadata.execution_cache_key, cancel_token)
+            .fetch(
+                remote_config,
+                execution_config,
+                &cache_metadata.execution_cache_key,
+                cancel_token,
+            )
             .await;
         let (outcome, entries) = match &fetched {
             Ok(Some(Fetched::Exact { entries })) => ("exact", entries.len()),
@@ -980,17 +981,17 @@ impl ExecutionCache {
             elapsed = ?start.elapsed(),
             "fetched from the remote cache"
         );
-        let (cache_key, validation, dir) =
-            (cache_key.clone(), validation.clone(), self.dir.clone());
+        let (execution_config, validation, dir) =
+            (execution_config.clone(), validation.clone(), self.dir.clone());
         let check = move || {
             remote::resolve(
                 fetched,
-                &cache_key,
+                &execution_config,
                 |cache_value| validation.validate(cache_value),
                 |cache_value| {
                     Self::describe(
                         validation.file_check,
-                        &cache_key,
+                        &execution_config,
                         cache_value,
                         CacheHitSource::Remote,
                         &dir,
@@ -1046,14 +1047,14 @@ impl ExecutionCache {
     }
 
     /// With [`FileCheck::AllAndBaseline`], what `vp run -vv` shows of the
-    /// cached run `value`, stored under `key` in the cache `source`. A local
+    /// cached run `value`, run with `config`, in the cache `source`. A local
     /// run's outputs are listed from its archive in `dir`, the local cache's
     /// folder. A remote run's archive isn't downloaded yet, so its outputs are
     /// [`BaselineOutputs::NotDownloaded`] until a real run downloads it. It
     /// reads the archive, so lookups call it off the scheduler's thread.
     fn describe(
         file_check: FileCheck,
-        key: &CacheEntryKey,
+        config: &ExecutionConfig,
         value: &CacheEntryValue,
         source: CacheHitSource,
         dir: &AbsolutePath,
@@ -1064,7 +1065,7 @@ impl ExecutionCache {
         let fingerprint = &value.post_run_fingerprint;
         // Env names compare by the platform's rules, so on Windows `FOO` in
         // `cache.env` and a tool's `getEnv('foo')` are one name.
-        let mut envs: Vec<Str> = key
+        let mut envs: Vec<Str> = config
             .spawn_fingerprint
             .env_fingerprints()
             .fingerprinted_envs
@@ -1112,7 +1113,7 @@ impl ExecutionCache {
     /// (best-effort) so it doesn't accumulate on disk.
     async fn record(
         &self,
-        cache_key: &CacheEntryKey,
+        cache_key: &ExecutionConfig,
         execution_cache_key: &ExecutionCacheKey,
         cache_value: &CacheEntryValue,
         cache_dir: &AbsolutePath,
@@ -1151,10 +1152,10 @@ impl ExecutionCache {
     ) -> anyhow::Result<Arc<OnceLock<UploadError>>> {
         let execution_cache_key = &cache_metadata.execution_cache_key;
 
-        let cache_key = CacheEntryKey::from_metadata(cache_metadata);
+        let execution_config = ExecutionConfig::from_metadata(cache_metadata);
 
         let start = Instant::now();
-        self.record(&cache_key, execution_cache_key, &cache_value, cache_dir).await?;
+        self.record(&execution_config, execution_cache_key, &cache_value, cache_dir).await?;
         tracing::debug!(elapsed = ?start.elapsed(), "recorded the cache entry locally");
 
         let upload_error = Arc::new(OnceLock::new());
@@ -1171,7 +1172,7 @@ impl ExecutionCache {
         };
         match self.remote_clients.prepare_upload(
             remote_config,
-            &cache_key,
+            &execution_config,
             execution_cache_key,
             &cache_value,
             cache_dir,
@@ -1229,9 +1230,14 @@ impl ExecutionCache {
         }
 
         if hit.source == CacheHitSource::Remote {
-            let cache_key = CacheEntryKey::from_metadata(cache_metadata);
+            let execution_config = ExecutionConfig::from_metadata(cache_metadata);
             if let Err(err) = self
-                .record(&cache_key, &cache_metadata.execution_cache_key, &hit.value, cache_dir)
+                .record(
+                    &execution_config,
+                    &cache_metadata.execution_cache_key,
+                    &hit.value,
+                    cache_dir,
+                )
                 .await
             {
                 // The outputs are restored, so the task still succeeds. The
@@ -1284,7 +1290,7 @@ impl ExecutionCache {
 
     async fn get_by_cache_key(
         &self,
-        cache_key: &CacheEntryKey,
+        cache_key: &ExecutionConfig,
     ) -> anyhow::Result<Option<CacheEntryValue>> {
         self.get_key_by_value("cache_entries", cache_key).await
     }
@@ -1293,7 +1299,7 @@ impl ExecutionCache {
     /// off the scheduler's thread.
     async fn get_cache_entry_blob(
         &self,
-        cache_key: &CacheEntryKey,
+        cache_key: &ExecutionConfig,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         self.get_value_blob("cache_entries", cache_key).await
     }
@@ -1301,7 +1307,7 @@ impl ExecutionCache {
     async fn get_cache_key_by_execution_key(
         &self,
         execution_cache_key: &ExecutionCacheKey,
-    ) -> anyhow::Result<Option<CacheEntryKey>> {
+    ) -> anyhow::Result<Option<ExecutionConfig>> {
         self.get_key_by_value("task_fingerprints", execution_cache_key).await
     }
 
@@ -1331,7 +1337,7 @@ impl ExecutionCache {
 
     async fn upsert_cache_entry(
         &self,
-        cache_key: &CacheEntryKey,
+        cache_key: &ExecutionConfig,
         cache_value: &CacheEntryValue,
     ) -> anyhow::Result<()> {
         self.upsert("cache_entries", cache_key, cache_value).await
@@ -1340,7 +1346,7 @@ impl ExecutionCache {
     async fn upsert_task_fingerprint(
         &self,
         execution_cache_key: &ExecutionCacheKey,
-        cache_entry_key: &CacheEntryKey,
+        cache_entry_key: &ExecutionConfig,
     ) -> anyhow::Result<()> {
         self.upsert("task_fingerprints", execution_cache_key, cache_entry_key).await
     }
@@ -1381,9 +1387,10 @@ impl ExecutionCache {
 
     pub async fn list(&self, mut out: impl Write) -> anyhow::Result<()> {
         out.write_all(b"------- task_fingerprints -------\n")?;
-        self.list_table::<ExecutionCacheKey, CacheEntryKey>("task_fingerprints", &mut out).await?;
+        self.list_table::<ExecutionCacheKey, ExecutionConfig>("task_fingerprints", &mut out)
+            .await?;
         out.write_all(b"------- cache_entries -------\n")?;
-        self.list_table::<CacheEntryKey, CacheEntryValue>("cache_entries", &mut out).await?;
+        self.list_table::<ExecutionConfig, CacheEntryValue>("cache_entries", &mut out).await?;
         Ok(())
     }
 }

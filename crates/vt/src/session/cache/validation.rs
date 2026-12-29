@@ -9,7 +9,7 @@ use vt_path::{AbsolutePath, RelativePath, RelativePathBuf};
 use vt_plan::cache_metadata::SpawnFingerprint;
 
 use super::{
-    CacheEntryKey, CacheEntryValue, Change, Checked, EnvMismatch, EnvSource, FileCheck,
+    CacheEntryValue, Change, Checked, EnvMismatch, EnvSource, ExecutionConfig, FileCheck,
     InputChangeKind,
 };
 use crate::session::execute::fingerprint_reader::FingerprintReader;
@@ -19,7 +19,7 @@ impl CacheEntryValue {
     /// inferred inputs, and tracked environment values against
     /// `unfiltered_envs`, the execution's `CacheMetadata::unfiltered_envs`.
     /// `reader` reads what the inferred inputs are now.
-    /// `input_negative_globs`, compiled from the entry key's input config,
+    /// `input_negative_globs`, compiled from the entry's input config,
     /// leave entries out of listings. Returns every env change and, with
     /// [`FileCheck::First`], the first changed file found, or otherwise every
     /// changed file. Nothing when the entry is valid.
@@ -91,10 +91,10 @@ fn add_checked(
     Ok(partial)
 }
 
-impl CacheEntryKey {
-    /// Every difference between this stored key and `current`: the spawn
+impl ExecutionConfig {
+    /// Every difference between this stored config and `current`: the spawn
     /// fingerprint, then the input and output configuration. Explains a miss
-    /// that found the task's previous entry under this key.
+    /// that found the task's previous entry with this config.
     pub(crate) fn changes_to(&self, current: &Self) -> Vec<Change> {
         // Destructure to ensure we handle all fields when new ones are added.
         let Self { spawn_fingerprint, input_config, output_config } = self;
