@@ -1,1 +1,4 @@
-{ "name": "repeated-task-missing-file", "private": true }
+{
+  "name": "repeated-task-missing-file",
+  "private": true
+}
