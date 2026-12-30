@@ -329,6 +329,16 @@ async fn readdir_reports_when_the_folder_last_changed() -> anyhow::Result<()> {
     assert_eq!(kept_changes.len(), 1);
     assert_eq!(changing_changes.len(), 2);
     assert!(!kept_changes.contains(&None) && !changing_changes.contains(&None));
+    // Looking the time up takes no more opens than the two listings.
+    #[cfg(windows)]
+    {
+        let kept = test_utils::reported_path(&kept);
+        let opens = accesses
+            .iter()
+            .filter(|access| matches!(access, PathAccess::Read(path) if path.to_path() == kept))
+            .count();
+        assert_eq!(opens, 2);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;

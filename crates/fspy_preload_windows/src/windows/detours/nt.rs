@@ -6,10 +6,7 @@ use core::{
 
 use fspy_os::{
     BorrowedHandle, Error,
-    fs::{
-        CreationDisposition, FileAccess, FileOptions, FileShare, create_file, get_change_time,
-        get_final_path_name_in,
-    },
+    fs::{get_change_time, get_final_path_name_in},
     pooled_bump,
 };
 use fspy_protocol::access::{AccessMode, IpcStr, Path, PathAccess};
@@ -33,6 +30,7 @@ use winapi::{
             BOOLEAN, HANDLE, NTSTATUS, OBJECT_ATTRIBUTES, PHANDLE, PLARGE_INTEGER,
             POBJECT_ATTRIBUTES, PUNICODE_STRING, PVOID, ULONG, UNICODE_STRING,
         },
+        ntstatus::STATUS_ACCESS_DENIED,
     },
     um::winnt::{ACCESS_MASK, GENERIC_READ},
 };
@@ -43,6 +41,7 @@ use crate::windows::{
     convert::{ToAbsolutePath, ToAccessMode},
     detour::{Detour, DetourAny},
     verbatim::to_verbatim_in,
+    winapi_utils::folder_access,
 };
 
 // CreateProcess ultimately asks NtCreateUserProcess to open the executable image. Some Windows
@@ -481,17 +480,28 @@ static DETOUR_NT_OPEN_FILE: Detour<
                     handle_open(desired_access, object_attributes);
                 }
 
-                // SAFETY: calling the original NtOpenFile with all original arguments
-                unsafe {
-                    (DETOUR_NT_OPEN_FILE.real())(
-                        file_handle,
-                        desired_access,
-                        object_attributes,
-                        io_status_block,
-                        share_access,
-                        open_options,
-                    )
+                let open = |desired_access| {
+                    // SAFETY: calling the original NtOpenFile with all original
+                    // arguments, except that a folder's handle can get the right
+                    // to read its attributes
+                    unsafe {
+                        (DETOUR_NT_OPEN_FILE.real())(
+                            file_handle,
+                            desired_access,
+                            object_attributes,
+                            io_status_block,
+                            share_access,
+                            open_options,
+                        )
+                    }
+                };
+                if let Some(folder_access) = folder_access(desired_access, open_options) {
+                    let status = open(folder_access);
+                    if status != STATUS_ACCESS_DENIED {
+                        return status;
+                    }
                 }
+                open(desired_access)
             }
             new_nt_open_file
         })
@@ -591,31 +601,10 @@ unsafe fn handle_read_dir(folder: HANDLE) {
     let bump = pooled_bump();
     // SAFETY: the caller passes the call's folder handle
     let handle = unsafe { BorrowedHandle::borrow_raw(folder.cast()) };
-    let changed = folder_change_time(handle, &bump).ok();
+    // It fails if the handle can't read attributes (see `folder_access`).
+    let changed = get_change_time(handle).ok();
     // SAFETY: as above
     unsafe { handle_open_in(AccessMode::ReadDir { changed }, folder, &bump) };
-}
-
-/// When the open `folder` last changed.
-fn folder_change_time<A: Allocator>(
-    folder: BorrowedHandle<'_>,
-    allocator: &A,
-) -> fspy_os::Result<i64> {
-    // `FindFirstFile`, and with it Rust's `read_dir`, opens the folder without
-    // the right to read its attributes, so that takes another handle.
-    get_change_time(folder).or_else(|_| {
-        let path = get_final_path_name_in(folder, allocator)?;
-        let folder = create_file(
-            path.as_c_str(),
-            FileAccess::READ_ATTRIBUTES,
-            FileShare::all(),
-            None,
-            CreationDisposition::OpenExisting,
-            FileOptions::BACKUP_SEMANTICS,
-            None,
-        )?;
-        get_change_time(folder.as_handle())
-    })
 }
 
 /// Records a move of the file or folder open as `source`. A target that can't

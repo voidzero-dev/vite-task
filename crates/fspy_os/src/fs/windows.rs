@@ -10,10 +10,10 @@ use windows_sys::Win32::{
         CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO,
         FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
         FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_END_OF_FILE_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
-        FileDispositionInfoEx, FileEndOfFileInfo, GetFileInformationByHandleEx, GetFileSizeEx,
-        GetFinalPathNameByHandleW, OPEN_EXISTING, SetFileInformationByHandle, TRUNCATE_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfoEx, FileEndOfFileInfo,
+        GetFileInformationByHandleEx, GetFileSizeEx, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        SetFileInformationByHandle, TRUNCATE_EXISTING,
     },
     System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE},
     UI::Shell::{PATHCCH_ALLOW_LONG_PATHS, PATHCCH_MAX_CCH, PathCchCombineEx},
@@ -33,8 +33,6 @@ bitflags! {
         const GENERIC_WRITE = GENERIC_WRITE;
         /// Deleting the file, as [`set_posix_delete`] does.
         const DELETE = DELETE;
-        /// Reading only the attributes and times.
-        const READ_ATTRIBUTES = FILE_READ_ATTRIBUTES;
     }
 
     /// What others may open the file for while the handle from [`create_file`]
@@ -58,8 +56,6 @@ bitflags! {
         /// If the path is a reparse point, such as a symbolic link, open it
         /// instead of its target.
         const OPEN_REPARSE_POINT = FILE_FLAG_OPEN_REPARSE_POINT;
-        /// Needed to open a folder.
-        const BACKUP_SEMANTICS = FILE_FLAG_BACKUP_SEMANTICS;
     }
 }
 
@@ -135,8 +131,8 @@ pub fn get_file_size(file: BorrowedHandle<'_>) -> Result<i64> {
 }
 
 /// Returns when the content, the entries or the metadata of a file last changed,
-/// in units of 100 nanoseconds since 1601. The handle needs
-/// [`FileAccess::READ_ATTRIBUTES`].
+/// in units of 100 nanoseconds since 1601. The handle needs the right to read
+/// attributes (`FILE_READ_ATTRIBUTES`).
 ///
 /// # Errors
 ///
@@ -367,11 +363,12 @@ pub fn set_posix_delete(file: BorrowedHandle<'_>) -> Result<()> {
 mod tests {
     use std::{
         ffi::OsString,
-        fs::File,
-        os::windows::{
-            ffi::{OsStrExt as _, OsStringExt as _},
-            io::AsRawHandle as _,
-        },
+        fs::{File, OpenOptions},
+        os::windows::{ffi::OsStringExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
+    };
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
     };
 
     use super::*;
@@ -399,23 +396,19 @@ mod tests {
     #[test]
     fn change_time_of_a_folder_shows_a_new_entry() {
         let dir = temp_dir::TempDir::new().unwrap();
-        let path: Vec<u16> = dir.path().as_os_str().encode_wide().chain([0]).collect();
-        let folder = create_file(
-            WideCStr::<Fat>::from_units_with_nul(&path).unwrap(),
-            FileAccess::READ_ATTRIBUTES,
-            FileShare::all(),
-            None,
-            CreationDisposition::OpenExisting,
-            FileOptions::BACKUP_SEMANTICS,
-            None,
-        )
-        .unwrap();
-        let before = get_change_time(folder.as_handle()).unwrap();
+        let folder = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir.path())
+            .unwrap();
+        // SAFETY: `folder` stays open for the duration of this test.
+        let folder = unsafe { BorrowedHandle::borrow_raw(folder.as_raw_handle()) };
+        let before = get_change_time(folder).unwrap();
         assert_ne!(before, 0);
-        assert_eq!(get_change_time(folder.as_handle()), Ok(before));
+        assert_eq!(get_change_time(folder), Ok(before));
         // The first files can be made within the same tick of the clock.
         let mut added = 0;
-        while get_change_time(folder.as_handle()) == Ok(before) {
+        while get_change_time(folder) == Ok(before) {
             File::create(dir.path().join(added.to_string())).unwrap();
             added += 1;
         }
