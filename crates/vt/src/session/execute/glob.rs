@@ -5,7 +5,7 @@
 //! negative globs filter them out. The input path adds per-file content
 //! hashing on top; the output path only needs the paths.
 
-use std::{collections::BTreeMap, io, ops::ControlFlow};
+use std::{collections::BTreeMap, io, mem, ops::ControlFlow};
 
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
@@ -14,7 +14,10 @@ use wax::{
     walk::{Entry as _, FileIterator as _},
 };
 
-use super::fingerprint_reader::{FingerprintReader, ReadError};
+use super::{
+    fingerprint_reader::{FingerprintReader, ReadError},
+    known_walks::{Dependencies, Files},
+};
 
 /// Walk positive globs (rooted at `root`), filtering with negative globs, and
 /// call `for_each_file` with the absolute path and type of each file or symlink. Stripping
@@ -23,10 +26,13 @@ use super::fingerprint_reader::{FingerprintReader, ReadError};
 /// Walk errors for non-existent directories are skipped gracefully. Returning
 /// `Err` from `for_each_file` aborts the walk with that error; returning
 /// `Ok(ControlFlow::Break(()))` stops the walk cleanly.
+///
+/// `dependencies` gets every folder that decides which files are found.
 fn walk_glob_files(
     root: &AbsolutePath,
     positive_globs: &std::collections::BTreeSet<Str>,
     negative_globs: &std::collections::BTreeSet<Str>,
+    dependencies: &mut Dependencies,
     mut for_each_file: impl FnMut(AbsolutePathBuf, std::fs::FileType) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
     if positive_globs.is_empty() {
@@ -42,7 +48,23 @@ fn walk_glob_files(
     for pattern in positive_globs {
         let glob = Glob::new(pattern.as_str())?.into_owned();
         let walk = glob.walk(root.as_path());
-        for entry in walk.not(negation.clone())? {
+        let mut is_start = true;
+        // This is called for every entry that the walk comes across, whether it
+        // matches or not. `None` keeps the entry as it is.
+        let walk = walk.not(negation.clone())?.filter_entry(|entry| {
+            // The first entry is where the walk starts, which may be a link.
+            let is_start = mem::take(&mut is_start);
+            if let Some(path) = AbsolutePath::new(entry.path()) {
+                if is_start || entry.file_type().is_dir() {
+                    dependencies.add(path);
+                }
+                if !is_start && let Some(folder) = path.parent() {
+                    dependencies.add(folder);
+                }
+            }
+            None
+        });
+        for entry in walk {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
@@ -81,19 +103,38 @@ pub fn compute_globbed_inputs(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<BTreeMap<RelativePathBuf, u64>> {
     let mut result = BTreeMap::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, file_type| {
+    for glob in positive_globs {
+        reader.known_walks().with_files(
+            glob,
+            negative_globs,
+            |dependencies| hash_files_of_glob(reader, root, glob, negative_globs, dependencies),
+            |files| result.extend(files.iter().map(|(path, hash)| (path.clone(), *hash))),
+        )?;
+    }
+    Ok(result)
+}
+
+/// The files that one positive glob matches, with their hashes. `dependencies`
+/// gets them, and the folders that decide which files are found.
+fn hash_files_of_glob(
+    reader: &FingerprintReader,
+    root: &AbsolutePath,
+    positive_glob: &Str,
+    negative_globs: &std::collections::BTreeSet<Str>,
+    dependencies: &mut Dependencies,
+) -> anyhow::Result<Files> {
+    let mut files = Files::new();
+    let positive_globs = std::iter::once(positive_glob.clone()).collect();
+    walk_glob_files(root, &positive_globs, negative_globs, dependencies, |absolute, file_type| {
         if !file_type.is_file() {
             return Ok(ControlFlow::Continue(()));
         }
         let Some(relative) = strip_root(root, &absolute)? else {
             return Ok(ControlFlow::Continue(())); // outside root
         };
-        let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(relative) else {
-            return Ok(ControlFlow::Continue(())); // already hashed via earlier pattern
-        };
         match reader.hash_file(&absolute.into()) {
             Ok(hash) => {
-                vacant.insert(hash);
+                files.insert(relative, hash);
             }
             Err(ReadError::Open(err)) if err.kind() == io::ErrorKind::NotFound => {
                 // File was deleted between walk and hash, skip it
@@ -102,7 +143,10 @@ pub fn compute_globbed_inputs(
         }
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok(result)
+    for path in files.keys() {
+        dependencies.add(&root.join(path));
+    }
+    Ok(files)
 }
 
 /// Collect file and symlink paths matching positive globs, filtered by negative globs.
@@ -115,12 +159,18 @@ pub fn collect_glob_paths(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<Vec<RelativePathBuf>> {
     let mut result = Vec::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, _| {
-        if let Some(relative) = strip_root(root, &absolute)? {
-            result.push(relative);
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
+    walk_glob_files(
+        root,
+        positive_globs,
+        negative_globs,
+        &mut Dependencies::default(),
+        |absolute, _| {
+            if let Some(relative) = strip_root(root, &absolute)? {
+                result.push(relative);
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
     result.sort();
     result.dedup();
     Ok(result)

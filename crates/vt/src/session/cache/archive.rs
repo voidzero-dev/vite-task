@@ -8,8 +8,6 @@ use std::{
 use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
 
-use crate::session::execute::quiet_period::ChangingFiles;
-
 /// Create a tar.zst archive from workspace-relative output paths and output
 /// folder paths.
 ///
@@ -86,7 +84,6 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
 /// relative to workspace root.
 ///
 /// Parent directories are created automatically. Existing files are overwritten.
-/// Without a [`ChangingFiles`], lookups could reuse what they found before.
 ///
 /// # Errors
 ///
@@ -94,7 +91,6 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
 pub fn extract_output_archive(
     workspace_root: &AbsolutePath,
     archive_path: &AbsolutePath,
-    _changing_files: &ChangingFiles,
 ) -> anyhow::Result<()> {
     let file = File::open(archive_path.as_path())?;
     let decoder = zstd::Decoder::new(file)?;
@@ -183,12 +179,6 @@ mod tests {
     use vt_path::AbsolutePathBuf;
 
     use super::*;
-    use crate::session::execute::quiet_period::QuietPeriods;
-
-    fn extract(workspace_root: &AbsolutePath, archive_path: &AbsolutePath) -> anyhow::Result<()> {
-        let changing_files = QuietPeriods::default().start_changing_files();
-        extract_output_archive(workspace_root, archive_path, &changing_files)
-    }
 
     #[test]
     fn listing_names_files_but_not_folders() {
@@ -264,7 +254,7 @@ mod tests {
         create_output_archive(&dir, &files, &[], &archive_path).unwrap();
 
         fs::remove_dir_all(dir.join("dist")).unwrap();
-        extract(&dir, &archive_path).unwrap();
+        extract_output_archive(&dir, &archive_path).unwrap();
         for (name, target, _) in links {
             let restored = fs::read_link(dir.join("dist").join(name)).unwrap();
             assert_eq!(
@@ -295,7 +285,7 @@ mod tests {
 
         let restored = dir.join("restored");
         fs::create_dir_all(&restored).unwrap();
-        assert!(extract(&restored, &archive_path).is_err());
+        assert!(extract_output_archive(&restored, &archive_path).is_err());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "must remain unchanged");
     }
 
@@ -312,7 +302,7 @@ mod tests {
 
         let target = AbsolutePathBuf::new(tmp.path().join("target")).unwrap();
         std::fs::create_dir_all(target.as_path()).unwrap();
-        extract(&target, &archive_path).unwrap();
+        extract_output_archive(&target, &archive_path).unwrap();
         assert!(target.join("out/empty").as_path().is_dir());
         assert_eq!(std::fs::read_to_string(target.join("out/a.txt").as_path()).unwrap(), "a");
     }

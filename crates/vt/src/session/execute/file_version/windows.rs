@@ -5,6 +5,7 @@ use std::{
     mem::{self, MaybeUninit},
     os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
     sync::LazyLock,
+    time::SystemTime,
 };
 
 use vt_path::AbsolutePath;
@@ -41,6 +42,15 @@ pub(super) struct Version {
     modified: i64,
     /// When the content or the metadata last changed.
     changed: i64,
+}
+
+impl Version {
+    /// Always `false`, since it isn't clear that every file system updates the
+    /// times of a folder as soon as its entries change.
+    #[expect(clippy::unused_self, reason = "other platforms compare the times")]
+    pub(super) const fn is_older_than(&self, _time: SystemTime) -> bool {
+        false
+    }
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {

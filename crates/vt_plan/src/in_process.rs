@@ -40,15 +40,6 @@ impl InProcessExecution {
 }
 
 impl InProcessExecution {
-    /// Whether executing it can create, change or remove files. If so, cache
-    /// lookups that start afterwards must look at the files again.
-    #[must_use]
-    pub const fn changes_files(&self) -> bool {
-        match &self.kind {
-            InProcessExecutionKind::Echo { .. } => false,
-        }
-    }
-
     /// The built-in's name, such as `echo`.
     #[must_use]
     pub const fn name(&self) -> &'static str {

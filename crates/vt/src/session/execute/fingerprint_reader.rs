@@ -22,12 +22,13 @@ use super::{
     file_version::FileVersion,
     fingerprint::{DirEntryKind, DirListing, PathFingerprint, PathRead},
     hash::hash_file_content,
+    known_walks::KnownWalks,
 };
 
 /// How many shards the map of reads has. A shard stays locked while a file is
 /// read, which takes long for a big one, so there are enough of them that other
 /// paths rarely wait for it. `DashMap`'s default is four per CPU.
-pub(super) const SHARD_COUNT: usize = 1024;
+const SHARD_COUNT: usize = 1024;
 
 /// Reads the path fingerprints of one `vp run`.
 ///
@@ -42,6 +43,7 @@ pub struct FingerprintReader {
     /// instead of reading it too. The few paths in the same shard of the map
     /// wait as well.
     reads: DashMap<(Arc<AbsolutePath>, PathRead), LastRead, FxBuildHasher>,
+    known_walks: KnownWalks,
 }
 
 #[derive(Debug)]
@@ -64,11 +66,24 @@ pub enum ReadError {
 
 impl Default for FingerprintReader {
     fn default() -> Self {
-        Self { reads: DashMap::with_hasher_and_shard_amount(FxBuildHasher, SHARD_COUNT) }
+        Self {
+            reads: DashMap::with_hasher_and_shard_amount(FxBuildHasher, SHARD_COUNT),
+            known_walks: KnownWalks::default(),
+        }
     }
 }
 
 impl FingerprintReader {
+    #[cfg(test)]
+    pub(super) fn with_known_walks(known_walks: KnownWalks) -> Self {
+        Self { known_walks, ..Self::default() }
+    }
+
+    /// The walks of the globs whose files were read.
+    pub(super) const fn known_walks(&self) -> &KnownWalks {
+        &self.known_walks
+    }
+
     /// The fingerprint of the file or folder at `path`. One that can't be
     /// opened counts as missing, as do pipes, sockets and devices, except that on Windows, where opening a folder
     /// as a file fails, one that fails that way is read as a folder.

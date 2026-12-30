@@ -5,6 +5,7 @@ use std::{
     fs::File,
     mem::MaybeUninit,
     os::fd::AsRawFd as _,
+    time::SystemTime,
 };
 
 use nix::{
@@ -35,6 +36,15 @@ pub(super) enum Version {
     /// Other file systems, such as `ExFAT`, don't keep counts, so they have the
     /// gaps that [`unix::Version`] lists.
     Times(unix::Version),
+}
+
+impl Version {
+    pub(super) fn is_older_than(&self, time: SystemTime) -> bool {
+        match self {
+            Self::Generation { changed, .. } => unix::is_before(*changed, time),
+            Self::Times(version) => version.is_older_than(time),
+        }
+    }
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {

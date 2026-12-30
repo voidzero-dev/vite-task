@@ -927,7 +927,6 @@ mod tests {
                 &workspace_root,
                 None,
                 FileCheck::First,
-                None,
             )
         }
     }
