@@ -51,10 +51,48 @@ pub(super) fn of_path(path: &AbsolutePath) -> Option<Version> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn with_metadata(path: &AbsolutePath) -> Option<(Metadata, Option<Version>)> {
-    let metadata = std::fs::symlink_metadata(path.as_path()).ok()?;
+pub(super) fn with_metadata(path: &AbsolutePath) -> std::io::Result<(Metadata, Option<Version>)> {
+    let metadata = std::fs::symlink_metadata(path.as_path())?;
     let version = if metadata.is_file() { from_metadata(&metadata) } else { None };
-    Some((metadata, version))
+    Ok((metadata, version))
+}
+
+/// On these file systems, the first write through a memory map updates the
+/// times, and [`may_have_writer`] finds every program that has one already.
+/// Not on `overlayfs`, which hides a map whose file was closed, nor on `tmpfs`,
+/// where a map that was read from before can be written to without a trace. On a
+/// network drive, this computer may still have the metadata from before another
+/// one changed the file.
+#[cfg(target_os = "linux")]
+pub(super) fn can_be_kept(path: &AbsolutePath) -> bool {
+    use nix::sys::statfs::{BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, XFS_SUPER_MAGIC, statfs};
+
+    statfs(path.as_path()).is_ok_and(|info| {
+        [BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, XFS_SUPER_MAGIC].contains(&info.filesystem_type())
+    })
+}
+
+/// Linux grants a read lease only while no program has the file open for
+/// writing, which includes memory maps, and only to the owner of the file.
+#[cfg(target_os = "linux")]
+pub(super) fn may_have_writer(file: &File) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    use nix::libc::{F_RDLCK, F_SETLEASE, F_UNLCK, SIGURG, c_int, fcntl};
+
+    /// From `fcntl.h`. `libc` doesn't declare it for every target.
+    const F_SETSIG: c_int = 10;
+
+    let fd = file.as_raw_fd();
+    // A program that opens the file for writing right now waits until the
+    // lease is given up below. Linux then also sends a signal, by default one
+    // that ends this process, so choose one that is ignored.
+    // SAFETY: the descriptor is open, and none of these takes a pointer.
+    unsafe {
+        fcntl(fd, F_SETSIG, SIGURG) != 0
+            || fcntl(fd, F_SETLEASE, F_RDLCK) != 0
+            || fcntl(fd, F_SETLEASE, F_UNLCK) != 0
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -62,17 +100,9 @@ pub(super) const fn can_be_kept(_path: &AbsolutePath) -> bool {
     false
 }
 
-/// Only for the common local file systems. `overlayfs` is that of containers.
-#[cfg(target_os = "linux")]
-pub(super) fn can_be_kept(path: &AbsolutePath) -> bool {
-    use nix::sys::statfs::{
-        BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC,
-        statfs,
-    };
-
-    const LOCAL: [nix::sys::statfs::FsType; 5] =
-        [BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC];
-    statfs(path.as_path()).is_ok_and(|info| LOCAL.contains(&info.filesystem_type()))
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) const fn may_have_writer(_file: &File) -> bool {
+    true
 }
 
 fn from_metadata(metadata: &Metadata) -> Option<Version> {

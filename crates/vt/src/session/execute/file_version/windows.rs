@@ -2,9 +2,9 @@
 
 use std::{
     fs::{File, Metadata, OpenOptions},
+    io,
     mem::{self, MaybeUninit},
     os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
-    path::{Component, Prefix},
     sync::LazyLock,
 };
 
@@ -83,23 +83,22 @@ pub(super) fn of_path(path: &AbsolutePath) -> Option<Version> {
     })
 }
 
-pub(super) fn with_metadata(path: &AbsolutePath) -> Option<(Metadata, Option<Version>)> {
+pub(super) fn with_metadata(path: &AbsolutePath) -> io::Result<(Metadata, Option<Version>)> {
     // The version first: it must not be of a later change than the metadata.
     let version = of_path(path);
-    let metadata = std::fs::symlink_metadata(path.as_path()).ok()?;
+    let metadata = std::fs::symlink_metadata(path.as_path())?;
     let version = version.filter(|_| metadata.is_file());
-    Some((metadata, version))
+    Ok((metadata, version))
 }
 
-/// Only for paths on a drive of this computer. A network drive resolves to a
-/// `\\?\UNC\` path, even if it has a letter.
-pub(super) fn can_be_kept(path: &AbsolutePath) -> bool {
-    std::fs::canonicalize(path.as_path()).is_ok_and(|path| {
-        matches!(
-            path.components().next(),
-            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
-        )
-    })
+/// Never: Windows doesn't promise that a write through a memory map updates the
+/// times.
+pub(super) const fn can_be_kept(_path: &AbsolutePath) -> bool {
+    false
+}
+
+pub(super) const fn may_have_writer(_file: &File) -> bool {
+    true
 }
 
 /// # Safety

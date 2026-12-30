@@ -3,6 +3,7 @@
 use std::{
     ffi::{c_int, c_void},
     fs::{File, Metadata},
+    io,
     mem::MaybeUninit,
     os::fd::AsRawFd as _,
 };
@@ -73,17 +74,23 @@ pub(super) fn of_path(path: &AbsolutePath) -> Option<Version> {
     attributes.map_or_else(|| unix::of_path(path).map(Version::Times), Attributes::version)
 }
 
-pub(super) fn with_metadata(path: &AbsolutePath) -> Option<(Metadata, Option<Version>)> {
+pub(super) fn with_metadata(path: &AbsolutePath) -> io::Result<(Metadata, Option<Version>)> {
     // The version first: it must not be of a later change than the metadata.
     let version = of_path(path);
-    let metadata = std::fs::symlink_metadata(path.as_path()).ok()?;
+    let metadata = std::fs::symlink_metadata(path.as_path())?;
     let version = version.filter(|_| metadata.is_file());
-    Some((metadata, version))
+    Ok((metadata, version))
 }
 
-/// Only file systems that keep generation counts, which are local.
+/// Only on file systems that keep generation counts, which are local.
 pub(super) fn can_be_kept(path: &AbsolutePath) -> bool {
     matches!(of_path(path), Some(Version::Generation { .. }))
+}
+
+/// A file has no version while it's in a memory map, and a write that is still
+/// running changes the version again when it ends.
+pub(super) const fn may_have_writer(_file: &File) -> bool {
+    false
 }
 
 /// What `getattrlist` replies to a request for [`Attributes::REQUESTED`]: the

@@ -1197,8 +1197,8 @@ impl ExecutionCache {
         self.uploads.wait(interrupt_token).await;
     }
 
-    /// Restore the output files of `hit` into `workspace_root`, unless they're
-    /// all still there as last archived or restored.
+    /// Restore the output files of `hit` into `workspace_root`, except those
+    /// that are still in place.
     ///
     /// A remote hit is recorded locally once its outputs are restored. If
     /// they can't be, its downloaded archive is removed instead, so the next
@@ -1214,21 +1214,17 @@ impl ExecutionCache {
         let start = Instant::now();
         if let Some(archive_name) = &hit.value.output_archive {
             let archive_path = cache_dir.join(archive_name.as_str());
-            if output_versions::are_untouched(workspace_root, &archive_path) {
-                tracing::debug!(elapsed = ?start.elapsed(), "the outputs are still in place");
-            } else if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path)
-            {
+            if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
                 if hit.source == CacheHitSource::Remote {
                     output_versions::remove_archive(&archive_path);
                 }
                 return Err(err.context("failed to extract the output archive"));
-            } else {
-                tracing::debug!(
-                    bytes = archive::file_size(&archive_path),
-                    elapsed = ?start.elapsed(),
-                    "extracted the output archive"
-                );
             }
+            tracing::debug!(
+                bytes = archive::file_size(&archive_path),
+                elapsed = ?start.elapsed(),
+                "extracted the output archive"
+            );
         }
 
         if hit.source == CacheHitSource::Remote {

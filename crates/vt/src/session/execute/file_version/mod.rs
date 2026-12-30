@@ -10,7 +10,10 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-use std::fs::{File, Metadata};
+use std::{
+    fs::{File, Metadata},
+    io,
+};
 
 use vt_path::AbsolutePath;
 use wincode::{SchemaRead, SchemaWrite};
@@ -45,10 +48,15 @@ impl FileVersion {
     }
 
     /// The metadata of what is at `path`, without following links, and its
-    /// version if it's a file that has one. `None` if nothing is there.
-    pub fn with_metadata(path: &AbsolutePath) -> Option<(Metadata, Option<Self>)> {
+    /// version if it's a file that has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata can't be looked up, for example because
+    /// nothing is there.
+    pub fn with_metadata(path: &AbsolutePath) -> io::Result<(Metadata, Option<Self>)> {
         let (metadata, version) = platform::with_metadata(path)?;
-        Some((metadata, version.map(Self)))
+        Ok((metadata, version.map(Self)))
     }
 
     /// Whether the file last changed before the one with the version `later`
@@ -65,12 +73,27 @@ impl FileVersion {
         self.0.is_older_than(&later.0)
     }
 
-    /// Whether the versions of files in the file system that holds `path` can
-    /// be kept for a later run. They can't on a network drive, where another
-    /// computer may have changed a file that this one still has the old
-    /// metadata of, nor where that isn't known.
+    /// Whether versions of files in the file system that holds `path` can be
+    /// kept for a later run: every change by a program that opens a file later
+    /// must give it another version. Each platform's module says where that is
+    /// so.
+    #[cfg_attr(
+        windows,
+        expect(clippy::missing_const_for_fn, reason = "it can't be const on other platforms")
+    )]
     pub fn can_be_kept(path: &AbsolutePath) -> bool {
         platform::can_be_kept(path)
+    }
+
+    /// Whether some program may still write to `file`, which is open for
+    /// reading, without another version showing it: one that has it open for
+    /// writing, or in a memory map.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::missing_const_for_fn, reason = "it can't be const on Linux")
+    )]
+    pub fn may_have_writer(file: &File) -> bool {
+        platform::may_have_writer(file)
     }
 }
 
