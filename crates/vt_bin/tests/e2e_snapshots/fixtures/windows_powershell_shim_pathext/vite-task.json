@@ -4,6 +4,10 @@
     "probe": {
       "command": "probe-cli",
       "cache": { "input": [] }
+    },
+    "probe-powershell": {
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File node_modules/.bin/probe-cli.ps1",
+      "cache": { "input": [] }
     }
   }
 }

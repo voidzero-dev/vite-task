@@ -7,6 +7,10 @@
     "listed": {
       "command": "tool input.txt",
       "cache": { "input": ["input.txt"] }
+    },
+    "wait": {
+      "command": "waiter",
+      "cache": true
     }
   }
 }

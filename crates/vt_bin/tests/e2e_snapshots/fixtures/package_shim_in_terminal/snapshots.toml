@@ -112,3 +112,19 @@ steps = [
     "listed",
   ], comment = "cache hit without a terminal" },
 ]
+
+[[e2e]]
+name = "ctrl_c_ends_cached_shim"
+comment = """
+On Windows, Ctrl+C makes `cmd.exe` ask "Terminate batch job (Y/N)?" while it runs a `.cmd` shim. A cached task's stdin is null, so the question doesn't keep the run from ending.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "wait",
+  ], interactions = [
+    { "expect-milestone" = "ready" },
+    { "write-key" = "ctrl-c" },
+  ] },
+]
