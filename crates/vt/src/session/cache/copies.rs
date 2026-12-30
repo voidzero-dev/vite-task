@@ -6,11 +6,15 @@
 //! another one may have just emptied a file, and nothing shows that it isn't
 //! what the task wrote. So only the last copy that runs has its result stored.
 //! Until then, copies that aren't running yet wait, and then hit its entry.
+//!
+//! Copies that hit restore the same files. A lookup that checks these files
+//! meanwhile could find one missing, so it doesn't run at the same time as a
+//! restore of the same task. Other tasks don't wait for each other here.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustc_hash::FxHashMap;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
 /// The tasks that are running, or whose result is being stored, by encoded
@@ -20,6 +24,8 @@ pub struct Copies {
     tasks: Mutex<FxHashMap<Vec<u8>, State>>,
     /// Notified when a copy ends.
     ended: Notify,
+    /// The lock of each task's lookups and restores, by encoded cache key.
+    restores: Mutex<FxHashMap<Vec<u8>, Arc<RwLock<()>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -49,11 +55,35 @@ impl Copies {
 pub struct TaskCopies {
     copies: Arc<Copies>,
     cache_key: Vec<u8>,
+    /// Held for reading by lookups, and for writing by restores.
+    restore: Arc<RwLock<()>>,
 }
 
 impl TaskCopies {
-    pub const fn new(copies: Arc<Copies>, cache_key: Vec<u8>) -> Self {
-        Self { copies, cache_key }
+    pub fn new(copies: Arc<Copies>, cache_key: Vec<u8>) -> Self {
+        let mut restores = copies.restores.lock().unwrap_or_else(PoisonError::into_inner);
+        let restore = Arc::clone(restores.entry(cache_key.clone()).or_default());
+        drop(restores);
+        Self { copies, cache_key, restore }
+    }
+
+    /// Waits until no copy restores its outputs. None does as long as the guard
+    /// is held. Returns `None` if `cancel_token` is cancelled first.
+    pub async fn start_lookup(
+        &self,
+        cancel_token: &CancellationToken,
+    ) -> Option<OwnedRwLockReadGuard<()>> {
+        cancel_token.run_until_cancelled(Arc::clone(&self.restore).read_owned()).await
+    }
+
+    /// Waits until no copy looks for its entry or restores its outputs. None
+    /// does as long as the guard is held. Returns `None` if `cancel_token` is
+    /// cancelled first.
+    pub async fn start_restore(
+        &self,
+        cancel_token: &CancellationToken,
+    ) -> Option<OwnedRwLockWriteGuard<()>> {
+        cancel_token.run_until_cancelled(Arc::clone(&self.restore).write_owned()).await
     }
 
     /// If another copy succeeded and its result isn't stored yet, waits until
@@ -104,7 +134,7 @@ impl RunningCopy {
 
 impl Drop for RunningCopy {
     fn drop(&mut self) {
-        let TaskCopies { copies, cache_key } = &self.0;
+        let TaskCopies { copies, cache_key, .. } = &self.0;
         let mut tasks = copies.lock();
         if let Some(state) = tasks.get_mut(cache_key) {
             state.running -= 1;
@@ -126,7 +156,7 @@ pub struct StoringCopy(TaskCopies);
 
 impl Drop for StoringCopy {
     fn drop(&mut self) {
-        let TaskCopies { copies, cache_key } = &self.0;
+        let TaskCopies { copies, cache_key, .. } = &self.0;
         // No copy starts while a result is stored.
         copies.lock().remove(cache_key);
         copies.ended.notify_waiters();
@@ -168,6 +198,32 @@ mod tests {
         drop(storing);
         assert!(later.await);
         assert!(copies.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_copies_of_a_task_wait_for_its_restore() {
+        let copies = Arc::default();
+        let token = CancellationToken::new();
+        let (a, other_a, b) = (task(&copies, b"a"), task(&copies, b"a"), task(&copies, b"b"));
+
+        // Copies can look at the same time.
+        let lookups = (a.start_lookup(&token).await, other_a.start_lookup(&token).await);
+        let mut restore = Box::pin(a.start_restore(&token));
+        assert!(poll!(&mut restore).is_pending());
+        drop(lookups);
+        let restoring = restore.await;
+        assert!(restoring.is_some());
+
+        let mut lookup = Box::pin(other_a.start_lookup(&token));
+        assert!(poll!(&mut lookup).is_pending());
+        assert!(b.start_lookup(&token).now_or_never().is_some());
+        assert!(b.start_restore(&token).now_or_never().is_some());
+        drop(restoring);
+        assert!(lookup.await.is_some());
+
+        let _restoring = a.start_restore(&token).await;
+        token.cancel();
+        assert!(other_a.start_lookup(&token).await.is_none());
     }
 
     #[tokio::test]

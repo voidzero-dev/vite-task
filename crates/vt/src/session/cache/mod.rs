@@ -138,8 +138,8 @@ pub struct ExecutionCache {
     /// While it's open, Windows can't delete a folder that holds it, such as
     /// `node_modules`, so tasks that don't use the cache must not open it.
     conn: OnceCell<Mutex<Connection>>,
-    /// Checks can read the workspace together, but not while a hit unpacks
-    /// files. Tar unlinks existing files before writing their replacements.
+    /// Outputs can be archived together, but not while a hit unpacks files. Tar
+    /// unlinks existing files before writing their replacements.
     workspace: Arc<RwLock<()>>,
     /// How many updates can still start. Each keeps a CPU busy, and takes
     /// memory to compress an archive.
@@ -550,20 +550,7 @@ impl ExecutionCache {
         cancel_token: &CancellationToken,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        // Wait before submitting so no rayon worker blocks on a writer.
-        // Release the guard when the work ends, before waiting for its turn.
-        let guard =
-            cancel_token.run_until_cancelled(Arc::clone(&self.workspace).read_owned()).await?;
-        run_off_thread(
-            &self.finish_order,
-            cancel_token,
-            move || {
-                let _guard = guard;
-                work()
-            },
-            rayon::spawn_fifo,
-        )
-        .await
+        run_off_thread(&self.finish_order, cancel_token, work, rayon::spawn_fifo).await
     }
 
     /// Run `update`, which reads the files of a task that just ran, as
@@ -1590,9 +1577,10 @@ mod tests {
             assert!(futures_util::poll!(update).is_pending());
         }
         drop(sender);
-        for update in updates {
-            assert_eq!(update.await, Some(true));
-        }
+        // Results arrive in the order in which the updates finish, whichever
+        // that is, so wait for all of them together.
+        let finished = futures_util::future::join_all(updates).await;
+        assert!(finished.iter().all(|update| *update == Some(true)));
         assert_eq!(cache.updates.available_permits(), limit);
         assert!(cache.workspace.try_write().is_ok());
         assert_eq!(cache.run_update(&token, || ()).await, None);
@@ -1729,67 +1717,6 @@ mod tests {
         let mode: Box<str> = memory.query_one("PRAGMA journal_mode", (), |r| r.get(0)).unwrap();
         let sync = memory.query_one("PRAGMA synchronous", (), |r| r.get(0)).unwrap();
         assert_eq!((&*mode, sync), ("memory", 2)); // 2 = FULL
-    }
-
-    #[tokio::test]
-    async fn restore_waits_for_an_input_check_even_if_its_caller_is_cancelled() {
-        let (_tmp, root) = temp_dir();
-        let cache = ExecutionCache::load_from_path(&root).unwrap();
-        let check_token = CancellationToken::new();
-        let restore_token = CancellationToken::new();
-        let (started, running) = oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let mut check = pin!(cache.run_off_thread(&check_token, move || {
-            started.send(()).unwrap();
-            let _ = wait.recv();
-        }));
-        assert!(futures_util::poll!(&mut check).is_pending());
-        running.await.unwrap();
-        // Other checks can still read. Only an unpack has to wait.
-        assert!(cache.workspace.try_read().is_ok());
-        let mut restore =
-            pin!(cache.begin_restore("out.tar.zst", CacheHitSource::Local, &restore_token));
-        assert!(futures_util::poll!(&mut restore).is_pending());
-        check_token.cancel();
-        assert!(check.await.is_none());
-        assert!(futures_util::poll!(&mut restore).is_pending());
-        release.send(()).unwrap();
-        assert!(restore.await.is_some());
-    }
-
-    #[tokio::test]
-    async fn input_check_sees_the_complete_restored_directory() {
-        use crate::session::execute::fingerprint::PathRead;
-
-        let (_tmp, root) = temp_dir();
-        let cache = ExecutionCache::load_from_path(&root.join("cache")).unwrap();
-        let token = CancellationToken::new();
-        let dir = root.join("dist");
-        std::fs::create_dir(&dir).unwrap();
-        let output = RelativePathBuf::new("dist/index.js").unwrap();
-        let file = root.join(&output);
-        std::fs::write(&file, b"built").unwrap();
-        let archive = cache.dir.join("out.tar.zst");
-        archive::create_output_archive(&root, &[output], &[], &archive).unwrap();
-        let listing = move || {
-            FingerprintReader::default()
-                .fingerprint_path(&Arc::from(dir.clone()), PathRead { read_dir_entries: true })
-                .unwrap()
-        };
-        let expected = listing();
-        let guard =
-            cache.begin_restore("out.tar.zst", CacheHitSource::Local, &token).await.unwrap();
-        // Pause between tar unlinking the old file and creating the replacement.
-        std::fs::remove_file(&file).unwrap();
-        assert_ne!(listing(), expected);
-        let mut check = pin!(cache.run_off_thread(&token, listing.clone()));
-        assert!(futures_util::poll!(&mut check).is_pending());
-        archive::extract_output_archive(&root, &archive).unwrap();
-        drop(guard);
-        assert_eq!(check.await.unwrap(), expected);
-        // A real deletion after restoration must still invalidate the listing.
-        std::fs::remove_file(&file).unwrap();
-        assert_ne!(cache.run_off_thread(&token, listing).await.unwrap(), expected);
     }
 
     #[tokio::test]

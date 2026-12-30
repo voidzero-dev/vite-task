@@ -478,7 +478,17 @@ async fn run(
     //    cancelled meanwhile, neither start the process nor restore outputs.
     //    If other copies of the task ran at the same time, this waits for their
     //    entry, before the lookup or after a miss, which is then out of date.
+    let copies = cache_metadata
+        .map(|metadata| cache.copies(metadata))
+        .transpose()
+        .map_err(cache_lookup_failed)?;
     let lookup = async || {
+        let _no_restore = match &copies {
+            Some(copies) => {
+                Some(copies.start_lookup(&stop_token).await.ok_or(SpawnReport::Cancelled)?)
+            }
+            None => None,
+        };
         lookup_cache(
             cache_metadata.map(Arc::as_ref),
             cache,
@@ -490,10 +500,6 @@ async fn run(
         )
         .await
     };
-    let copies = cache_metadata
-        .map(|metadata| cache.copies(metadata))
-        .transpose()
-        .map_err(cache_lookup_failed)?;
     if let Some(copies) = &copies {
         copies.wait(&stop_token).await;
     }
@@ -514,6 +520,13 @@ async fn run(
         CacheLookup::Hit { hit, metadata } => {
             // Wait before start() so a cancelled task never reports a hit.
             // A dry run or a hit without outputs doesn't touch the workspace.
+            // The copies' lock comes first, so that a task that waits for it
+            // doesn't keep others from the workspace. If the run is cancelled, the
+            // second wait returns too, and cleans up.
+            let _no_lookup = match (run_kind, &hit.value.output_archive, &copies) {
+                (RunKind::Real, Some(_), Some(copies)) => copies.start_restore(&stop_token).await,
+                _ => None,
+            };
             let restore = match (run_kind, &hit.value.output_archive) {
                 (RunKind::Real, Some(name)) => Some(
                     cache
