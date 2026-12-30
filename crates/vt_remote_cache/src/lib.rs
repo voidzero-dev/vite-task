@@ -47,8 +47,11 @@ pub const BLOCKED_HEADER_NAMES: &[&str] = &[
     "proxy-authorization",
 ];
 
-/// Time allowed to establish a connection, including the TLS handshake.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time allowed to establish a connection, including the DNS lookup and the TLS
+/// handshake. Systems send a lost SYN again after about 1, 3, and 7 seconds, so
+/// this leaves time for the last of them. It's below [`FETCH_TIMEOUT`], so a
+/// fetch that can't connect fails with [`Error::is_connect`].
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(9);
 
 /// Time allowed for each read of a response. Until the response headers
 /// arrive, it also bounds sending the request.
@@ -143,6 +146,13 @@ pub enum RetryHint {
 }
 
 impl Error {
+    /// Whether no connection could be established, for example because it was
+    /// refused or timed out.
+    #[must_use]
+    pub fn is_connect(&self) -> bool {
+        matches!(self, Self::Network(err) if err.is_connect())
+    }
+
     /// Classify this failure for a caller's retry, rate-limit, and
     /// circuit-breaker policy.
     #[must_use]
