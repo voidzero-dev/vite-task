@@ -197,6 +197,24 @@ steps = [
     "--summary",
     "vt",
     "run",
+    "restore3",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "restore1..restore3 are stored with an output archive, as blobs 1 to 3 in any order." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--summary",
+    "vt",
+    "run",
     "no-archive",
   ], envs = [
     [
@@ -207,7 +225,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "restore1..restore4 are stored with an output archive, and no-archive without one." },
+  ], comment = "A second run stores restore4, so its blob, which is never requested, is number 4. no-archive is stored without one." },
   [
     "vt",
     "cache",

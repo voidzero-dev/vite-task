@@ -7,9 +7,9 @@ Three consecutive exhausted downloads open their circuit breaker although every 
 ```
 ```
 
-## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions --summary vt run no-archive`
+## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions --summary vt run restore3`
 
-restore1..restore4 are stored with an output archive, and no-archive without one.
+restore1..restore3 are stored with an output archive, as blobs 1 to 3 in any order.
 
 ```
 $ vtt write-file dist/1.txt restore1
@@ -18,15 +18,32 @@ $ vtt write-file dist/2.txt restore2
 
 $ vtt write-file dist/3.txt restore3
 
+---
+vt run: 0/3 cache hit (0%), 3/3 successful. (Run `vt run --last-details` for full details)
+[remote-cache] POST /fetch 404 x3
+[remote-cache] POST /store 200 x3
+```
+
+## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions --summary vt run no-archive`
+
+A second run stores restore4, so its blob, which is never requested, is number 4. no-archive is stored without one.
+
+```
+$ vtt write-file dist/1.txt restore1 ◉ cache hit, replaying
+
+$ vtt write-file dist/2.txt restore2 ◉ cache hit, replaying
+
+$ vtt write-file dist/3.txt restore3 ◉ cache hit, replaying
+
 $ vtt write-file dist/4.txt restore4
 
 $ vtt print no-archive
 no-archive
 
 ---
-vt run: 0/5 cache hit (0%), 5/5 successful. (Run `vt run --last-details` for full details)
-[remote-cache] POST /fetch 404 x5
-[remote-cache] POST /store 200 x5
+vt run: 3/5 cache hit (60%), 5/5 successful. (Run `vt run --last-details` for full details)
+[remote-cache] POST /fetch 404 x2
+[remote-cache] POST /store 200 x2
 ```
 
 ## `vt cache clean`
