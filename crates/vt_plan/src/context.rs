@@ -11,7 +11,8 @@ use vt_path::AbsolutePath;
 use vt_str::Str;
 
 use crate::{
-    PlanRequestParser, path_env::prepend_path_env, remote_cache::ResolvedRemoteCacheConfig,
+    PlanRequestParser, envs::EnvGlobSets, path_env::prepend_path_env,
+    remote_cache::ResolvedRemoteCacheConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +58,9 @@ pub struct PlanContext<'a, 'l> {
 
     /// The session's glob resolver, shared with task graph loading and every nested context.
     glob_resolver: Rc<GlobResolver>,
+
+    /// Compiles env patterns once for all the commands planned.
+    env_glob_sets: Rc<EnvGlobSets>,
 
     /// Final resolved global cache config, combining the graph's config with any CLI override.
     resolved_global_cache: ResolvedGlobalCacheConfig,
@@ -104,6 +108,7 @@ impl<'a, 'l> PlanContext<'a, 'l> {
             task_call_stack: Vec::new(),
             indexed_task_graph,
             glob_resolver,
+            env_glob_sets: Rc::default(),
             extra_args: Arc::default(),
             resolved_global_cache,
             resolved_remote_cache: None,
@@ -134,6 +139,10 @@ impl<'a, 'l> PlanContext<'a, 'l> {
 
     pub fn glob_resolver(&self) -> &GlobResolver {
         &self.glob_resolver
+    }
+
+    pub fn env_glob_sets(&self) -> &EnvGlobSets {
+        &self.env_glob_sets
     }
 
     /// Push a new frame onto the task call stack.
@@ -212,6 +221,7 @@ impl<'a, 'l> PlanContext<'a, 'l> {
             task_call_stack: self.task_call_stack.clone(),
             indexed_task_graph: self.indexed_task_graph,
             glob_resolver: Rc::clone(&self.glob_resolver),
+            env_glob_sets: Rc::clone(&self.env_glob_sets),
             extra_args: Arc::clone(&self.extra_args),
             resolved_global_cache: self.resolved_global_cache.clone(),
             resolved_remote_cache: self.resolved_remote_cache.clone(),
