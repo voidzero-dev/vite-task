@@ -33,6 +33,9 @@ const OUTAGE_COOLDOWN: Duration = Duration::from_secs(30);
 /// How long the server can be silent during a download before it's probed.
 const SILENCE: Duration = Duration::from_secs(10);
 
+/// Pause between the probes of a server that was given up.
+const PROBE_PAUSE: Duration = Duration::from_secs(1);
+
 /// Mutually exclusive disposition of an attempt's error for retry, `429`
 /// cooldown, and circuit-breaker handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +143,8 @@ pub(super) struct RetryConfig {
     /// How long the server can be silent during a download before it's asked
     /// for something else, to find out if it still answers.
     pub silence: Duration,
+    /// How long to wait before a server that was given up is probed again.
+    pub probe_pause: Duration,
 }
 
 impl RetryConfig {
@@ -149,6 +154,7 @@ impl RetryConfig {
         outage_threshold: OUTAGE_FAILURE_THRESHOLD,
         outage_cooldown: OUTAGE_COOLDOWN,
         silence: SILENCE,
+        probe_pause: PROBE_PAUSE,
     };
     /// Zero-delay retry configuration with production attempt counts and
     /// circuit-breaker thresholds, for deterministic tests without backoff

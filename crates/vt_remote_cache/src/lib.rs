@@ -388,8 +388,8 @@ impl Client {
         })
     }
 
-    /// How long ago the server last answered a fetch or a download, with any
-    /// status, or sent a part of a blob. If it never did, how long ago this
+    /// How long ago the server last answered a request, with any status, or
+    /// sent a part of a blob. If it never did, how long ago this
     /// client was created.
     #[must_use]
     pub fn silent_for(&self) -> Duration {
@@ -516,6 +516,7 @@ impl Client {
             .await
             .map_err(network_error)?;
         log_response(&response, start);
+        self.heard.now();
         // The response's blob ID isn't needed. Read the body anyway, so the
         // connection can be reused.
         check_status(response).await?.bytes().await.map_err(network_error)?;

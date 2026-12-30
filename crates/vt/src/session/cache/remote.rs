@@ -295,9 +295,9 @@ struct RemoteEndpoint {
     prefetches: Prefetches,
     /// Held by the download that probes the server while it's silent.
     probe: tokio::sync::Mutex<()>,
-    /// Until when nothing is read from the server because it stopped answering
-    /// altogether (see [`RemoteClients::download_unless_silent`]).
-    silent_until: Mutex<Option<Instant>>,
+    /// The server is given up as long as nothing has arrived from it since then
+    /// (see [`RemoteClients::download_unless_silent`]).
+    given_up: Mutex<Option<Instant>>,
     retry: RetryConfig,
 }
 
@@ -320,25 +320,27 @@ impl RemoteEndpoint {
             store_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
             prefetches: Prefetches::new(window),
             probe: tokio::sync::Mutex::default(),
-            silent_until: Mutex::default(),
+            given_up: Mutex::default(),
             retry,
         })
     }
 
+    fn heard_since(&self, instant: Instant) -> bool {
+        // `silent_for` is read last, so an earlier arrival never counts.
+        let elapsed = instant.elapsed();
+        self.client.silent_for() < elapsed
+    }
+
+    /// Whether the server is given up.
     fn is_silent(&self) -> bool {
-        let until = *self.silent_until.lock().unwrap_or_else(PoisonError::into_inner);
-        until.is_some_and(|until| Instant::now() < until)
+        let given_up = *self.given_up.lock().unwrap_or_else(PoisonError::into_inner);
+        given_up.is_some_and(|given_up| !self.heard_since(given_up))
     }
 
     /// Wait until the server stops answering, during a download that starts
     /// now, as [`RemoteClients::download_unless_silent`] describes. The keys are
     /// those of the fetch that probes it.
-    async fn wait_for_silence(
-        &self,
-        key: &[u8],
-        secondary_key: &[u8],
-        cancel_token: &CancellationToken,
-    ) {
+    async fn wait_for_silence(self: &Arc<Self>, key: &[u8], secondary_key: &[u8]) {
         let start = Instant::now();
         let silent_for = || self.client.silent_for().min(start.elapsed());
         let silence = self.retry.silence;
@@ -352,18 +354,29 @@ impl RemoteEndpoint {
             if silent_for() < silence {
                 continue;
             }
-            let policy = self.retry.read.first_only();
-            if self.fetch(key, secondary_key, policy, cancel_token).await.is_ok() {
-                continue;
+            // Any answer ends the silence, whatever it says.
+            let asked = Instant::now();
+            let _ = self.client.fetch(key, secondary_key).await;
+            if !self.heard_since(asked) {
+                retry::sleep((silence * 2).saturating_sub(silent_for())).await;
             }
-            retry::sleep((silence * 2).saturating_sub(silent_for())).await;
-            if silent_for() >= silence * 2 {
+            if !self.heard_since(asked) {
                 tracing::debug!(silent_for = ?silent_for(), "the remote cache stopped answering");
-                *self.silent_until.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(Instant::now() + self.retry.outage_cooldown);
+                *self.given_up.lock().unwrap_or_else(PoisonError::into_inner) = Some(asked);
+                tokio::spawn(Arc::clone(self).probe_while_silent(key.into(), secondary_key.into()));
                 return;
             }
         }
+    }
+
+    /// Ask a server that was given up for an entry until it answers, so that
+    /// tasks use it again then. They don't wait for this.
+    async fn probe_while_silent(self: Arc<Self>, key: Box<[u8]>, secondary_key: Box<[u8]>) {
+        while self.is_silent() {
+            retry::sleep(self.retry.probe_pause).await;
+            let _ = self.client.fetch(&key, &secondary_key).await;
+        }
+        tracing::debug!("the remote cache answers again");
     }
 
     async fn fetch(
@@ -583,8 +596,8 @@ impl RemoteClients {
     /// may just be slow to send it. So when the server has sent nothing at all
     /// for [`RetryConfig::silence`], the entry is fetched again to find out. If
     /// that isn't answered either and the silence is twice as long by then, as
-    /// long as it takes a fetch to fail, tasks stop reading from the server for
-    /// the outage cooldown.
+    /// long as it takes a fetch to fail, tasks stop reading from the server
+    /// until it answers again.
     pub(super) async fn download_unless_silent(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
@@ -607,7 +620,7 @@ impl RemoteClients {
         tokio::select! {
             biased;
             result = &mut download => return result,
-            () = endpoint.wait_for_silence(&key, &secondary_key, cancel_token) => {}
+            () = endpoint.wait_for_silence(&key, &secondary_key) => {}
         }
         give_up.cancel();
         match download.await {
@@ -2253,6 +2266,7 @@ mod tests {
             });
             let clients = RemoteClients::with_retry(RetryConfig {
                 silence: Duration::from_millis(1),
+                probe_pause: Duration::ZERO,
                 ..NO_RETRY
             });
             let key = cache_key(ResolvedGlobConfig::default_auto());
@@ -2282,6 +2296,114 @@ mod tests {
                 assert!(matches!(fetched, Err(ReadError::Unavailable)), "{fetched:?}");
             }
         }
+    }
+
+    /// Another download gave the server up, but this one gets data again.
+    #[tokio::test]
+    async fn a_download_that_gets_data_is_not_given_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        std::thread::spawn(move || {
+            let (mut download, _) = listener.accept().unwrap();
+            assert_ne!(download.read(&mut [0; 4096]).unwrap(), 0);
+            let archive = build_valid_archive();
+            let head = vt_str::format!(
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                archive.len()
+            );
+            let (first, rest) = archive.split_at(10);
+            download.write_all(&[head.as_bytes(), first].concat()).unwrap();
+            // The second probe shows that the download goes on after the first.
+            for _ in 0..2 {
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+            }
+            download.write_all(rest).unwrap();
+            loop {
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+            }
+        });
+        let clients = RemoteClients::with_retry(RetryConfig {
+            silence: Duration::from_millis(1),
+            probe_pause: Duration::ZERO,
+            ..NO_RETRY
+        });
+        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let cancel_token = CancellationToken::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+        let endpoint = clients.endpoint(&remote_config).unwrap();
+        let start = Instant::now();
+
+        let (downloaded, ()) = tokio::join!(
+            clients.download_unless_silent(
+                &remote_config,
+                "1",
+                &key,
+                &execution_key,
+                &cache_dir,
+                &cancel_token,
+            ),
+            async {
+                while !endpoint.heard_since(start) {
+                    tokio::task::yield_now().await;
+                }
+                *endpoint.given_up.lock().unwrap() = Some(start);
+            }
+        );
+        downloaded.unwrap();
+    }
+
+    /// Once a server that was given up answers again, tasks use it again.
+    #[tokio::test]
+    async fn a_server_that_answers_again_is_used_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let recovered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_recovered = Arc::clone(&recovered);
+        std::thread::spawn(move || {
+            let (_download, _) = listener.accept().unwrap();
+            while !server_recovered.load(Ordering::SeqCst) {
+                drop(listener.accept().unwrap());
+            }
+            loop {
+                serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+            }
+        });
+        let clients = RemoteClients::with_retry(RetryConfig {
+            silence: Duration::from_millis(1),
+            probe_pause: Duration::ZERO,
+            ..NO_RETRY
+        });
+        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let cancel_token = CancellationToken::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+
+        let error = clients
+            .download_unless_silent(
+                &remote_config,
+                "1",
+                &key,
+                &execution_key,
+                &cache_dir,
+                &cancel_token,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReadError::Unavailable), "{error:?}");
+        recovered.store(true, Ordering::SeqCst);
+        let endpoint = clients.endpoint(&remote_config).unwrap();
+        // No task asks for anything meanwhile.
+        while endpoint.is_silent() {
+            tokio::task::yield_now().await;
+        }
+        // Each fetch from here on is answered.
+        let fetched = clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await;
+        assert_eq!(fetched.unwrap(), None);
     }
 
     #[tokio::test]
