@@ -88,8 +88,8 @@ pub struct Turns {
 
 struct Waiting {
     permit: oneshot::Sender<OwnedSemaphorePermit>,
-    /// Until when it lets others ask a remote cache first.
-    patience_ends: Instant,
+    /// Until when it lets others start to ask a remote cache first.
+    lets_ask_until: Instant,
 }
 
 /// What a task is about to do in its turn that can take long.
@@ -117,7 +117,7 @@ impl Turns {
         let now = Instant::now();
         let mut waiting = self.waiting.borrow_mut();
         waiting.retain(|task| !task.permit.is_closed());
-        let goes_first = |task: &Waiting| step == LongStep::Run || task.patience_ends <= now;
+        let goes_first = |task: &Waiting| step == LongStep::Run || task.lets_ask_until <= now;
         waiting.iter().position(goes_first).and_then(|next| waiting.remove(next))
     }
 
@@ -170,12 +170,16 @@ impl<'a> Turn<'a> {
 
     /// Give up the turn until other tasks may have restored files. Those that are
     /// ready get their turn, and lookups that have started finish, with the
-    /// restores that follow. This ends early when another task lets this one go
-    /// first (see [`Self::let_waiting_go_first`]), and right away once the graph
-    /// has stopped. `patience` is how long others can ask a remote cache first.
-    pub async fn give_up(&self, patience: Duration) {
+    /// restores that follow. If another task lets this one go first (see
+    /// [`Self::let_waiting_go_first`]), it doesn't wait for those that are ready.
+    /// This ends right away once the graph has stopped.
+    ///
+    /// `patience` is how long it waits for others that ask a remote cache. Those
+    /// that haven't started to can do so first only if `lets_ask`: with a slow
+    /// remote cache, they can take up all turns for much longer than that.
+    pub async fn give_up(&self, patience: Duration, lets_ask: bool) {
         self.has_waited.set(true);
-        self.wait(patience, || drop(self.permit.take())).await;
+        self.wait(patience, lets_ask, || drop(self.permit.take())).await;
     }
 
     /// Before `step`, give the turn to the task that waits the longest, if one
@@ -195,18 +199,20 @@ impl<'a> Turn<'a> {
                 let _ = next.permit.send(permit);
             }
         };
-        self.wait(Duration::ZERO, hand_over).await;
+        self.wait(Duration::ZERO, false, hand_over).await;
         true
     }
 
     /// Wait for another turn after `give_away` gave this one away.
-    async fn wait(&self, patience: Duration, give_away: impl FnOnce()) {
-        let patience_ends = Instant::now() + patience;
+    async fn wait(&self, patience: Duration, lets_ask: bool, give_away: impl FnOnce()) {
+        let now = Instant::now();
+        let patience_ends = now + patience;
+        let lets_ask_until = if lets_ask { patience_ends } else { now };
         let (sender, handed_over) = oneshot::channel();
         // Copies that wait for this one have turns that this one may wait for.
         let copies = self.copy_guard.take().map(|guard| Arc::clone(OwnedMutexGuard::mutex(&guard)));
         give_away();
-        self.turns.waiting.borrow_mut().push_back(Waiting { permit: sender, patience_ends });
+        self.turns.waiting.borrow_mut().push_back(Waiting { permit: sender, lets_ask_until });
         let queued = async {
             self.lookups.wait_for_started(patience_ends).await;
             // The semaphore is fair, so this waits behind the tasks that are ready.
@@ -218,7 +224,11 @@ impl<'a> Turn<'a> {
             permit
         };
         self.permit.set(tokio::select! {
-            Ok(permit) = handed_over => Some(permit),
+            Ok(permit) = handed_over => {
+                // Others can still be restoring files, but now it has its turn.
+                self.lookups.wait_for_started(patience_ends).await;
+                Some(permit)
+            }
             permit = queued => permit,
         });
         if let Some(copies) = copies {
@@ -245,7 +255,7 @@ mod tests {
         let (first, second, third) =
             (start(&turns, &lookups), start(&turns, &lookups), start(&turns, &lookups));
         let started = [second.start_lookup(), third.start_lookup()];
-        let mut given_up = pin!(first.give_up(Duration::ZERO));
+        let mut given_up = pin!(first.give_up(Duration::ZERO, false));
         for lookup in started {
             assert!(given_up.as_mut().now_or_never().is_none());
             drop(lookup);
@@ -273,7 +283,7 @@ mod tests {
         let mut ready = pin!(turns.start(&lookups));
         assert!(ready.as_mut().now_or_never().is_none());
 
-        let mut given_up = pin!(first.give_up(Duration::ZERO));
+        let mut given_up = pin!(first.give_up(Duration::ZERO, false));
         assert!(given_up.as_mut().now_or_never().is_none());
         let ready = ready.now_or_never().unwrap().unwrap();
         assert!(given_up.as_mut().now_or_never().is_none());
@@ -290,7 +300,7 @@ mod tests {
         let mut ready = pin!(turns.start(&lookups));
         assert!(ready.as_mut().now_or_never().is_none());
 
-        let mut given_up = pin!(first.give_up(Duration::ZERO));
+        let mut given_up = pin!(first.give_up(Duration::ZERO, false));
         assert!(given_up.as_mut().now_or_never().is_none());
         let ready = ready.now_or_never().unwrap().unwrap();
         let lookup = ready.start_lookup();
@@ -311,7 +321,7 @@ mod tests {
         let mut third = pin!(turns.start(&lookups));
         assert!(second.as_mut().now_or_never().is_none());
         assert!(third.as_mut().now_or_never().is_none());
-        let mut given_up = pin!(first.give_up(Duration::ZERO));
+        let mut given_up = pin!(first.give_up(Duration::ZERO, false));
         assert!(given_up.as_mut().now_or_never().is_none());
 
         let second = second.now_or_never().unwrap().unwrap();
@@ -335,7 +345,7 @@ mod tests {
     fn runs_at_once_if_none_waits() {
         let (turns, lookups) = (Turns::new(1), Lookups::default());
         let first = start(&turns, &lookups);
-        first.give_up(Duration::ZERO).now_or_never().unwrap();
+        first.give_up(Duration::ZERO, false).now_or_never().unwrap();
         drop(first);
         let second = start(&turns, &lookups);
         assert_eq!(second.let_waiting_go_first(LongStep::Run).now_or_never(), Some(false));
@@ -352,7 +362,7 @@ mod tests {
         assert!(third.as_mut().now_or_never().is_none());
         let asking = second.start_remote_lookup();
 
-        let mut patient = pin!(first.give_up(Duration::from_secs(3600)));
+        let mut patient = pin!(first.give_up(Duration::from_secs(3600), true));
         assert!(patient.as_mut().now_or_never().is_none());
         let third = third.now_or_never().unwrap().unwrap();
         let asks = third.let_waiting_go_first(LongStep::AskRemote);
@@ -363,7 +373,26 @@ mod tests {
         assert!(patient.now_or_never().is_some());
 
         let _asking = second.start_remote_lookup();
-        first.give_up(Duration::from_millis(1)).await;
+        first.give_up(Duration::from_millis(1), true).await;
+    }
+
+    /// Getting a turn early is no reason to run while others restore files.
+    #[tokio::test]
+    #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
+    async fn waits_for_remote_lookups_in_a_turn_it_was_given() {
+        let (turns, lookups) = (Turns::new(2), Lookups::default());
+        let (first, second) = (start(&turns, &lookups), start(&turns, &lookups));
+        let mut third = pin!(turns.start(&lookups));
+        assert!(third.as_mut().now_or_never().is_none());
+        let asking = second.start_remote_lookup();
+        let mut given_up = pin!(first.give_up(Duration::from_secs(3600), false));
+        assert!(given_up.as_mut().now_or_never().is_none());
+
+        let third = third.now_or_never().unwrap().unwrap();
+        assert!(third.let_waiting_go_first(LongStep::AskRemote).now_or_never().is_none());
+        assert!(given_up.as_mut().now_or_never().is_none());
+        drop(asking);
+        assert!(given_up.now_or_never().is_some());
     }
 
     #[test]
@@ -372,11 +401,11 @@ mod tests {
         let (turns, lookups) = (Turns::new(2), Lookups::default());
         let (first, second) = (start(&turns, &lookups), start(&turns, &lookups));
         let _asking = second.start_remote_lookup();
-        assert!(first.give_up(Duration::ZERO).now_or_never().is_some());
+        assert!(first.give_up(Duration::ZERO, false).now_or_never().is_some());
 
         let mut third = pin!(turns.start(&lookups));
         assert!(third.as_mut().now_or_never().is_none());
-        let mut given_up = pin!(first.give_up(Duration::ZERO));
+        let mut given_up = pin!(first.give_up(Duration::ZERO, false));
         assert!(given_up.as_mut().now_or_never().is_none());
         let third = third.now_or_never().unwrap().unwrap();
         assert!(third.let_waiting_go_first(LongStep::AskRemote).now_or_never().is_none());
@@ -388,7 +417,7 @@ mod tests {
         let (turns, lookups) = (Turns::new(1), Lookups::default());
         let first = start(&turns, &lookups);
         turns.stop();
-        assert!(first.give_up(Duration::ZERO).now_or_never().is_some());
+        assert!(first.give_up(Duration::ZERO, false).now_or_never().is_some());
         drop(first);
     }
 }

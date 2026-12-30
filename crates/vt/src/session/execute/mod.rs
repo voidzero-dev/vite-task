@@ -499,7 +499,8 @@ async fn run(
         lookup = check_cache(CacheSources::Local).await?;
         if lookup.missing_files().is_some() {
             drop(started_lookup);
-            turn.give_up(Duration::ZERO).await;
+            // Others may be restoring the files from the remote cache already.
+            turn.give_up(lookup.cached_run_duration(), false).await;
             started_lookup = Some(turn.start_lookup());
             lookup = check_cache(CacheSources::Local).await?;
         }
@@ -514,7 +515,7 @@ async fn run(
                 && !turn.has_waited()
             {
                 drop(started_lookup);
-                turn.give_up(lookup.cached_run_duration()).await;
+                turn.give_up(lookup.cached_run_duration(), true).await;
                 started_lookup = Some(turn.start_lookup());
                 // With a file still missing, the remote cache would answer as
                 // before, and asking it can be slow. The local lookup hashes the
