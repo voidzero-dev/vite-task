@@ -722,7 +722,7 @@ impl ExecutionCache {
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
-            fingerprint_reader: Arc::default(),
+            fingerprint_reader: Arc::new(FingerprintReader::new(path.to_absolute_path_buf())),
         })
     }
 

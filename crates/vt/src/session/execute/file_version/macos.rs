@@ -39,10 +39,10 @@ pub(super) enum Version {
 }
 
 impl Version {
-    pub(super) fn is_older_than(&self, time: SystemTime) -> bool {
+    pub(super) fn changed(&self) -> Option<SystemTime> {
         match self {
-            Self::Generation { changed, .. } => unix::is_before(*changed, time),
-            Self::Times(version) => version.is_older_than(time),
+            Self::Generation { changed, .. } => unix::to_time(*changed),
+            Self::Times(version) => version.changed(),
         }
     }
 }

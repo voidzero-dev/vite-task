@@ -45,11 +45,11 @@ pub(super) struct Version {
 }
 
 impl Version {
-    /// Always `false`, since it isn't clear that every file system updates the
+    /// Always `None`, since it isn't clear that every file system updates the
     /// times of a folder as soon as its entries change.
-    #[expect(clippy::unused_self, reason = "other platforms compare the times")]
-    pub(super) const fn is_older_than(&self, _time: SystemTime) -> bool {
-        false
+    #[expect(clippy::unused_self, reason = "other platforms tell the time")]
+    pub(super) const fn changed(&self) -> Option<SystemTime> {
+        None
     }
 }
 

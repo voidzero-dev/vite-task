@@ -37,18 +37,15 @@ pub(super) struct Version {
 }
 
 impl Version {
-    pub(super) fn is_older_than(&self, time: SystemTime) -> bool {
-        is_before(self.changed, time)
+    pub(super) fn changed(&self) -> Option<SystemTime> {
+        to_time(self.changed)
     }
 }
 
-/// Whether `changed`, in seconds and nanoseconds, is before `time`.
-pub(super) fn is_before(changed: (i64, i64), time: SystemTime) -> bool {
-    let (Ok(seconds), Ok(nanoseconds)) = (u64::try_from(changed.0), u32::try_from(changed.1))
-    else {
-        return false;
-    };
-    time.duration_since(UNIX_EPOCH).is_ok_and(|time| Duration::new(seconds, nanoseconds) < time)
+/// The time that is `seconds` and `nanoseconds` after 1970.
+pub(super) fn to_time((seconds, nanoseconds): (i64, i64)) -> Option<SystemTime> {
+    let since_1970 = Duration::new(u64::try_from(seconds).ok()?, u32::try_from(nanoseconds).ok()?);
+    UNIX_EPOCH.checked_add(since_1970)
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {

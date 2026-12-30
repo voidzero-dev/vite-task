@@ -15,7 +15,7 @@ use std::{
 
 use dashmap::{DashMap, Entry};
 use rustc_hash::FxBuildHasher;
-use vt_path::AbsolutePath;
+use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
 use super::{
@@ -74,6 +74,11 @@ impl Default for FingerprintReader {
 }
 
 impl FingerprintReader {
+    /// A reader for a run with its task cache in `cache_dir`.
+    pub fn new(cache_dir: AbsolutePathBuf) -> Self {
+        Self { known_walks: KnownWalks::new(cache_dir), ..Self::default() }
+    }
+
     #[cfg(test)]
     pub(super) fn with_known_walks(known_walks: KnownWalks) -> Self {
         Self { known_walks, ..Self::default() }

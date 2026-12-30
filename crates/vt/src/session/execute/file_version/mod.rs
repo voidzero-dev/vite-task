@@ -43,9 +43,10 @@ impl FileVersion {
         platform::of_path(path).map(Self)
     }
 
-    /// Whether the file or folder is known to have changed last before `time`.
-    pub(super) fn is_older_than(&self, time: SystemTime) -> bool {
-        self.0.is_older_than(time)
+    /// When the file or folder last changed, or `None` if a later change might
+    /// not show in the version.
+    pub(super) fn changed(&self) -> Option<SystemTime> {
+        self.0.changed()
     }
 }
 
