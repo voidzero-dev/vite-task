@@ -1,0 +1,14 @@
+[[e2e]]
+name = "script_without_shebang"
+comment = """
+The task's command is an executable script without a `#!` line. The kernel's exec fails it with `ENOEXEC`, and `vt run` then runs it with `sh`, as shells do, whether the task inherits stdio or writes to pipes, as it does with `--log=labeled` or when it is cached.
+"""
+# Windows has no executable scripts without an extension, and musl's `execvp`
+# doesn't run them with `sh`.
+cfg = 'all(unix, not(target_env = "musl"))'
+steps = [
+  ["vt", "run", "uncached"],
+  ["vt", "run", "--log=labeled", "uncached"],
+  ["vt", "run", "cached"],
+  { argv = ["vt", "run", "cached"], comment = "cache hit" },
+]

@@ -78,7 +78,9 @@ wax = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+ctor = { workspace = true }
 fspy_ipc_str = { workspace = true, features = ["std"] }
+fspy_subprocess_test = { workspace = true }
 # `preserve_order` keeps the schema's properties in declaration order, as the document prints them.
 schemars = { workspace = true, features = ["preserve_order"] }
 tempfile = { workspace = true }
@@ -107,3 +109,6 @@ winapi = { workspace = true, features = [
 
 [lib]
 doctest = false
+
+[package.metadata.cargo-shear]
+ignored = ["ctor"]

@@ -1,0 +1,12 @@
+{
+  "tasks": {
+    "cached": {
+      "command": "./script one two",
+      "cache": { "input": ["script"], "output": [] }
+    },
+    "uncached": {
+      "command": "./script one two",
+      "cache": false
+    }
+  }
+}
