@@ -453,10 +453,6 @@ pub async fn execute_spawn(
 /// pure control flow and a value on either side is equally valid.
 #[expect(clippy::too_many_arguments, reason = "forwarded verbatim from `execute_spawn`")]
 #[expect(clippy::too_many_lines, reason = "the phases of one spawn, in order")]
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "a hit is displayed and restored under one guard"
-)]
 async fn run(
     reporter: &mut dyn LeafExecutionReporter,
     spawn_execution: &SpawnExecution,
@@ -505,7 +501,7 @@ async fn run(
     if let Some(copies) = &copies {
         copies.wait(&stop_token).await;
     }
-    let (lookup_result, no_lookup) = loop {
+    let (lookup_result, guards) = loop {
         let recorded = copies.as_ref().map(TaskCopies::recorded);
         let is_outdated = || copies.as_ref().map(TaskCopies::recorded) != recorded;
         let lookup_result = lookup().await?;
@@ -517,19 +513,28 @@ async fn run(
                 }
             }
             // A dry run or a hit without outputs doesn't touch the workspace.
-            CacheLookup::Hit { hit, .. }
-                if run_kind == RunKind::Real && hit.value.output_archive.is_some() =>
-            {
+            CacheLookup::Hit { hit, .. } if run_kind == RunKind::Real => {
+                let Some(archive_name) = &hit.value.output_archive else {
+                    break (lookup_result, None);
+                };
+                // The copies' lock comes first, so that a task that waits for it
+                // doesn't keep others from the workspace. If the run is cancelled,
+                // both waits return, and the second one cleans up.
                 let no_lookup = copies.start_restore(&stop_token).await;
-                // A remote hit has an archive of its own.
+                let restore = cache
+                    .begin_restore(archive_name.as_str(), hit.source, &stop_token)
+                    .await
+                    .ok_or(SpawnReport::Cancelled)?;
+                // The archive can't be deleted anymore, but may have been before.
+                // A remote hit has one of its own.
                 if hit.source == CacheHitSource::Remote || !is_outdated() {
-                    break (lookup_result, no_lookup);
+                    break (lookup_result, Some((no_lookup, restore)));
                 }
             }
             _ => break (lookup_result, None),
         }
     };
-    if stop_token.is_cancelled() {
+    if guards.is_none() && stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
     }
 
@@ -538,18 +543,7 @@ async fn run(
     //    to execute the command — or carry the globbed inputs into the run.
     let (stdio_config, spawn_cache_status, globbed_inputs) = match lookup_result {
         CacheLookup::Hit { hit, metadata } => {
-            // Wait before start() so a cancelled task never reports a hit.
-            // A dry run or a hit without outputs doesn't touch the workspace.
-            let _no_lookup = no_lookup;
-            let restore = match (run_kind, &hit.value.output_archive) {
-                (RunKind::Real, Some(name)) => Some(
-                    cache
-                        .begin_restore(name.as_str(), hit.source, &stop_token)
-                        .await
-                        .ok_or(SpawnReport::Cancelled)?,
-                ),
-                _ => None,
-            };
+            let (_no_lookup, restore) = guards.unzip();
             let mut stdio_config = reporter.start(&CacheStatus::Hit {
                 replayed_duration: hit.value.duration,
                 source: hit.source,
