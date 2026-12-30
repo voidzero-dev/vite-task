@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod display;
+mod output_versions;
 pub mod remote;
 mod validation;
 
@@ -1124,9 +1125,7 @@ impl ExecutionCache {
             && cache_value.output_archive.as_ref() != Some(&old_archive)
         {
             let old_archive_path = cache_dir.join(old_archive.as_str());
-            // Best-effort cleanup: a missing file (e.g. after a crash or manual
-            // cache clear) is fine, so we ignore the error.
-            let _ = std::fs::remove_file(old_archive_path.as_path());
+            output_versions::remove_archive(&old_archive_path);
         }
 
         self.upsert_cache_entry(cache_key, cache_value).await?;
@@ -1198,7 +1197,8 @@ impl ExecutionCache {
         self.uploads.wait(interrupt_token).await;
     }
 
-    /// Restore the output files of `hit` into `workspace_root`.
+    /// Restore the output files of `hit` into `workspace_root`, unless they're
+    /// all still there as last archived or restored.
     ///
     /// A remote hit is recorded locally once its outputs are restored. If
     /// they can't be, its downloaded archive is removed instead, so the next
@@ -1214,18 +1214,21 @@ impl ExecutionCache {
         let start = Instant::now();
         if let Some(archive_name) = &hit.value.output_archive {
             let archive_path = cache_dir.join(archive_name.as_str());
-            if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
+            if output_versions::are_untouched(workspace_root, &archive_path) {
+                tracing::debug!(elapsed = ?start.elapsed(), "the outputs are still in place");
+            } else if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path)
+            {
                 if hit.source == CacheHitSource::Remote {
-                    // Best-effort: the file may already be missing.
-                    let _ = std::fs::remove_file(archive_path.as_path());
+                    output_versions::remove_archive(&archive_path);
                 }
                 return Err(err.context("failed to extract the output archive"));
+            } else {
+                tracing::debug!(
+                    bytes = archive::file_size(&archive_path),
+                    elapsed = ?start.elapsed(),
+                    "extracted the output archive"
+                );
             }
-            tracing::debug!(
-                bytes = archive::file_size(&archive_path),
-                elapsed = ?start.elapsed(),
-                "extracted the output archive"
-            );
         }
 
         if hit.source == CacheHitSource::Remote {

@@ -6,6 +6,7 @@ use std::{
 };
 
 use vt_path::AbsolutePath;
+use wincode::{SchemaRead, SchemaWrite};
 
 /// Since Linux 6.13, ext4, XFS, Btrfs and tmpfs have multigrain timestamps: the
 /// first change after the times were looked up always gives new ones. That
@@ -22,7 +23,7 @@ use vt_path::AbsolutePath;
 ///
 /// On a network drive, any change from another computer can go unnoticed while
 /// this one still has the metadata cached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]
 pub(super) struct Version {
     device: u64,
     /// Tells a file from one moved over it.
@@ -35,12 +36,43 @@ pub(super) struct Version {
     changed: (i64, i64),
 }
 
+impl Version {
+    pub(super) fn is_older_than(&self, later: &Self) -> bool {
+        self.device == later.device && self.changed < later.changed
+    }
+}
+
 pub(super) fn of_file(file: &File) -> Option<Version> {
     from_metadata(&file.metadata().ok()?)
 }
 
 pub(super) fn of_path(path: &AbsolutePath) -> Option<Version> {
     from_metadata(&std::fs::metadata(path.as_path()).ok()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn with_metadata(path: &AbsolutePath) -> Option<(Metadata, Option<Version>)> {
+    let metadata = std::fs::symlink_metadata(path.as_path()).ok()?;
+    let version = if metadata.is_file() { from_metadata(&metadata) } else { None };
+    Some((metadata, version))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) const fn can_be_kept(_path: &AbsolutePath) -> bool {
+    false
+}
+
+/// Only for the common local file systems. `overlayfs` is that of containers.
+#[cfg(target_os = "linux")]
+pub(super) fn can_be_kept(path: &AbsolutePath) -> bool {
+    use nix::sys::statfs::{
+        BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC,
+        statfs,
+    };
+
+    const LOCAL: [nix::sys::statfs::FsType; 5] =
+        [BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC];
+    statfs(path.as_path()).is_ok_and(|info| LOCAL.contains(&info.filesystem_type()))
 }
 
 fn from_metadata(metadata: &Metadata) -> Option<Version> {

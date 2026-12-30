@@ -2,7 +2,7 @@
 
 use std::{
     ffi::{c_int, c_void},
-    fs::File,
+    fs::{File, Metadata},
     mem::MaybeUninit,
     os::fd::AsRawFd as _,
 };
@@ -16,10 +16,11 @@ use nix::{
     },
 };
 use vt_path::AbsolutePath;
+use wincode::{SchemaRead, SchemaWrite};
 
 use super::unix;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]
 pub(super) enum Version {
     Generation {
         device: dev_t,
@@ -35,6 +36,19 @@ pub(super) enum Version {
     /// Other file systems, such as `ExFAT`, don't keep counts, so they have the
     /// gaps that [`unix::Version`] lists.
     Times(unix::Version),
+}
+
+impl Version {
+    pub(super) fn is_older_than(&self, later: &Self) -> bool {
+        match (self, later) {
+            (
+                Self::Generation { device, changed, .. },
+                Self::Generation { device: later_device, changed: later_changed, .. },
+            ) => device == later_device && changed < later_changed,
+            (Self::Times(version), Self::Times(later)) => version.is_older_than(later),
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {
@@ -57,6 +71,19 @@ pub(super) fn of_path(path: &AbsolutePath) -> Option<Version> {
         })
         .ok()?;
     attributes.map_or_else(|| unix::of_path(path).map(Version::Times), Attributes::version)
+}
+
+pub(super) fn with_metadata(path: &AbsolutePath) -> Option<(Metadata, Option<Version>)> {
+    // The version first: it must not be of a later change than the metadata.
+    let version = of_path(path);
+    let metadata = std::fs::symlink_metadata(path.as_path()).ok()?;
+    let version = version.filter(|_| metadata.is_file());
+    Some((metadata, version))
+}
+
+/// Only file systems that keep generation counts, which are local.
+pub(super) fn can_be_kept(path: &AbsolutePath) -> bool {
+    matches!(of_path(path), Some(Version::Generation { .. }))
 }
 
 /// What `getattrlist` replies to a request for [`Attributes::REQUESTED`]: the

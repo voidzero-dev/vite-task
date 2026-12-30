@@ -3,10 +3,13 @@
 use std::{
     fs::File,
     io::{self, Read},
+    time::Instant,
 };
 
 use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
+
+use super::output_versions::{OutputVersion, Recording};
 
 /// Create a tar.zst archive from workspace-relative output paths and output
 /// folder paths.
@@ -17,6 +20,9 @@ use vt_str::Str;
 /// its contents, so that extracting recreates it even when nothing is in it.
 /// Paths that no longer exist are silently skipped (the task may delete
 /// temporary files during execution).
+///
+/// The versions of the outputs are recorded next to the archive, so that a hit
+/// can skip restoring them (see [`super::output_versions`]).
 ///
 /// # Errors
 ///
@@ -30,9 +36,19 @@ pub fn create_output_archive(
     let file = File::create(archive_path.as_path())?;
     let encoder = zstd::Encoder::new(file, 0)?.auto_finish();
     let mut builder = tar::Builder::new(encoder);
+    let mut recording = Recording::new(archive_path);
+    // Every version is looked up after this, and before its output is read, so
+    // a later change to an output always gives it another one.
+    let now = recording.read_clock();
+    let mut record = |path: &RelativePathBuf, version: Option<OutputVersion>| {
+        let is_settled = |version: &OutputVersion| now.is_some_and(|now| version.is_settled(&now));
+        recording.push(Some(path.clone()), version.filter(is_settled));
+    };
 
     for rel_path in output_folders {
-        let metadata = match std::fs::symlink_metadata(workspace_root.join(rel_path).as_path()) {
+        let abs_path = workspace_root.join(rel_path);
+        let version = OutputVersion::of_path(&abs_path);
+        let metadata = match std::fs::symlink_metadata(abs_path.as_path()) {
             Ok(m) => m,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
@@ -42,11 +58,13 @@ pub fn create_output_archive(
             header.set_metadata(&metadata);
             header.set_cksum();
             builder.append_data(&mut header, rel_path.as_str(), io::empty())?;
+            record(rel_path, version);
         }
     }
 
     for rel_path in output_files {
         let abs_path = workspace_root.join(rel_path);
+        let version = OutputVersion::of_path(&abs_path);
         // Skip files that no longer exist (task may delete temp files between
         // glob walk and archiving). Any other error is propagated.
         let metadata = match std::fs::symlink_metadata(abs_path.as_path()) {
@@ -60,6 +78,7 @@ pub fn create_output_archive(
             header.set_metadata(&metadata);
             header.set_cksum();
             builder.append_data(&mut header, rel_path.as_str(), &mut file)?;
+            record(rel_path, version);
         } else if metadata.file_type().is_symlink() {
             let target = std::fs::read_link(abs_path.as_path())?;
             let mut header = tar::Header::new_gnu();
@@ -67,10 +86,12 @@ pub fn create_output_archive(
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
             builder.append_link(&mut header, rel_path.as_str(), target)?;
+            record(rel_path, version);
         }
     }
 
     builder.finish()?;
+    recording.save();
     Ok(())
 }
 
@@ -81,7 +102,8 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
 }
 
 /// Extract a tar.zst archive, restoring files, folders and symbolic links
-/// relative to workspace root.
+/// relative to workspace root, and record their versions as
+/// [`create_output_archive`] does.
 ///
 /// Parent directories are created automatically. Existing files are overwritten.
 ///
@@ -92,46 +114,72 @@ pub fn extract_output_archive(
     workspace_root: &AbsolutePath,
     archive_path: &AbsolutePath,
 ) -> anyhow::Result<()> {
+    let start = Instant::now();
     let file = File::open(archive_path.as_path())?;
     let decoder = zstd::Decoder::new(file)?;
     let mut archive = tar::Archive::new(decoder);
-
-    #[cfg(not(windows))]
-    archive.unpack(workspace_root.as_path())?;
-    #[cfg(windows)]
-    unpack_with_directory_links(&mut archive, workspace_root)?;
+    let mut recording = Recording::new(archive_path);
+    unpack(&mut archive, workspace_root, &mut recording)?;
+    // Waiting for a slow clock must not cost more than the record can save.
+    recording.save_restored(workspace_root, start.elapsed() / 10);
     Ok(())
 }
 
-/// [`tar::Archive::unpack`], except that a restored link whose target is a
-/// directory becomes a directory link: `tar` creates every link with
-/// `symlink_file` on Windows, and Windows doesn't follow a file link to a
-/// directory. Links are fixed up once every entry is unpacked, so their targets
-/// exist when they are checked.
-#[cfg(windows)]
-fn unpack_with_directory_links(
+/// [`tar::Archive::unpack`], except that it adds what it unpacks to
+/// `recording`, and that on Windows a restored link whose target is a directory
+/// becomes a directory link: `tar` creates every link with `symlink_file`
+/// there, and Windows doesn't follow a file link to a directory. Links are
+/// fixed up once every entry is unpacked, so their targets exist when they are
+/// checked.
+fn unpack(
     archive: &mut tar::Archive<impl Read>,
     workspace_root: &AbsolutePath,
+    recording: &mut Recording,
 ) -> anyhow::Result<()> {
     // As `tar::Archive::unpack` does: the canonical root is a verbatim (`\\?\`)
-    // path, which lifts Windows' path length limit.
+    // path on Windows, which lifts its path length limit.
     let root = std::fs::canonicalize(workspace_root.as_path())
         .unwrap_or_else(|_| workspace_root.as_path().to_path_buf());
-    let mut links = Vec::new();
+    let mut record = |entry: &tar::Entry<'_, _>, is_unpacked: bool| -> io::Result<()> {
+        let path = RelativePathBuf::new(entry.path()?).ok().filter(|_| is_unpacked);
+        let version = path
+            .as_ref()
+            .and_then(|path| OutputVersion::of_unpacked(&workspace_root.join(path), entry));
+        recording.push(path, version);
+        Ok(())
+    };
+    let (mut folders, mut links) = (Vec::new(), Vec::new());
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let is_link = entry.header().entry_type().is_symlink();
-        let link = root.join(entry.path()?);
-        if entry.unpack_in(&root)? && is_link {
-            links.push(link);
+        if entry.header().entry_type().is_dir() {
+            folders.push(entry);
+            continue;
+        }
+        let is_unpacked = entry.unpack_in(&root)?;
+        if cfg!(windows) && is_unpacked && entry.header().entry_type().is_symlink() {
+            links.push(entry);
+        } else {
+            record(&entry, is_unpacked)?;
         }
     }
-    for link in links {
-        let target = std::fs::read_link(&link)?;
-        if link.parent().is_some_and(|parent| parent.join(&target).is_dir()) {
-            std::fs::remove_file(&link)?;
-            std::os::windows::fs::symlink_dir(&target, &link)?;
+    // Last and deepest first, as `tar::Archive::unpack` does, so that a
+    // read-only folder doesn't get in the way of what goes into it.
+    folders.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut folder in folders {
+        let is_unpacked = folder.unpack_in(&root)?;
+        record(&folder, is_unpacked)?;
+    }
+    for entry in links {
+        #[cfg(windows)]
+        {
+            let link = root.join(entry.path()?);
+            let target = std::fs::read_link(&link)?;
+            if link.parent().is_some_and(|parent| parent.join(&target).is_dir()) {
+                std::fs::remove_file(&link)?;
+                std::os::windows::fs::symlink_dir(&target, &link)?;
+            }
         }
+        record(&entry, true)?;
     }
     Ok(())
 }

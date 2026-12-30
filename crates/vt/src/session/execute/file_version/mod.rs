@@ -10,9 +10,10 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 
 use vt_path::AbsolutePath;
+use wincode::{SchemaRead, SchemaWrite};
 
 #[cfg(target_os = "macos")]
 use self::macos as platform;
@@ -23,8 +24,8 @@ use self::windows as platform;
 
 /// Differs once a file's content, or the entries of a folder, have changed.
 /// Each platform's module names the changes that can still go unnoticed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FileVersion(platform::Version);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]
+pub struct FileVersion(platform::Version);
 
 impl FileVersion {
     /// The version of an open file, or `None` if there's no telling whether it
@@ -33,14 +34,43 @@ impl FileVersion {
     /// Look it up before reading the file. A lookup after the read would miss a
     /// write in between, and on Linux it's the lookup that makes the next
     /// change visible.
-    pub(super) fn of_file(file: &File) -> Option<Self> {
+    pub fn of_file(file: &File) -> Option<Self> {
         platform::of_file(file).map(Self)
     }
 
     /// The version of the file now at `path`, following links, or `None` if
     /// there is none or there's no telling whether it changed.
-    pub(super) fn of_path(path: &AbsolutePath) -> Option<Self> {
+    pub fn of_path(path: &AbsolutePath) -> Option<Self> {
         platform::of_path(path).map(Self)
+    }
+
+    /// The metadata of what is at `path`, without following links, and its
+    /// version if it's a file that has one. `None` if nothing is there.
+    pub fn with_metadata(path: &AbsolutePath) -> Option<(Metadata, Option<Self>)> {
+        let (metadata, version) = platform::with_metadata(path)?;
+        Some((metadata, version.map(Self)))
+    }
+
+    /// Whether the file last changed before the one with the version `later`
+    /// did, by the clock of the file system that holds both. `false` if they
+    /// are in different ones.
+    ///
+    /// Once a file system has given out a later time, no change can go
+    /// unnoticed for falling into the same tick of its clock.
+    #[cfg_attr(
+        windows,
+        expect(clippy::missing_const_for_fn, reason = "it can't be const on other platforms")
+    )]
+    pub fn is_older_than(&self, later: &Self) -> bool {
+        self.0.is_older_than(&later.0)
+    }
+
+    /// Whether the versions of files in the file system that holds `path` can
+    /// be kept for a later run. They can't on a network drive, where another
+    /// computer may have changed a file that this one still has the old
+    /// metadata of, nor where that isn't known.
+    pub fn can_be_kept(path: &AbsolutePath) -> bool {
+        platform::can_be_kept(path)
     }
 }
 

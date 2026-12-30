@@ -1,9 +1,10 @@
 //! Versions from file IDs, sizes and times.
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     mem::{self, MaybeUninit},
     os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
+    path::{Component, Prefix},
     sync::LazyLock,
 };
 
@@ -21,6 +22,7 @@ use winapi::{
         },
     },
 };
+use wincode::{SchemaRead, SchemaWrite};
 
 /// Some changes that keep the size can still go unnoticed:
 ///
@@ -31,7 +33,7 @@ use winapi::{
 ///
 /// On a network drive, any change from another computer can go unnoticed while
 /// this one still has the metadata cached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]
 pub(super) struct Version {
     volume: u64,
     /// Tells a file from one moved over it.
@@ -41,6 +43,12 @@ pub(super) struct Version {
     modified: i64,
     /// When the content or the metadata last changed.
     changed: i64,
+}
+
+impl Version {
+    pub(super) const fn is_older_than(&self, later: &Self) -> bool {
+        self.volume == later.volume && self.changed < later.changed
+    }
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {
@@ -72,6 +80,25 @@ pub(super) fn of_path(path: &AbsolutePath) -> Option<Version> {
             .open(path.as_path())
             .ok()?;
         of_file(&file)
+    })
+}
+
+pub(super) fn with_metadata(path: &AbsolutePath) -> Option<(Metadata, Option<Version>)> {
+    // The version first: it must not be of a later change than the metadata.
+    let version = of_path(path);
+    let metadata = std::fs::symlink_metadata(path.as_path()).ok()?;
+    let version = version.filter(|_| metadata.is_file());
+    Some((metadata, version))
+}
+
+/// Only for paths on a drive of this computer. A network drive resolves to a
+/// `\\?\UNC\` path, even if it has a letter.
+pub(super) fn can_be_kept(path: &AbsolutePath) -> bool {
+    std::fs::canonicalize(path.as_path()).is_ok_and(|path| {
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+        )
     })
 }
 
