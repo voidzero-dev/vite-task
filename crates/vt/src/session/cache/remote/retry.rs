@@ -251,8 +251,9 @@ impl OutageBreaker {
     }
 
     /// Let cooldowns after fast attempts be as short as `min_cooldown`.
-    pub const fn with_min_cooldown(self, min_cooldown: Duration) -> Self {
-        Self { min_cooldown, ..self }
+    pub const fn with_min_cooldown(mut self, min_cooldown: Duration) -> Self {
+        self.min_cooldown = min_cooldown;
+        self
     }
 
     /// Try to enter the breaker. Returns `None` while the circuit is open or
