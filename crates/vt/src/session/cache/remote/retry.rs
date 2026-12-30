@@ -30,6 +30,9 @@ const OUTAGE_FAILURE_THRESHOLD: u32 = 3;
 /// How long the circuit breaker stays open before permitting one probe request.
 const OUTAGE_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// How long the server can be silent during a download before it's probed.
+const SILENCE: Duration = Duration::from_secs(10);
+
 /// Mutually exclusive disposition of an attempt's error for retry, `429`
 /// cooldown, and circuit-breaker handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +69,11 @@ pub(super) struct RetryPolicy {
     /// Does not abort an already in-flight HTTP attempt; prevents slow
     /// timeouts or 30 s server waits from multiplying into multi-minute stalls.
     pub max_elapsed: Duration,
-    /// Whether to retry after a `429`. Its cooldown is published either way.
-    pub retry_rate_limited: bool,
+    /// The zero-based attempt to start with. If it isn't the first, the one
+    /// before it has just failed, so the backoff after that comes first.
+    pub first_attempt: u32,
+    /// Whether the circuit breaker counts a failure.
+    pub count_failure: bool,
 }
 
 impl RetryPolicy {
@@ -81,7 +87,8 @@ impl RetryPolicy {
         max_delay: Duration::from_secs(5),
         max_retry_after: MAX_READ_RETRY_AFTER,
         max_elapsed: Duration::from_secs(15),
-        retry_rate_limited: true,
+        first_attempt: 0,
+        count_failure: true,
     };
     /// Retry policy for `POST /store` uploads: up to 3 retries (4 attempts
     /// total) with nominal delays of 500 ms, 1 s, and 2 s (jittered), bounded
@@ -92,13 +99,27 @@ impl RetryPolicy {
         max_delay: Duration::from_secs(10),
         max_retry_after: MAX_STORE_RETRY_AFTER,
         max_elapsed: Duration::from_secs(60),
-        retry_rate_limited: true,
+        first_attempt: 0,
+        count_failure: true,
     };
 
     /// Single-attempt policy with no retries, preserving `max_retry_after` for
     /// recording `429` cooldowns.
     const fn once(self) -> Self {
         Self { max_retries: 0, ..self }
+    }
+
+    /// The policy for the first attempt alone, when [`Self::after_first`] may
+    /// make the others. The operation as a whole hasn't failed if this fails,
+    /// so the circuit breaker doesn't count it.
+    pub const fn first_only(self) -> Self {
+        Self { count_failure: false, ..self.once() }
+    }
+
+    /// The policy for the attempts that are left once the first, which started
+    /// `elapsed` ago, has failed. There is at least one.
+    pub const fn after_first(self, elapsed: Duration) -> Self {
+        Self { first_attempt: 1, max_elapsed: self.max_elapsed.saturating_sub(elapsed), ..self }
     }
 
     /// Backoff delay for zero-based `attempt`, with `[0.5x, 1.0x]` equal jitter.
@@ -116,6 +137,9 @@ pub(super) struct RetryConfig {
     pub store: RetryPolicy,
     pub outage_threshold: u32,
     pub outage_cooldown: Duration,
+    /// How long the server can be silent during a download before it's asked
+    /// for something else, to find out if it still answers.
+    pub silence: Duration,
 }
 
 impl RetryConfig {
@@ -124,6 +148,7 @@ impl RetryConfig {
         store: RetryPolicy::STORE,
         outage_threshold: OUTAGE_FAILURE_THRESHOLD,
         outage_cooldown: OUTAGE_COOLDOWN,
+        silence: SILENCE,
     };
     /// Zero-delay retry configuration with production attempt counts and
     /// circuit-breaker thresholds, for deterministic tests without backoff
@@ -373,8 +398,13 @@ where
     // re-opens promptly instead of holding the only probe slot across retries.
     let policy = if permit.is_probe() { policy.once() } else { policy };
     let started = Instant::now();
-    let total_attempts = policy.max_retries.saturating_add(1);
-    for attempt in 0..total_attempts {
+    let total_attempts = policy.max_retries.max(policy.first_attempt).saturating_add(1);
+    if let Some(failed_attempt) = policy.first_attempt.checked_sub(1)
+        && cancel_token.run_until_cancelled(sleep(policy.delay(failed_attempt))).await.is_none()
+    {
+        return Err(E::cancelled());
+    }
+    for attempt in policy.first_attempt..total_attempts {
         if cancel_token.run_until_cancelled(rate_limit.wait()).await.is_none() {
             return Err(E::cancelled());
         }
@@ -403,8 +433,7 @@ where
                     // Publish the cooldown even on the last attempt so concurrent
                     // requests pause instead of immediately hitting the same 429.
                     rate_limit.record(cooldown);
-                    if !policy.retry_rate_limited
-                        || attempt + 1 >= total_attempts
+                    if attempt + 1 >= total_attempts
                         || started.elapsed().saturating_add(cooldown) >= policy.max_elapsed
                     {
                         permit.finish(OutageOutcome::Healthy);
@@ -431,7 +460,9 @@ where
                             | RetryHint::Permanent
                             | RetryHint::RateLimited { .. } => OutageOutcome::Healthy,
                         };
-                        permit.finish(outcome);
+                        if policy.count_failure {
+                            permit.finish(outcome);
+                        }
                         return Err(error);
                     }
                     tracing::debug!(
@@ -483,7 +514,7 @@ fn random_up_to(max: Duration) -> Duration {
     clippy::disallowed_methods,
     reason = "intentional backoff delay between remote cache retry attempts"
 )]
-async fn sleep(duration: Duration) {
+pub(super) async fn sleep(duration: Duration) {
     if !duration.is_zero() {
         tokio::time::sleep(duration).await;
     }

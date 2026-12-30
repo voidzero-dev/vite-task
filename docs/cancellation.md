@@ -26,7 +26,9 @@ Without `--no-bail` or `--bail`, the `VP_RUN_BAIL` environment variable decides:
 
 ## Remote cache lookups
 
-`vp run` fetches the remote cache entries of tasks that aren't ready yet, up to 16 at once, starting when the first task uses the cache. Each task still checks its entry against its files once it's ready, and only then downloads the outputs. If the run ends early, at most the fetches already sent were for nothing. The first fetch that fails, such as with a `429 Too Many Requests`, ends this, and the remaining tasks fetch their own entries. So does a task that waited more than 10 seconds after its entry was fetched, since another machine may have stored a newer one.
+`vp run` fetches the remote cache entries of tasks that aren't ready yet, starting when the first task uses the cache. Each task still checks its entry against its files once it's ready, and only then downloads the outputs. It starts with one fetch and sends more at once, up to 16, as tasks use the entries, so a run that ends early has sent few fetches for nothing. The first fetch that fails, or an entry whose task was ready only more than 10 seconds later, ends this, and the remaining tasks fetch their own entries. An entry that old is fetched again, since another machine may have stored a newer one.
+
+If a download gets no data and the server sends nothing else for 20 seconds either, not even an answer to another fetch, the server counts as unavailable, and tasks skip the remote cache for 30 seconds. A download that is only slow isn't given up.
 
 Both kinds of cancellation stop remote cache lookups and downloads right away instead of waiting for them to finish or time out. A task whose cache lookup was still in progress doesn't start and doesn't restore cached outputs, even if the lookup found them. Like a task that was never scheduled, it isn't shown in the summary.
 

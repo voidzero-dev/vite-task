@@ -104,17 +104,6 @@ steps = [
     "start",
   ],
   { argv = [
-    "vt",
-    "run",
-    "step4",
-  ], comment = "Each step gets a local entry. Entries of such tasks aren't fetched before the tasks are ready, so the fetches below are sent in turn." },
-  [
-    "vtt",
-    "write-file",
-    "src/a.txt",
-    "changed",
-  ],
-  { argv = [
     "remote-cache-server",
     "run",
     "--github-actions",
@@ -137,12 +126,12 @@ steps = [
       "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
       "1",
     ],
-  ], comment = "step1..step3 exhaust 3 fetch attempts each (9 total) and open the read breaker. step4 skips the fetch request, while all 4 stores succeed." },
+  ], comment = "step1..step3 exhaust 3 fetch attempts each and open the read breaker. step4 skips the fetch request, while all 4 stores succeed. The tenth fetch is one for step2, sent before step2 is ready. It fails, which ends the early fetches and does not count towards the breaker." },
   { argv = [
     "vt",
     "run",
     "--last-details",
-  ], comment = "Every step reports its local miss reason; no upload warnings." },
+  ], comment = "step1..step3 report HTTP status 503; step4 reports remote cache temporarily unavailable; no upload warnings." },
   [
     "remote-cache-server",
     "stop",

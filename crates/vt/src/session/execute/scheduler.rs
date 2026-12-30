@@ -104,12 +104,7 @@ impl ExecutionContext<'_> {
         let semaphore =
             Arc::new(Semaphore::new(graph.concurrency_limit.min(Semaphore::MAX_PERMITS)));
 
-        // Compute dependency count for each node.
-        // Edge A→B means "A depends on B", so A's dependency count = outgoing edge count.
-        let mut dep_count: FxHashMap<ExecutionNodeIndex, usize> = FxHashMap::default();
-        for node_ix in graph.graph.node_indices() {
-            dep_count.insert(node_ix, graph.graph.neighbors(node_ix).count());
-        }
+        let mut dep_count = count_dependencies(graph);
 
         let mut futures = FuturesUnordered::new();
 
@@ -314,11 +309,26 @@ impl ExecutionContext<'_> {
     }
 }
 
+/// The number of dependencies of each node.
+fn count_dependencies(graph: &ExecutionGraph) -> FxHashMap<ExecutionNodeIndex, usize> {
+    // Edge A→B means "A depends on B", so A's dependency count = outgoing edge count.
+    graph
+        .graph
+        .node_indices()
+        .map(|node_ix| (node_ix, graph.graph.neighbors(node_ix).count()))
+        .collect()
+}
+
 /// Collect the tasks in `graph`, and in the graphs nested in it, that use the
-/// remote cache, dependencies before their dependents.
+/// remote cache, in about the order they run: first those without
+/// dependencies, in the order [`ExecutionContext::execute_expanded_graph`]
+/// starts them, and then the others, dependencies before their dependents.
 fn collect_remote_cached<'a>(graph: &'a ExecutionGraph, tasks: &mut Vec<&'a CacheMetadata>) {
+    let dep_count = count_dependencies(graph);
+    let ready = dep_count.iter().filter(|(_, count)| **count == 0).map(|(node_ix, _)| *node_ix);
     let order = graph.graph.compute_topological_order();
-    for item in order.into_iter().rev().flat_map(|node_ix| &graph.graph[node_ix].items) {
+    let waiting = order.into_iter().rev().filter(|node_ix| dep_count[node_ix] > 0);
+    for item in ready.chain(waiting).flat_map(|node_ix| &graph.graph[node_ix].items) {
         match &item.kind {
             ExecutionItemKind::Expanded(nested_graph) => collect_remote_cached(nested_graph, tasks),
             ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn_execution)) => {

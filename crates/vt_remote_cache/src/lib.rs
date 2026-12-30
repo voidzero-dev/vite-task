@@ -6,7 +6,7 @@ pub mod auth;
 mod test_server;
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -175,6 +175,7 @@ pub struct ServerMessage(Str);
 #[derive(Debug)]
 pub struct Download {
     response: Response,
+    heard: Heard,
 }
 
 impl Download {
@@ -185,7 +186,9 @@ impl Download {
     /// Returns an error if the rest of the blob can't be read, for example
     /// because the connection closes before it all arrives.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
-        self.response.chunk().await.map_err(network_error)
+        let chunk = self.response.chunk().await.map_err(network_error)?;
+        self.heard.now();
+        Ok(chunk)
     }
 }
 
@@ -290,6 +293,17 @@ pub struct Client {
     store_url: Url,
     /// `{endpoint}/blob`, to which each download appends a blob ID.
     blob_url: Url,
+    heard: Heard,
+}
+
+/// When the server was last heard from.
+#[derive(Debug, Clone)]
+struct Heard(Arc<Mutex<Instant>>);
+
+impl Heard {
+    fn now(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
 }
 
 impl Client {
@@ -363,7 +377,23 @@ impl Client {
         #[cfg(not(windows))]
         let builder = builder.tls_backend_rustls();
         let http = builder.build().map_err(Error::HttpClient)?;
-        Ok(Self { http, auth, headers: sanitized_headers, fetch_url, store_url, blob_url })
+        Ok(Self {
+            http,
+            auth,
+            headers: sanitized_headers,
+            fetch_url,
+            store_url,
+            blob_url,
+            heard: Heard(Arc::new(Mutex::new(Instant::now()))),
+        })
+    }
+
+    /// How long ago the server last answered a fetch or a download, with any
+    /// status, or sent a part of a blob. If it never did, how long ago this
+    /// client was created.
+    #[must_use]
+    pub fn silent_for(&self) -> Duration {
+        self.heard.0.lock().unwrap_or_else(PoisonError::into_inner).elapsed()
     }
 
     async fn request_headers(&self, operation: Operation) -> Result<HeaderMap, Error> {
@@ -406,6 +436,7 @@ impl Client {
             .await
             .map_err(network_error)?;
         log_response(&response, start);
+        self.heard.now();
         if response.status() == StatusCode::NOT_FOUND {
             // Read the body so the connection can be reused. It doesn't matter
             // if that fails, because the status alone is the answer.
@@ -437,7 +468,8 @@ impl Client {
         let headers = self.request_headers(Operation::Download).await?;
         let response = self.http.get(url).headers(headers).send().await.map_err(network_error)?;
         log_response(&response, start);
-        Ok(Download { response: check_status(response).await? })
+        self.heard.now();
+        Ok(Download { response: check_status(response).await?, heard: self.heard.clone() })
     }
 
     /// Store `value` under `key` with `POST {endpoint}/store`, uploading the

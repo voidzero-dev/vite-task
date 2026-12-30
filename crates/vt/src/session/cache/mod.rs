@@ -6,7 +6,6 @@ pub mod remote;
 mod validation;
 
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt::Display,
@@ -22,12 +21,12 @@ use std::{
 
 // Re-export display functions for convenience
 pub use display::{format_cache_status_inline, format_change};
-use futures_util::StreamExt as _;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension as _};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify, Semaphore, oneshot};
+use tokio::sync::{Mutex, Notify, SemaphorePermit, oneshot};
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
@@ -54,7 +53,7 @@ use super::{
         fingerprint_reader::FingerprintReader,
         ignored_paths::relative_cache_root,
         pipe::StdOutput,
-        slot::TaskSlot,
+        slot::{SlotlessDownloads, TaskSlot},
     },
 };
 
@@ -130,19 +129,6 @@ pub struct CacheEntryValue {
     pub output_archive: Option<Str>,
 }
 
-/// Maximum number of fetches sent ahead of their tasks at once. On top of them,
-/// tasks that are ready send their own.
-const MAX_CONCURRENT_PREFETCHES: usize = 16;
-
-/// No more fetches are sent ahead in a run once their responses hold this many
-/// bytes. It bounds the memory they take until their tasks are ready, and the
-/// transfer that's wasted if the run stops before. Most entries take a few KB.
-const MAX_PREFETCHED_BYTES: usize = 64 << 20;
-
-/// Maximum number of remote hits that download their outputs without holding a
-/// slot of the run's concurrency limit. Any more hold theirs, as other tasks do.
-const MAX_SLOTLESS_DOWNLOADS: usize = 16;
-
 #[derive(Debug)]
 pub struct ExecutionCache {
     /// The database, opened by the first lookup or update (see [`Self::conn`]).
@@ -155,7 +141,7 @@ pub struct ExecutionCache {
     dir: AbsolutePathBuf,
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
-    slotless_downloads: Semaphore,
+    slotless_downloads: SlotlessDownloads,
     finish_order: Arc<FinishOrder>,
     fingerprint_reader: Arc<FingerprintReader>,
 }
@@ -741,7 +727,7 @@ impl ExecutionCache {
             dir: path.to_absolute_path_buf(),
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
-            slotless_downloads: Semaphore::const_new(MAX_SLOTLESS_DOWNLOADS),
+            slotless_downloads: SlotlessDownloads::default(),
             finish_order: Arc::default(),
             fingerprint_reader: Arc::default(),
         })
@@ -915,9 +901,9 @@ impl ExecutionCache {
     /// database, since opening it earlier could keep a task from deleting its
     /// folder (see [`Self::conn`]).
     ///
-    /// The first fetch that fails, such as with a `429`, ends the prefetching,
-    /// and the remaining tasks send their own fetches. So does cancelling
-    /// `cancel_token`.
+    /// The number of fetches ahead of their tasks grows as tasks use them. The
+    /// first that fails, or whose task took too long to use it, ends the
+    /// prefetching, and the remaining tasks send their own.
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn prefetch(&self, tasks: Vec<&CacheMetadata>, cancel_token: &CancellationToken) {
         if tasks.is_empty() {
@@ -925,36 +911,46 @@ impl ExecutionCache {
         }
         self.opened.notified().await;
         let mut seen = FxHashSet::default();
-        let remaining_bytes = Cell::new(MAX_PREFETCHED_BYTES);
-        futures_util::stream::iter(tasks)
-            .take_while(|_| future::ready(remaining_bytes.get() > 0))
-            .filter_map(|task| {
-                let cache_key = CacheEntryKey::from_metadata(task);
-                let is_new = serialize_cache(&cache_key).is_ok_and(|key| seen.insert(key));
-                future::ready(is_new.then_some((task, cache_key)))
-            })
-            .for_each_concurrent(MAX_CONCURRENT_PREFETCHES, |(task, cache_key)| {
-                let remaining_bytes = &remaining_bytes;
-                async move {
-                    let Some(remote_config) = &task.remote_cache else { return };
-                    if !matches!(self.has_cache_entry(&cache_key).await, Ok(false)) {
-                        return;
+        let mut in_flight = FuturesUnordered::new();
+        'tasks: for task in tasks {
+            let cache_key = CacheEntryKey::from_metadata(task);
+            if !serialize_cache(&cache_key).is_ok_and(|key| seen.insert(key)) {
+                continue;
+            }
+            let acquire = self.remote_clients.acquire_prefetch();
+            tokio::pin!(acquire);
+            loop {
+                tokio::select! {
+                    permit = &mut acquire => {
+                        let Some(permit) = permit else { break 'tasks };
+                        in_flight.push(self.prefetch_one(task, cache_key, permit, cancel_token));
+                        break;
                     }
-                    let fetched = self
-                        .remote_clients
-                        .prefetch(
-                            remote_config,
-                            &cache_key,
-                            &task.execution_cache_key,
-                            cancel_token,
-                        )
-                        .await;
-                    remaining_bytes.set(
-                        fetched.map_or(0, |bytes| remaining_bytes.get().saturating_sub(bytes)),
-                    );
+                    Some(()) = in_flight.next() => {}
                 }
-            })
-            .await;
+            }
+        }
+        while in_flight.next().await.is_some() {}
+    }
+
+    /// Send the fetch of `task`, stored under `cache_key`, ahead of it, unless
+    /// it has a local entry. `permit` is given back if nothing is sent.
+    async fn prefetch_one(
+        &self,
+        task: &CacheMetadata,
+        cache_key: CacheEntryKey,
+        permit: SemaphorePermit<'_>,
+        cancel_token: &CancellationToken,
+    ) {
+        let Some(remote_config) = &task.remote_cache else { return };
+        if matches!(self.has_cache_entry(&cache_key).await, Ok(false))
+            && self
+                .remote_clients
+                .prefetch(remote_config, &cache_key, &task.execution_cache_key, cancel_token)
+                .await
+        {
+            permit.forget();
+        }
     }
 
     /// Look up the local entry under `cache_key` and validate it with
@@ -1060,17 +1056,16 @@ impl ExecutionCache {
             elapsed = ?start.elapsed(),
             "fetched from the remote cache"
         );
-        let (cache_key, validation, dir) =
-            (cache_key.clone(), validation.clone(), self.dir.clone());
+        let (key, validation, dir) = (cache_key.clone(), validation.clone(), self.dir.clone());
         let check = move || {
             remote::resolve(
                 fetched,
-                &cache_key,
+                &key,
                 |cache_value| validation.validate(cache_value),
                 |cache_value| {
                     Self::describe(
                         validation.file_check,
-                        &cache_key,
+                        &key,
                         cache_value,
                         CacheHitSource::Remote,
                         &dir,
@@ -1101,18 +1096,28 @@ impl ExecutionCache {
                 // for its archive needn't keep another task from running, but
                 // a server that limits reads isn't sent more of them at once.
                 let slotless = (!self.remote_clients.is_rate_limited(remote_config))
-                    .then(|| self.slotless_downloads.try_acquire().ok())
+                    .then(|| self.slotless_downloads.start(slot))
                     .flatten();
-                if slotless.is_some() {
-                    slot.release();
-                }
                 let downloaded = self
                     .remote_clients
-                    .download_archive(remote_config, &blob_id, cache_dir, cancel_token)
+                    .download_unless_silent(
+                        remote_config,
+                        &blob_id,
+                        cache_key,
+                        &cache_metadata.execution_cache_key,
+                        cache_dir,
+                        cancel_token,
+                    )
                     .await;
                 drop(slotless);
                 match downloaded {
-                    Ok(archive_name) => Some(archive_name),
+                    Ok(archive_name) => {
+                        let archive_path = cache_dir.join(archive_name.as_str());
+                        if let Some(size) = archive::file_size(&archive_path) {
+                            self.slotless_downloads.finished(size);
+                        }
+                        Some(archive_name)
+                    }
                     Err(err) => {
                         // The task has to run after all. If the run has
                         // stopped, there is no slot, and it doesn't start.

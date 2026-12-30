@@ -25,7 +25,7 @@ use std::{
 
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument as _;
 use vt_path::AbsolutePath;
@@ -45,7 +45,7 @@ use wincode::{
 };
 
 use self::{
-    prefetch::Prefetches,
+    prefetch::{Claimed, Prefetches, Window},
     retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryPolicy, RetryableError},
 };
 use super::{
@@ -293,6 +293,11 @@ struct RemoteEndpoint {
     store_outage: OutageBreaker,
     /// Fetches sent before their tasks were ready.
     prefetches: Prefetches,
+    /// Held by the download that probes the server while it's silent.
+    probe: tokio::sync::Mutex<()>,
+    /// Until when nothing is read from the server because it stopped answering
+    /// altogether (see [`RemoteClients::download_unless_silent`]).
+    silent_until: Mutex<Option<Instant>>,
     retry: RetryConfig,
 }
 
@@ -301,6 +306,7 @@ impl RemoteEndpoint {
         remote_config: &ResolvedRemoteCacheConfig,
         retry: RetryConfig,
         tls: &TlsConfig,
+        window: Arc<Window>,
     ) -> Result<Self, vt_remote_cache::Error> {
         let headers = build_headers(&remote_config.headers)?;
         let client =
@@ -312,9 +318,52 @@ impl RemoteEndpoint {
             store_rate_limit: RateLimit::default(),
             read_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
             store_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
-            prefetches: Prefetches::default(),
+            prefetches: Prefetches::new(window),
+            probe: tokio::sync::Mutex::default(),
+            silent_until: Mutex::default(),
             retry,
         })
+    }
+
+    fn is_silent(&self) -> bool {
+        let until = *self.silent_until.lock().unwrap_or_else(PoisonError::into_inner);
+        until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Wait until the server stops answering, during a download that starts
+    /// now, as [`RemoteClients::download_unless_silent`] describes. The keys are
+    /// those of the fetch that probes it.
+    async fn wait_for_silence(
+        &self,
+        key: &[u8],
+        secondary_key: &[u8],
+        cancel_token: &CancellationToken,
+    ) {
+        let start = Instant::now();
+        let silent_for = || self.client.silent_for().min(start.elapsed());
+        let silence = self.retry.silence;
+        loop {
+            retry::sleep(silence.saturating_sub(silent_for())).await;
+            // One download probes for all of them.
+            let _probe = self.probe.lock().await;
+            if self.is_silent() {
+                return;
+            }
+            if silent_for() < silence {
+                continue;
+            }
+            let policy = self.retry.read.first_only();
+            if self.fetch(key, secondary_key, policy, cancel_token).await.is_ok() {
+                continue;
+            }
+            retry::sleep((silence * 2).saturating_sub(silent_for())).await;
+            if silent_for() >= silence * 2 {
+                tracing::debug!(silent_for = ?silent_for(), "the remote cache stopped answering");
+                *self.silent_until.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(Instant::now() + self.retry.outage_cooldown);
+                return;
+            }
+        }
     }
 
     async fn fetch(
@@ -400,6 +449,8 @@ impl RemoteEndpoint {
 pub struct RemoteClients {
     clients: Mutex<FxHashMap<ClientKey, Arc<RemoteEndpoint>>>,
     retry: RetryConfig,
+    /// Limits the fetches sent ahead of their tasks, to all endpoints.
+    window: Arc<Window>,
     /// Resolved when the first client is created.
     tls: LazyLock<TlsConfig, Box<dyn FnOnce() -> TlsConfig + Send>>,
 }
@@ -422,6 +473,7 @@ impl RemoteClients {
         Self {
             clients: Mutex::new(FxHashMap::default()),
             retry,
+            window: Arc::default(),
             tls: LazyLock::new(Box::new(TlsConfig::default)),
         }
     }
@@ -440,7 +492,12 @@ impl RemoteClients {
             return Ok(Arc::clone(endpoint));
         }
         let tls = LazyLock::force(&self.tls);
-        let endpoint = Arc::new(RemoteEndpoint::new(remote_config, self.retry, tls)?);
+        let endpoint = Arc::new(RemoteEndpoint::new(
+            remote_config,
+            self.retry,
+            tls,
+            Arc::clone(&self.window),
+        )?);
         clients.insert(key, Arc::clone(&endpoint));
         drop(clients);
         Ok(endpoint)
@@ -458,56 +515,107 @@ impl RemoteClients {
         cancel_token: &CancellationToken,
     ) -> Result<Option<Fetched>, ReadError> {
         let endpoint = self.endpoint(remote_config).map_err(ReadError::Fetch)?;
+        if endpoint.is_silent() {
+            return Err(ReadError::Unavailable);
+        }
         let key = encode_key(cache_key)?;
         let secondary_key = encode_key(execution_cache_key)?;
-        if let Some(fetched) = endpoint.prefetches.claim(&key, &secondary_key, cancel_token).await {
-            return fetched;
-        }
-        endpoint.fetch(&key, &secondary_key, endpoint.retry.read, cancel_token).await
+        let read = endpoint.retry.read;
+        let policy = match endpoint.prefetches.claim(&key, &secondary_key, cancel_token).await {
+            Claimed::Fetched(fetched) => return fetched,
+            Claimed::Nothing => read,
+            Claimed::FirstAttemptFailed { elapsed, error } => match error.retry_action() {
+                RetryAction::Failed(
+                    RetryHint::Outage | RetryHint::Transient | RetryHint::RateLimited { .. },
+                ) => read.after_first(elapsed),
+                _ => return Err(error),
+            },
+        };
+        endpoint.fetch(&key, &secondary_key, policy, cancel_token).await
+    }
+
+    /// Wait until [`Self::prefetch`] can send another fetch ahead of its task.
+    /// If it does, forget the permit. Returns `None` once no more are sent.
+    pub(super) async fn acquire_prefetch(&self) -> Option<SemaphorePermit<'_>> {
+        self.window.acquire().await
     }
 
     /// Send the fetch that [`Self::fetch`] will ask for with the same
-    /// arguments, unless it already did, and keep the response for it. Returns
-    /// the size of the fetched values, or `None` if the fetch failed.
+    /// arguments, and keep the response for it. Returns whether it was sent,
+    /// which it isn't if it already was, or if it can't be.
     ///
-    /// A `429` isn't retried or kept, so it costs [`Self::fetch`] none of its
-    /// own attempts.
+    /// It's a single attempt, and if that fails, it ends the prefetching. A
+    /// lookup that waits for it makes the other attempts.
     pub(super) async fn prefetch(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
         cache_key: &CacheEntryKey,
         execution_cache_key: &ExecutionCacheKey,
         cancel_token: &CancellationToken,
-    ) -> Option<usize> {
-        let endpoint = self.endpoint(remote_config).ok()?;
-        let key = encode_key(cache_key).ok()?;
-        let secondary_key = encode_key(execution_cache_key).ok()?;
+    ) -> bool {
+        let Ok(endpoint) = self.endpoint(remote_config) else { return false };
+        let (Ok(key), Ok(secondary_key)) = (encode_key(cache_key), encode_key(execution_cache_key))
+        else {
+            return false;
+        };
         let Some(prefetch) = endpoint.prefetches.start(&key, &secondary_key) else {
-            return Some(0);
+            return false;
         };
-        let policy = RetryPolicy { retry_rate_limited: false, ..endpoint.retry.read };
+        let policy = endpoint.retry.read.first_only();
         let fetched = endpoint.fetch(&key, &secondary_key, policy, cancel_token).await;
-        if let Err(ReadError::Fetch(err)) = &fetched
-            && matches!(err.retry_hint(), RetryHint::RateLimited { .. })
-        {
-            return None;
+        if fetched.is_err() {
+            self.window.end();
         }
-        let bytes = match &fetched {
-            Ok(Some(Fetched::Exact { entries })) => {
-                Some(entries.iter().map(|entry| entry.value.len()).sum())
-            }
-            Ok(Some(Fetched::Fallback { key })) => Some(key.len()),
-            Ok(None) => Some(0),
-            Err(_) => None,
-        };
         prefetch.finish(fetched);
-        bytes
+        true
     }
 
     /// Whether the remote cache that `remote_config` configures has limited the
     /// rate of reads in this run.
     pub(super) fn is_rate_limited(&self, remote_config: &ResolvedRemoteCacheConfig) -> bool {
         self.endpoint(remote_config).is_ok_and(|endpoint| endpoint.read_rate_limit.was_hit())
+    }
+
+    /// [`Self::download_archive`] for the entry under `cache_key`, given up
+    /// early if the server stops answering altogether.
+    ///
+    /// A download that gets no data fails only after a minute, since the server
+    /// may just be slow to send it. So when the server has sent nothing at all
+    /// for [`RetryConfig::silence`], the entry is fetched again to find out. If
+    /// that isn't answered either and the silence is twice as long by then, as
+    /// long as it takes a fetch to fail, tasks stop reading from the server for
+    /// the outage cooldown.
+    pub(super) async fn download_unless_silent(
+        &self,
+        remote_config: &ResolvedRemoteCacheConfig,
+        blob_id: &str,
+        cache_key: &CacheEntryKey,
+        execution_cache_key: &ExecutionCacheKey,
+        cache_dir: &AbsolutePath,
+        cancel_token: &CancellationToken,
+    ) -> Result<Str, ReadError> {
+        let endpoint = self.endpoint(remote_config).map_err(ReadError::Download)?;
+        if endpoint.is_silent() {
+            return Err(ReadError::Unavailable);
+        }
+        let key = encode_key(cache_key)?;
+        let secondary_key = encode_key(execution_cache_key)?;
+        // Cancelled rather than dropped, so that the download removes its file.
+        let give_up = cancel_token.child_token();
+        let download = self.download_archive(remote_config, blob_id, cache_dir, &give_up);
+        tokio::pin!(download);
+        tokio::select! {
+            biased;
+            result = &mut download => return result,
+            () = endpoint.wait_for_silence(&key, &secondary_key, cancel_token) => {}
+        }
+        give_up.cancel();
+        match download.await {
+            Err(ReadError::Cancelled) if !cancel_token.is_cancelled() => {
+                Err(ReadError::Unavailable)
+            }
+            result => result,
+        }
     }
 
     /// Download the blob `blob_id` from the remote cache that `remote_config`
@@ -868,7 +976,7 @@ mod tests {
 
     use super::*;
     use crate::session::{
-        cache::{Change, ExecutionCache, FileCheck, InputChangeKind, MAX_CONCURRENT_PREFETCHES},
+        cache::{Change, ExecutionCache, FileCheck, InputChangeKind},
         execute::{
             fingerprint::{PostRunFingerprint, TrackedEnvQuery},
             fingerprint_reader::FingerprintReader,
@@ -2049,10 +2157,7 @@ mod tests {
             listener
         });
 
-        assert_eq!(
-            clients.prefetch(&remote_config, &key, &execution_key, &cancel_token).await,
-            Some(0)
-        );
+        assert!(clients.prefetch(&remote_config, &key, &execution_key, &cancel_token).await);
         let listener = server.join().unwrap();
         let fetched =
             clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await.unwrap();
@@ -2061,54 +2166,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lookup_waiting_for_a_failed_prefetch_does_not_send_it_again() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let remote_config =
-            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        let clients = RemoteClients::with_retry(NO_RETRY);
-        let cancel_token = CancellationToken::new();
-        let server = std::thread::spawn(move || {
-            serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"");
-            listener
-        });
+    async fn a_failed_prefetch_is_the_first_attempt_of_a_waiting_lookup() {
+        for (status, attempts) in [
+            ("HTTP/1.1 503 Service Unavailable", 3),
+            ("HTTP/1.1 429 Too Many Requests", 3),
+            ("HTTP/1.1 403 Forbidden", 1),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote_config = anonymous(&vt_str::format!(
+                "http://{}/projects/test",
+                listener.local_addr().unwrap()
+            ));
+            let key = cache_key(ResolvedGlobConfig::default_auto());
+            let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+            let clients = RemoteClients::with_retry(FAST_RETRY);
+            let cancel_token = CancellationToken::new();
+            let server = std::thread::spawn(move || {
+                for _ in 0..attempts {
+                    serve_once(&listener, status, b"");
+                }
+                listener
+            });
 
-        // `join!` polls the prefetch first, so the lookup finds it in flight.
-        let (prefetched, fetched) = tokio::join!(
-            clients.prefetch(&remote_config, &key, &execution_key, &cancel_token),
-            clients.fetch(&remote_config, &key, &execution_key, &cancel_token),
-        );
-        assert_eq!(prefetched, None);
-        assert!(matches!(fetched, Err(ReadError::Fetch(_))), "{fetched:?}");
-        assert!(no_request_waiting(&server.join().unwrap()));
+            // `join!` polls the prefetch first, so the lookup finds it in flight.
+            let (_, fetched) = tokio::join!(
+                clients.prefetch(&remote_config, &key, &execution_key, &cancel_token),
+                clients.fetch(&remote_config, &key, &execution_key, &cancel_token),
+            );
+            assert!(matches!(fetched, Err(ReadError::Fetch(_))), "{fetched:?}");
+            assert!(no_request_waiting(&server.join().unwrap()));
+        }
     }
 
     #[tokio::test]
-    async fn a_rate_limited_prefetch_leaves_the_retries_to_the_lookup() {
+    async fn failed_prefetches_do_not_open_the_circuit_breaker() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote_config =
             anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let tasks = (0..=NO_RETRY.outage_threshold)
+            .map(|index| ExecutionCacheKey::ExecAPI(Arc::from([vt_str::format!("{index}")])))
+            .collect::<Vec<_>>();
         let key = cache_key(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        let clients = RemoteClients::with_retry(FAST_RETRY);
+        let clients = RemoteClients::with_retry(NO_RETRY);
         let cancel_token = CancellationToken::new();
+        let failures = tasks.len();
         let server = std::thread::spawn(move || {
-            // One request ahead, then all three attempts of the lookup.
-            for _ in 0..3 {
-                serve_once(&listener, "HTTP/1.1 429 Too Many Requests", b"");
+            for _ in 0..failures {
+                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"");
             }
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
-            listener
         });
 
-        let (prefetched, fetched) = tokio::join!(
-            clients.prefetch(&remote_config, &key, &execution_key, &cancel_token),
-            clients.fetch(&remote_config, &key, &execution_key, &cancel_token),
-        );
-        assert_eq!(prefetched, None);
+        for task in &tasks {
+            clients.prefetch(&remote_config, &key, task, &cancel_token).await;
+        }
+        let fetched = clients.fetch(&remote_config, &key, &tasks[0], &cancel_token).await;
         assert_eq!(fetched.unwrap(), None);
-        assert!(no_request_waiting(&server.join().unwrap()));
+        server.join().unwrap();
+    }
+
+    /// A server that sends no data for a download is given up only if it
+    /// doesn't answer fetches either.
+    #[tokio::test]
+    async fn only_a_server_that_answers_nothing_is_given_up() {
+        for answers_fetches in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote_config = anonymous(&vt_str::format!(
+                "http://{}/projects/test",
+                listener.local_addr().unwrap()
+            ));
+            std::thread::spawn(move || {
+                let (download, _) = listener.accept().unwrap();
+                if answers_fetches {
+                    // Only the server ends this download.
+                    for _ in 0..3 {
+                        serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+                    }
+                    drop(download);
+                    loop {
+                        serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+                    }
+                }
+                loop {
+                    drop(listener.accept().unwrap());
+                }
+            });
+            let clients = RemoteClients::with_retry(RetryConfig {
+                silence: Duration::from_millis(1),
+                ..NO_RETRY
+            });
+            let key = cache_key(ResolvedGlobConfig::default_auto());
+            let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+            let cancel_token = CancellationToken::new();
+            let dir = tempfile::tempdir().unwrap();
+            let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+
+            let error = clients
+                .download_unless_silent(
+                    &remote_config,
+                    "1",
+                    &key,
+                    &execution_key,
+                    &cache_dir,
+                    &cancel_token,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            let fetched = clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await;
+            if answers_fetches {
+                assert!(matches!(error, ReadError::Download(_)), "{error:?}");
+                assert_eq!(fetched.unwrap(), None);
+            } else {
+                assert!(matches!(error, ReadError::Unavailable), "{error:?}");
+                assert!(matches!(fetched, Err(ReadError::Unavailable)), "{fetched:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -2142,7 +2315,17 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
             listener
         });
-        prefetch.await;
+        // The second waits until a task used the first.
+        let first_key = CacheEntryKey::from_metadata(&tasks[1]);
+        let ((), _) = tokio::join!(
+            prefetch,
+            cache.remote_clients.fetch(
+                &remote_config,
+                &first_key,
+                &tasks[1].execution_cache_key,
+                &cancel_token,
+            )
+        );
         assert!(no_request_waiting(&server.join().unwrap()));
     }
 
@@ -2151,27 +2334,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote_config =
             anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
-        let requests = Arc::new(AtomicUsize::new(0));
-        let server_requests = Arc::clone(&requests);
-        std::thread::spawn(move || {
-            loop {
-                serve_once(&listener, "HTTP/1.1 403 Forbidden", b"");
-                server_requests.fetch_add(1, Ordering::SeqCst);
-            }
-        });
         let dir = tempfile::tempdir().unwrap();
         let dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
         let cache = ExecutionCache::load_from_path(&dir).unwrap();
         cache.conn().unwrap();
-        let tasks = (0..MAX_CONCURRENT_PREFETCHES * 3)
-            .map(|index| {
-                let name = vt_str::format!("{index}");
-                cached_task(&name, &name, &remote_config)
-            })
-            .collect::<Vec<_>>();
+        let tasks = ["a", "b", "c"].map(|glob| cached_task(glob, glob, &remote_config));
+        let server = std::thread::spawn(move || {
+            serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"");
+            listener
+        });
 
         cache.prefetch(tasks.iter().collect(), &CancellationToken::new()).await;
-        // The first failure arrives while the others are in flight.
-        assert!(requests.load(Ordering::SeqCst) <= MAX_CONCURRENT_PREFETCHES);
+        assert!(no_request_waiting(&server.join().unwrap()));
     }
 }
