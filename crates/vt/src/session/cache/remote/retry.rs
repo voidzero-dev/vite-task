@@ -20,6 +20,12 @@ pub(super) const MAX_READ_RETRY_AFTER: Duration = Duration::from_secs(2);
 /// for background store operations.
 pub(super) const MAX_STORE_RETRY_AFTER: Duration = Duration::from_secs(10);
 
+/// How long the server can be silent during a download before it's probed.
+const SILENCE: Duration = Duration::from_secs(10);
+
+/// Pause between the probes of a server that was given up.
+const PROBE_PAUSE: Duration = Duration::from_secs(1);
+
 /// Maximum extra jitter added when waking from a shared `429` cooldown so
 /// concurrent waiters do not fire in lockstep.
 const MAX_COOLDOWN_JITTER: Duration = Duration::from_millis(250);
@@ -29,12 +35,6 @@ const OUTAGE_FAILURE_THRESHOLD: u32 = 3;
 
 /// How long the circuit breaker stays open before permitting one probe request.
 const OUTAGE_COOLDOWN: Duration = Duration::from_secs(30);
-
-/// How long the server can be silent during a download before it's probed.
-const SILENCE: Duration = Duration::from_secs(10);
-
-/// Pause between the probes of a server that was given up.
-const PROBE_PAUSE: Duration = Duration::from_secs(1);
 
 /// Mutually exclusive disposition of an attempt's error for retry, `429`
 /// cooldown, and circuit-breaker handling.
@@ -138,23 +138,23 @@ impl RetryPolicy {
 pub(super) struct RetryConfig {
     pub read: RetryPolicy,
     pub store: RetryPolicy,
-    pub outage_threshold: u32,
-    pub outage_cooldown: Duration,
     /// How long the server can be silent during a download before it's asked
     /// for something else, to find out if it still answers.
     pub silence: Duration,
     /// How long to wait before a server that was given up is probed again.
     pub probe_pause: Duration,
+    pub outage_threshold: u32,
+    pub outage_cooldown: Duration,
 }
 
 impl RetryConfig {
     pub const DEFAULT: Self = Self {
         read: RetryPolicy::READ,
         store: RetryPolicy::STORE,
-        outage_threshold: OUTAGE_FAILURE_THRESHOLD,
-        outage_cooldown: OUTAGE_COOLDOWN,
         silence: SILENCE,
         probe_pause: PROBE_PAUSE,
+        outage_threshold: OUTAGE_FAILURE_THRESHOLD,
+        outage_cooldown: OUTAGE_COOLDOWN,
     };
     /// Zero-delay retry configuration with production attempt counts and
     /// circuit-breaker thresholds, for deterministic tests without backoff
