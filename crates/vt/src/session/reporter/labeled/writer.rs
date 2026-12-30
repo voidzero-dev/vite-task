@@ -207,11 +207,11 @@ mod tests {
         writer.flush().unwrap();
         assert_eq!(output.borrow().as_slice(), b"> one");
 
-        writer.write_all(b"ree\nfo").unwrap();
+        writer.write_all(b"ree\nend").unwrap();
         writer.flush().unwrap();
         assert_eq!(output.borrow().as_slice(), b"> one> three\n");
 
         drop(writer);
-        assert_eq!(output.borrow().as_slice(), b"> one> three\n> fo");
+        assert_eq!(output.borrow().as_slice(), b"> one> three\n> end");
     }
 }
