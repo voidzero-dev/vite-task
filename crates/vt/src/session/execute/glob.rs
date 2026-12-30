@@ -58,23 +58,26 @@ fn walk_glob_files(
 ) -> anyhow::Result<()> {
     for pattern in positive_globs {
         let glob = Glob::new(pattern.as_str())?.into_owned();
-        let walk = glob.walk(root.as_path());
+        let walk = glob.walk(root.as_path()).not(negation.all.clone())?;
         let mut is_start = true;
-        // This is called for every entry that the walk comes across, whether it
-        // matches or not. `None` keeps the entry as it is.
-        let walk = walk.not(negation.all.clone())?.filter_entry(|entry| {
-            // The first entry is where the walk starts, which may be a link.
-            let is_start = mem::take(&mut is_start);
-            if dependencies.are_needed()
-                && (is_start || entry.file_type().is_dir())
-                && let relative = entry.root_relative_paths().1
-                && !negation.of_whole_folders.iter().any(|glob| glob.is_match(relative))
-                && let Some(path) = AbsolutePath::new(entry.path())
-            {
-                dependencies.add(path);
-            }
-            None
-        });
+        let walk: Box<dyn Iterator<Item = _>> = if dependencies.are_needed() {
+            // This is called for every entry that the walk comes across, whether it
+            // matches or not. `None` keeps the entry as it is.
+            Box::new(walk.filter_entry(|entry| {
+                // The first entry is where the walk starts, which may be a link.
+                let is_start = mem::take(&mut is_start);
+                let relative = entry.root_relative_paths().1;
+                if (is_start || entry.file_type().is_dir())
+                    && !negation.of_whole_folders.iter().any(|glob| glob.is_match(relative))
+                    && let Some(path) = AbsolutePath::new(entry.path())
+                {
+                    dependencies.add(path);
+                }
+                None
+            }))
+        } else {
+            Box::new(walk)
+        };
         for entry in walk {
             let entry = match entry {
                 Ok(entry) => entry,
