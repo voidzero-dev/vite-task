@@ -326,11 +326,6 @@ jobs:
           path: windows-${{ env.WINDOWS_ARCH }}-tests.tar.zst
           retention-days: 7
 
-      # Only a build with LTO fails to link if the preload uses the global
-      # allocator: see its `runtime` module.
-      - name: Check that the preload doesn't use the global allocator
-        run: cargo xwin build --locked --release -p fspy_preload_windows --no-default-features --target "$WINDOWS_TARGET"
-
       # The archive has fspy with its files embedded.
       - name: Build fspy with its files next to the binary
         run: |

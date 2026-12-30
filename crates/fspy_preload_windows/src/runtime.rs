@@ -13,12 +13,3 @@ const extern "C" fn eh_personality() {}
 #[cfg_attr(target_feature = "crt-static", link(name = "libcmt"))]
 #[cfg_attr(not(target_feature = "crt-static"), link(name = "msvcrt"))]
 unsafe extern "C" {}
-
-/// Defines the function that `no_global_alloc!` leaves undefined, so that
-/// builds without LTO link. Windows linkers look for undefined symbols before
-/// they remove unused code, and only LTO removes the unused calls to it earlier.
-#[cfg(debug_assertions)]
-#[unsafe(no_mangle)]
-extern "C" fn __fspy_global_allocator_must_not_be_used() -> *mut u8 {
-    panic!("the fspy preload used the global allocator")
-}

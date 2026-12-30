@@ -166,7 +166,7 @@ mod tests {
         process::{self, Stdio},
     };
 
-    use fspy_os::BorrowedHandle;
+    use fspy_os::{BorrowedHandle, no_global_alloc::GLOBAL_ALLOCATOR_USED};
     use fspy_protocol::{access::PathAccess, windows::DllImportName};
     use ntapi::ntpsapi::NtResumeProcess;
     use winapi::{shared::ntdef::NT_SUCCESS, um::winbase::CREATE_SUSPENDED};
@@ -215,6 +215,22 @@ mod tests {
             stderr.contains("the payload that fspy gave this process is invalid"),
             "unexpected stderr: {stderr}"
         );
+    }
+
+    /// The linker keeps the message only if code that can run uses the global
+    /// allocator.
+    #[test]
+    fn preload_does_not_use_the_global_allocator() {
+        let preload = fs::read(INTERPOSE_CDYLIB.path("fspy").unwrap()).unwrap();
+        let contains = |message: &str| {
+            preload.windows(message.len()).any(|window| window == message.as_bytes())
+        };
+        assert!(
+            !contains(GLOBAL_ALLOCATOR_USED),
+            "the preload uses the global allocator: allocate in `fspy_os::pooled_bump` instead"
+        );
+        // The messages of panics that can happen are found.
+        assert!(contains("the payload that fspy gave this process is invalid"));
     }
 
     /// Processes load the DLL from any path, and so do the ones they start.
