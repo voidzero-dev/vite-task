@@ -13,6 +13,7 @@
 //!
 //! The crate is empty on platforms other than Windows.
 #![cfg(windows)]
+#![no_std]
 //!
 //! # Hooking functions in the current process
 //!

@@ -92,7 +92,6 @@ fspy_elf_loader = { path = "crates/fspy_elf_loader" }
 fspy_exec = { path = "crates/fspy_exec" }
 fspy_ipc_str = { path = "crates/fspy_ipc_str", default-features = false }
 fspy_os = { path = "crates/fspy_os" }
-fspy_preload_windows = { path = "crates/fspy_preload_windows", artifact = "cdylib" }
 fspy_protocol = { path = "crates/fspy_protocol", default-features = false }
 fspy_shm = { path = "crates/fspy_shm" }
 fspy_subprocess_test = { path = "crates/fspy_subprocess_test" }
@@ -189,10 +188,9 @@ vt_workspace = { path = "crates/vt_workspace" }
 vt100 = "0.18.1"
 wax = "0.7.0"
 which = "8.0.7"
-widestring = "1.2.1"
+widestring = { version = "1.2.1", default-features = false }
 winapi = "0.3.9"
 windows-sys = "0.101.0"
-winsafe = { version = "0.0.29" }
 xmlparser = { version = "0.13.6", default-features = false }
 xxhash-rust = "0.8.21"
 ntest = "0.10.0"
@@ -202,7 +200,6 @@ zstd = "0.14.6"
 [workspace.metadata.cargo-shear]
 ignored = [
   # These are artifact dependencies. They are not directly `use`d in Rust code.
-  "fspy_preload_windows",
   "vt_client_napi",
 ]
 

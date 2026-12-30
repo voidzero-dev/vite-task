@@ -2,4 +2,14 @@
 
 The shared library injected by `Detours` on Windows.
 
-This crates only contains code the shared library itself. The injection process is done in `fspy` crate.
+This crate only contains the shared library's own code. The `fspy` crate injects it.
+
+### No `std`
+
+The library runs in `DllMain` and wherever a program calls an intercepted function, which can be under the loader lock, where `std` isn't fully supported. So the library doesn't link `std`:
+
+- A panic writes its message to stderr and ends the process with status `0xC0000602`. See `fspy_os::panic_handler!`.
+- Using the global allocator panics. A test in `fspy` fails if any code that the library keeps can do so: see `fspy_os::no_global_alloc!`. Allocate in `fspy_os::pooled_bump` instead.
+- A dependency that links `std` fails to build, with ``found duplicate lang item `panic_impl` ``. Cargo unifies features, so a dev-dependency of one of the crates this library is built from can cause it too. The README of `fspy_preload_macos` has an example.
+
+The `std` feature, on by default, links `std` after all. It is only for commands that select this crate itself, such as `cargo test`. To build the library that `fspy` injects, use `--no-default-features`.

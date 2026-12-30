@@ -1,11 +1,7 @@
-use std::{
-    ffi::c_char,
-    mem::ManuallyDrop,
-    os::windows::io::{AsRawHandle as _, FromRawHandle as _, IntoRawHandle as _, OwnedHandle},
-};
+use core::{cell::Cell, ffi::c_char, mem::ManuallyDrop};
 
 use fspy_detours_sys::DetourUpdateProcessWithDll;
-use fspy_os::{BorrowedHandle, query_process_image_name_in};
+use fspy_os::{BorrowedHandle, OwnedHandle, query_process_image_name_in};
 use fspy_protocol::{
     access::{IpcStr, TrackingLoss},
     windows::{DllImportName, unsupported_process_machine},
@@ -32,26 +28,19 @@ use crate::windows::{
     detour::{Detour, DetourAny},
 };
 
-thread_local! {
-    static IS_HOOKING_CREATE_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+#[thread_local]
+static IS_HOOKING_CREATE_PROCESS: Cell<bool> = Cell::new(false);
 
 struct HookGuard;
 impl HookGuard {
     pub fn new() -> Option<Self> {
-        let already_hooking = IS_HOOKING_CREATE_PROCESS.with(|c| {
-            let v = c.get();
-            c.set(true);
-            v
-        });
+        let already_hooking = IS_HOOKING_CREATE_PROCESS.replace(true);
         if already_hooking { None } else { Some(Self) }
     }
 }
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        IS_HOOKING_CREATE_PROCESS.with(|c| {
-            c.set(false);
-        });
+        IS_HOOKING_CREATE_PROCESS.set(false);
     }
 }
 
@@ -74,7 +63,7 @@ impl PendingChild {
     /// # Safety
     ///
     /// `pi.hProcess` and `pi.hThread` must be valid, uniquely owned handles.
-    unsafe fn from_raw(pi: PROCESS_INFORMATION) -> Self {
+    const unsafe fn from_raw(pi: PROCESS_INFORMATION) -> Self {
         Self {
             // SAFETY: caller guarantees `pi.hProcess` is a valid, uniquely owned Win32 handle.
             process: ManuallyDrop::new(unsafe { OwnedHandle::from_raw_handle(pi.hProcess.cast()) }),
@@ -86,16 +75,15 @@ impl PendingChild {
     }
 
     fn process_handle(&self) -> HANDLE {
-        self.process.as_raw_handle().cast()
+        self.borrowed_process_handle().as_raw_handle().cast()
     }
 
     fn borrowed_process_handle(&self) -> BorrowedHandle<'_> {
-        // SAFETY: `self.process` stays open for the lifetime of `&self`.
-        unsafe { BorrowedHandle::borrow_raw(self.process.as_raw_handle()) }
+        self.process.as_handle()
     }
 
     fn thread_handle(&self) -> HANDLE {
-        self.thread.as_raw_handle().cast()
+        self.thread.as_handle().as_raw_handle().cast()
     }
 
     /// Commits the child process: transfers handle ownership to
@@ -135,7 +123,7 @@ impl Drop for PendingChild {
         let err = unsafe { GetLastError() };
         // SAFETY: `self.process` is a valid handle to the suspended child we
         // failed to prepare or resume.
-        unsafe { TerminateProcess(self.process.as_raw_handle().cast(), u32::MAX) };
+        unsafe { TerminateProcess(self.process_handle(), u32::MAX) };
         // SAFETY: `Drop` runs only for uncommitted children (committed ones
         // skip `Drop` via `ManuallyDrop::new`), so each handle is dropped once
         // here before restoring the thread's last Win32 error.
@@ -174,7 +162,7 @@ unsafe fn create_process_with_tracking(
     create_suspended: impl FnOnce(DWORD, LPPROCESS_INFORMATION) -> BOOL,
 ) -> BOOL {
     // SAFETY: `PROCESS_INFORMATION` is a plain C struct of handles and DWORDs.
-    let mut raw_pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut raw_pi: PROCESS_INFORMATION = unsafe { core::mem::zeroed() };
     if create_suspended(dw_creation_flags | CREATE_SUSPENDED, &raw mut raw_pi) == FALSE {
         return FALSE;
     }

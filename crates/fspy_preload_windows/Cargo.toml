@@ -8,12 +8,20 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = ["std"]
+# Links `std` for its panic handler and global allocator. fspy builds the
+# library that it injects without this feature. It is for commands that select
+# this crate itself, such as `cargo test`: they build its dependencies with the
+# features that the rest of the workspace needs, which link `std` anyway.
+std = []
+
 [target.'cfg(target_os = "windows")'.dependencies]
 wincode = { workspace = true }
 constcat = { workspace = true }
 fspy_detours_sys = { workspace = true }
 fspy_os = { workspace = true, features = ["alloc"] }
-fspy_protocol = { workspace = true, features = ["std"] }
+fspy_protocol = { workspace = true }
 ntapi = { workspace = true }
 widestring = { workspace = true }
 winapi = { workspace = true, features = [
@@ -21,12 +29,10 @@ winapi = { workspace = true, features = [
   "memoryapi",
   "namedpipeapi",
   "processthreadsapi",
-  "std",
   "winbase",
   "winerror",
 ] }
 windows-sys = { workspace = true, features = ["Win32_System_Ioctl"] }
-winsafe = { workspace = true, features = ["kernel"] }
 
 [lints]
 workspace = true

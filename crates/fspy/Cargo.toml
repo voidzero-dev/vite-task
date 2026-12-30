@@ -53,10 +53,15 @@ fspy_preload_macos = { path = "../fspy_preload_macos", artifact = "cdylib", defa
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 fspy_preload_macos = { path = "../fspy_preload_macos", artifact = "cdylib", default-features = false, target = "aarch64-apple-darwin" }
 
+[target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
+fspy_preload_windows = { path = "../fspy_preload_windows", artifact = "cdylib", default-features = false, target = "x86_64-pc-windows-msvc" }
+
+[target.'cfg(all(target_os = "windows", target_arch = "aarch64"))'.dependencies]
+fspy_preload_windows = { path = "../fspy_preload_windows", artifact = "cdylib", default-features = false, target = "aarch64-pc-windows-msvc" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 fspy_detours_sys = { workspace = true }
 fspy_os = { workspace = true, features = ["alloc"] }
-fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 omnipath = { workspace = true }
 winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleapi"] }

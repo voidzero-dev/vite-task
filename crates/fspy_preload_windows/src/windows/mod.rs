@@ -5,7 +5,7 @@ mod detours;
 mod verbatim;
 mod winapi_utils;
 
-use std::slice;
+use core::slice;
 
 use client::{Client, global_client, set_global_client};
 use detours::DETOURS;
@@ -13,7 +13,7 @@ use fspy_detours_sys::{
     DetourFindPayloadEx, DetourIsHelperProcess, DetourRestoreAfterWith, DetourTransactionAbort,
     DetourTransactionBegin, DetourTransactionCommit, DetourUpdateThread,
 };
-use fspy_os::{current_process, query_process_image_name_in};
+use fspy_os::{bool_result, current_process, query_process_image_name_in};
 use fspy_protocol::{
     access::{IpcStr, TrackingLoss},
     windows::PAYLOAD_ID,
@@ -21,21 +21,18 @@ use fspy_protocol::{
 use winapi::{
     shared::minwindef::{BOOL, DWORD, FALSE, HINSTANCE, TRUE},
     um::{
+        errhandlingapi::SetLastError,
         processthreadsapi::GetCurrentThread,
         winnt::{self},
     },
 };
-use winapi_utils::{ck, ck_long};
-use winsafe::SetLastError;
+use winapi_utils::ck_long;
 
 use crate::windows::detour::AttachContext;
 
 /// Installs every hook, or none if any step fails.
-fn install_hooks() -> winsafe::SysResult<()> {
-    let ctx = AttachContext::new().map_err(|error| {
-        // SAFETY: every raw Windows error code is a valid `ERROR` value.
-        unsafe { winsafe::co::ERROR::from_raw(error.raw_os_error()) }
-    })?;
+fn install_hooks() -> fspy_os::Result<()> {
+    let ctx = AttachContext::new()?;
 
     let attach_all = || {
         // SAFETY: FFI call to begin a Detours transaction
@@ -60,7 +57,7 @@ fn install_hooks() -> winsafe::SysResult<()> {
     ck_long(unsafe { DetourTransactionCommit() })
 }
 
-fn dll_main(_hinstance: HINSTANCE, reason: u32) -> winsafe::SysResult<()> {
+fn dll_main(_hinstance: HINSTANCE, reason: u32) -> fspy_os::Result<()> {
     // SAFETY: FFI call to check if this is a Detours helper process
     if unsafe { DetourIsHelperProcess() } == TRUE {
         return Ok(());
@@ -73,7 +70,7 @@ fn dll_main(_hinstance: HINSTANCE, reason: u32) -> winsafe::SysResult<()> {
     }
 
     // SAFETY: FFI call to restore Detours state after DLL injection
-    ck(unsafe { DetourRestoreAfterWith() })?;
+    bool_result(unsafe { DetourRestoreAfterWith() })?;
 
     let mut payload_len: DWORD = 0;
     // SAFETY: FFI call to find the injected payload by GUID
@@ -101,18 +98,19 @@ fn dll_main(_hinstance: HINSTANCE, reason: u32) -> winsafe::SysResult<()> {
         // SAFETY: the global client was set above
         unsafe { global_client() }.report_loss(TrackingLoss::HookInstallFailed {
             program: program.as_deref(),
-            error: error.raw(),
+            error: error.raw_os_error(),
         });
     }
     Ok(())
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn DllMain(hinstance: HINSTANCE, reason: u32, _: *mut std::ffi::c_void) -> BOOL {
+extern "system" fn DllMain(hinstance: HINSTANCE, reason: u32, _: *mut core::ffi::c_void) -> BOOL {
     match dll_main(hinstance, reason) {
         Ok(()) => TRUE,
         Err(err) => {
-            SetLastError(err);
+            // SAFETY: only sets the calling thread's last error.
+            unsafe { SetLastError(err.raw_os_error()) };
             FALSE
         }
     }

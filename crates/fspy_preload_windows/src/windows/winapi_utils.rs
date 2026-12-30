@@ -1,31 +1,23 @@
-use std::slice;
+use core::slice;
 
+use fspy_os::Error;
 use fspy_protocol::access::AccessMode;
 use widestring::{U16CStr, U16Str};
 use winapi::{
     ctypes::c_long,
-    shared::{
-        minwindef::{BOOL, FALSE},
-        ntdef::UNICODE_STRING,
-        winerror::NO_ERROR,
-    },
+    shared::{ntdef::UNICODE_STRING, winerror::NO_ERROR},
     um::winnt::{
         ACCESS_MASK, DELETE, FILE_APPEND_DATA, FILE_EXECUTE, FILE_READ_DATA, FILE_WRITE_DATA,
         GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, MAXIMUM_ALLOWED,
     },
 };
-use winsafe::GetLastError;
 
-pub fn ck(b: BOOL) -> winsafe::SysResult<()> {
-    if b == FALSE { Err(GetLastError()) } else { Ok(()) }
-}
-
-pub const fn ck_long(val: c_long) -> winsafe::SysResult<()> {
+/// Converts the Win32 error code that a Detours function returned.
+pub const fn ck_long(val: c_long) -> fspy_os::Result<()> {
     if val.cast_unsigned() == NO_ERROR {
         Ok(())
     } else {
-        // SAFETY: creating an ERROR from the raw c_long value for the Windows error code
-        Err(unsafe { winsafe::co::ERROR::from_raw(val.cast_unsigned()) })
+        Err(Error::from_raw_os_error(val.cast_unsigned()))
     }
 }
 
