@@ -55,17 +55,23 @@ const firefox = playwright({
 export default defineConfig({
   plugins: [
     {
-      name: 'browser-server-port',
+      name: 'browser-server-address',
+      // Listen on an IP address instead of the default `localhost`. On Windows
+      // that listens only on `::1`, but Firefox tries `127.0.0.1` first for
+      // WebSockets and sometimes gives up when it is refused. Vitest before
+      // 5.2.0 then hangs even though it reconnects (vitest-dev/vitest#10166).
+      //
       // Vitest's fixed default browser server port (63315) can fall inside a
       // Windows excluded port range, where listening fails with EACCES and
       // Vite does not fall back to another port. Port 0 lets the OS choose.
       // Vitest replaces `test.api.port: 0` with the default and prints an
-      // "API started at" line when `test.api` is set, so override the port
+      // "API started at" line when `test.api` is set, so override both
       // after Vitest resolves `test.api`.
       enforce: 'post',
       config: {
         order: 'post',
         handler(config) {
+          config.test.api.host = '127.0.0.1';
           config.test.api.port = 0;
         },
       },
