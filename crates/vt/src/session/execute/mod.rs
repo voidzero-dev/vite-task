@@ -477,7 +477,9 @@ async fn run(
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
     //    If other copies of the task ran at the same time, this waits for their
-    //    entry, before the lookup or after a miss, which is then out of date.
+    //    entry, before the lookup or after a miss. It looks again if an entry was
+    //    recorded meanwhile: a miss may be a hit now, and a hit's archive may be
+    //    deleted.
     let copies = cache_metadata
         .map(|metadata| cache.copies(metadata))
         .transpose()
@@ -503,12 +505,30 @@ async fn run(
     if let Some(copies) = &copies {
         copies.wait(&stop_token).await;
     }
-    let mut lookup_result = lookup().await?;
-    while let (CacheLookup::Miss { .. }, Some(copies)) = (&lookup_result, &copies)
-        && copies.wait(&stop_token).await
-    {
-        lookup_result = lookup().await?;
-    }
+    let (lookup_result, no_lookup) = loop {
+        let recorded = copies.as_ref().map(TaskCopies::recorded);
+        let is_outdated = || copies.as_ref().map(TaskCopies::recorded) != recorded;
+        let lookup_result = lookup().await?;
+        let Some(copies) = &copies else { break (lookup_result, None) };
+        match &lookup_result {
+            CacheLookup::Miss { .. } => {
+                if !copies.wait(&stop_token).await && !is_outdated() {
+                    break (lookup_result, None);
+                }
+            }
+            // A dry run or a hit without outputs doesn't touch the workspace.
+            CacheLookup::Hit { hit, .. }
+                if run_kind == RunKind::Real && hit.value.output_archive.is_some() =>
+            {
+                let no_lookup = copies.start_restore(&stop_token).await;
+                // A remote hit has an archive of its own.
+                if hit.source == CacheHitSource::Remote || !is_outdated() {
+                    break (lookup_result, no_lookup);
+                }
+            }
+            _ => break (lookup_result, None),
+        }
+    };
     if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
     }
@@ -520,13 +540,7 @@ async fn run(
         CacheLookup::Hit { hit, metadata } => {
             // Wait before start() so a cancelled task never reports a hit.
             // A dry run or a hit without outputs doesn't touch the workspace.
-            // The copies' lock comes first, so that a task that waits for it
-            // doesn't keep others from the workspace. If the run is cancelled, the
-            // second wait returns too, and cleans up.
-            let _no_lookup = match (run_kind, &hit.value.output_archive, &copies) {
-                (RunKind::Real, Some(_), Some(copies)) => copies.start_restore(&stop_token).await,
-                _ => None,
-            };
+            let _no_lookup = no_lookup;
             let restore = match (run_kind, &hit.value.output_archive) {
                 (RunKind::Real, Some(name)) => Some(
                     cache

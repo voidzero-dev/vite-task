@@ -11,7 +11,10 @@
 //! meanwhile could find one missing, so it doesn't run at the same time as a
 //! restore of the same task. Other tasks don't wait for each other here.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicU64, Ordering},
+};
 
 use rustc_hash::FxHashMap;
 use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -24,8 +27,17 @@ pub struct Copies {
     tasks: Mutex<FxHashMap<Vec<u8>, State>>,
     /// Notified when a copy ends.
     ended: Notify,
-    /// The lock of each task's lookups and restores, by encoded cache key.
-    restores: Mutex<FxHashMap<Vec<u8>, Arc<RwLock<()>>>>,
+    /// What the copies of each task share for the whole run, by encoded cache
+    /// key.
+    shared: Mutex<FxHashMap<Vec<u8>, Arc<Shared>>>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    /// Held for reading by lookups, and for writing by restores.
+    restore: Arc<RwLock<()>>,
+    /// How often the run recorded an entry of the task.
+    recorded: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +55,20 @@ impl Copies {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn shared(&self, cache_key: &[u8]) -> Arc<Shared> {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shared) = shared.get(cache_key) {
+            return Arc::clone(shared);
+        }
+        Arc::clone(shared.entry(cache_key.to_vec()).or_default())
+    }
+
+    /// Call this once an entry of the task was recorded, which replaces the
+    /// previous one and deletes its archive.
+    pub fn add_recorded(&self, cache_key: &[u8]) {
+        self.shared(cache_key).recorded.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Whether there will soon be an entry to hit, unless the copies that are
     /// still running fail.
     fn is_settling(&self, cache_key: &[u8]) -> bool {
@@ -55,16 +81,19 @@ impl Copies {
 pub struct TaskCopies {
     copies: Arc<Copies>,
     cache_key: Vec<u8>,
-    /// Held for reading by lookups, and for writing by restores.
-    restore: Arc<RwLock<()>>,
+    shared: Arc<Shared>,
 }
 
 impl TaskCopies {
     pub fn new(copies: Arc<Copies>, cache_key: Vec<u8>) -> Self {
-        let mut restores = copies.restores.lock().unwrap_or_else(PoisonError::into_inner);
-        let restore = Arc::clone(restores.entry(cache_key.clone()).or_default());
-        drop(restores);
-        Self { copies, cache_key, restore }
+        let shared = copies.shared(&cache_key);
+        Self { copies, cache_key, shared }
+    }
+
+    /// How often this run recorded an entry of the task. If this changes after a
+    /// lookup started, the lookup is outdated.
+    pub fn recorded(&self) -> u64 {
+        self.shared.recorded.load(Ordering::SeqCst)
     }
 
     /// Waits until no copy restores its outputs. None does as long as the guard
@@ -73,7 +102,7 @@ impl TaskCopies {
         &self,
         cancel_token: &CancellationToken,
     ) -> Option<OwnedRwLockReadGuard<()>> {
-        cancel_token.run_until_cancelled(Arc::clone(&self.restore).read_owned()).await
+        cancel_token.run_until_cancelled(Arc::clone(&self.shared.restore).read_owned()).await
     }
 
     /// Waits until no copy looks for its entry or restores its outputs. None
@@ -83,7 +112,7 @@ impl TaskCopies {
         &self,
         cancel_token: &CancellationToken,
     ) -> Option<OwnedRwLockWriteGuard<()>> {
-        cancel_token.run_until_cancelled(Arc::clone(&self.restore).write_owned()).await
+        cancel_token.run_until_cancelled(Arc::clone(&self.shared.restore).write_owned()).await
     }
 
     /// If another copy succeeded and its result isn't stored yet, waits until
@@ -205,6 +234,9 @@ mod tests {
         let copies = Arc::default();
         let token = CancellationToken::new();
         let (a, other_a, b) = (task(&copies, b"a"), task(&copies, b"a"), task(&copies, b"b"));
+
+        other_a.copies.add_recorded(b"a");
+        assert_eq!((a.recorded(), b.recorded()), (1, 0));
 
         // Copies can look at the same time.
         let lookups = (a.start_lookup(&token).await, other_a.start_lookup(&token).await);

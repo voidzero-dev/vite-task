@@ -1191,7 +1191,8 @@ impl ExecutionCache {
         cache_dir: &AbsolutePath,
     ) -> anyhow::Result<()> {
         // A hit on the previous entry that waits to be restored still needs its
-        // archive, and gets its turn before this does.
+        // archive, and gets its turn before this does. One that waits for other
+        // copies looks again after this.
         let _workspace = self.workspace.read().await;
 
         // If a previous entry exists with a stale output archive, delete the
@@ -1207,6 +1208,7 @@ impl ExecutionCache {
         }
 
         self.upsert_cache_entry(cache_key, cache_value).await?;
+        self.copies.add_recorded(&serialize_cache(cache_key)?);
         self.upsert_task_fingerprint(execution_cache_key, cache_key).await?;
         Ok(())
     }

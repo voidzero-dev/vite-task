@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
@@ -468,6 +468,35 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
     Ok(tracked_env_queries)
 }
 
+/// Differs once an output has changed.
+#[derive(Debug, PartialEq, Eq)]
+enum OutputVersion {
+    Missing,
+    File(FileVersion),
+    /// The size and the modification time of a file, if its file system or a
+    /// program that maps it keeps [`FileVersion`] from telling. Then a change
+    /// that keeps both goes unnoticed.
+    Times(u64, Option<SystemTime>),
+    /// Only whether there is one matters, since the archive doesn't record what
+    /// is in it.
+    Folder,
+}
+
+impl OutputVersion {
+    fn of_file(path: &AbsolutePath) -> Self {
+        if let Some(version) = FileVersion::of_path(path) {
+            return Self::File(version);
+        }
+        std::fs::symlink_metadata(path.as_path())
+            .map_or(Self::Missing, |metadata| Self::Times(metadata.len(), metadata.modified().ok()))
+    }
+
+    fn of_folder(path: &AbsolutePath) -> Self {
+        let metadata = std::fs::symlink_metadata(path.as_path());
+        if metadata.is_ok_and(|metadata| metadata.is_dir()) { Self::Folder } else { Self::Missing }
+    }
+}
+
 /// The outputs of a task that just ran, sorted.
 ///
 /// Output files are determined by:
@@ -525,21 +554,31 @@ impl Outputs {
         Ok(Self { files, folders: output_folders })
     }
 
-    /// The version of each file, or `None` if it's missing or its file system
-    /// can't tell.
-    fn versions(&self, workspace_root: &AbsolutePath) -> Vec<Option<FileVersion>> {
-        self.files.par_iter().map(|path| FileVersion::of_path(&workspace_root.join(path))).collect()
+    /// The version of each file, then of each folder.
+    fn versions(&self, workspace_root: &AbsolutePath) -> Vec<OutputVersion> {
+        let mut versions: Vec<_> = self
+            .files
+            .par_iter()
+            .map(|path| OutputVersion::of_file(&workspace_root.join(path)))
+            .collect();
+        versions.extend(
+            self.folders.iter().map(|path| OutputVersion::of_folder(&workspace_root.join(path))),
+        );
+        versions
     }
 
-    /// The first file whose version isn't the one in `versions` anymore.
+    /// The first output whose version isn't the one in `versions` anymore.
     fn changed_since(
         &self,
-        versions: &[Option<FileVersion>],
+        versions: &[OutputVersion],
         workspace_root: &AbsolutePath,
     ) -> Option<&RelativePathBuf> {
         let now = self.versions(workspace_root);
-        let mut files = self.files.iter().zip(versions.iter().zip(&now));
-        files.find(|(_, (before, now))| before != now).map(|(path, _)| path)
+        let outputs = self.files.iter().chain(&self.folders);
+        outputs
+            .zip(versions.iter().zip(&now))
+            .find(|(_, (before, now))| before != now)
+            .map(|(path, _)| path)
     }
 
     /// Create a tar.zst archive in the cache directory. Returns its file name,
@@ -576,7 +615,42 @@ mod tests {
     use rustc_hash::FxHashSet;
     use vt_path::{AbsolutePath, RelativePathBuf};
 
-    use super::{Outputs, normalize_ignored_paths};
+    use super::{OutputVersion, Outputs, normalize_ignored_paths};
+
+    /// An empty output folder that is gone, or isn't a folder anymore, is
+    /// noticed. Files in it are outputs of their own.
+    #[test]
+    fn output_folders_that_go_missing_are_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsolutePath::new(tmp.path()).unwrap();
+        let folder = RelativePathBuf::new("empty").unwrap();
+        let full_path = root.join(&folder);
+        std::fs::create_dir(&full_path).unwrap();
+        let outputs = Outputs { files: Vec::new(), folders: vec![folder.clone()] };
+        let versions = outputs.versions(root);
+        std::fs::write(full_path.join("other"), "").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), None);
+        std::fs::remove_dir_all(&full_path).unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&folder));
+        std::fs::write(&full_path, "").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&folder));
+    }
+
+    /// A file whose [`super::FileVersion`] is unknown isn't taken for a missing
+    /// one, and still shows most changes.
+    #[test]
+    fn times_tell_files_without_a_version_apart() {
+        let times = |size, seconds| {
+            OutputVersion::Times(
+                size,
+                Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            )
+        };
+        assert_eq!(times(1, 1), times(1, 1));
+        for other in [times(2, 1), times(1, 2), OutputVersion::Missing] {
+            assert_ne!(times(1, 1), other);
+        }
+    }
 
     /// An output that another program truncates, replaces or removes while it's
     /// archived is noticed, even if its size ends up the same.
