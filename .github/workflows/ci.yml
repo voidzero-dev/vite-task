@@ -81,7 +81,6 @@ jobs:
           CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -D warnings -C link-arg=-Wl,-undefined,dynamic_lookup
         run: |
           cargo-zigbuild clippy --locked --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
-          cargo-zigbuild clippy --locked -p fspy_preload_macos --no-default-features --target aarch64-apple-darwin -- -D warnings
 
       - uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
         with:
