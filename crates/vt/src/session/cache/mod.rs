@@ -374,6 +374,14 @@ impl FileCheck {
     }
 }
 
+/// Which caches a lookup asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheSources {
+    /// The local cache, and after a miss the remote one, if the task has one.
+    All,
+    Local,
+}
+
 /// Where the cache records an env var.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvSource {
@@ -794,7 +802,8 @@ impl ExecutionCache {
     ///
     /// A dry run (`RunKind::Dry`) writes nothing: a local hit isn't recorded,
     /// and a remote hit's archive isn't downloaded. `file_check` says how many
-    /// changed files a miss lists.
+    /// changed files a miss lists. The remote cache is left out with
+    /// [`CacheSources::Local`].
     #[tracing::instrument(level = "debug", skip_all)]
     #[expect(clippy::too_many_arguments, reason = "each argument is part of one lookup")]
     pub async fn try_hit(
@@ -805,6 +814,7 @@ impl ExecutionCache {
         cache_dir: &AbsolutePath,
         run_kind: RunKind,
         file_check: FileCheck,
+        sources: CacheSources,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
         let cache_key = CacheEntryKey::from_metadata(cache_metadata);
@@ -855,6 +865,9 @@ impl ExecutionCache {
             ) => remote_config,
             None => return Ok(Some(Err(local_miss))),
         };
+        if sources == CacheSources::Local {
+            return Ok(Some(Err(local_miss)));
+        }
         let start = Instant::now();
         let remote_lookup = self
             .try_hit_remote(

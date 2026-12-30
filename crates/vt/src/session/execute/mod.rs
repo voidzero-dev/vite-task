@@ -42,8 +42,8 @@ use self::{
 };
 use super::{
     cache::{
-        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, Change, ExecutionCache, FileCheck,
-        InputChangeKind,
+        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, CacheSources, Change, ExecutionCache,
+        FileCheck, InputChangeKind,
     },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
@@ -480,7 +480,7 @@ async fn run(
     //    error, `start()` is never called — there is no valid status to show.
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
-    let check_cache = || {
+    let check_cache = |sources| {
         lookup_cache(
             cache_metadata,
             cache,
@@ -488,20 +488,28 @@ async fn run(
             cache_dir,
             run_kind,
             file_check,
+            sources,
             &stop_token,
         )
     };
     let start_lookup = || cache_metadata.and(turn).map(Turn::start_lookup);
     let mut started_lookup = start_lookup();
-    let mut lookup = check_cache().await?;
+    let mut lookup = check_cache(CacheSources::All).await?;
     if run_kind == RunKind::Real
         && let Some(turn) = turn
-        && lookup.misses_only_missing_files()
+        && let Some(missing) = lookup.missing_files()
     {
         drop(started_lookup);
         turn.give_up().await;
         started_lookup = start_lookup();
-        lookup = check_cache().await?;
+        // With a file still missing, the remote cache would answer as before, and
+        // asking it can be slow. The local lookup hashes the inputs and lists the
+        // folders again, which other tasks may have changed meanwhile.
+        let is_restored = missing
+            .iter()
+            .all(|path| workspace_root.join(path).as_path().symlink_metadata().is_ok());
+        let sources = if is_restored { CacheSources::All } else { CacheSources::Local };
+        lookup = check_cache(sources).await?.or_miss_of(lookup);
     }
     if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
@@ -664,16 +672,32 @@ enum CacheLookup<'a> {
 }
 
 impl CacheLookup<'_> {
-    /// Whether the task would hit if some files and folders weren't missing, as
-    /// far as the lookup checked: without `-v`, it stops at the first change.
-    fn misses_only_missing_files(&self) -> bool {
+    /// The files and folders that are missing, if the task would hit with them,
+    /// as far as the lookup checked: without `-v`, it stops at the first change.
+    fn missing_files(&self) -> Option<Vec<RelativePathBuf>> {
         let Self::Miss { miss: CacheMiss::Changed(comparison), .. } = self else {
-            return false;
+            return None;
         };
         comparison
             .changes
             .iter()
-            .all(|change| matches!(change, Change::File { kind: InputChangeKind::Removed, .. }))
+            .map(|change| match change {
+                Change::File { kind: InputChangeKind::Removed, path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// This lookup, with the reason of `earlier` if it's a miss without one:
+    /// `earlier` may have found an entry in the remote cache.
+    fn or_miss_of(self, earlier: Self) -> Self {
+        match (self, earlier) {
+            (
+                Self::Miss { miss: CacheMiss::NotFound, globbed_inputs },
+                Self::Miss { miss, globbed_inputs: _ },
+            ) => Self::Miss { miss, globbed_inputs },
+            (lookup, _) => lookup,
+        }
     }
 }
 
@@ -683,6 +707,7 @@ impl CacheLookup<'_> {
 /// [`ExecutionCache::run_off_thread`]). The lookup stops when `stop_token` is
 /// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
 /// reported.
+#[expect(clippy::too_many_arguments, reason = "each argument is part of one lookup")]
 async fn lookup_cache<'a>(
     cache_metadata: Option<&'a CacheMetadata>,
     cache: &ExecutionCache,
@@ -690,6 +715,7 @@ async fn lookup_cache<'a>(
     cache_dir: &AbsolutePath,
     run_kind: RunKind,
     file_check: FileCheck,
+    sources: CacheSources,
     stop_token: &CancellationToken,
 ) -> Result<CacheLookup<'a>, SpawnReport> {
     let Some(cache_metadata) = cache_metadata else {
@@ -733,6 +759,7 @@ async fn lookup_cache<'a>(
             cache_dir,
             run_kind,
             file_check,
+            sources,
             stop_token,
         )
         .await
