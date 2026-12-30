@@ -311,7 +311,8 @@ impl RemoteEndpoint {
             read_rate_limit: RateLimit::default(),
             store_rate_limit: RateLimit::default(),
             fetch_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
-            download_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
+            download_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown)
+                .with_min_cooldown(retry.min_download_cooldown),
             store_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
             retry,
         })
@@ -1806,6 +1807,51 @@ mod tests {
         assert!(matches!(err, ReadError::Unavailable), "{err:?}");
         assert!(no_request_waiting(&listener));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn downloads_resume_soon_after_recovery_while_fetches_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let server = {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
+                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
+                serve_once(&listener, "HTTP/1.1 200 OK", &build_valid_archive());
+            })
+        };
+
+        let clients = RemoteClients::with_retry(RetryConfig {
+            outage_threshold: 1,
+            min_download_cooldown: Duration::ZERO,
+            ..NO_RETRY
+        });
+        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let cancel_token = CancellationToken::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+
+        // Each failure opens a breaker.
+        clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await.unwrap_err();
+        clients.download_archive(&remote_config, "1", &cache_dir, &cancel_token).await.unwrap_err();
+
+        // Downloads are skipped only for as long as the failed one took.
+        let archive_name = loop {
+            match clients.download_archive(&remote_config, "1", &cache_dir, &cancel_token).await {
+                Err(ReadError::Unavailable) => tokio::task::yield_now().await,
+                downloaded => break downloaded.unwrap(),
+            }
+        };
+        assert!(cache_dir.join(archive_name.as_str()).as_path().is_file());
+        server.join().unwrap();
+
+        let err =
+            clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await.unwrap_err();
+        assert!(matches!(err, ReadError::Unavailable), "{err:?}");
+        assert!(no_request_waiting(&listener));
     }
 
     #[tokio::test]

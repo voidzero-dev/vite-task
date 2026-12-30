@@ -30,6 +30,11 @@ const OUTAGE_FAILURE_THRESHOLD: u32 = 3;
 /// How long the circuit breaker stays open before permitting one probe request.
 const OUTAGE_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Shortest cooldown of the download circuit breaker. Tasks whose outputs
+/// can't be downloaded run instead, so a recovered endpoint should be noticed
+/// soon.
+const MIN_DOWNLOAD_COOLDOWN: Duration = Duration::from_secs(1);
+
 /// Mutually exclusive disposition of an attempt's error for retry, `429`
 /// cooldown, and circuit-breaker handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +117,7 @@ pub(super) struct RetryConfig {
     pub store: RetryPolicy,
     pub outage_threshold: u32,
     pub outage_cooldown: Duration,
+    pub min_download_cooldown: Duration,
 }
 
 impl RetryConfig {
@@ -120,10 +126,12 @@ impl RetryConfig {
         store: RetryPolicy::STORE,
         outage_threshold: OUTAGE_FAILURE_THRESHOLD,
         outage_cooldown: OUTAGE_COOLDOWN,
+        min_download_cooldown: MIN_DOWNLOAD_COOLDOWN,
     };
     /// Zero-delay retry configuration with production attempt counts and
     /// circuit-breaker thresholds, for deterministic tests without backoff
-    /// sleeps.
+    /// sleeps. Every cooldown is the longest one, so that what a test does
+    /// while a breaker is open doesn't depend on how fast it runs.
     pub const NO_BACKOFF: Self = Self {
         read: RetryPolicy {
             base_delay: Duration::ZERO,
@@ -137,6 +145,7 @@ impl RetryConfig {
             max_retry_after: Duration::ZERO,
             ..RetryPolicy::STORE
         },
+        min_download_cooldown: OUTAGE_COOLDOWN,
         ..Self::DEFAULT
     };
 }
@@ -193,12 +202,17 @@ impl RateLimit {
 ///
 /// Opens after `threshold` consecutive exhausted outage failures (network
 /// errors or retryable `5xx` responses, excluding `429`), fast-failing later
-/// requests for `cooldown`. Once `cooldown` elapses, a single half-open probe
+/// requests for a cooldown. Once it elapses, a single half-open probe
 /// request is permitted; if it succeeds, normal requests resume, and if it
 /// fails or is cancelled, another cooldown starts.
+///
+/// A cooldown lasts as long as the last attempt took, within `min_cooldown`
+/// and `cooldown`: a probe that fails fast costs little and is repeated soon,
+/// while probes that hang don't take up most of the time.
 #[derive(Debug)]
 pub(super) struct OutageBreaker {
     threshold: u32,
+    min_cooldown: Duration,
     cooldown: Duration,
     state: Mutex<OutageState>,
 }
@@ -223,15 +237,22 @@ pub(super) enum OutageOutcome {
 }
 
 impl OutageBreaker {
+    /// A breaker whose cooldowns all last `cooldown`.
     pub const fn new(threshold: u32, cooldown: Duration) -> Self {
         Self {
             threshold,
+            min_cooldown: cooldown,
             cooldown,
             state: Mutex::new(OutageState {
                 phase: OutagePhase::Closed { failures: 0 },
                 generation: 0,
             }),
         }
+    }
+
+    /// Let cooldowns after fast attempts be as short as `min_cooldown`.
+    pub const fn with_min_cooldown(self, min_cooldown: Duration) -> Self {
+        Self { min_cooldown, ..self }
     }
 
     /// Try to enter the breaker. Returns `None` while the circuit is open or
@@ -242,6 +263,7 @@ impl OutageBreaker {
                 breaker: self,
                 generation: 0,
                 probe: false,
+                attempt_started: Instant::now(),
                 completed: true,
             });
         }
@@ -256,7 +278,13 @@ impl OutageBreaker {
         };
         let generation = state.generation;
         drop(state);
-        Some(OutagePermit { breaker: self, generation, probe, completed: false })
+        Some(OutagePermit {
+            breaker: self,
+            generation,
+            probe,
+            attempt_started: Instant::now(),
+            completed: false,
+        })
     }
 }
 
@@ -267,12 +295,23 @@ pub(super) struct OutagePermit<'a> {
     breaker: &'a OutageBreaker,
     generation: u64,
     probe: bool,
+    attempt_started: Instant,
     completed: bool,
 }
 
 impl OutagePermit<'_> {
     pub const fn is_probe(&self) -> bool {
         self.probe
+    }
+
+    /// Note that an attempt starts now. The last attempt's duration sets the
+    /// cooldown if it opens the circuit.
+    pub fn start_attempt(&mut self) {
+        self.attempt_started = Instant::now();
+    }
+
+    fn cooldown(&self) -> Duration {
+        self.attempt_started.elapsed().clamp(self.breaker.min_cooldown, self.breaker.cooldown)
     }
 
     pub fn finish(mut self, outcome: OutageOutcome) {
@@ -286,12 +325,12 @@ impl OutagePermit<'_> {
                     *failures = failures.saturating_add(1);
                     if *failures >= self.breaker.threshold {
                         let count = *failures;
-                        state.phase =
-                            OutagePhase::Open { until: Instant::now() + self.breaker.cooldown };
+                        let cooldown = self.cooldown();
+                        state.phase = OutagePhase::Open { until: Instant::now() + cooldown };
                         state.generation = state.generation.wrapping_add(1);
                         tracing::debug!(
                             failures = count,
-                            cooldown = ?self.breaker.cooldown,
+                            ?cooldown,
                             "remote cache circuit opened after repeated failures"
                         );
                     }
@@ -300,13 +339,10 @@ impl OutagePermit<'_> {
                     *failures = 0;
                 }
                 (OutagePhase::HalfOpen, OutageOutcome::Outage) => {
-                    state.phase =
-                        OutagePhase::Open { until: Instant::now() + self.breaker.cooldown };
+                    let cooldown = self.cooldown();
+                    state.phase = OutagePhase::Open { until: Instant::now() + cooldown };
                     state.generation = state.generation.wrapping_add(1);
-                    tracing::debug!(
-                        cooldown = ?self.breaker.cooldown,
-                        "remote cache circuit re-opened after probe failed"
-                    );
+                    tracing::debug!(?cooldown, "remote cache circuit re-opened after probe failed");
                 }
                 (OutagePhase::HalfOpen, OutageOutcome::Healthy) => {
                     state.phase = OutagePhase::Closed { failures: 0 };
@@ -326,7 +362,7 @@ impl Drop for OutagePermit<'_> {
         if self.probe && !self.completed {
             let mut state = self.breaker.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.generation == self.generation && matches!(state.phase, OutagePhase::HalfOpen) {
-                state.phase = OutagePhase::Open { until: Instant::now() + self.breaker.cooldown };
+                state.phase = OutagePhase::Open { until: Instant::now() + self.cooldown() };
                 state.generation = state.generation.wrapping_add(1);
             }
         }
@@ -356,7 +392,7 @@ where
     if cancel_token.is_cancelled() {
         return Err(E::cancelled());
     }
-    let Some(permit) = outage.enter() else {
+    let Some(mut permit) = outage.enter() else {
         tracing::debug!(operation, "skipping remote cache request while circuit is open");
         return Err(E::unavailable());
     };
@@ -369,6 +405,7 @@ where
         if cancel_token.run_until_cancelled(rate_limit.wait()).await.is_none() {
             return Err(E::cancelled());
         }
+        permit.start_attempt();
         match attempt_fn().await {
             Ok(value) => {
                 permit.finish(OutageOutcome::Healthy);
@@ -584,6 +621,71 @@ mod tests {
         breaker.enter().unwrap().finish(OutageOutcome::Healthy);
         assert!(breaker.enter().is_some());
         assert!(breaker.enter().is_some());
+    }
+
+    #[test]
+    fn cooldown_lasts_as_long_as_the_last_attempt_within_its_bounds() {
+        const MIN: Duration = Duration::from_secs(1);
+        const MAX: Duration = Duration::from_secs(30);
+        let adaptive = OutageBreaker::new(1, MAX).with_min_cooldown(MIN);
+        let fixed = OutageBreaker::new(1, MAX);
+        for (breaker, attempt, expected) in [
+            (&adaptive, Duration::ZERO, MIN),
+            (&adaptive, Duration::from_secs(5), Duration::from_secs(5)),
+            (&adaptive, Duration::from_secs(60), MAX),
+            (&fixed, Duration::ZERO, MAX),
+            (&fixed, Duration::from_secs(60), MAX),
+        ] {
+            // First the failure that opens the circuit, then a failed probe
+            // and one dropped before it finished.
+            for finish in [true, true, false] {
+                let before = Instant::now();
+                let mut permit = breaker.enter().unwrap();
+                permit.attempt_started = before.checked_sub(attempt).unwrap();
+                if finish {
+                    permit.finish(OutageOutcome::Outage);
+                } else {
+                    drop(permit);
+                }
+                let after = Instant::now();
+                let OutagePhase::Open { until } = breaker.state.lock().unwrap().phase else {
+                    panic!("the circuit isn't open");
+                };
+                // The attempt went on until some point between the two.
+                assert!(until >= before + expected, "{attempt:?}");
+                assert!(until <= after + expected + (after - before), "{attempt:?}");
+                expire_open(breaker);
+            }
+            breaker.enter().unwrap().finish(OutageOutcome::Healthy);
+        }
+    }
+
+    #[tokio::test]
+    async fn cooldown_does_not_count_earlier_attempts_or_backoff() {
+        let breaker =
+            OutageBreaker::new(1, Duration::from_secs(30)).with_min_cooldown(Duration::ZERO);
+        let policy = RetryPolicy {
+            max_retries: 1,
+            base_delay: Duration::from_millis(20),
+            ..RetryPolicy::READ
+        };
+        let started = Instant::now();
+        let result: Result<(), _> = run(
+            "test",
+            policy,
+            &RateLimit::default(),
+            &breaker,
+            &CancellationToken::new(),
+            || async { Err(TestError::Outage) },
+        )
+        .await;
+        assert_eq!(result, Err(TestError::Outage));
+        let ended = Instant::now();
+        let OutagePhase::Open { until } = breaker.state.lock().unwrap().phase else {
+            panic!("the circuit isn't open");
+        };
+        // The last attempt started after a backoff of at least 10 ms.
+        assert!(until + Duration::from_millis(10) <= ended + (ended - started));
     }
 
     #[tokio::test]
