@@ -53,8 +53,8 @@ pub struct KnownInputs {
     /// when. Tasks can record the same path differently, such as with and
     /// without its listing.
     unchanged: DashMap<RelativePathBuf, Vec<(InferredInput, Moment)>, FxBuildHasher>,
-    /// The files that each glob matched, and when. The entry is locked during the walk, so that lookups that need
-    /// the same one wait for it.
+    /// The files that each glob matched, and when. The entry is locked during the
+    /// walk, so that lookups that need the same one wait for it.
     globs: DashMap<GlobKey, (Arc<Files>, Moment), FxBuildHasher>,
     /// How many lookups hit, and how many had to walk their globs after all. See
     /// [`Self::should_reuse_globs`].
