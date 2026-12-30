@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 use rustc_hash::FxHashSet;
 use tokio_util::sync::CancellationToken;
 use vt_glob::path::PathGlobSet;
@@ -19,6 +20,7 @@ use vt_str::Str;
 use super::spawn::TrackedAccesses;
 use super::{
     CacheState,
+    file_version::FileVersion,
     fingerprint::{PathRead, PostRunFingerprint, TrackedEnvQuery},
     fingerprint_reader::FingerprintReader,
     glob,
@@ -29,7 +31,7 @@ use super::{
 use crate::{
     collections::HashMap,
     session::{
-        cache::{CacheEntryValue, ExecutionCache, archive},
+        cache::{CacheEntryValue, ExecutionCache, RunningCopy, archive},
         event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
     },
 };
@@ -81,6 +83,7 @@ pub(super) async fn update_cache(
     #[cfg(fspy)] path_accesses: Option<TrackedAccesses>,
     reports: Reports,
     duration: Duration,
+    running_copy: Option<RunningCopy>,
     stop_token: &CancellationToken,
 ) -> CacheUpdateOutcome {
     let CacheState { metadata, globbed_inputs, std_outputs, tracking } = state;
@@ -92,22 +95,14 @@ pub(super) async fn update_cache(
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::ToolRequested);
     }
 
-    let failed = |source| {
-        CacheUpdateOutcome::Failed(ExecutionError::Cache { kind: CacheErrorKind::Update, source })
-    };
-    let _update = match cache.start_update(metadata).await {
-        Ok(update) => update,
-        Err(err) => return failed(err),
-    };
-    let Some(access) = cache.output_access().update(stop_token).await else {
-        // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
-        return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled);
+    let _storing = match running_copy.map(RunningCopy::succeed) {
+        Some(None) => return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::CopyRunning),
+        storing => storing,
     };
     let entry = {
         let (metadata, reader) = (Arc::clone(metadata), Arc::clone(cache.fingerprint_reader()));
         let (root, dir) = (Arc::clone(workspace_root), cache_dir.to_absolute_path_buf());
-        cache.run_to_completion(move || {
-            let _access = access;
+        cache.run_update(stop_token, move || {
             create_entry(
                 &reader,
                 &root,
@@ -124,12 +119,17 @@ pub(super) async fn update_cache(
         })
     };
     let new_cache_value = match entry.await {
-        Ok(value) => value,
-        Err(outcome) => return outcome,
+        Some(Ok(value)) => value,
+        Some(Err(outcome)) => return outcome,
+        // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
+        None => return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled),
     };
     match cache.update(metadata, new_cache_value, cache_dir).await {
         Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error },
-        Err(err) => failed(err),
+        Err(err) => CacheUpdateOutcome::Failed(ExecutionError::Cache {
+            kind: CacheErrorKind::Update,
+            source: err,
+        }),
     }
 }
 
@@ -210,6 +210,15 @@ fn create_entry(
         }
     };
 
+    let update_failed = |source| {
+        CacheUpdateOutcome::Failed(ExecutionError::Cache { kind: CacheErrorKind::Update, source })
+    };
+    let outputs =
+        Outputs::collect(metadata, fspy_outcome.as_ref(), workspace_root).map_err(update_failed)?;
+    // Another task can change the outputs from here on. It includes the
+    // fingerprint, since a task can read files that it writes.
+    let versions = outputs.versions(workspace_root);
+
     // Paths already in globbed_inputs are skipped: they are hashed before
     // the run, so one that the task rewrote makes the next run miss instead
     // of hitting a stale entry.
@@ -237,20 +246,16 @@ fn create_entry(
         }
     };
 
-    let output_archive = match collect_and_archive_outputs(
-        metadata,
-        fspy_outcome.as_ref(),
-        workspace_root,
-        cache_dir,
-    ) {
-        Ok(archive) => archive,
-        Err(err) => {
-            return Err(CacheUpdateOutcome::Failed(ExecutionError::Cache {
-                kind: CacheErrorKind::Update,
-                source: err,
-            }));
+    let output_archive = outputs.archive(workspace_root, cache_dir).map_err(update_failed)?;
+    if let Some(path) = outputs.changed_since(&versions, workspace_root) {
+        if let Some(name) = output_archive {
+            // Best-effort: nothing refers to it.
+            let _ = std::fs::remove_file(cache_dir.join(name.as_str()).as_path());
         }
-    };
+        return Err(CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::OutputChanged(
+            path.clone(),
+        )));
+    }
 
     Ok(CacheEntryValue {
         post_run_fingerprint,
@@ -463,74 +468,105 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
     Ok(tracked_env_queries)
 }
 
-/// Collect output files and create a tar.zst archive in the cache directory.
+/// The outputs of a task that just ran, sorted.
 ///
 /// Output files are determined by:
 /// - fspy-tracked writes (already empty when `output_config.includes_auto` is false)
 /// - Positive output globs (always, if configured)
 /// - Negative output globs and tool-reported `ignoreOutput` paths filter
-///   fspy-tracked writes before this function receives them
+///   fspy-tracked writes before [`Self::collect`] receives them
 ///
 /// The empty folders the task made are archived as folders, filtered the
 /// same way: all of them when `output_config.includes_auto`, otherwise those
 /// a positive output glob matches, since the glob walk yields files only.
-///
-/// Returns `Some(archive_filename)` if files or folders were archived, `None`
-/// if there are no outputs.
-fn collect_and_archive_outputs(
-    cache_metadata: &CacheMetadata,
-    tracking: Option<&TrackingOutcome>,
-    workspace_root: &AbsolutePath,
-    cache_dir: &AbsolutePath,
-) -> anyhow::Result<Option<Str>> {
-    let output_config = &cache_metadata.output_config;
+struct Outputs {
+    files: Vec<RelativePathBuf>,
+    folders: Vec<RelativePathBuf>,
+}
 
-    let mut output_files: FxHashSet<RelativePathBuf> = FxHashSet::default();
-    let mut output_folders: Vec<RelativePathBuf> = Vec::new();
+impl Outputs {
+    fn collect(
+        cache_metadata: &CacheMetadata,
+        tracking: Option<&TrackingOutcome>,
+        workspace_root: &AbsolutePath,
+    ) -> anyhow::Result<Self> {
+        let output_config = &cache_metadata.output_config;
 
-    if let Some(t) = tracking {
-        output_files.extend(t.path_writes.iter().cloned());
-        if output_config.includes_auto {
-            output_folders.extend(t.empty_folders.iter().cloned());
-        } else if !output_config.positive_globs.is_empty() && !t.empty_folders.is_empty() {
-            let positive_globs = PathGlobSet::new(&output_config.positive_globs)?;
-            output_folders.extend(
-                t.empty_folders.iter().filter(|dir| positive_globs.is_match(dir.as_str())).cloned(),
-            );
+        let mut output_files: FxHashSet<RelativePathBuf> = FxHashSet::default();
+        let mut output_folders: Vec<RelativePathBuf> = Vec::new();
+
+        if let Some(t) = tracking {
+            output_files.extend(t.path_writes.iter().cloned());
+            if output_config.includes_auto {
+                output_folders.extend(t.empty_folders.iter().cloned());
+            } else if !output_config.positive_globs.is_empty() && !t.empty_folders.is_empty() {
+                let positive_globs = PathGlobSet::new(&output_config.positive_globs)?;
+                output_folders.extend(
+                    t.empty_folders
+                        .iter()
+                        .filter(|dir| positive_globs.is_match(dir.as_str()))
+                        .cloned(),
+                );
+            }
         }
+
+        if !output_config.positive_globs.is_empty() {
+            let glob_paths = glob::collect_glob_paths(
+                workspace_root,
+                &output_config.positive_globs,
+                &output_config.negative_globs,
+            )?;
+            output_files.extend(glob_paths);
+        }
+
+        let mut files: Vec<RelativePathBuf> = output_files.into_iter().collect();
+        files.sort();
+        output_folders.sort();
+        Ok(Self { files, folders: output_folders })
     }
 
-    if !output_config.positive_globs.is_empty() {
-        let glob_paths = glob::collect_glob_paths(
-            workspace_root,
-            &output_config.positive_globs,
-            &output_config.negative_globs,
-        )?;
-        output_files.extend(glob_paths);
+    /// The version of each file, or `None` if it's missing or its file system
+    /// can't tell.
+    fn versions(&self, workspace_root: &AbsolutePath) -> Vec<Option<FileVersion>> {
+        self.files.par_iter().map(|path| FileVersion::of_path(&workspace_root.join(path))).collect()
     }
 
-    if output_files.is_empty() && output_folders.is_empty() {
-        return Ok(None);
+    /// The first file whose version isn't the one in `versions` anymore.
+    fn changed_since(
+        &self,
+        versions: &[Option<FileVersion>],
+        workspace_root: &AbsolutePath,
+    ) -> Option<&RelativePathBuf> {
+        let now = self.versions(workspace_root);
+        let mut files = self.files.iter().zip(versions.iter().zip(&now));
+        files.find(|(_, (before, now))| before != now).map(|(path, _)| path)
     }
 
-    let mut sorted_files: Vec<RelativePathBuf> = output_files.into_iter().collect();
-    sorted_files.sort();
-    output_folders.sort();
+    /// Create a tar.zst archive in the cache directory. Returns its file name,
+    /// or `None` if there are no outputs.
+    fn archive(
+        &self,
+        workspace_root: &AbsolutePath,
+        cache_dir: &AbsolutePath,
+    ) -> anyhow::Result<Option<Str>> {
+        let Self { files, folders } = self;
+        if files.is_empty() && folders.is_empty() {
+            return Ok(None);
+        }
+        let archive_name: Str = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
+        let archive_path = cache_dir.join(archive_name.as_str());
 
-    let archive_name: Str = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
-    let archive_path = cache_dir.join(archive_name.as_str());
-
-    let start = Instant::now();
-    archive::create_output_archive(workspace_root, &sorted_files, &output_folders, &archive_path)?;
-    tracing::debug!(
-        files = sorted_files.len(),
-        folders = output_folders.len(),
-        bytes = archive::file_size(&archive_path),
-        elapsed = ?start.elapsed(),
-        "archived the outputs"
-    );
-
-    Ok(Some(archive_name))
+        let start = Instant::now();
+        archive::create_output_archive(workspace_root, files, folders, &archive_path)?;
+        tracing::debug!(
+            files = files.len(),
+            folders = folders.len(),
+            bytes = archive::file_size(&archive_path),
+            elapsed = ?start.elapsed(),
+            "archived the outputs"
+        );
+        Ok(Some(archive_name))
+    }
 }
 
 #[cfg(test)]
@@ -540,7 +576,42 @@ mod tests {
     use rustc_hash::FxHashSet;
     use vt_path::{AbsolutePath, RelativePathBuf};
 
-    use super::normalize_ignored_paths;
+    use super::{Outputs, normalize_ignored_paths};
+
+    /// An output that another program truncates, replaces or removes while it's
+    /// archived is noticed, even if its size ends up the same.
+    #[test]
+    fn outputs_that_change_while_archived_are_noticed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = AbsolutePath::new(tmp.path()).unwrap();
+        let path = |name: &str| RelativePathBuf::new(name).unwrap();
+        let outputs =
+            Outputs { files: vec![path("a"), path("b"), path("missing")], folders: Vec::new() };
+        std::fs::write(root.join("a"), "one").unwrap();
+        let rewrite = |name: &str| {
+            std::fs::write(root.join("new"), "two").unwrap();
+            std::fs::rename(root.join("new"), root.join(name)).unwrap();
+        };
+        rewrite("b");
+
+        let versions = outputs.versions(root);
+        assert_eq!(outputs.changed_since(&versions, root), None);
+        // Reading doesn't count.
+        assert_eq!(std::fs::read(root.join("b")).unwrap(), b"two");
+        assert_eq!(outputs.changed_since(&versions, root), None);
+
+        rewrite("b");
+        assert_eq!(outputs.changed_since(&versions, root), Some(&path("b")));
+        let versions = outputs.versions(root);
+        std::fs::write(root.join("a"), "").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&path("a")));
+        let versions = outputs.versions(root);
+        std::fs::remove_file(root.join("a")).unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&path("a")));
+        let versions = outputs.versions(root);
+        std::fs::write(root.join("missing"), "").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&path("missing")));
+    }
 
     #[test]
     fn normalize_ignored_paths_cleans_relative_components() {

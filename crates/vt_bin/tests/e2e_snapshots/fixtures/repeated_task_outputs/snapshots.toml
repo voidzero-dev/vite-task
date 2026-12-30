@@ -25,3 +25,17 @@ steps = [
     "check",
   ], comment = "The same with dist gone." },
 ]
+
+# Two copies of join run at once, since each waits for the other. The first one
+# that exits doesn't store its outputs, which the other could still be writing.
+# join-later's copy starts after that, and waits for the entry of the other one.
+[[e2e]]
+name = "only_the_last_of_the_running_copies_is_stored"
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "join-all",
+  ], comment = "The first copy that exits isn't cached, the second is, and the third hits its entry." },
+]
