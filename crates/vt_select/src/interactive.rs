@@ -6,6 +6,7 @@ use crossterm::{
     style::{Attribute, Color, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType},
 };
+use rustc_hash::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 use vt_str::Str;
 
@@ -74,31 +75,17 @@ pub fn build_display_rows(items: &[SelectItem], query: &str) -> Vec<DisplayRow> 
 /// Groups are ordered by the position of their best-matching item in the
 /// original fuzzy-scored `filtered` list. Items with `group: None`
 /// (current-package tasks) are always placed first.
-fn group_filtered(items: &[SelectItem], filtered: &mut Vec<usize>) {
-    // Collect group ordering: first-seen order preserves fuzzy rank.
-    let mut group_order: Vec<Option<&str>> = Vec::new();
+fn group_filtered(items: &[SelectItem], filtered: &mut [usize]) {
+    // Number the groups by first appearance, which preserves fuzzy rank, with
+    // the current-package group (None) always first.
+    let mut group_ranks: FxHashMap<Option<&str>, usize> = FxHashMap::default();
+    group_ranks.insert(None, 0);
     for &idx in filtered.iter() {
-        let group = items[idx].group.as_deref();
-        if !group_order.contains(&group) {
-            group_order.push(group);
-        }
+        let next_rank = group_ranks.len();
+        group_ranks.entry(items[idx].group.as_deref()).or_insert(next_rank);
     }
-    // Always put current-package group (None) first.
-    if let Some(pos) = group_order.iter().position(Option::is_none)
-        && pos != 0
-    {
-        let g = group_order.remove(pos);
-        group_order.insert(0, g);
-    }
-    let mut new_filtered = Vec::with_capacity(filtered.len());
-    for &group in &group_order {
-        for &idx in filtered.iter() {
-            if items[idx].group.as_deref() == group {
-                new_filtered.push(idx);
-            }
-        }
-    }
-    *filtered = new_filtered;
+    // The sort is stable, so items keep their fuzzy order within a group.
+    filtered.sort_by_cached_key(|&idx| group_ranks[&items[idx].group.as_deref()]);
 }
 
 struct State<'a> {
@@ -932,5 +919,100 @@ mod tests {
         assert!(matches!(&rows[4], DisplayRow::Item { item_index: 1 }));
         assert!(matches!(&rows[5], DisplayRow::Header(h) if h.as_str() == "root (workspace root)"));
         assert!(matches!(&rows[6], DisplayRow::Item { item_index: 4 }));
+    }
+
+    /// Straightforward reference for `group_filtered`: collect the groups in
+    /// order of appearance, then scan every match once per group.
+    fn group_filtered_by_scanning(items: &[SelectItem], filtered: &[usize]) -> Vec<usize> {
+        let mut groups = vec![None];
+        for &idx in filtered {
+            let group = items[idx].group.as_deref();
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        groups
+            .iter()
+            .flat_map(|&group| {
+                filtered.iter().copied().filter(move |&idx| items[idx].group.as_deref() == group)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn group_filtered_orders_groups_by_best_match() {
+        let items = make_grouped_items(&[
+            ("a#build", "a#build", "", Some("a")),
+            ("b#build", "b#build", "", Some("b")),
+            ("build", "build", "", None),
+            ("a#lint", "a#lint", "", Some("a")),
+            ("b#lint", "b#lint", "", Some("b")),
+            ("lint", "lint", "", None),
+        ]);
+        let group = |ranked: &[usize]| {
+            let mut filtered = ranked.to_vec();
+            group_filtered(&items, &mut filtered);
+            filtered
+        };
+        // Interleaved groups; None appears last but is placed first.
+        assert_eq!(group(&[4, 0, 1, 3, 5, 2]), [5, 2, 4, 1, 0, 3]);
+        // No None among the matches.
+        assert_eq!(group(&[3, 1, 0]), [3, 0, 1]);
+        // Only None.
+        assert_eq!(group(&[5, 2]), [5, 2]);
+        assert_eq!(group(&[]), [] as [usize; 0]);
+    }
+
+    /// Every assignment of up to six items to four groups, matched in several orders.
+    #[test]
+    fn group_filtered_matches_scanning_every_group() {
+        const GROUPS: [Option<&str>; 4] = [None, Some("a"), Some("b"), Some("")];
+        for len in 0..=6 {
+            for assignment in 0..GROUPS.len().pow(len) {
+                let items: Vec<SelectItem> = (0..len)
+                    .map(|i| SelectItem {
+                        label: "task".into(),
+                        display_name: "task".into(),
+                        description: "".into(),
+                        group: GROUPS[assignment / GROUPS.len().pow(i) % GROUPS.len()]
+                            .map(Str::from),
+                    })
+                    .collect();
+                let in_order: Vec<usize> = (0..items.len()).collect();
+                let reversed: Vec<usize> = in_order.iter().rev().copied().collect();
+                // Odd indices before even ones, without index 0.
+                let shuffled: Vec<usize> =
+                    (1..items.len()).step_by(2).chain((2..items.len()).step_by(2)).collect();
+                for ranked in [in_order, reversed, shuffled] {
+                    let mut grouped = ranked.clone();
+                    group_filtered(&items, &mut grouped);
+                    assert_eq!(
+                        grouped,
+                        group_filtered_by_scanning(&items, &ranked),
+                        "ranked: {ranked:?}, groups: {:?}",
+                        items.iter().map(|item| item.group.as_deref()).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Enough items per group that an unstable sort would reorder them.
+    #[test]
+    fn group_filtered_keeps_fuzzy_order_within_large_groups() {
+        const GROUPS: [Option<&str>; 4] = [Some("a"), Some("b"), None, Some("c")];
+        let items: Vec<SelectItem> = (0..1000)
+            .map(|i| SelectItem {
+                label: "task".into(),
+                display_name: "task".into(),
+                description: "".into(),
+                group: GROUPS[i % GROUPS.len()].map(Str::from),
+            })
+            .collect();
+        // 7 and 1000 are coprime, so this visits every item once, out of order.
+        let ranked: Vec<usize> = (0..items.len()).map(|i| (i * 7 + 3) % items.len()).collect();
+        let mut grouped = ranked.clone();
+        group_filtered(&items, &mut grouped);
+        assert_eq!(grouped, group_filtered_by_scanning(&items, &ranked));
     }
 }

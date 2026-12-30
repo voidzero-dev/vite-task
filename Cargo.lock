@@ -5604,6 +5604,7 @@ dependencies = [
  "console",
  "crossterm",
  "nucleo-matcher",
+ "rustc-hash",
  "unicode-segmentation",
  "vt_str",
 ]
