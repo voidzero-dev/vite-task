@@ -1,7 +1,11 @@
 {
   "tasks": {
     "build": {
-      "command": "vtt cp -r src dist"
+      "command": "vtt print building && vtt cp -r src dist",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/**"]
+      }
     },
     "check": {
       "command": "vtt print-file dist/0.txt dist/7.txt",
@@ -88,31 +92,6 @@
     "use15": {
       "command": "vt run build",
       "cache": false
-    },
-    "join": {
-      "command": "vtt barrier .barrier joined 2",
-      "cache": {
-        "input": [],
-        "output": [".barrier/**"]
-      }
-    },
-    "join-1": {
-      "command": "vt run join",
-      "cache": false
-    },
-    "join-2": {
-      "command": "vt run join",
-      "cache": false
-    },
-    "join-later": {
-      "command": "vt run join",
-      "cache": false,
-      "dependsOn": ["join-1"]
-    },
-    "join-all": {
-      "command": "vtt print done",
-      "cache": false,
-      "dependsOn": ["join-2", "join-later"]
     }
   }
 }

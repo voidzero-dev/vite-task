@@ -1,18 +1,26 @@
 # Every use task runs build through its own `vt run`, so one run has 16 copies of
-# it, up to 4 at once. They restore the same files.
+# it. They write or restore the same files, so they run one after another. Both
+# commands of build have dist as their outputs, so a copy's first command mustn't
+# restore an old dist while another copy's second command is making a new one.
 [[e2e]]
-name = "copies_of_a_task_restore_the_same_outputs"
+name = "copies_of_a_task_take_turns"
 steps = [
-  [
-    "vt",
-    "run",
-    "build",
-  ],
   { argv = [
     "vt",
     "run",
     "check",
-  ], comment = "Every copy of build hits the cache and restores dist." },
+  ], comment = "The first copy of build runs. The others hit its entries." },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/0.txt",
+    "changed",
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "Again, only the first copy runs, and dist has the change." },
   { argv = [
     "vtt",
     "rm",
@@ -23,19 +31,5 @@ steps = [
     "vt",
     "run",
     "check",
-  ], comment = "The same with dist gone." },
-]
-
-# Two copies of join run at once, since each waits for the other. The first one
-# that exits doesn't store its outputs, which the other could still be writing.
-# join-later's copy starts after that, and waits for the entry of the other one.
-[[e2e]]
-name = "only_the_last_of_the_running_copies_is_stored"
-steps = [
-  { argv = [
-    "vt",
-    "run",
-    "-v",
-    "join-all",
-  ], comment = "The first copy that exits isn't cached, the second is, and the third hits its entry." },
+  ], comment = "Every copy restores dist." },
 ]

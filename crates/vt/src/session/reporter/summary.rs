@@ -174,8 +174,6 @@ pub enum SavedCacheNotUpdatedReason {
     NestedTracking,
     /// A runner-aware tool called `disableCache()`, skipping cache update.
     ToolRequested,
-    /// Another copy of the task was still running, and is cached instead.
-    CopyRunning,
     /// This output changed while it was archived.
     OutputChanged(Str),
 }
@@ -345,7 +343,6 @@ impl SavedCacheNotUpdatedReason {
                 Self::IpcServerError(SavedError::new(err))
             }
             CacheNotUpdatedReason::ToolRequested => Self::ToolRequested,
-            CacheNotUpdatedReason::CopyRunning => Self::CopyRunning,
             CacheNotUpdatedReason::OutputChanged(path) => {
                 Self::OutputChanged(Str::from(path.as_str()))
             }
@@ -599,13 +596,6 @@ impl TaskResult {
                 SavedCacheNotUpdatedReason::ToolRequested => {
                     (Str::from("→ Not cached: the task opted out of caching"), Vec::new(), &[])
                 }
-                SavedCacheNotUpdatedReason::CopyRunning => (
-                    Str::from(
-                        "→ Not cached yet: the same task was still running elsewhere in this run. It's cached when the last one succeeds.",
-                    ),
-                    Vec::new(),
-                    &[],
-                ),
                 SavedCacheNotUpdatedReason::OutputChanged(path) => (
                     vt_str::format!(
                         "→ Not cached: '{path}' changed while the task's outputs were being cached",
@@ -1968,7 +1958,6 @@ mod tests {
 
         let summary = full_summary(vec![
             not_updated("opt-out", SavedCacheNotUpdatedReason::ToolRequested),
-            not_updated("copy", SavedCacheNotUpdatedReason::CopyRunning),
             not_updated("changed", SavedCacheNotUpdatedReason::OutputChanged("dist/a.js".into())),
             not_updated(
                 "incomplete",
@@ -2002,7 +1991,6 @@ mod tests {
         ]);
 
         assert!(summary.as_str().contains("→ Not cached: the task opted out of caching"));
-        assert!(summary.as_str().contains("→ Not cached yet: the same task was still running"));
         assert!(summary.as_str().contains("→ Not cached: 'dist/a.js' changed while"));
         assert!(summary.as_str().contains(
             "→ Not cached: automatic file tracking couldn't record everything this task did: the tracking channel ran out of capacity. Configure `input` and `output` manually to enable caching."

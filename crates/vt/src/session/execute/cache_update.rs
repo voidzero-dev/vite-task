@@ -31,7 +31,7 @@ use super::{
 use crate::{
     collections::HashMap,
     session::{
-        cache::{CacheEntryValue, ExecutionCache, RunningCopy, archive},
+        cache::{CacheEntryValue, ExecutionCache, archive},
         event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
     },
 };
@@ -83,7 +83,6 @@ pub(super) async fn update_cache(
     #[cfg(fspy)] path_accesses: Option<TrackedAccesses>,
     reports: Reports,
     duration: Duration,
-    running_copy: Option<RunningCopy>,
     stop_token: &CancellationToken,
 ) -> CacheUpdateOutcome {
     let CacheState { metadata, globbed_inputs, std_outputs, tracking } = state;
@@ -95,10 +94,6 @@ pub(super) async fn update_cache(
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::ToolRequested);
     }
 
-    let _storing = match running_copy.map(RunningCopy::succeed) {
-        Some(None) => return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::CopyRunning),
-        storing => storing,
-    };
     let entry = {
         let (metadata, reader) = (Arc::clone(metadata), Arc::clone(cache.fingerprint_reader()));
         let (root, dir) = (Arc::clone(workspace_root), cache_dir.to_absolute_path_buf());

@@ -205,6 +205,29 @@ impl ExecutionContext<'_> {
     ) -> bool {
         let task_execution = &graph.graph[node_ix];
 
+        // Copies of a cached task run one after another. This can't deadlock: the
+        // copy that others wait for has its own slot, and waits itself only for
+        // tasks nested in it, which never have the task nested in them.
+        // The key of its last cached command has the arguments of the task.
+        let cached = task_execution.items.iter().rev().find_map(|item| match &item.kind {
+            ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn)) => {
+                spawn.cache_metadata.as_ref()
+            }
+            _ => None,
+        });
+        let _copy_guard = match cached {
+            Some(cached) if self.run_kind == RunKind::Real => {
+                let task = &cached.execution_cache_key;
+                match self.cache.lock_task(task, &scope.stop_token()).await {
+                    Ok(Some(guard)) => Some(guard),
+                    Ok(None) => return false,
+                    // The key can't be encoded, which fails the task's lookup.
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+
         for (item_index, item) in task_execution.items.iter().enumerate() {
             if scope.is_stopped() {
                 return false;

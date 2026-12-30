@@ -25,7 +25,6 @@ use std::{
 };
 
 use futures_util::future::LocalBoxFuture;
-use tokio::sync::RwLockWriteGuard;
 use tokio_util::sync::CancellationToken;
 use vt_glob::path::PathGlobSet;
 use vt_ipc_shared::NODE_CLIENT_PATH_ENV_NAME;
@@ -39,9 +38,7 @@ use self::{
     spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
 };
 use super::{
-    cache::{
-        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck, TaskCopies,
-    },
+    cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
         CacheUpdateOutcome, ExecutionError, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -472,78 +469,25 @@ async fn run(
     //    error, `start()` is never called — there is no valid status to show.
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
-    //    If other copies of the task ran at the same time, this waits for their
-    //    entry, before the lookup or after a miss. It looks again if an entry was
-    //    recorded meanwhile: a miss may be a hit now, and a hit's archive may be
-    //    deleted.
-    let copies = cache_metadata
-        .map(|metadata| cache.copies(metadata))
-        .transpose()
-        .map_err(cache_lookup_failed)?;
-    let lookup = async || {
-        let _no_restore = match &copies {
-            Some(copies) => {
-                Some(copies.start_lookup(&stop_token).await.ok_or(SpawnReport::Cancelled)?)
-            }
-            None => None,
-        };
-        lookup_cache(
-            cache_metadata.map(Arc::as_ref),
-            cache,
-            workspace_root,
-            cache_dir,
-            run_kind,
-            file_check,
-            &stop_token,
-        )
-        .await
-    };
-    if let Some(copies) = &copies {
-        copies.wait(&stop_token).await;
-    }
-    let (lookup_result, guards) = loop {
-        let recorded = copies.as_ref().map(TaskCopies::recorded);
-        let is_outdated = || copies.as_ref().map(TaskCopies::recorded) != recorded;
-        let lookup_result = lookup().await?;
-        let Some(copies) = &copies else { break (lookup_result, None) };
-        match &lookup_result {
-            CacheLookup::Miss { .. } => {
-                if !copies.wait(&stop_token).await && !is_outdated() {
-                    break (lookup_result, None);
-                }
-            }
-            // A dry run or a hit without outputs doesn't touch the workspace.
-            CacheLookup::Hit { hit, .. } if run_kind == RunKind::Real => {
-                let Some(archive_name) = &hit.value.output_archive else {
-                    break (lookup_result, None);
-                };
-                // The copies' lock comes first, so that a task that waits for it
-                // doesn't keep others from the workspace. If the run is cancelled,
-                // both waits return, and the second one cleans up.
-                let no_lookup = copies.start_restore(&stop_token).await;
-                let restore = cache
-                    .begin_restore(archive_name.as_str(), hit.source, &stop_token)
-                    .await
-                    .ok_or(SpawnReport::Cancelled)?;
-                // The archive can't be deleted anymore, but may have been before.
-                // A remote hit has one of its own.
-                if hit.source == CacheHitSource::Remote || !is_outdated() {
-                    break (lookup_result, Some((no_lookup, restore)));
-                }
-            }
-            _ => break (lookup_result, None),
-        }
-    };
-    if guards.is_none() && stop_token.is_cancelled() {
+    let lookup = lookup_cache(
+        cache_metadata.map(Arc::as_ref),
+        cache,
+        workspace_root,
+        cache_dir,
+        run_kind,
+        file_check,
+        &stop_token,
+    )
+    .await?;
+    if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
     }
 
     // 2. Report execution start with the looked-up cache status (`start()`
     //    runs exactly once on every arm) and either replay the hit — no need
     //    to execute the command — or carry the globbed inputs into the run.
-    let (stdio_config, spawn_cache_status, globbed_inputs) = match lookup_result {
+    let (stdio_config, spawn_cache_status, globbed_inputs) = match lookup {
         CacheLookup::Hit { hit, metadata } => {
-            let (_no_lookup, restore) = guards.unzip();
             let mut stdio_config = reporter.start(&CacheStatus::Hit {
                 replayed_duration: hit.value.duration,
                 source: hit.source,
@@ -560,7 +504,6 @@ async fn run(
             return Ok(replay_cache_hit(
                 &mut stdio_config,
                 hit,
-                restore,
                 cache,
                 metadata,
                 workspace_root,
@@ -596,8 +539,6 @@ async fn run(
         Ok(mode) => mode,
         Err(err) => return Err(spawn_err(spawn_cache_status, err)),
     };
-
-    let running_copy = copies.map(TaskCopies::start);
 
     // Measure end-to-end duration here — spawn doesn't track time.
     let start = Instant::now();
@@ -665,7 +606,6 @@ async fn run(
                 outcome.path_accesses,
                 reports,
                 duration,
-                running_copy,
                 &stop_token,
             )
             .await
@@ -769,11 +709,9 @@ async fn lookup_cache<'a>(
 
 /// Phase 3 (cache hit): replay the captured stdout/stderr and restore the
 /// output files.
-#[expect(clippy::too_many_arguments, reason = "forwarded to `ExecutionCache::restore`")]
 async fn replay_cache_hit(
     stdio_config: &mut StdioConfig,
     hit: CacheHit,
-    restore: Option<RwLockWriteGuard<'_, ()>>,
     cache: &ExecutionCache,
     cache_metadata: &CacheMetadata,
     workspace_root: &Arc<AbsolutePath>,
@@ -792,8 +730,7 @@ async fn replay_cache_hit(
     // Failure here means the archive is missing or unreadable, or its files
     // can't be written. The task fails because the cache promised the
     // outputs would be restored.
-    let restored = cache.restore(cache_metadata, &hit, workspace_root, cache_dir, restore).await;
-    if let Err(err) = restored {
+    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root, cache_dir).await {
         let error = match hit.source {
             CacheHitSource::Local => {
                 ExecutionError::LocalCacheRestore { program_name: program_name.into(), source: err }

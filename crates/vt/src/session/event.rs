@@ -110,9 +110,6 @@ pub enum CacheNotUpdatedReason {
     /// A runner-aware tool explicitly requested that this run not be cached
     /// (e.g. vite dev-server, a watch task).
     ToolRequested,
-    /// Another copy of the task was still running in this `vp run`, writing the
-    /// same files. The last copy that succeeds is cached.
-    CopyRunning,
     /// An output changed while it was archived, so the archive may have an
     /// incomplete file, or one that isn't from this run.
     OutputChanged(RelativePathBuf),

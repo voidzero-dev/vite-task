@@ -1,7 +1,6 @@
 //! Execution cache for storing and retrieving cached command results.
 
 pub mod archive;
-mod copies;
 pub mod display;
 pub mod remote;
 mod validation;
@@ -22,15 +21,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use copies::Copies;
 // Re-export display functions for convenience
-pub use copies::{RunningCopy, TaskCopies};
 pub use display::{format_cache_status_inline, format_change};
 use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension as _};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, Semaphore, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
@@ -132,24 +129,24 @@ pub struct CacheEntryValue {
     pub output_archive: Option<Str>,
 }
 
+type TaskLocks = std::sync::Mutex<FxHashMap<Vec<u8>, Arc<Mutex<()>>>>;
+
 #[derive(Debug)]
 pub struct ExecutionCache {
     /// The database, opened by the first lookup or update (see [`Self::conn`]).
     /// While it's open, Windows can't delete a folder that holds it, such as
     /// `node_modules`, so tasks that don't use the cache must not open it.
     conn: OnceCell<Mutex<Connection>>,
-    /// Outputs can be archived together, but not while a hit unpacks files. Tar
-    /// unlinks existing files before writing their replacements.
-    workspace: Arc<RwLock<()>>,
-    /// How many updates can still start. Each keeps a CPU busy, and takes
-    /// memory to compress an archive.
-    updates: Arc<Semaphore>,
-    copies: Arc<Copies>,
     /// The folder that holds the database and the output archives.
     dir: AbsolutePathBuf,
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
     finish_order: Arc<FinishOrder>,
+    /// One lock per task, by its encoded key (see [`Self::lock_task`]).
+    task_locks: TaskLocks,
+    /// How many updates can still start. Each keeps a CPU busy, and takes
+    /// memory to compress an archive.
+    updates: Arc<Semaphore>,
     fingerprint_reader: Arc<FingerprintReader>,
 }
 
@@ -565,12 +562,8 @@ impl ExecutionCache {
         cancel_token: &CancellationToken,
         update: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        let access = async {
-            let slot = Arc::clone(&self.updates).acquire_owned().await;
-            (slot, Arc::clone(&self.workspace).read_owned().await)
-        };
-        let access = cancel_token
-            .run_until_cancelled(access)
+        let slot = cancel_token
+            .run_until_cancelled(Arc::clone(&self.updates).acquire_owned())
             .await
             // Both can be ready at once.
             .filter(|_| !cancel_token.is_cancelled())?;
@@ -578,7 +571,7 @@ impl ExecutionCache {
             &self.finish_order,
             &CancellationToken::new(),
             move || {
-                let _access = access;
+                let _slot = slot;
                 update()
             },
             |job| drop(tokio::task::spawn_blocking(job)),
@@ -586,29 +579,27 @@ impl ExecutionCache {
         .await
     }
 
-    /// Take exclusive access before reporting a hit that restores files.
-    /// A cancelled remote hit hasn't been recorded, so discard its download.
-    pub async fn begin_restore(
+    /// Wait for the other copies of `task` in this run, and hold up those that
+    /// come later until the guard is dropped. Returns `None` if `cancel_token`
+    /// is cancelled first.
+    ///
+    /// One run has the same task several times when the scripts of several
+    /// packages call it, such as with `vp run lib#build`. Copies write the same
+    /// files, so one that ran or was restored next to another could store them
+    /// incomplete. One after another, the first one runs, and the others hit its
+    /// entries.
+    pub async fn lock_task(
         &self,
-        archive_name: &str,
-        source: CacheHitSource,
+        task: &ExecutionCacheKey,
         cancel_token: &CancellationToken,
-    ) -> Option<RwLockWriteGuard<'_, ()>> {
-        // run_until_cancelled prefers a ready lock if both became ready.
-        let guard = cancel_token
-            .run_until_cancelled(self.workspace.write())
-            .await
-            .filter(|_| !cancel_token.is_cancelled());
-        if guard.is_none() && source == CacheHitSource::Remote {
-            let _ = std::fs::remove_file(self.dir.join(archive_name).as_path());
-        }
-        guard
-    }
-
-    /// The copies of a task that run at the same time in this `vp run`.
-    pub fn copies(&self, cache_metadata: &CacheMetadata) -> anyhow::Result<TaskCopies> {
-        let cache_key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
-        Ok(TaskCopies::new(Arc::clone(&self.copies), cache_key))
+    ) -> anyhow::Result<Option<OwnedMutexGuard<()>>> {
+        let task = serialize_cache(task)?;
+        let lock = {
+            let locks = self.task_locks.lock();
+            let mut locks = locks.unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(locks.entry(task).or_default())
+        };
+        Ok(cancel_token.run_until_cancelled(lock.lock_owned()).await)
     }
 }
 
@@ -788,13 +779,12 @@ impl ExecutionCache {
 
         Ok(Self {
             conn: OnceCell::new(),
-            workspace: Arc::default(),
-            updates: Arc::new(Semaphore::new(available_parallelism().map_or(1, NonZeroUsize::get))),
-            copies: Arc::default(),
             dir: path.to_absolute_path_buf(),
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
+            task_locks: TaskLocks::default(),
+            updates: Arc::new(Semaphore::new(available_parallelism().map_or(1, NonZeroUsize::get))),
             fingerprint_reader: Arc::default(),
         })
     }
@@ -1190,11 +1180,6 @@ impl ExecutionCache {
         cache_value: &CacheEntryValue,
         cache_dir: &AbsolutePath,
     ) -> anyhow::Result<()> {
-        // A hit on the previous entry that waits to be restored still needs its
-        // archive, and gets its turn before this does. One that waits for other
-        // copies looks again after this.
-        let _workspace = self.workspace.read().await;
-
         // If a previous entry exists with a stale output archive, delete the
         // old file so the cache directory doesn't accumulate orphaned archives.
         if let Some(old_value) = self.get_by_cache_key(cache_key).await?
@@ -1208,7 +1193,6 @@ impl ExecutionCache {
         }
 
         self.upsert_cache_entry(cache_key, cache_value).await?;
-        self.copies.add_recorded(&serialize_cache(cache_key)?);
         self.upsert_task_fingerprint(execution_cache_key, cache_key).await?;
         Ok(())
     }
@@ -1282,14 +1266,13 @@ impl ExecutionCache {
     /// A remote hit is recorded locally once its outputs are restored. If
     /// they can't be, its downloaded archive is removed instead, so the next
     /// run fetches it again. Returns an error if the outputs can't be
-    /// restored. `guard` is there if `hit` has outputs.
+    /// restored.
     pub async fn restore(
         &self,
         cache_metadata: &CacheMetadata,
         hit: &CacheHit,
         workspace_root: &AbsolutePath,
         cache_dir: &AbsolutePath,
-        guard: Option<RwLockWriteGuard<'_, ()>>,
     ) -> anyhow::Result<()> {
         let start = Instant::now();
         if let Some(archive_name) = &hit.value.output_archive {
@@ -1309,8 +1292,6 @@ impl ExecutionCache {
         }
 
         if hit.source == CacheHitSource::Remote {
-            // Recording takes its turn after restores that are waiting.
-            drop(guard);
             let cache_key = CacheEntryKey::from_metadata(cache_metadata);
             if let Err(err) = self
                 .record(&cache_key, &cache_metadata.execution_cache_key, &hit.value, cache_dir)
@@ -1571,8 +1552,6 @@ mod tests {
             assert!(futures_util::poll!(update).is_pending());
         }
         assert_eq!(cache.updates.available_permits(), 0);
-        // Nothing is restored over the files they read.
-        assert!(cache.workspace.try_write().is_err());
         token.cancel();
         assert_eq!(updates.pop().unwrap().await, None);
         for update in &mut updates {
@@ -1584,28 +1563,7 @@ mod tests {
         let finished = futures_util::future::join_all(updates).await;
         assert!(finished.iter().all(|update| *update == Some(true)));
         assert_eq!(cache.updates.available_permits(), limit);
-        assert!(cache.workspace.try_write().is_ok());
         assert_eq!(cache.run_update(&token, || ()).await, None);
-    }
-
-    /// A hit that waits to be restored still finds its archive.
-    #[tokio::test]
-    async fn replacing_an_entry_waits_for_restores() {
-        let (_tmp, dir) = temp_dir();
-        let cache = ExecutionCache::load_from_path(&dir).unwrap();
-        let token = CancellationToken::new();
-        let check = cache.workspace.read().await;
-        let mut restore = pin!(cache.begin_restore("a.tar.zst", CacheHitSource::Local, &token));
-        assert!(futures_util::poll!(&mut restore).is_pending());
-        // As `record` does before it removes the old archive.
-        let mut record = pin!(cache.workspace.read());
-        assert!(futures_util::poll!(&mut record).is_pending());
-        drop(check);
-        let restore = restore.await;
-        assert!(restore.is_some());
-        assert!(futures_util::poll!(&mut record).is_pending());
-        drop(restore);
-        drop(record.await);
     }
 
     /// Loading the cache creates only its folder. The first use opens the
@@ -1719,24 +1677,5 @@ mod tests {
         let mode: Box<str> = memory.query_one("PRAGMA journal_mode", (), |r| r.get(0)).unwrap();
         let sync = memory.query_one("PRAGMA synchronous", (), |r| r.get(0)).unwrap();
         assert_eq!((&*mode, sync), ("memory", 2)); // 2 = FULL
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_waiting_restore_only_removes_an_unrecorded_download() {
-        let (_tmp, root) = temp_dir();
-        let cache = ExecutionCache::load_from_path(&root).unwrap();
-        for source in [CacheHitSource::Remote, CacheHitSource::Local] {
-            let check = cache.workspace.read().await;
-            let path = root.join("out.tar.zst");
-            std::fs::write(&path, b"archive").unwrap();
-            let token = CancellationToken::new();
-            let mut restore = pin!(cache.begin_restore("out.tar.zst", source, &token));
-            assert!(futures_util::poll!(&mut restore).is_pending());
-            token.cancel();
-            // Both the lock and cancellation are ready on the next poll.
-            drop(check);
-            assert!(restore.await.is_none());
-            assert_eq!(path.as_path().exists(), source == CacheHitSource::Local);
-        }
     }
 }
