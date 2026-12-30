@@ -289,7 +289,11 @@ fn observe_fspy(
             };
             TrackingOutcome {
                 path_reads: filtered_path_reads,
-                listed_folders: ListedFolders::new(tracked.listings, tracked.path_reads),
+                listed_folders: ListedFolders::new(
+                    tracked.listings,
+                    tracked.path_reads,
+                    tracked.moved,
+                ),
                 // fspy can also be attached for auto-input-only tasks. In that
                 // mode writes must not become auto outputs.
                 path_writes: if metadata.output_config.includes_auto {

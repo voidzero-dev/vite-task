@@ -34,6 +34,9 @@ pub struct ListedFolders {
     listings: HashMap<RelativePathBuf, FxHashSet<Option<i64>>>,
     /// Every path the task read, before input exclusions are applied.
     reads: HashMap<RelativePathBuf, PathRead>,
+    /// Every path the task moved something away from. Another task can have put
+    /// something there again.
+    moved: FxHashSet<RelativePathBuf>,
     /// The paths the task accessed and the folders above them, found when
     /// first needed.
     accessed: OnceLock<FxHashSet<RelativePathBuf>>,
@@ -43,8 +46,9 @@ impl ListedFolders {
     pub const fn new(
         listings: HashMap<RelativePathBuf, FxHashSet<Option<i64>>>,
         reads: HashMap<RelativePathBuf, PathRead>,
+        moved: FxHashSet<RelativePathBuf>,
     ) -> Self {
-        Self { listings, reads, accessed: OnceLock::new() }
+        Self { listings, reads, moved, accessed: OnceLock::new() }
     }
 
     /// Leaves out of `listing`, a listing of the folder `dir` at `full_path`
@@ -94,7 +98,13 @@ impl ListedFolders {
 
     fn accessed_paths(&self, rebuildable: &Rebuildable) -> FxHashSet<RelativePathBuf> {
         let mut accessed = FxHashSet::default();
-        for path in self.reads.keys().chain(rebuildable.written()).chain(rebuildable.mkdirs()) {
+        for path in self
+            .reads
+            .keys()
+            .chain(&self.moved)
+            .chain(rebuildable.written())
+            .chain(rebuildable.mkdirs())
+        {
             let mut path = Some(path.as_relative_path());
             // A folder already reached from another path has its parents too.
             while let Some(current) = path
@@ -166,6 +176,17 @@ mod tests {
         /// The entries of `pkg` that are recorded after a task that listed it
         /// as `listings` say, and that also read `reads` and wrote `written`.
         fn recorded(&self, listings: &[Option<i64>], reads: &[&str], written: &[&str]) -> Vec<Str> {
+            self.recorded_after_move(listings, reads, written, &[])
+        }
+
+        /// [`Self::recorded`], for a task that also moved the paths `moved` away.
+        fn recorded_after_move(
+            &self,
+            listings: &[Option<i64>],
+            reads: &[&str],
+            written: &[&str],
+            moved: &[&str],
+        ) -> Vec<Str> {
             let rel = |path: &str| RelativePathBuf::new(path).unwrap();
             let listed_folders = ListedFolders::new(
                 HashMap::from([(rel("pkg"), listings.iter().copied().collect())]),
@@ -174,6 +195,7 @@ mod tests {
                         reads.iter().map(|path| (rel(path), PathRead { read_dir_entries: false })),
                     )
                     .collect(),
+                moved.iter().map(|path| rel(path)).collect(),
             );
             let rebuildable = Rebuildable::new(
                 written.iter().map(|path| rel(path)).collect(),
@@ -268,6 +290,23 @@ mod tests {
         assert_eq!(
             workspace.recorded(&[listed], &["pkg/dist/assets/a.js"], &["pkg/out/b.js"]),
             ["dist", "out", "src"]
+        );
+    }
+
+    /// Without the entry, the task couldn't have moved it.
+    #[test]
+    fn entry_that_the_task_moved_away_stays() {
+        let workspace = Workspace::new(&["src"]);
+        workspace.look_up();
+        let listed = workspace.list();
+        workspace.add(&["dist"]);
+        fs::rename(workspace.pkg.join("dist"), workspace.pkg.parent().unwrap().join("moved"))
+            .unwrap();
+        // Another task makes it again.
+        workspace.add(&["dist"]);
+        assert_eq!(
+            workspace.recorded_after_move(&[listed], &[], &[], &["pkg/dist"]),
+            ["dist", "src"]
         );
     }
 

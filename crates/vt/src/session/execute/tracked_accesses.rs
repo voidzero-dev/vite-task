@@ -32,6 +32,9 @@ pub struct TrackedPathAccesses {
     /// the files under a moved or copied folder in place of the folder
     pub path_writes: FxHashSet<RelativePathBuf>,
 
+    /// Tracked sources of moves
+    pub moved: FxHashSet<RelativePathBuf>,
+
     /// Tracked mkdirs: the folders the task made, or tried to make
     pub mkdirs: FxHashSet<RelativePathBuf>,
 }
@@ -95,8 +98,9 @@ impl TrackedPathAccesses {
                         accesses.add_read(path).read_dir_entries = true;
                     }
                 }
-                // Nothing is left at the source of a move.
-                PathAccess::Move { source: _, target } => {
+                // Nothing is left at the source of a move, so it's no input.
+                PathAccess::Move { source, target } => {
+                    accesses.moved.extend(tracked(source));
                     if let Some(target) = tracked(target) {
                         accesses.add_target(target, workspace_root, cache_root);
                     }
