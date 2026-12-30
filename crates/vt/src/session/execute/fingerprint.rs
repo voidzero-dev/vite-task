@@ -22,7 +22,7 @@ use wincode::{SchemaRead, SchemaWrite};
 
 use super::{
     fingerprint_reader::FingerprintReader, ignored_paths::IgnoredDirEntries,
-    rebuildable::Rebuildable,
+    known_inputs::KnownInputs, quiet_period::Moment, rebuildable::Rebuildable,
 };
 use crate::{
     collections::HashMap,
@@ -227,7 +227,8 @@ impl PostRunFingerprint {
     /// task's input negative globs, part of the cache key and so the same as
     /// when the fingerprint was created. `cache_root` is the workspace-relative
     /// task cache root, left out of listings alongside other built-in ignored
-    /// paths.
+    /// paths. Inputs that `known` has as unchanged aren't checked, and shared
+    /// ones that are found unchanged are added to it.
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn input_changes(
         &self,
@@ -236,6 +237,7 @@ impl PostRunFingerprint {
         input_negative_globs: &PathGlobSet<'_>,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
+        known: Option<(&KnownInputs, Moment)>,
     ) -> Vec<anyhow::Result<Change>> {
         let start = Instant::now();
         // As in `create`, the per-input events name this span as their parent.
@@ -245,6 +247,18 @@ impl PostRunFingerprint {
                            limit: usize|
          -> Vec<anyhow::Result<Change>> {
             let InferredInput { fingerprint: path_fingerprint, may_be_missing } = input;
+            // Whether a listing changed depends on the task's negative globs.
+            let known = known.filter(|(known, _)| {
+                (input_negative_globs.is_empty()
+                    || !matches!(path_fingerprint, PathFingerprint::Folder(Some(_))))
+                    && known.is_shared(input_relative_path)
+            });
+            if known.is_some_and(|(known, lookup)| {
+                known.is_unchanged(lookup, input_relative_path, input)
+            }) {
+                return Vec::new();
+            }
+            let looked_at = known.map(|(known, lookup)| (known, lookup.now()));
             let input_full_path = Arc::<AbsolutePath>::from(base_dir.join(input_relative_path));
             let path_read = PathRead {
                 read_dir_entries: matches!(path_fingerprint, PathFingerprint::Folder(Some(_))),
@@ -277,6 +291,9 @@ impl PostRunFingerprint {
                 "validated an inferred input"
             );
             if unchanged {
+                if let Some((known, found)) = looked_at {
+                    known.add_unchanged(found, input_relative_path, input);
+                }
                 return Vec::new();
             }
             determine_change_kinds(path_fingerprint, &current_path_fingerprint)
@@ -767,6 +784,7 @@ mod tests {
                     &PathGlobSet::default(),
                     None,
                     FileCheck::First,
+                    None,
                 )
                 .pop()
                 .map(Result::unwrap)
@@ -1027,6 +1045,7 @@ mod tests {
                     &PathGlobSet::default(),
                     None,
                     FileCheck::First,
+                    None,
                 )
                 .pop()
                 .map(Result::unwrap)
@@ -1094,6 +1113,7 @@ mod tests {
                     &input_negative_globs,
                     None,
                     FileCheck::First,
+                    None,
                 )
                 .pop()
                 .map(Result::unwrap)
@@ -1172,6 +1192,7 @@ mod tests {
                     &PathGlobSet::default(),
                     Some(&cache_root),
                     FileCheck::First,
+                    None,
                 )
                 .pop()
                 .map(Result::unwrap)

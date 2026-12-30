@@ -12,13 +12,16 @@ use super::{
     CacheEntryKey, CacheEntryValue, Change, Checked, EnvMismatch, EnvSource, FileCheck,
     InputChangeKind,
 };
-use crate::session::execute::fingerprint_reader::FingerprintReader;
+use crate::session::execute::{
+    fingerprint_reader::FingerprintReader, known_inputs::KnownInputs, quiet_period::Moment,
+};
 
 impl CacheEntryValue {
     /// Compare the entry with the current execution: explicit inputs, then
     /// inferred inputs, and tracked environment values against
     /// `unfiltered_envs`, the execution's `CacheMetadata::unfiltered_envs`.
-    /// `reader` reads what the inferred inputs are now.
+    /// `reader` reads what the inferred inputs are now, except for those that
+    /// `known` has as unchanged.
     /// `input_negative_globs`, compiled from the entry key's input config,
     /// leave entries out of listings. Returns every env change and, with
     /// [`FileCheck::First`], the first changed file found, or otherwise every
@@ -41,6 +44,7 @@ impl CacheEntryValue {
         workspace_root: &AbsolutePath,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
+        known: Option<(&KnownInputs, Moment)>,
     ) -> anyhow::Result<Checked> {
         // Without `-v`, the first changed file is enough to know it's a miss.
         let limit = if file_check == FileCheck::First { 1 } else { usize::MAX };
@@ -53,6 +57,7 @@ impl CacheEntryValue {
                 input_negative_globs,
                 cache_root,
                 file_check,
+                known,
             );
             partial |= add_checked(&mut changes, input_changes, "inferred inputs")?;
         }
@@ -242,6 +247,7 @@ mod tests {
                 &workspace_root,
                 None,
                 FileCheck::First,
+                None,
             )
         };
 
@@ -288,6 +294,7 @@ mod tests {
                 &workspace_root,
                 None,
                 FileCheck::First,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -324,6 +331,7 @@ mod tests {
                     &workspace_root,
                     None,
                     file_check,
+                    None,
                 )
                 .unwrap()
         };
@@ -387,6 +395,7 @@ mod tests {
                 &workspace_root,
                 None,
                 file_check,
+                None,
             )
         };
 

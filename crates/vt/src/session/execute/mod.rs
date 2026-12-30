@@ -6,7 +6,9 @@ pub mod fingerprint_reader;
 pub mod glob;
 mod hash;
 pub mod ignored_paths;
+pub mod known_inputs;
 pub mod pipe;
+pub mod quiet_period;
 mod rebuildable;
 mod redact;
 mod scheduler;
@@ -33,8 +35,8 @@ use vt_plan::{SpawnExecution, cache_metadata::CacheMetadata};
 use vt_server::{Recorder, Reports, ServerHandle, StopAccepting, serve};
 
 use self::{
-    glob::compute_globbed_inputs,
     pipe::{PipeSinks, StdOutput, pipe_stdio},
+    quiet_period::{ChangingFiles, Moment},
     spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
 };
 use super::{
@@ -215,6 +217,7 @@ impl<'a> ExecutionMode<'a> {
         spawn_command: &vt_plan::SpawnCommand,
         start: Instant,
         kill_token: &CancellationToken,
+        changing_files: ChangingFiles,
     ) -> Result<RunOutcome<'a>, ExecutionError> {
         match self {
             Self::Cached { mut pipe_writers, mut state } => {
@@ -223,7 +226,8 @@ impl<'a> ExecutionMode<'a> {
                 } else {
                     PipedMode::Plain
                 };
-                let child = spawn_piped(spawn_command, piped_mode, &state.tracking.injected_envs())
+                let envs = state.tracking.injected_envs();
+                let child = spawn_piped(spawn_command, piped_mode, &envs, changing_files)
                     .map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = (piped_mode == PipedMode::Tracked),
@@ -263,7 +267,7 @@ impl<'a> ExecutionMode<'a> {
                 })
             }
             Self::Uncached { pipe_writers: Some(mut pipe_writers) } => {
-                let child = spawn_piped(spawn_command, PipedMode::Plain, &[])
+                let child = spawn_piped(spawn_command, PipedMode::Plain, &[], changing_files)
                     .map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = false,
@@ -280,7 +284,8 @@ impl<'a> ExecutionMode<'a> {
                 Ok(RunOutcome::Uncached { outcome: child_work.await? })
             }
             Self::Uncached { pipe_writers: None } => {
-                let mut process = spawn_inherited(spawn_command).map_err(ExecutionError::Spawn)?;
+                let mut process = spawn_inherited(spawn_command, changing_files)
+                    .map_err(ExecutionError::Spawn)?;
                 tracing::debug!(
                     fspy = false,
                     elapsed = ?start.elapsed(),
@@ -474,6 +479,7 @@ async fn run(
         cache_dir,
         run_kind,
         file_check,
+        cache.start_lookup(file_check),
         &stop_token,
     )
     .await?;
@@ -543,11 +549,14 @@ async fn run(
 
     // 5 & 6. Spawn the child, drain pipes (if piped), and wait for exit
     //        (concurrently with the IPC driver when cached).
-    let run_outcome =
-        match mode.spawn_and_run(&spawn_execution.spawn_command, start, &kill_token).await {
-            Ok(result) => result,
-            Err(err) => return Err(spawn_err(spawn_cache_status, err)),
-        };
+    let changing_files = cache.quiet_periods().start_changing_files();
+    let run_outcome = match mode
+        .spawn_and_run(&spawn_execution.spawn_command, start, &kill_token, changing_files)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => return Err(spawn_err(spawn_cache_status, err)),
+    };
     let duration = start.elapsed();
 
     // Non-zero exit: cache is never updated.
@@ -641,6 +650,10 @@ enum CacheLookup<'a> {
 /// [`ExecutionCache::run_off_thread`]). The lookup stops when `stop_token` is
 /// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
 /// reported.
+///
+/// `lookup` is when it started, if it may reuse what earlier lookups found (see
+/// [`quiet_period`]).
+#[expect(clippy::too_many_arguments, reason = "forwarded from `run`")]
 async fn lookup_cache<'a>(
     cache_metadata: Option<&'a CacheMetadata>,
     cache: &ExecutionCache,
@@ -648,6 +661,7 @@ async fn lookup_cache<'a>(
     cache_dir: &AbsolutePath,
     run_kind: RunKind,
     file_check: FileCheck,
+    lookup: Option<Moment>,
     stop_token: &CancellationToken,
 ) -> Result<CacheLookup<'a>, SpawnReport> {
     let Some(cache_metadata) = cache_metadata else {
@@ -658,17 +672,20 @@ async fn lookup_cache<'a>(
     // Globs are already workspace-root-relative (resolved at task graph stage).
     let (root, input_config) = (Arc::clone(workspace_root), cache_metadata.input_config.clone());
     let reader = Arc::clone(cache.fingerprint_reader());
+    let known = Arc::clone(cache.known_inputs());
     let hashed = cache
         .run_off_thread(stop_token, move || {
             let start = Instant::now();
-            let globbed_inputs = compute_globbed_inputs(
+            let globbed_inputs = known.globbed_inputs(
+                lookup.filter(|_| known.should_reuse_globs()),
                 &reader,
                 &root,
                 &input_config.positive_globs,
                 &input_config.negative_globs,
             )?;
             tracing::debug!(
-                files = globbed_inputs.len(),
+                files = globbed_inputs.files.len(),
+                reused = globbed_inputs.reused,
                 elapsed = ?start.elapsed(),
                 "hashed the globbed inputs"
             );
@@ -676,17 +693,18 @@ async fn lookup_cache<'a>(
         })
         .await
         .ok_or(SpawnReport::Cancelled)?;
-    let globbed_inputs = Arc::new(hashed.map_err(|err| {
+    let globbed_inputs = hashed.map_err(|err| {
         SpawnReport::FailedBeforeStart(ExecutionError::Cache {
             kind: CacheErrorKind::Lookup,
             source: err,
         })
-    })?);
+    })?;
 
     match cache
         .try_hit(
             cache_metadata,
             &globbed_inputs,
+            lookup,
             workspace_root,
             cache_dir,
             run_kind,
@@ -695,12 +713,30 @@ async fn lookup_cache<'a>(
         )
         .await
     {
-        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit, metadata: cache_metadata }),
-        // Unless the lookup was cancelled, its checks have finished and
-        // dropped their references, so the inputs aren't copied.
-        Ok(Some(Err(miss))) => {
-            Ok(CacheLookup::Miss { miss, globbed_inputs: Arc::unwrap_or_clone(globbed_inputs) })
+        Ok(Some(Ok(hit))) => {
+            cache.known_inputs().add_hit();
+            Ok(CacheLookup::Hit { hit, metadata: cache_metadata })
         }
+        // The task runs now, and its new entry must record what the files are
+        // when it starts.
+        Ok(Some(Err(_))) if globbed_inputs.reused && run_kind == RunKind::Real => {
+            cache.known_inputs().add_wasted_reuse();
+            let lookup = lookup_cache(
+                Some(cache_metadata),
+                cache,
+                workspace_root,
+                cache_dir,
+                run_kind,
+                file_check,
+                None,
+                stop_token,
+            );
+            Box::pin(lookup).await
+        }
+        Ok(Some(Err(miss))) => Ok(CacheLookup::Miss {
+            miss,
+            globbed_inputs: Arc::unwrap_or_clone(globbed_inputs.files),
+        }),
         Ok(None) => Err(SpawnReport::Cancelled),
         Err(err) => Err(SpawnReport::FailedBeforeStart(ExecutionError::Cache {
             kind: CacheErrorKind::Lookup,

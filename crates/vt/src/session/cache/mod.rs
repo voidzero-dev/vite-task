@@ -51,7 +51,9 @@ use super::{
         fingerprint::{PathFingerprint, PostRunFingerprint},
         fingerprint_reader::FingerprintReader,
         ignored_paths::relative_cache_root,
+        known_inputs::{GlobbedInputs, KnownInputs},
         pipe::StdOutput,
+        quiet_period::{Moment, QuietPeriods},
     },
 };
 
@@ -139,6 +141,8 @@ pub struct ExecutionCache {
     uploads: RemoteUploads,
     finish_order: Arc<FinishOrder>,
     fingerprint_reader: Arc<FingerprintReader>,
+    quiet_periods: QuietPeriods,
+    known_inputs: Arc<KnownInputs>,
 }
 
 /// What `vp run -vv` shows of a cached run: everything it depends on, changed
@@ -680,6 +684,8 @@ struct Validation {
     cache_root: Option<RelativePathBuf>,
     /// How many changed files to look for.
     file_check: FileCheck,
+    /// What earlier lookups found, and when this one started.
+    known: Option<(Arc<KnownInputs>, Moment)>,
 }
 
 impl Validation {
@@ -693,6 +699,7 @@ impl Validation {
             &self.workspace_root,
             self.cache_root.as_deref(),
             self.file_check,
+            self.known.as_ref().map(|(known, lookup)| (&**known, *lookup)),
         )
     }
 }
@@ -723,6 +730,8 @@ impl ExecutionCache {
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
             fingerprint_reader: Arc::default(),
+            quiet_periods: QuietPeriods::default(),
+            known_inputs: Arc::default(),
         })
     }
 
@@ -730,6 +739,22 @@ impl ExecutionCache {
     /// and to save them.
     pub const fn fingerprint_reader(&self) -> &Arc<FingerprintReader> {
         &self.fingerprint_reader
+    }
+
+    /// When lookups may reuse the [`Self::known_inputs`].
+    pub const fn quiet_periods(&self) -> &QuietPeriods {
+        &self.quiet_periods
+    }
+
+    /// The start of a lookup, if it may use the [`Self::known_inputs`]. With
+    /// `vp run -v` it may not, since then a miss lists every change.
+    pub fn start_lookup(&self, file_check: FileCheck) -> Option<Moment> {
+        if file_check == FileCheck::First { self.quiet_periods.start_lookup() } else { None }
+    }
+
+    /// What the lookups of this run found out about inputs.
+    pub const fn known_inputs(&self) -> &Arc<KnownInputs> {
+        &self.known_inputs
     }
 
     /// The database connection, opened on first use.
@@ -787,12 +812,18 @@ impl ExecutionCache {
     /// A dry run (`RunKind::Dry`) writes nothing: a local hit isn't recorded,
     /// and a remote hit's archive isn't downloaded. `file_check` says how many
     /// changed files a miss lists.
+    ///
+    /// A `lookup` that started in a quiet period doesn't check inputs that are
+    /// known to be unchanged. If a real run misses with reused
+    /// `globbed_inputs`, the caller has to look again without them, so the
+    /// remote cache isn't queried.
     #[tracing::instrument(level = "debug", skip_all)]
     #[expect(clippy::too_many_arguments, reason = "each argument is part of one lookup")]
     pub async fn try_hit(
         &self,
         cache_metadata: &CacheMetadata,
-        globbed_inputs: &Arc<BTreeMap<RelativePathBuf, u64>>,
+        globbed_inputs: &GlobbedInputs,
+        lookup: Option<Moment>,
         workspace_root: &Arc<AbsolutePath>,
         cache_dir: &AbsolutePath,
         run_kind: RunKind,
@@ -803,7 +834,7 @@ impl ExecutionCache {
         let validation = Validation {
             reader: Arc::clone(&self.fingerprint_reader),
             unfiltered_envs: Arc::clone(&cache_metadata.unfiltered_envs),
-            globbed_inputs: Arc::clone(globbed_inputs),
+            globbed_inputs: Arc::clone(&globbed_inputs.files),
             // Part of the key, so the same as when the entry was created.
             input_negative_globs: Arc::new(
                 PathGlobSet::new(&cache_metadata.input_config.negative_globs)?.into_owned(),
@@ -811,6 +842,7 @@ impl ExecutionCache {
             workspace_root: Arc::clone(workspace_root),
             cache_root: relative_cache_root(cache_dir, workspace_root),
             file_check,
+            known: lookup.map(|lookup| (Arc::clone(&self.known_inputs), lookup)),
         };
 
         let start = Instant::now();
@@ -833,6 +865,9 @@ impl ExecutionCache {
             Ok(hit) => return Ok(Some(Ok(hit))),
             Err(miss) => miss,
         };
+        if globbed_inputs.reused && run_kind == RunKind::Real {
+            return Ok(Some(Err(local_miss)));
+        }
         #[expect(
             clippy::manual_let_else,
             reason = "naming every access mode makes adding one a compile error here"
@@ -1214,7 +1249,10 @@ impl ExecutionCache {
         let start = Instant::now();
         if let Some(archive_name) = &hit.value.output_archive {
             let archive_path = cache_dir.join(archive_name.as_str());
-            if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
+            let changing_files = self.quiet_periods.start_changing_files();
+            if let Err(err) =
+                archive::extract_output_archive(workspace_root, &archive_path, &changing_files)
+            {
                 if hit.source == CacheHitSource::Remote {
                     // Best-effort: the file may already be missing.
                     let _ = std::fs::remove_file(archive_path.as_path());

@@ -1,0 +1,48 @@
+{
+  "tasks": {
+    "tracked-first": {
+      "command": "vtt print-file shared.txt",
+      "cache": true
+    },
+    "tracked-second": {
+      "command": "vtt print-file shared.txt other.txt",
+      "cache": true
+    },
+    "explicit-first": {
+      "command": "vtt print-file shared.txt",
+      "cache": { "input": ["*.txt"] }
+    },
+    "explicit-second": {
+      "command": "vtt print-file shared.txt other.txt",
+      "cache": { "input": ["*.txt"] }
+    },
+    "write-cached": {
+      "command": "vtt write-file shared.txt two",
+      "cache": true
+    },
+    "write-uncached": {
+      "command": "vtt write-file shared.txt two",
+      "cache": false
+    },
+    "write-explicit": {
+      "command": "vtt write-file shared.txt two",
+      "cache": { "input": [], "output": [] }
+    },
+    "by-uncached-task": {
+      "command": "vt run tracked-first && vt run explicit-first && vt run write-uncached && vt run tracked-second && vt run explicit-second",
+      "cache": false
+    },
+    "by-cached-task": {
+      "command": "vt run tracked-first && vt run explicit-first && vt run write-cached && vt run tracked-second && vt run explicit-second",
+      "cache": false
+    },
+    "by-untracked-task": {
+      "command": "vt run tracked-first && vt run explicit-first && vt run write-explicit && vt run tracked-second && vt run explicit-second",
+      "cache": false
+    },
+    "by-nested-process": {
+      "command": "vt run tracked-first && vt run explicit-first && vtt pipe-stdin unused -- vt run write-uncached && vt run tracked-second && vt run explicit-second",
+      "cache": false
+    }
+  }
+}

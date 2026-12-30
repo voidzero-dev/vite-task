@@ -264,6 +264,9 @@ impl ExecutionContext<'_> {
 
                 // A dry run doesn't run it.
                 if self.run_kind == RunKind::Real {
+                    let _changing_files = in_process_execution
+                        .changes_files()
+                        .then(|| self.cache.quiet_periods().start_changing_files());
                     let execution_output = in_process_execution.execute();
                     // Write output to the stdout writer from StdioConfig
                     let _ = stdio_config.writers.stdout_writer.write_all(&execution_output.stdout);

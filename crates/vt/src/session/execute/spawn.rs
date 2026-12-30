@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 use vt_plan::SpawnCommand;
 use vt_str::Str;
 
+use super::quiet_period::ChangingFiles;
+
 /// Whether a piped child runs under fspy filesystem tracing.
 ///
 /// Inherited stdio cannot be combined with fspy tracing, so tracking is only
@@ -56,6 +58,7 @@ pub struct TaskProcess {
     tracking: Option<Tracking>,
     #[cfg(windows)]
     job: super::win_job::OwnedJobHandle,
+    _changing_files: ChangingFiles,
 }
 
 /// How fspy tracks a [`PipedMode::Tracked`] process.
@@ -123,6 +126,7 @@ pub fn spawn_piped(
     cmd: &SpawnCommand,
     mode: PipedMode,
     extra_envs: &[(&OsStr, &OsStr)],
+    changing_files: ChangingFiles,
 ) -> anyhow::Result<PipedChild> {
     #[cfg(fspy)]
     let tracking = match mode {
@@ -131,7 +135,11 @@ pub fn spawn_piped(
             fspy_cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             match fspy_cmd.spawn() {
                 Ok((child, tracker)) => {
-                    return PipedChild::new(child, Some(Tracking::Tracked(tracker)));
+                    return PipedChild::new(
+                        child,
+                        Some(Tracking::Tracked(tracker)),
+                        changing_files,
+                    );
                 }
                 Err(fspy::error::SpawnError::AlreadyTraced) => {
                     tracing::debug!(
@@ -164,6 +172,7 @@ pub fn spawn_piped(
         tokio_cmd.spawn()?,
         #[cfg(fspy)]
         tracking,
+        changing_files,
     )
 }
 
@@ -173,7 +182,10 @@ pub fn spawn_piped(
 /// `FD_CLOEXEC` on fds 0-2 (libuv workaround —
 /// <https://github.com/libuv/libuv/issues/2062>).
 #[tracing::instrument(level = "debug", skip_all)]
-pub fn spawn_inherited(cmd: &SpawnCommand) -> anyhow::Result<TaskProcess> {
+pub fn spawn_inherited(
+    cmd: &SpawnCommand,
+    changing_files: ChangingFiles,
+) -> anyhow::Result<TaskProcess> {
     let mut tokio_cmd = build_tokio_command(cmd, &[]);
     tokio_cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     // libuv (used by Node.js) marks stdin/stdout/stderr as close-on-exec;
@@ -189,11 +201,16 @@ pub fn spawn_inherited(cmd: &SpawnCommand) -> anyhow::Result<TaskProcess> {
         tokio_cmd.spawn()?,
         #[cfg(fspy)]
         None,
+        changing_files,
     )?)
 }
 
 impl PipedChild {
-    fn new(mut child: Child, #[cfg(fspy)] tracking: Option<Tracking>) -> anyhow::Result<Self> {
+    fn new(
+        mut child: Child,
+        #[cfg(fspy)] tracking: Option<Tracking>,
+        changing_files: ChangingFiles,
+    ) -> anyhow::Result<Self> {
         let pipes = ChildPipes {
             stdout: child.stdout.take().expect("stdout was configured as Stdio::piped()"),
             stderr: child.stderr.take().expect("stderr was configured as Stdio::piped()"),
@@ -202,6 +219,7 @@ impl PipedChild {
             child,
             #[cfg(fspy)]
             tracking,
+            changing_files,
         )?;
         Ok(Self { pipes, process })
     }
@@ -216,7 +234,11 @@ impl TaskProcess {
             reason = "only Windows assigns a job object, which is fallible"
         )
     )]
-    fn new(child: Child, #[cfg(fspy)] tracking: Option<Tracking>) -> io::Result<Self> {
+    fn new(
+        child: Child,
+        #[cfg(fspy)] tracking: Option<Tracking>,
+        changing_files: ChangingFiles,
+    ) -> io::Result<Self> {
         // On Windows, assign the child to a Job Object so that killing the
         // child also kills all its descendants.
         #[cfg(windows)]
@@ -229,6 +251,7 @@ impl TaskProcess {
             tracking,
             #[cfg(windows)]
             job,
+            _changing_files: changing_files,
         })
     }
 

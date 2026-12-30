@@ -27,7 +27,7 @@ use super::{
 /// How many shards the map of reads has. A shard stays locked while a file is
 /// read, which takes long for a big one, so there are enough of them that other
 /// paths rarely wait for it. `DashMap`'s default is four per CPU.
-const SHARD_COUNT: usize = 1024;
+pub(super) const SHARD_COUNT: usize = 1024;
 
 /// Reads the path fingerprints of one `vp run`.
 ///
