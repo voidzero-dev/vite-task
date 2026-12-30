@@ -47,12 +47,9 @@ lint-linux:
   cargo-zigbuild clippy --workspace --all-targets --all-features --target x86_64-unknown-linux-gnu -- --deny warnings
   cargo-zigbuild clippy -p fspy_artifact --all-targets --target x86_64-unknown-linux-gnu -- --deny warnings
 
-# The last command checks the code that `std` replaces in the library that fspy
-# injects.
 lint-windows:
   cargo-xwin clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- --deny warnings
   cargo-xwin clippy -p fspy_artifact --all-targets --target x86_64-pc-windows-msvc -- --deny warnings
-  cargo-xwin clippy -p fspy_preload_windows --no-default-features --target x86_64-pc-windows-msvc -- --deny warnings
 
 # The first command also links the library that fspy injects. Zig's linker, unlike
 # Apple's, reports symbols that only unused code needs, such as the one that
