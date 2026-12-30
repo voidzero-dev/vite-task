@@ -7,8 +7,25 @@ The task's command is an executable script without a `#!` line. The kernel's exe
 # doesn't run them with `sh`.
 cfg = 'all(unix, not(target_env = "musl"))'
 steps = [
-  ["vt", "run", "uncached"],
-  ["vt", "run", "--log=labeled", "uncached"],
-  ["vt", "run", "cached"],
-  { argv = ["vt", "run", "cached"], comment = "cache hit" },
+  [
+    "vt",
+    "run",
+    "uncached",
+  ],
+  [
+    "vt",
+    "run",
+    "--log=labeled",
+    "uncached",
+  ],
+  [
+    "vt",
+    "run",
+    "cached",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "cached",
+  ], comment = "cache hit" },
 ]
