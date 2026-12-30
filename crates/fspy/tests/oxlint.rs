@@ -80,7 +80,7 @@ async fn oxlint_reads_directory() -> anyhow::Result<()> {
 
     // Check that oxlint read the directory to find JS files
     // This is the key check - if READ_DIR is not tracked, cache won't detect new files
-    test_utils::assert_contains(&accesses, &tmpdir_path, PathAccess::ReadDir);
+    test_utils::assert_contains(&accesses, &tmpdir_path, test_utils::read_dir);
     Ok(())
 }
 

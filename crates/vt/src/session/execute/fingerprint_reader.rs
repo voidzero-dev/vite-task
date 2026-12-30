@@ -7,7 +7,7 @@
 #[cfg(unix)]
 use std::os::fd::AsFd as _;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{self, BufRead as _},
     sync::Arc,
@@ -42,13 +42,24 @@ pub struct FingerprintReader {
     /// instead of reading it too. The few paths in the same shard of the map
     /// wait as well.
     reads: DashMap<(Arc<AbsolutePath>, PathRead), LastRead, FxBuildHasher>,
+    /// The reads of each folder that listed it, before the one in `reads`, the
+    /// newest last. On Windows, where `reads` has no folders, the last one too.
+    earlier_listings: DashMap<Arc<AbsolutePath>, VecDeque<LastRead>, FxBuildHasher>,
 }
+
+/// How many reads of a folder `earlier_listings` keeps. One is needed while a
+/// task that saw the same listing runs, and another replaces it when the folder
+/// has changed by the time that a lookup or a finished task reads it.
+const EARLIER_LISTINGS: usize = 4;
 
 #[derive(Debug)]
 struct LastRead {
     fingerprint: PathFingerprint,
     /// The version of the file that was read.
     version: FileVersion,
+    /// When a folder that was listed last changed, if a change after the read
+    /// can't have given it the same time.
+    changed: Option<i64>,
 }
 
 /// Why a path couldn't be read.
@@ -64,7 +75,10 @@ pub enum ReadError {
 
 impl Default for FingerprintReader {
     fn default() -> Self {
-        Self { reads: DashMap::with_hasher_and_shard_amount(FxBuildHasher, SHARD_COUNT) }
+        Self {
+            reads: DashMap::with_hasher_and_shard_amount(FxBuildHasher, SHARD_COUNT),
+            earlier_listings: DashMap::with_hasher(FxBuildHasher),
+        }
     }
 }
 
@@ -87,7 +101,19 @@ impl FingerprintReader {
             Err(ReadError::Open(err)) => {
                 #[cfg(windows)]
                 if may_be_folder(path, &err) {
-                    return process_directory(path.as_path(), path_read);
+                    let clock = FileVersion::clock();
+                    let version = FileVersion::of_path(path);
+                    let fingerprint = process_directory(path.as_path(), path_read)?;
+                    if let Some(version) = version
+                        && FileVersion::of_path(path) == Some(version)
+                    {
+                        let changed = clock.and_then(|clock| version.changed_before(clock));
+                        self.keep_listing(
+                            path,
+                            LastRead { fingerprint: fingerprint.clone(), version, changed },
+                        );
+                    }
+                    return Ok(fingerprint);
                 }
                 if err.kind() != io::ErrorKind::NotFound {
                     tracing::trace!(
@@ -132,6 +158,7 @@ impl FingerprintReader {
         }
 
         let file = open_without_waiting(path).map_err(ReadError::Open)?;
+        let clock = if path_read.read_dir_entries { FileVersion::clock() } else { None };
         let version = FileVersion::of_file(&file);
         // Files and folders mostly have a version, so few are looked up here.
         #[cfg(unix)]
@@ -145,9 +172,87 @@ impl FingerprintReader {
         if let Some(version) = version
             && FileVersion::of_file(&file) == Some(version)
         {
-            entry.insert(LastRead { fingerprint: fingerprint.clone(), version });
+            let changed = clock.and_then(|clock| version.changed_before(clock));
+            let last_read = LastRead { fingerprint: fingerprint.clone(), version, changed };
+            match entry {
+                Entry::Occupied(mut entry) => {
+                    let earlier = entry.insert(last_read);
+                    self.keep_listing(path, earlier);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(last_read);
+                }
+            }
         }
         Ok(fingerprint)
+    }
+
+    /// Keep `read`, a read of `path`, for [`Self::with_listing`].
+    fn keep_listing(&self, path: &Arc<AbsolutePath>, read: LastRead) {
+        if read.changed.is_none() {
+            return;
+        }
+        let mut listings = self.earlier_listings.entry(Arc::clone(path)).or_default();
+        // Windows lists an unchanged folder again.
+        listings.retain(|listing| listing.version != read.version);
+        if listings.len() == EARLIER_LISTINGS {
+            listings.pop_front();
+        }
+        listings.push_back(read);
+    }
+
+    /// List the folder at `path` for [`Self::with_listing`], unless it's
+    /// unchanged since it was listed last. One that can't be listed is left out.
+    pub fn list_folder(&self, path: &Arc<AbsolutePath>) {
+        let path_read = PathRead { read_dir_entries: true };
+        let version = FileVersion::of_path(path);
+        let is_listed = |read: &LastRead| Some(read.version) == version;
+        if self.reads.get(&(Arc::clone(path), path_read)).is_some_and(|read| is_listed(&read))
+            || self
+                .earlier_listings
+                .get(path)
+                .is_some_and(|listings| listings.back().is_some_and(is_listed))
+        {
+            return;
+        }
+        let _ = self.fingerprint_path(path, path_read);
+    }
+
+    /// Calls `f` with the entries that the folder at `path` had when `changed`
+    /// was the last time it had changed. Returns `false` if they aren't known.
+    pub fn with_listing(
+        &self,
+        path: &Arc<AbsolutePath>,
+        changed: i64,
+        f: impl FnOnce(&BTreeMap<Str, DirEntryKind>),
+    ) -> bool {
+        let key = (Arc::clone(path), PathRead { read_dir_entries: true });
+        if let Some(read) = self.reads.get(&key)
+            && let Some(entries) = read.entries_at(changed)
+        {
+            f(entries);
+            return true;
+        }
+        if let Some(listings) = self.earlier_listings.get(path)
+            && let Some(entries) = listings.iter().find_map(|read| read.entries_at(changed))
+        {
+            f(entries);
+            return true;
+        }
+        false
+    }
+}
+
+impl LastRead {
+    /// The entries that were read, if `changed` was the last time that the
+    /// folder had changed.
+    fn entries_at(&self, changed: i64) -> Option<&BTreeMap<Str, DirEntryKind>> {
+        match &self.fingerprint {
+            PathFingerprint::Folder(Some(listing)) if self.changed == Some(changed) => {
+                Some(&listing.entries)
+            }
+            _ => None,
+        }
     }
 }
 

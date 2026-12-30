@@ -9,7 +9,7 @@ pub use super::linux::{clear_close_on_exec, readlinkat};
 #[cfg(target_os = "macos")]
 use super::mac as imp;
 #[cfg(target_os = "macos")]
-pub use super::mac::{fcntl_getpath, fgetattrlist_user_access};
+pub use super::mac::{fcntl_getpath, fgetattrlist_user_access, stat};
 use crate::{BorrowedFd, CStr, Fat, OwnedFd, Result};
 
 type ModeBits = imp::ModeBits;
@@ -82,6 +82,17 @@ pub struct Stat {
     pub is_file: bool,
     /// Whether this is a directory.
     pub is_dir: bool,
+    /// When the content, the entries or the metadata last changed
+    /// (`st_ctim`), in nanoseconds since the Unix epoch.
+    pub changed: i64,
+}
+
+impl Stat {
+    /// `seconds` and `nanoseconds` are the raw `st_ctim`, whose types differ
+    /// between platforms. A time out of range, in 2262, becomes 0.
+    pub(super) fn changed_from(seconds: impl Into<i128>, nanoseconds: impl Into<i128>) -> i64 {
+        i64::try_from(seconds.into() * 1_000_000_000 + nanoseconds.into()).unwrap_or(0)
+    }
 }
 
 /// The platform's `PATH_MAX`: the longest path that system calls take, including
@@ -131,7 +142,7 @@ pub fn unlinkat<R>(dirfd: BorrowedFd<'_>, path: CStr<'_, R>, flags: AtFlags) -> 
     imp::unlinkat(dirfd, path, flags)
 }
 
-/// Returns the size and kind of an open file.
+/// Returns the size, kind and last change of an open file.
 ///
 /// # Errors
 ///

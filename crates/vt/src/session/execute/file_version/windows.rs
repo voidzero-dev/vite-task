@@ -9,11 +9,12 @@ use std::{
 
 use vt_path::AbsolutePath;
 use winapi::{
-    shared::minwindef::{BOOL, DWORD, ULONG},
+    shared::minwindef::{BOOL, DWORD, FILETIME, ULONG},
     um::{
         fileapi::{FILE_BASIC_INFO, FILE_ID_INFO, FILE_STANDARD_INFO},
         libloaderapi::{GetModuleHandleW, GetProcAddress},
         minwinbase::{FILE_INFO_BY_HANDLE_CLASS, FileBasicInfo, FileIdInfo, FileStandardInfo},
+        sysinfoapi::GetSystemTimeAsFileTime,
         winbase::{FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandleEx},
         winnt::{
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_128, FILE_READ_ATTRIBUTES, LARGE_INTEGER,
@@ -41,6 +42,28 @@ pub(super) struct Version {
     modified: i64,
     /// When the content or the metadata last changed.
     changed: i64,
+}
+
+/// In units of 100 nanoseconds, as [`change_time`] is.
+pub(super) const TEN_MILLISECONDS: i64 = 100_000;
+
+/// The clock that file systems take times from, in units of 100 nanoseconds
+/// since 1601.
+#[expect(clippy::unnecessary_wraps, reason = "the other platforms' clocks can fail")]
+pub(super) fn clock() -> Option<i64> {
+    let mut now = FILETIME::default();
+    // SAFETY: `now` is writable. Windows doesn't fail this call.
+    unsafe { GetSystemTimeAsFileTime(&raw mut now) };
+    Some((i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime))
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    clippy::missing_const_for_fn,
+    reason = "the other platforms' times can be out of range, and they aren't const"
+)]
+pub(super) fn change_time(version: Version) -> Option<i64> {
+    Some(version.changed)
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {

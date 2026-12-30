@@ -6,6 +6,7 @@ pub mod fingerprint_reader;
 pub mod glob;
 mod hash;
 pub mod ignored_paths;
+mod listed_folders;
 pub mod pipe;
 mod rebuildable;
 mod redact;
@@ -699,6 +700,11 @@ async fn lookup_cache<'a>(
         // Unless the lookup was cancelled, its checks have finished and
         // dropped their references, so the inputs aren't copied.
         Ok(Some(Err(miss))) => {
+            if run_kind == RunKind::Real && cache_metadata.input_config.includes_auto {
+                let reader = Arc::clone(cache.fingerprint_reader());
+                let cwd = workspace_root.join(cache_metadata.spawn_fingerprint.cwd()).into();
+                cache.run_off_thread(stop_token, move || reader.list_folder(&cwd)).await;
+            }
             Ok(CacheLookup::Miss { miss, globbed_inputs: Arc::unwrap_or_clone(globbed_inputs) })
         }
         Ok(None) => Err(SpawnReport::Cancelled),

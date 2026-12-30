@@ -104,7 +104,7 @@ async fn open_relative() {
 #[test(tokio::test)]
 async fn readdir() {
     let accesses = track_test_bin(&["readdir", "/home"], None).await;
-    assert_contains(&accesses, Path::new("/home"), fspy::PathAccess::ReadDir);
+    assert_contains(&accesses, Path::new("/home"), test_utils::read_dir);
 }
 
 #[test(tokio::test)]

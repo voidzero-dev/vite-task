@@ -17,17 +17,45 @@ use fspy::{PathAccess, PathAccessIterable, TrackingIncomplete};
 )]
 pub use fspy_subprocess_test::command_for_fn;
 
-/// Whether fspy tracked `path` as `expected`.
+/// `path` as fspy reports it: on Windows, in verbatim form, unless it already
+/// is, as `canonicalize` returns it.
 ///
-/// On Windows, fspy reports verbatim paths, so `expected` is put in verbatim
-/// form too, unless it already is, as `canonicalize` returns it.
+/// # Panics
+///
+/// Panics if the path can't be made verbatim.
+#[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "not const on Windows"))]
+pub fn reported_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    return std::borrow::Cow::Owned(
+        omnipath::windows::WinPathExt::to_verbatim(path)
+            .expect("expected paths can be made verbatim"),
+    );
+    #[cfg(not(windows))]
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Whether fspy tracked `path` as `expected`.
 fn is_path(path: &fspy::Path, expected: &Path) -> bool {
-    #[cfg(windows)]
-    let verbatim = omnipath::windows::WinPathExt::to_verbatim(expected)
-        .expect("expected paths can be made verbatim");
-    #[cfg(windows)]
-    let expected = verbatim.as_path();
-    path.to_path() == expected
+    path.to_path() == reported_path(expected)
+}
+
+/// The expected access of a listed folder. When the folder last changed isn't
+/// compared.
+#[expect(
+    clippy::allow_attributes,
+    reason = "allow attribute required for conditionally-used helper"
+)]
+#[allow(dead_code, reason = "not all test files use this helper")]
+pub const fn read_dir(path: &fspy::Path) -> PathAccess<'_> {
+    PathAccess::ReadDir { path, changed: None }
+}
+
+/// `access`, without when a listed folder last changed.
+const fn without_change(access: PathAccess<'_>) -> PathAccess<'_> {
+    match access {
+        PathAccess::ReadDir { path, changed: _ } => read_dir(path),
+        access => access,
+    }
 }
 
 /// Asserts that `expected_path` was accessed, and only as `expected` (a
@@ -52,12 +80,12 @@ pub fn assert_contains<'a>(
     for access in accesses.iter() {
         for path in access.paths() {
             if is_path(path, expected_path) {
-                path_accesses.push((access, expected(path)));
+                path_accesses.push((without_change(access), expected(path)));
             }
         }
     }
 
-    if path_accesses.iter().any(|(access, _)| matches!(access, PathAccess::ReadDir(_))) {
+    if path_accesses.iter().any(|(access, _)| matches!(access, PathAccess::ReadDir { .. })) {
         // ReadDir already implies Read.
         path_accesses.retain(|(access, _)| !matches!(access, PathAccess::Read(_)));
     }
@@ -90,7 +118,9 @@ pub fn assert_includes<'a>(
     expected: fn(&'a fspy::Path) -> PathAccess<'a>,
 ) {
     let found = accesses.iter().any(|access| {
-        access.paths().any(|path| access == expected(path) && is_path(path, expected_path))
+        access
+            .paths()
+            .any(|path| without_change(access) == expected(path) && is_path(path, expected_path))
     });
     assert!(
         found,

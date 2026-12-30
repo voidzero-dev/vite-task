@@ -680,12 +680,16 @@ struct Validation {
     cache_root: Option<RelativePathBuf>,
     /// How many changed files to look for.
     file_check: FileCheck,
+    /// Whether the task runs after a miss.
+    run_kind: RunKind,
 }
 
 impl Validation {
-    /// Validate `cache_value` as [`CacheEntryValue::validate`] does.
+    /// Validate `cache_value` as [`CacheEntryValue::validate`] does. After a
+    /// miss, list the folders that the task listed the last time, since it will
+    /// most likely list them again.
     fn validate(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
-        cache_value.validate(
+        let checked = cache_value.validate(
             &self.reader,
             &self.unfiltered_envs,
             &self.globbed_inputs,
@@ -693,7 +697,11 @@ impl Validation {
             &self.workspace_root,
             self.cache_root.as_deref(),
             self.file_check,
-        )
+        )?;
+        if !checked.changes.is_empty() && self.run_kind == RunKind::Real {
+            cache_value.post_run_fingerprint.list_folders(&self.reader, &self.workspace_root);
+        }
+        Ok(checked)
     }
 }
 
@@ -811,6 +819,7 @@ impl ExecutionCache {
             workspace_root: Arc::clone(workspace_root),
             cache_root: relative_cache_root(cache_dir, workspace_root),
             file_check,
+            run_kind,
         };
 
         let start = Instant::now();

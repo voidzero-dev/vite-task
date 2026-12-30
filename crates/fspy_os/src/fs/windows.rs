@@ -7,12 +7,13 @@ use windows_sys::Win32::{
         GENERIC_WRITE, INVALID_HANDLE_VALUE, S_OK,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_TEMPORARY, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-        FILE_DISPOSITION_INFO_EX, FILE_END_OF_FILE_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileDispositionInfoEx, FileEndOfFileInfo, GetFileSizeEx, GetFinalPathNameByHandleW,
-        OPEN_EXISTING, SetFileInformationByHandle, TRUNCATE_EXISTING,
+        CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_END_OF_FILE_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+        FileDispositionInfoEx, FileEndOfFileInfo, GetFileInformationByHandleEx, GetFileSizeEx,
+        GetFinalPathNameByHandleW, OPEN_EXISTING, SetFileInformationByHandle, TRUNCATE_EXISTING,
     },
     System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE},
     UI::Shell::{PATHCCH_ALLOW_LONG_PATHS, PATHCCH_MAX_CCH, PathCchCombineEx},
@@ -32,6 +33,8 @@ bitflags! {
         const GENERIC_WRITE = GENERIC_WRITE;
         /// Deleting the file, as [`set_posix_delete`] does.
         const DELETE = DELETE;
+        /// Reading only the attributes and times.
+        const READ_ATTRIBUTES = FILE_READ_ATTRIBUTES;
     }
 
     /// What others may open the file for while the handle from [`create_file`]
@@ -55,6 +58,8 @@ bitflags! {
         /// If the path is a reparse point, such as a symbolic link, open it
         /// instead of its target.
         const OPEN_REPARSE_POINT = FILE_FLAG_OPEN_REPARSE_POINT;
+        /// Needed to open a folder.
+        const BACKUP_SEMANTICS = FILE_FLAG_BACKUP_SEMANTICS;
     }
 }
 
@@ -127,6 +132,31 @@ pub fn get_file_size(file: BorrowedHandle<'_>) -> Result<i64> {
     // the call. Windows rejects handles that do not support a size query.
     bool_result(unsafe { GetFileSizeEx(file.as_raw_handle(), &raw mut size) })?;
     Ok(size)
+}
+
+/// Returns when the content, the entries or the metadata of a file last changed,
+/// in units of 100 nanoseconds since 1601. The handle needs
+/// [`FileAccess::READ_ATTRIBUTES`].
+///
+/// # Errors
+///
+/// Returns the error from `GetFileInformationByHandleEx`.
+pub fn get_change_time(file: BorrowedHandle<'_>) -> Result<i64> {
+    const INFO_SIZE: u32 = 40;
+    const _: [(); 40] = [(); size_of::<FILE_BASIC_INFO>()];
+
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: `file` keeps the handle open, and `info` is the struct that
+    // Windows fills for this class.
+    bool_result(unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            INFO_SIZE,
+        )
+    })?;
+    Ok(info.ChangeTime)
 }
 
 /// Writes the path of an open file to the start of `buf` and returns it.
@@ -338,7 +368,10 @@ mod tests {
     use std::{
         ffi::OsString,
         fs::File,
-        os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _},
+        os::windows::{
+            ffi::{OsStrExt as _, OsStringExt as _},
+            io::AsRawHandle as _,
+        },
     };
 
     use super::*;
@@ -361,6 +394,31 @@ mod tests {
         let actual = get_final_path_name(handle, &mut buf).unwrap();
         assert_eq!(OsString::from_wide(actual.as_units()), expected.as_os_str());
         assert_eq!(actual.as_units_with_nul().last(), Some(&0));
+    }
+
+    #[test]
+    fn change_time_of_a_folder_shows_a_new_entry() {
+        let dir = temp_dir::TempDir::new().unwrap();
+        let path: Vec<u16> = dir.path().as_os_str().encode_wide().chain([0]).collect();
+        let folder = create_file(
+            WideCStr::<Fat>::from_units_with_nul(&path).unwrap(),
+            FileAccess::READ_ATTRIBUTES,
+            FileShare::all(),
+            None,
+            CreationDisposition::OpenExisting,
+            FileOptions::BACKUP_SEMANTICS,
+            None,
+        )
+        .unwrap();
+        let before = get_change_time(folder.as_handle()).unwrap();
+        assert_ne!(before, 0);
+        assert_eq!(get_change_time(folder.as_handle()), Ok(before));
+        // The first files can be made within the same tick of the clock.
+        let mut added = 0;
+        while get_change_time(folder.as_handle()) == Ok(before) {
+            File::create(dir.path().join(added.to_string())).unwrap();
+            added += 1;
+        }
     }
 
     #[test]

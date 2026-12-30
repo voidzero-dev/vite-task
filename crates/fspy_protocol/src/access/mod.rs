@@ -108,7 +108,10 @@ pub enum AccessMode {
     Read,
     Write,
     ReadWrite,
-    ReadDir,
+    /// `changed` is [`PathAccess::ReadDir`]'s.
+    ReadDir {
+        changed: Option<i64>,
+    },
     Mkdir,
 }
 
@@ -119,7 +122,7 @@ impl AccessMode {
             Self::Read => PathAccess::Read(path),
             Self::Write => PathAccess::Write(path),
             Self::ReadWrite => PathAccess::ReadWrite(path),
-            Self::ReadDir => PathAccess::ReadDir(path),
+            Self::ReadDir { changed } => PathAccess::ReadDir { path, changed },
             Self::Mkdir => PathAccess::Mkdir(path),
         }
     }
@@ -134,7 +137,17 @@ pub enum PathAccess<'a> {
     Read(&'a Path),
     Write(&'a Path),
     ReadWrite(&'a Path),
-    ReadDir(&'a Path),
+    /// A folder whose entries were read.
+    ReadDir {
+        path: &'a Path,
+        /// When the folder last changed, looked up right before its entries were
+        /// read, or `None` if that failed. It tells which version of the folder
+        /// the process saw: adding, removing and renaming an entry each change
+        /// it, and programs can't set it. In nanoseconds since the Unix epoch
+        /// (`st_ctim`) on macOS and Linux, and on Windows, NTFS's change time,
+        /// in units of 100 nanoseconds since 1601.
+        changed: Option<i64>,
+    },
     /// A file or a whole folder moved from `source` to `target` in one call,
     /// without being opened, recorded whether or not the call succeeded.
     Move {
@@ -169,7 +182,7 @@ impl<'a> PathAccess<'a> {
             PathAccess::Read(path)
             | PathAccess::Write(path)
             | PathAccess::ReadWrite(path)
-            | PathAccess::ReadDir(path)
+            | PathAccess::ReadDir { path, changed: _ }
             | PathAccess::Mkdir(path) => [Some(path), None],
             PathAccess::Move { source, target } | PathAccess::Copy { source, target } => {
                 [Some(source), Some(target)]

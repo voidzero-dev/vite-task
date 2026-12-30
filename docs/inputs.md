@@ -207,6 +207,8 @@ Files matching `*.generated.ts` are excluded whether they come from the `src/**`
 
 The auto-inference (fspy) is intentionally **cautious** - it tracks all files that a command reads, even auxiliary files. A small set of workspace-internal or transient paths are always ignored automatically (for both direct accesses and directory listings): `.git` at the workspace root, `.DS_Store`, `node_modules/.pnpm-workspace-state-*.json`, `node_modules/.vite-temp`, and the task cache directory (`node_modules/.vite/task-cache`, or `VITE_CACHE_PATH` when inside the workspace). For other tool caches or generated files, **negative patterns are expected to be useful** for filtering out files you don't want to trigger cache invalidation.
 
+When a command lists a folder, the folder's entries are tracked as the command saw them. If another task adds an entry afterwards, such as a build that makes `dist` in the package folder while a linter runs, the entry counts as missing: the linter runs again once `dist` is there, and its result is reused on a clean checkout, where it isn't. `vp run` can tell this for the package folder and the folders that the command listed in its last cached run. Any other folder, and one that changed right before the command listed it, is tracked as it is when the command finishes.
+
 Common files you might want to exclude:
 
 ```json

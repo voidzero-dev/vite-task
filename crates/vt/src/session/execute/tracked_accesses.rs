@@ -24,6 +24,10 @@ pub struct TrackedPathAccesses {
     /// under a copied folder
     pub path_reads: HashMap<RelativePathBuf, PathRead>,
 
+    /// When each tracked folder that was listed last changed, as of each time,
+    /// or `None` where fspy doesn't know
+    pub listings: HashMap<RelativePathBuf, FxHashSet<Option<i64>>>,
+
     /// Tracked path writes, the targets of moves and copies among them, with
     /// the files under a moved or copied folder in place of the folder
     pub path_writes: FxHashSet<RelativePathBuf>,
@@ -85,8 +89,9 @@ impl TrackedPathAccesses {
                         accesses.path_writes.insert(path);
                     }
                 }
-                PathAccess::ReadDir(path) => {
+                PathAccess::ReadDir { path, changed } => {
                     if let Some(path) = tracked(path) {
+                        accesses.listings.entry(path.clone()).or_default().insert(changed);
                         accesses.add_read(path).read_dir_entries = true;
                     }
                 }
@@ -154,10 +159,18 @@ impl TrackedPathAccesses {
         let is_dir = fs::metadata(workspace_root.join(&source)).is_ok_and(|meta| meta.is_dir());
         if is_dir {
             visit_entries_under(&source, workspace_root, cache_root, &mut |path, is_dir| {
-                self.add_read(path).read_dir_entries |= is_dir;
+                self.add_copied(path, is_dir);
             });
         }
-        self.add_read(source).read_dir_entries |= is_dir;
+        self.add_copied(source, is_dir);
+    }
+
+    /// Adds the read of a file or folder that was copied.
+    fn add_copied(&mut self, path: RelativePathBuf, is_dir: bool) {
+        if is_dir {
+            self.listings.entry(path.clone()).or_default().insert(None);
+        }
+        self.add_read(path).read_dir_entries |= is_dir;
     }
 
     fn add_read(&mut self, path: RelativePathBuf) -> &mut PathRead {

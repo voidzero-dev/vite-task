@@ -22,6 +22,7 @@ use super::{
     fingerprint::{PathRead, PostRunFingerprint, TrackedEnvQuery},
     glob,
     ignored_paths::relative_cache_root,
+    listed_folders::ListedFolders,
     rebuildable::Rebuildable,
 };
 use crate::{
@@ -37,6 +38,8 @@ use crate::{
 /// value is only ever `Some` when tracking happened (see [`observe_fspy`]).
 struct TrackingOutcome {
     path_reads: HashMap<RelativePathBuf, PathRead>,
+    /// The folders the task listed, and what else it accessed.
+    listed_folders: ListedFolders,
     /// Auto-output writes, `rebuildable`'s written files after output
     /// exclusions are applied. Empty when `output_config.includes_auto` is
     /// false.
@@ -153,12 +156,14 @@ pub(super) async fn update_cache(
     let (empty_path_reads, no_writes, no_globs) =
         (HashMap::default(), Rebuildable::default(), PathGlobSet::default());
     let path_reads = fspy_outcome.as_ref().map_or(&empty_path_reads, |o| &o.path_reads);
+    let listed_folders = fspy_outcome.as_ref().map(|o| &o.listed_folders);
     let rebuildable = fspy_outcome.as_ref().map_or(&no_writes, |o| &o.rebuildable);
     // Listings leave out the entries input exclusions match, as reads do.
     let input_negative_globs = fspy.map_or(&no_globs, |fspy| &fspy.input_negative_globs);
     let post_run_fingerprint = match PostRunFingerprint::create(
         cache.fingerprint_reader(),
         path_reads,
+        listed_folders,
         rebuildable,
         input_negative_globs,
         &ignored_input_rels,
@@ -284,6 +289,7 @@ fn observe_fspy(
             };
             TrackingOutcome {
                 path_reads: filtered_path_reads,
+                listed_folders: ListedFolders::new(tracked.listings, tracked.path_reads),
                 // fspy can also be attached for auto-input-only tasks. In that
                 // mode writes must not become auto outputs.
                 path_writes: if metadata.output_config.includes_auto {

@@ -35,8 +35,8 @@ async fn tools_that_walk_folders() -> anyhow::Result<()> {
         "tar cf src.tar src",
     ] {
         let accesses = track_script(&dir, script).await?;
-        assert_includes(&accesses, &dir.join("src"), PathAccess::ReadDir);
-        assert_includes(&accesses, &dir.join("src/sub"), PathAccess::ReadDir);
+        assert_includes(&accesses, &dir.join("src"), test_utils::read_dir);
+        assert_includes(&accesses, &dir.join("src/sub"), test_utils::read_dir);
     }
     Ok(())
 }
@@ -110,7 +110,7 @@ async fn zip_unzip_and_rsync_read_and_write_files() -> anyhow::Result<()> {
     fs::write(dir.join("src/file"), "text\n")?;
 
     let accesses = track_script(&dir, "zip -r src.zip src").await?;
-    assert_includes(&accesses, &dir.join("src"), PathAccess::ReadDir);
+    assert_includes(&accesses, &dir.join("src"), test_utils::read_dir);
     assert_contains(&accesses, &dir.join("src/file"), PathAccess::Read);
     assert!(is_move_target(&accesses, &dir.join("src.zip")));
 
@@ -119,7 +119,7 @@ async fn zip_unzip_and_rsync_read_and_write_files() -> anyhow::Result<()> {
     assert_includes(&accesses, &dir.join("unzipped/src/file"), PathAccess::ReadWrite);
 
     let accesses = track_script(&dir, "rsync -a src/ synced").await?;
-    assert_includes(&accesses, &dir.join("src"), PathAccess::ReadDir);
+    assert_includes(&accesses, &dir.join("src"), test_utils::read_dir);
     assert_contains(&accesses, &dir.join("src/file"), PathAccess::Read);
     assert!(is_move_target(&accesses, &dir.join("synced/file")));
     Ok(())

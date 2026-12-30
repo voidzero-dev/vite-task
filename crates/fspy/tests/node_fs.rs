@@ -171,7 +171,7 @@ fn symlink_junction_sync(runtime: &str) -> anyhow::Result<()> {
 #[cfg_attr(not(target_env = "musl"), ignore = "requires node")]
 fn read_dir_sync(runtime: &str) -> anyhow::Result<()> {
     let accesses = track_script(runtime, "try { fs.readdirSync('.') } catch {}", &[])?;
-    assert_contains(&accesses, &current_dir().unwrap(), PathAccess::ReadDir);
+    assert_contains(&accesses, &current_dir().unwrap(), test_utils::read_dir);
     Ok(())
 }
 

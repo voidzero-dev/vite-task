@@ -98,6 +98,7 @@ pub(super) fn fstat(fd: BorrowedFd<'_>) -> Result<Stat> {
         st_size: raw.st_size,
         is_file: file_type == linux_raw_sys::general::S_IFREG,
         is_dir: file_type == linux_raw_sys::general::S_IFDIR,
+        changed: Stat::changed_from(raw.st_ctime, raw.st_ctime_nsec),
     })
 }
 

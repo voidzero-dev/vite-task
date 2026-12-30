@@ -4,7 +4,14 @@ use core::{
     mem::{offset_of, size_of, size_of_val},
 };
 
-use fspy_os::{BorrowedHandle, Error, fs::get_final_path_name_in, pooled_bump};
+use fspy_os::{
+    BorrowedHandle, Error,
+    fs::{
+        CreationDisposition, FileAccess, FileOptions, FileShare, create_file, get_change_time,
+        get_final_path_name_in,
+    },
+    pooled_bump,
+};
 use fspy_protocol::access::{AccessMode, IpcStr, Path, PathAccess};
 use ntapi::{
     ntioapi::{
@@ -564,7 +571,7 @@ unsafe fn handle_open_in<A: Allocator>(
                 .map_err(|_| Error::NOMEM)?;
             let tracked_path = Path::from_ipc_str(&tracked_path);
             client.send(if wildcard_pos.is_some() {
-                PathAccess::ReadDir(tracked_path)
+                PathAccess::ReadDir { path: tracked_path, changed: None }
             } else {
                 access_mode.with_path(tracked_path)
             });
@@ -572,6 +579,43 @@ unsafe fn handle_open_in<A: Allocator>(
         })
     }
     .unwrap();
+}
+
+/// Records that the entries of the folder open as `folder` are read.
+///
+/// # Safety
+///
+/// As for [`handle_open`].
+unsafe fn handle_read_dir(folder: HANDLE) {
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+    let bump = pooled_bump();
+    // SAFETY: the caller passes the call's folder handle
+    let handle = unsafe { BorrowedHandle::borrow_raw(folder.cast()) };
+    let changed = folder_change_time(handle, &bump).ok();
+    // SAFETY: as above
+    unsafe { handle_open_in(AccessMode::ReadDir { changed }, folder, &bump) };
+}
+
+/// When the open `folder` last changed.
+fn folder_change_time<A: Allocator>(
+    folder: BorrowedHandle<'_>,
+    allocator: &A,
+) -> fspy_os::Result<i64> {
+    // `FindFirstFile`, and with it Rust's `read_dir`, opens the folder without
+    // the right to read its attributes, so that takes another handle.
+    get_change_time(folder).or_else(|_| {
+        let path = get_final_path_name_in(folder, allocator)?;
+        let folder = create_file(
+            path.as_c_str(),
+            FileAccess::READ_ATTRIBUTES,
+            FileShare::all(),
+            None,
+            CreationDisposition::OpenExisting,
+            FileOptions::BACKUP_SEMANTICS,
+            None,
+        )?;
+        get_change_time(folder.as_handle())
+    })
 }
 
 /// Records a move of the file or folder open as `source`. A target that can't
@@ -749,7 +793,7 @@ static DETOUR_NT_QUERY_DIRECTORY_FILE: Detour<
                 restart_scan: BOOLEAN,
             ) -> NTSTATUS {
                 // SAFETY: intercepting directory query to record directory read access
-                unsafe { handle_open(AccessMode::ReadDir, file_handle) };
+                unsafe { handle_read_dir(file_handle) };
                 // SAFETY: calling the original NtQueryDirectoryFile
                 unsafe {
                     (DETOUR_NT_QUERY_DIRECTORY_FILE.real())(
@@ -803,7 +847,7 @@ static DETOUR_NT_QUERY_DIRECTORY_FILE_EX: Detour<NtQueryDirectoryFileExFn> =
                 file_name: PUNICODE_STRING,
             ) -> NTSTATUS {
                 // SAFETY: intercepting directory query to record directory read access
-                unsafe { handle_open(AccessMode::ReadDir, file_handle) };
+                unsafe { handle_read_dir(file_handle) };
                 // SAFETY: calling the original NtQueryDirectoryFileEx
                 unsafe {
                     (DETOUR_NT_QUERY_DIRECTORY_FILE_EX.real())(

@@ -1,0 +1,171 @@
+# lint lists a folder, and build makes `dist` in it once lint has done so.
+# Neither finishes before `dist` is there. The barriers' folder stays, so a task
+# that runs again on its own doesn't wait.
+
+[[e2e]]
+name = "clean_checkout_without_the_new_folder_hits"
+cwd = "packages/app"
+comment = """
+build makes `dist` after lint listed the package folder. On a clean checkout with the cache kept, `dist` isn't there yet, just as when lint listed the folder.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "fs",
+    "wait-tick",
+    ".",
+    "../../.tick",
+  ], comment = "Changes from now on have a later time than the folder's last one." },
+  [
+    "vt",
+    "run",
+    "lint-and-build",
+  ],
+  { argv = [
+    "vtt",
+    "rm",
+    "-r",
+    "dist",
+  ], comment = "as on a clean checkout" },
+  [
+    "vt",
+    "run",
+    "lint",
+  ],
+]
+
+[[e2e]]
+name = "new_folder_misses"
+cwd = "packages/app"
+comment = """
+build makes `dist` after lint listed the package folder. lint never saw `dist`, so its result isn't replayed with `dist` there.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "fs",
+    "wait-tick",
+    ".",
+    "../../.tick",
+  ], comment = "Changes from now on have a later time than the folder's last one." },
+  [
+    "vt",
+    "run",
+    "lint-and-build",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "lint",
+  ], comment = "misses because of `dist`" },
+  { argv = [
+    "vt",
+    "run",
+    "lint",
+  ], comment = "saw `dist` this time" },
+]
+
+[[e2e]]
+name = "recreated_folder_hits"
+cwd = "packages/app"
+comment = """
+build removes `dist` and makes it again after lint listed the package folder. lint saw `dist`, so its result is replayed with `dist` there.
+"""
+steps = [
+  [
+    "vtt",
+    "fs",
+    "mkdir",
+    "dist",
+    "wait-tick",
+    ".",
+    "../../.tick",
+  ],
+  [
+    "vt",
+    "run",
+    "lint-and-rebuild",
+  ],
+  [
+    "vt",
+    "run",
+    "lint",
+  ],
+]
+
+[[e2e]]
+name = "new_folder_that_is_read_hits"
+cwd = "packages/app"
+comment = """
+test reads `dist/index.js` after it listed the package folder without `dist`. `dist` counts as an input, so it stays in the listing.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "fs",
+    "wait-tick",
+    ".",
+    "../../.tick",
+  ], comment = "Changes from now on have a later time than the folder's last one." },
+  [
+    "vt",
+    "run",
+    "test-and-build",
+  ],
+  [
+    "vt",
+    "run",
+    "test",
+  ],
+]
+
+[[e2e]]
+name = "folder_of_the_last_run_is_listed_before_the_next"
+cwd = "packages/app"
+comment = """
+lint-src lists `src`. Before its first run, `vp run` doesn't know that it will, so it can't tell that `src/dist` is new. Before the second run, it does.
+"""
+steps = [
+  [
+    "vtt",
+    "fs",
+    "wait-tick",
+    "src",
+    "../../.tick",
+  ],
+  [
+    "vt",
+    "run",
+    "lint-and-build-src",
+  ],
+  { argv = [
+    "vtt",
+    "rm",
+    "-r",
+    "src/dist",
+    "../../.barrier",
+  ], comment = "as on a clean checkout" },
+  [
+    "vtt",
+    "fs",
+    "wait-tick",
+    "src",
+    "../../.tick",
+  ],
+  [
+    "vt",
+    "run",
+    "lint-and-build-src",
+  ],
+  { argv = [
+    "vtt",
+    "rm",
+    "-r",
+    "src/dist",
+  ], comment = "as on a clean checkout" },
+  [
+    "vt",
+    "run",
+    "lint-src",
+  ],
+]
