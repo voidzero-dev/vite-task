@@ -126,7 +126,7 @@ steps = [
       "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
       "1",
     ],
-  ], comment = "step1..step3 exhaust 3 fetch attempts each and open the read breaker. step4 skips the fetch request, while all 4 stores succeed. The tenth fetch is one for step2, sent before step2 is ready. It fails, which ends the early fetches and does not count towards the breaker." },
+  ], comment = "step1..step3 exhaust 3 fetch attempts each and open the read breaker. step4 skips the fetch request, while all 4 stores succeed. step2 is also fetched before it is ready. That fails, which ends the early fetches, and counts as step2's first attempt only if step2 is ready by then, so there are 9 or 10 fetches.", redact = { '(POST /fetch 503) x(9|10)\n' = "$1 x9 or x10\n" } },
   { argv = [
     "vt",
     "run",
