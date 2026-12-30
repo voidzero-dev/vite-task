@@ -49,8 +49,10 @@ pub struct FingerprintReader {
 
 /// How many reads of a folder `earlier_listings` keeps. One is needed while a
 /// task that saw the same listing runs, and another replaces it when the folder
-/// has changed by the time that a lookup or a finished task reads it.
-const EARLIER_LISTINGS: usize = 4;
+/// has changed by the time that a lookup or a finished task reads it. That can
+/// happen several times while a slow task runs next to others that each add
+/// something to the package folder.
+const EARLIER_LISTINGS: usize = 16;
 
 #[derive(Debug)]
 struct LastRead {
@@ -152,7 +154,7 @@ impl FingerprintReader {
     ) -> Result<PathFingerprint, ReadError> {
         let entry = self.reads.entry((Arc::clone(path), path_read));
         if let Entry::Occupied(last_read) = &entry
-            && FileVersion::of_path(path) == Some(last_read.get().version)
+            && last_read.get().is_current(FileVersion::of_path(path))
         {
             return Ok(last_read.get().fingerprint.clone());
         }
@@ -206,7 +208,7 @@ impl FingerprintReader {
     pub fn list_folder(&self, path: &Arc<AbsolutePath>) {
         let path_read = PathRead { read_dir_entries: true };
         let version = FileVersion::of_path(path);
-        let is_listed = |read: &LastRead| Some(read.version) == version;
+        let is_listed = |read: &LastRead| read.is_current(version);
         if self.reads.get(&(Arc::clone(path), path_read)).is_some_and(|read| is_listed(&read))
             || self
                 .earlier_listings
@@ -244,6 +246,18 @@ impl FingerprintReader {
 }
 
 impl LastRead {
+    /// Whether the read can be reused for the file that has `version` now. A
+    /// folder that had changed right before it was listed is listed once more,
+    /// since only a listing with a [`Self::changed`] tells what a task saw.
+    fn is_current(&self, version: Option<FileVersion>) -> bool {
+        version == Some(self.version)
+            && (self.changed.is_some()
+                || !matches!(self.fingerprint, PathFingerprint::Folder(Some(_)))
+                || FileVersion::clock()
+                    .and_then(|clock| self.version.changed_before(clock))
+                    .is_none())
+    }
+
     /// The entries that were read, if `changed` was the last time that the
     /// folder had changed.
     fn entries_at(&self, changed: i64) -> Option<&BTreeMap<Str, DirEntryKind>> {
@@ -461,6 +475,36 @@ mod tests {
         assert_eq!(reader.fingerprint_path(&path, CONTENT).unwrap(), REUSED);
         // Explicit and inferred inputs share reads.
         assert_eq!(reader.hash_file(&path).unwrap(), 0);
+    }
+
+    /// Until then, another change could have the same time as the last one.
+    #[test]
+    fn folder_listed_as_it_changed_is_listed_again_once_the_clock_ticks() {
+        let dir = TempDir::new().unwrap();
+        let path = path_in(&dir, "pkg");
+        fs::create_dir(&*path).unwrap();
+        fs::write(path.join("a.txt"), "").unwrap();
+        let reader = FingerprintReader::default();
+        let changed = FileVersion::of_path(&path).unwrap().change_time().unwrap();
+        reader.fingerprint_path(&path, ENTRIES).unwrap();
+        // As if the clock hadn't ticked since the change, which depends on timing.
+        for mut read in reader.reads.iter_mut() {
+            read.changed = None;
+        }
+        reader.earlier_listings.clear();
+        assert!(!reader.with_listing(&path, changed, |_| {}));
+
+        while FileVersion::of_path(&path)
+            .unwrap()
+            .changed_before(FileVersion::clock().unwrap())
+            .is_none()
+        {}
+        reader.list_folder(&path);
+        let mut names = Vec::new();
+        assert!(reader.with_listing(&path, changed, |entries| {
+            names.extend(entries.keys().cloned());
+        }));
+        assert_eq!(names, ["a.txt"]);
     }
 
     /// Neither the size nor the modified time shows the change.

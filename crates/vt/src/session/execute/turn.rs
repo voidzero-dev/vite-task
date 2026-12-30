@@ -97,6 +97,10 @@ impl<'a> Turn<'a> {
         self.lookups.wait_for_started().await;
         // The semaphore is fair, so this waits behind the tasks that are ready.
         self.permit.set(Arc::clone(&self.semaphore).acquire_owned().await.ok());
+        // One of those can still be restoring files if another task made room for
+        // this one. Each lookup that has started has its own permit, so this can
+        // wait for them while it keeps the one it just got.
+        self.lookups.wait_for_started().await;
         if let Some(copies) = copies {
             self.copy_guard.set(Some(copies.lock_owned().await));
         }
@@ -125,12 +129,23 @@ mod tests {
         let mut given_up = pin!(first.give_up());
         assert!(given_up.as_mut().now_or_never().is_none());
 
-        let _later = turn(&semaphore, &lookups).start_lookup();
         for lookup in started {
             assert!(given_up.as_mut().now_or_never().is_none());
             drop(lookup);
         }
         assert!(given_up.as_mut().now_or_never().is_some());
+    }
+
+    #[test]
+    fn later_lookups_do_not_prolong_a_wait() {
+        let (semaphore, lookups) = (Arc::new(Semaphore::new(2)), Lookups::default());
+        let (first, second) = (turn(&semaphore, &lookups), turn(&semaphore, &lookups));
+        let started = first.start_lookup();
+        let mut wait = pin!(lookups.wait_for_started());
+        assert!(wait.as_mut().now_or_never().is_none());
+        let _later = second.start_lookup();
+        drop(started);
+        assert!(wait.now_or_never().is_some());
     }
 
     #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
@@ -148,6 +163,26 @@ mod tests {
         drop(permit);
         assert!(given_up.now_or_never().is_some());
         assert_eq!(semaphore.available_permits(), 0);
+    }
+
+    #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
+    #[test]
+    fn waits_for_lookups_of_tasks_that_went_first() {
+        let (semaphore, lookups) = (Arc::new(Semaphore::new(2)), Lookups::default());
+        let (first, second) = (turn(&semaphore, &lookups), turn(&semaphore, &lookups));
+        let mut ready = pin!(Arc::clone(&semaphore).acquire_owned());
+        assert!(ready.as_mut().now_or_never().is_none());
+
+        let mut given_up = pin!(first.give_up());
+        assert!(given_up.as_mut().now_or_never().is_none());
+        let permit = ready.now_or_never().unwrap().unwrap();
+        let ready = Turn::new(Arc::clone(&semaphore), permit, &lookups);
+        let lookup = ready.start_lookup();
+        // There's room for the first task again, but not all files are back.
+        drop(second);
+        assert!(given_up.as_mut().now_or_never().is_none());
+        drop(lookup);
+        assert!(given_up.now_or_never().is_some());
     }
 
     #[test]
