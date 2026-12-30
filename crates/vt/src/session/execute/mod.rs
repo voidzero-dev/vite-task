@@ -10,6 +10,7 @@ pub mod pipe;
 mod rebuildable;
 mod redact;
 mod scheduler;
+pub mod slot;
 pub mod spawn;
 #[cfg(fspy)]
 pub mod tracked_accesses;
@@ -35,6 +36,7 @@ use vt_server::{Recorder, Reports, ServerHandle, StopAccepting, serve};
 use self::{
     glob::compute_globbed_inputs,
     pipe::{PipeSinks, StdOutput, pipe_stdio},
+    slot::TaskSlot,
     spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
 };
 use super::{
@@ -392,7 +394,8 @@ impl SpawnReport {
 /// A dry run (`RunKind::Dry`) only looks: the lookup in step 1 writes
 /// nothing, and steps 3 and 4 are skipped.
 ///
-/// `file_check` says how many changed files a cache miss lists.
+/// `file_check` says how many changed files a cache miss lists. `slot` is held
+/// throughout, except while a remote hit downloads its outputs and after.
 ///
 /// Cancelling `kill_token` kills the process. This function cancels it too
 /// when forwarding the process's output fails, so it must belong to this
@@ -418,6 +421,7 @@ pub async fn execute_spawn(
     program_name: &str,
     run_kind: RunKind,
     file_check: FileCheck,
+    slot: &mut TaskSlot,
     kill_token: CancellationToken,
     stop_token: CancellationToken,
 ) -> SpawnOutcome {
@@ -430,6 +434,7 @@ pub async fn execute_spawn(
         program_name,
         run_kind,
         file_check,
+        slot,
         kill_token,
         stop_token,
     );
@@ -457,6 +462,7 @@ async fn run(
     program_name: &str,
     run_kind: RunKind,
     file_check: FileCheck,
+    slot: &mut TaskSlot,
     kill_token: CancellationToken,
     stop_token: CancellationToken,
 ) -> Result<SpawnReport, SpawnReport> {
@@ -474,6 +480,7 @@ async fn run(
         cache_dir,
         run_kind,
         file_check,
+        slot,
         &stop_token,
     )
     .await?;
@@ -641,6 +648,7 @@ enum CacheLookup<'a> {
 /// [`ExecutionCache::run_off_thread`]). The lookup stops when `stop_token` is
 /// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
 /// reported.
+#[expect(clippy::too_many_arguments, reason = "forwarded to `ExecutionCache::try_hit`")]
 async fn lookup_cache<'a>(
     cache_metadata: Option<&'a CacheMetadata>,
     cache: &ExecutionCache,
@@ -648,6 +656,7 @@ async fn lookup_cache<'a>(
     cache_dir: &AbsolutePath,
     run_kind: RunKind,
     file_check: FileCheck,
+    slot: &mut TaskSlot,
     stop_token: &CancellationToken,
 ) -> Result<CacheLookup<'a>, SpawnReport> {
     let Some(cache_metadata) = cache_metadata else {
@@ -691,6 +700,7 @@ async fn lookup_cache<'a>(
             cache_dir,
             run_kind,
             file_check,
+            slot,
             stop_token,
         )
         .await

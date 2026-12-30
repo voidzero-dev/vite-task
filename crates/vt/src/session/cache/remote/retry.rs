@@ -66,6 +66,8 @@ pub(super) struct RetryPolicy {
     /// Does not abort an already in-flight HTTP attempt; prevents slow
     /// timeouts or 30 s server waits from multiplying into multi-minute stalls.
     pub max_elapsed: Duration,
+    /// Whether to retry after a `429`. Its cooldown is published either way.
+    pub retry_rate_limited: bool,
 }
 
 impl RetryPolicy {
@@ -79,6 +81,7 @@ impl RetryPolicy {
         max_delay: Duration::from_secs(5),
         max_retry_after: MAX_READ_RETRY_AFTER,
         max_elapsed: Duration::from_secs(15),
+        retry_rate_limited: true,
     };
     /// Retry policy for `POST /store` uploads: up to 3 retries (4 attempts
     /// total) with nominal delays of 500 ms, 1 s, and 2 s (jittered), bounded
@@ -89,6 +92,7 @@ impl RetryPolicy {
         max_delay: Duration::from_secs(10),
         max_retry_after: MAX_STORE_RETRY_AFTER,
         max_elapsed: Duration::from_secs(60),
+        retry_rate_limited: true,
     };
 
     /// Single-attempt policy with no retries, preserving `max_retry_after` for
@@ -175,6 +179,11 @@ impl RateLimit {
             let spread = (last_remaining / 4).min(MAX_COOLDOWN_JITTER);
             sleep(random_up_to(spread)).await;
         }
+    }
+
+    /// Whether a `429` was received, even if its cooldown has elapsed.
+    pub fn was_hit(&self) -> bool {
+        self.until.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 
     /// Extend the shared cooldown to at least `now + delay`. Concurrent `429`s
@@ -394,7 +403,8 @@ where
                     // Publish the cooldown even on the last attempt so concurrent
                     // requests pause instead of immediately hitting the same 429.
                     rate_limit.record(cooldown);
-                    if attempt + 1 >= total_attempts
+                    if !policy.retry_rate_limited
+                        || attempt + 1 >= total_attempts
                         || started.elapsed().saturating_add(cooldown) >= policy.max_elapsed
                     {
                         permit.finish(OutageOutcome::Healthy);

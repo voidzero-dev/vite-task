@@ -6,6 +6,7 @@ pub mod remote;
 mod validation;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt::Display,
@@ -21,11 +22,12 @@ use std::{
 
 // Re-export display functions for convenience
 pub use display::{format_cache_status_inline, format_change};
+use futures_util::StreamExt as _;
 use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension as _};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
@@ -52,6 +54,7 @@ use super::{
         fingerprint_reader::FingerprintReader,
         ignored_paths::relative_cache_root,
         pipe::StdOutput,
+        slot::TaskSlot,
     },
 };
 
@@ -127,16 +130,32 @@ pub struct CacheEntryValue {
     pub output_archive: Option<Str>,
 }
 
+/// Maximum number of fetches sent ahead of their tasks at once. On top of them,
+/// tasks that are ready send their own.
+const MAX_CONCURRENT_PREFETCHES: usize = 16;
+
+/// No more fetches are sent ahead in a run once their responses hold this many
+/// bytes. It bounds the memory they take until their tasks are ready, and the
+/// transfer that's wasted if the run stops before. Most entries take a few KB.
+const MAX_PREFETCHED_BYTES: usize = 64 << 20;
+
+/// Maximum number of remote hits that download their outputs without holding a
+/// slot of the run's concurrency limit. Any more hold theirs, as other tasks do.
+const MAX_SLOTLESS_DOWNLOADS: usize = 16;
+
 #[derive(Debug)]
 pub struct ExecutionCache {
     /// The database, opened by the first lookup or update (see [`Self::conn`]).
     /// While it's open, Windows can't delete a folder that holds it, such as
     /// `node_modules`, so tasks that don't use the cache must not open it.
     conn: OnceCell<Mutex<Connection>>,
+    /// Notified when the database is opened.
+    opened: Notify,
     /// The folder that holds the database and the output archives.
     dir: AbsolutePathBuf,
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
+    slotless_downloads: Semaphore,
     finish_order: Arc<FinishOrder>,
     fingerprint_reader: Arc<FingerprintReader>,
 }
@@ -718,9 +737,11 @@ impl ExecutionCache {
 
         Ok(Self {
             conn: OnceCell::new(),
+            opened: Notify::new(),
             dir: path.to_absolute_path_buf(),
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
+            slotless_downloads: Semaphore::const_new(MAX_SLOTLESS_DOWNLOADS),
             finish_order: Arc::default(),
             fingerprint_reader: Arc::default(),
         })
@@ -756,6 +777,7 @@ impl ExecutionCache {
                 "CREATE TABLE IF NOT EXISTS cache_entries (key BLOB PRIMARY KEY, value BLOB);
                  CREATE TABLE IF NOT EXISTS task_fingerprints (key BLOB PRIMARY KEY, value BLOB);",
             )?;
+            self.opened.notify_one();
             // Lock is released when lock_file is dropped
             Ok(Mutex::new(conn))
         })
@@ -787,6 +809,9 @@ impl ExecutionCache {
     /// A dry run (`RunKind::Dry`) writes nothing: a local hit isn't recorded,
     /// and a remote hit's archive isn't downloaded. `file_check` says how many
     /// changed files a miss lists.
+    ///
+    /// `slot` is given up once a remote hit starts downloading, and only taken
+    /// back if that fails and the task has to run.
     #[tracing::instrument(level = "debug", skip_all)]
     #[expect(clippy::too_many_arguments, reason = "each argument is part of one lookup")]
     pub async fn try_hit(
@@ -797,6 +822,7 @@ impl ExecutionCache {
         cache_dir: &AbsolutePath,
         run_kind: RunKind,
         file_check: FileCheck,
+        slot: &mut TaskSlot,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
         let cache_key = CacheEntryKey::from_metadata(cache_metadata);
@@ -855,6 +881,7 @@ impl ExecutionCache {
                 &validation,
                 cache_dir,
                 run_kind,
+                slot,
                 cancel_token,
             )
             .await?;
@@ -876,6 +903,58 @@ impl ExecutionCache {
             CacheMiss::NotFound => remote_miss,
             local_miss => local_miss,
         })))
+    }
+
+    /// Send the remote cache fetches of `tasks` before the tasks are ready, in
+    /// order, so that [`Self::try_hit`] doesn't wait for them. `try_hit` still
+    /// decides whether a fetched entry is a hit.
+    ///
+    /// It sends only fetches that `try_hit` would send if the task got ready
+    /// now, so none for a task with an entry in the local cache, valid or not,
+    /// and one for tasks that share a key. It waits until a task opens the
+    /// database, since opening it earlier could keep a task from deleting its
+    /// folder (see [`Self::conn`]).
+    ///
+    /// The first fetch that fails, such as with a `429`, ends the prefetching,
+    /// and the remaining tasks send their own fetches. So does cancelling
+    /// `cancel_token`.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub async fn prefetch(&self, tasks: Vec<&CacheMetadata>, cancel_token: &CancellationToken) {
+        if tasks.is_empty() {
+            return;
+        }
+        self.opened.notified().await;
+        let mut seen = FxHashSet::default();
+        let remaining_bytes = Cell::new(MAX_PREFETCHED_BYTES);
+        futures_util::stream::iter(tasks)
+            .take_while(|_| future::ready(remaining_bytes.get() > 0))
+            .filter_map(|task| {
+                let cache_key = CacheEntryKey::from_metadata(task);
+                let is_new = serialize_cache(&cache_key).is_ok_and(|key| seen.insert(key));
+                future::ready(is_new.then_some((task, cache_key)))
+            })
+            .for_each_concurrent(MAX_CONCURRENT_PREFETCHES, |(task, cache_key)| {
+                let remaining_bytes = &remaining_bytes;
+                async move {
+                    let Some(remote_config) = &task.remote_cache else { return };
+                    if !matches!(self.has_cache_entry(&cache_key).await, Ok(false)) {
+                        return;
+                    }
+                    let fetched = self
+                        .remote_clients
+                        .prefetch(
+                            remote_config,
+                            &cache_key,
+                            &task.execution_cache_key,
+                            cancel_token,
+                        )
+                        .await;
+                    remaining_bytes.set(
+                        fetched.map_or(0, |bytes| remaining_bytes.get().saturating_sub(bytes)),
+                    );
+                }
+            })
+            .await;
     }
 
     /// Look up the local entry under `cache_key` and validate it with
@@ -960,6 +1039,7 @@ impl ExecutionCache {
         validation: &Validation,
         cache_dir: &AbsolutePath,
         run_kind: RunKind,
+        slot: &mut TaskSlot,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Result<CacheHit, CacheMiss>> {
         let start = Instant::now();
@@ -1017,13 +1097,28 @@ impl ExecutionCache {
 
         let output_archive = match blob_id {
             Some(blob_id) => {
-                match self
+                // The entry is a hit, so the task has nothing to run. Waiting
+                // for its archive needn't keep another task from running, but
+                // a server that limits reads isn't sent more of them at once.
+                let slotless = (!self.remote_clients.is_rate_limited(remote_config))
+                    .then(|| self.slotless_downloads.try_acquire().ok())
+                    .flatten();
+                if slotless.is_some() {
+                    slot.release();
+                }
+                let downloaded = self
                     .remote_clients
                     .download_archive(remote_config, &blob_id, cache_dir, cancel_token)
-                    .await
-                {
+                    .await;
+                drop(slotless);
+                match downloaded {
                     Ok(archive_name) => Some(archive_name),
-                    Err(err) => return Ok(Err(err.into_miss())),
+                    Err(err) => {
+                        // The task has to run after all. If the run has
+                        // stopped, there is no slot, and it doesn't start.
+                        slot.reacquire().await;
+                        return Ok(Err(err.into_miss()));
+                    }
                 }
             }
             None => None,
@@ -1296,6 +1391,13 @@ impl ExecutionCache {
         cache_key: &CacheEntryKey,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         self.get_value_blob("cache_entries", cache_key).await
+    }
+
+    /// Whether there is an entry under `cache_key`, without reading it.
+    async fn has_cache_entry(&self, cache_key: &CacheEntryKey) -> anyhow::Result<bool> {
+        let key_blob = serialize_cache(cache_key)?;
+        let conn = self.conn()?.lock().await;
+        Ok(conn.prepare_cached("SELECT 1 FROM cache_entries WHERE key=?")?.exists([key_blob])?)
     }
 
     async fn get_cache_key_by_execution_key(

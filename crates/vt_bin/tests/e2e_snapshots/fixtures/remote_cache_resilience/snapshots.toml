@@ -104,6 +104,17 @@ steps = [
     "start",
   ],
   { argv = [
+    "vt",
+    "run",
+    "step4",
+  ], comment = "Each step gets a local entry. Entries of such tasks aren't fetched before the tasks are ready, so the fetches below are sent in turn." },
+  [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "changed",
+  ],
+  { argv = [
     "remote-cache-server",
     "run",
     "--github-actions",
@@ -131,7 +142,7 @@ steps = [
     "vt",
     "run",
     "--last-details",
-  ], comment = "step1..step3 report HTTP status 503; step4 reports remote cache temporarily unavailable; no upload warnings." },
+  ], comment = "Every step reports its local miss reason; no upload warnings." },
   [
     "remote-cache-server",
     "stop",
