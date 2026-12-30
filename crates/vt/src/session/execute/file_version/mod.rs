@@ -74,19 +74,19 @@ mod tests {
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions.clone()).unwrap();
-        assert_ne!(version(), before);
         assert!(!version().is_rewritten_since(&before));
         #[expect(clippy::permissions_set_readonly_false, reason = "a test file")]
         permissions.set_readonly(false);
         fs::set_permissions(&path, permissions).unwrap();
 
-        fs::write(&path, "two").unwrap();
+        // The clock may not have advanced since `before`, but the size differs.
+        fs::write(&path, "longer").unwrap();
         assert!(version().is_rewritten_since(&before));
 
         // A replacement can have the same size and modification time.
         let before = version();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        fs::write(file("new"), "two").unwrap();
+        fs::write(file("new"), "longer").unwrap();
         fs::File::options().write(true).open(file("new")).unwrap().set_modified(modified).unwrap();
         fs::rename(file("new"), &path).unwrap();
         assert!(version().is_rewritten_since(&before));

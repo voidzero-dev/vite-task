@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
@@ -467,6 +468,9 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
 #[derive(Debug, PartialEq, Eq)]
 enum OutputVersion {
     Missing,
+    /// Where a symlink leads, since the archive stores the link and not the file
+    /// behind it.
+    Link(OsString),
     File(FileVersion),
     /// The size and the modification time of a file, if its file system or a
     /// program that maps it keeps [`FileVersion`] from telling. Then a change
@@ -479,11 +483,15 @@ enum OutputVersion {
 
 impl OutputVersion {
     fn of_file(path: &AbsolutePath) -> Self {
-        if let Some(version) = FileVersion::of_path(path) {
-            return Self::File(version);
+        let Ok(metadata) = std::fs::symlink_metadata(path.as_path()) else {
+            return Self::Missing;
+        };
+        if metadata.is_symlink() {
+            return std::fs::read_link(path.as_path())
+                .map_or(Self::Missing, |target| Self::Link(target.into_os_string()));
         }
-        std::fs::symlink_metadata(path.as_path())
-            .map_or(Self::Missing, |metadata| Self::Times(metadata.len(), metadata.modified().ok()))
+        FileVersion::of_path(path)
+            .map_or_else(|| Self::Times(metadata.len(), metadata.modified().ok()), Self::File)
     }
 
     fn is_rewritten_since(&self, earlier: &Self) -> bool {
@@ -693,6 +701,40 @@ mod tests {
         let versions = outputs.versions(root);
         std::fs::write(root.join("missing"), "").unwrap();
         assert_eq!(outputs.changed_since(&versions, root), Some(&path("missing")));
+    }
+
+    /// The archive stores the link, so replacing it with the file behind it is a
+    /// change, and writing to that file isn't.
+    #[test]
+    fn output_links_are_told_apart_from_their_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsolutePath::new(tmp.path()).unwrap();
+        let link = RelativePathBuf::new("link").unwrap();
+        let link_to = |target: &str| {
+            let _ = std::fs::remove_file(root.join(&link));
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, root.join(&link)).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(target, root.join(&link)).unwrap();
+        };
+        std::fs::write(root.join("target"), "one").unwrap();
+        std::fs::hard_link(root.join("target"), root.join("same")).unwrap();
+        link_to("target");
+        let outputs = Outputs { files: vec![link.clone()], folders: Vec::new() };
+
+        let versions = outputs.versions(root);
+        std::fs::write(root.join("target"), "longer").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), None);
+        link_to("same");
+        assert_eq!(outputs.changed_since(&versions, root), Some(&link));
+
+        let versions = outputs.versions(root);
+        std::fs::remove_file(root.join(&link)).unwrap();
+        std::fs::hard_link(root.join("target"), root.join(&link)).unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&link));
+        let versions = outputs.versions(root);
+        link_to("target");
+        assert_eq!(outputs.changed_since(&versions, root), Some(&link));
     }
 
     #[test]
