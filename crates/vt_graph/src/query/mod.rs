@@ -7,18 +7,16 @@
 //!
 //! Stage 2 — task mapping — is handled by `map_subgraph_to_tasks`:
 //! - Packages that **have** the requested task are mapped to that task.
-//! - Packages that **lack** the task are *reconnected*: each predecessor is wired
-//!   directly to each successor, then the task-lacking node is removed. This preserves
-//!   transitive ordering even when intermediate packages miss the task.
-//!
-//! After all task-lacking nodes have been removed, the remaining package subgraph
-//! contains only task-having packages; edges map directly to task dependency edges.
+//! - Packages that **lack** the task are *skipped*: a task depends on another when a
+//!   path leads from its package to the other's through task-lacking packages only.
+//!   This preserves transitive ordering even when intermediate packages miss the task.
 //!
 //! Explicit `dependsOn` dependencies are then added on top by `add_dependencies`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use petgraph::{Direction, prelude::DiGraphMap};
+use fixedbitset::FixedBitSet;
+use petgraph::{algo::kosaraju_scc, prelude::DiGraphMap, visit::NodeFiltered};
 use rustc_hash::FxHashMap;
 use vt_str::Str;
 use vt_workspace::PackageNodeIndex;
@@ -140,7 +138,7 @@ impl IndexedTaskGraph<'_> {
     /// # Order of operations
     ///
     /// 1. Resolve `PackageQuery` → package subgraph (Stage 1).
-    /// 2. Map package subgraph → task execution graph, reconnecting task-lacking
+    /// 2. Map package subgraph → task execution graph, skipping task-lacking
     ///    packages (Stage 2).
     /// 3. Expand explicit `dependsOn` edges (if `include_explicit_deps`).
     pub async fn query_tasks(
@@ -153,7 +151,7 @@ impl IndexedTaskGraph<'_> {
         let resolution = self.package_graph().resolve_query(&query.package_query)?;
         let selected_package_count = resolution.package_subgraph.node_count();
 
-        // Stage 2: map each selected package to its task node (with reconnection).
+        // Stage 2: map each selected package to its task node.
         self.map_subgraph_to_tasks(
             &resolution.package_subgraph,
             &query.task_name,
@@ -175,71 +173,33 @@ impl IndexedTaskGraph<'_> {
 
     /// Map a package subgraph to a task execution graph.
     ///
-    /// For packages **with** the task: add the task.
-    ///
-    /// For packages **without** the task: wire each predecessor directly to each
-    /// successor (skip-intermediate reconnection), then remove the node. Working on
-    /// a *mutable clone* of the subgraph ensures that reconnected edges are visible
-    /// when processing subsequent task-lacking nodes in the same pass — transitive
-    /// task-lacking chains are resolved correctly regardless of iteration order.
-    ///
-    /// After all task-lacking nodes are removed, every remaining node in `subgraph`
-    /// is guaranteed to be in `pkg_to_task`. The index operator panics on a missing
-    /// key — a panic here indicates a bug in the reconnection loop above.
+    /// For packages **with** the task: add the task, depending on the tasks that
+    /// [`find_dependencies`] finds for its package.
     async fn map_subgraph_to_tasks<'g>(
         &'g self,
         package_subgraph: &DiGraphMap<PackageNodeIndex, ()>,
         task_name: &Str,
         execution_graph: &mut TaskExecutionGraph<'g>,
     ) -> Result<(), TaskGraphLoadError> {
-        // Build the task-lookup map for all packages that have the requested task.
-        let mut pkg_to_task = FxHashMap::<PackageNodeIndex, &'g TaskNode>::default();
+        // All packages that have the requested task, and their tasks in the same order.
+        let mut packages = Vec::<PackageNodeIndex>::new();
+        let mut tasks = Vec::<&'g TaskNode>::new();
         for package_index in package_subgraph.nodes() {
             let id = TaskId { package_index, task_name: task_name.clone() };
             if let Some(task) = self.task(&id).await? {
-                pkg_to_task.insert(package_index, task);
+                packages.push(package_index);
+                tasks.push(task);
             }
         }
 
-        // Clone the subgraph so that reconnection edits are visible in subsequent iterations.
-        let mut subgraph = package_subgraph.clone();
-
-        // Reconnect and remove each task-lacking node.
-        for pkg in package_subgraph.nodes() {
-            if pkg_to_task.contains_key(&pkg) {
-                continue; // this package has the task — leave it in
-            }
-            // Read pred/succ from the live (possibly already-modified) subgraph.
-            let preds: Vec<_> = subgraph.neighbors_directed(pkg, Direction::Incoming).collect();
-            let succs: Vec<_> = subgraph.neighbors_directed(pkg, Direction::Outgoing).collect();
-            // Bridge: every predecessor connects directly to every successor.
-            for &pred in &preds {
-                for &succ in &succs {
-                    subgraph.add_edge(pred, succ, ());
-                }
-            }
-            subgraph.remove_node(pkg);
-        }
-
-        // Map remaining nodes and their edges to tasks.
-        // Every node still in `subgraph` is in `pkg_to_task`; the index operator
-        // panics on a missing key — that would be a bug in the loop above.
-        //
         // All tasks added here are explicitly requested.
-        for &task in pkg_to_task.values() {
-            execution_graph.tasks.insert(
-                task.id.clone(),
-                QueriedTask { node: task, dependencies: BTreeSet::new(), requested: true },
-            );
-        }
-        for (src, dst, ()) in subgraph.all_edges() {
-            let dependency = pkg_to_task[&dst].id.clone();
+        for (&task, dependencies) in
+            tasks.iter().zip(find_dependencies(package_subgraph, &packages))
+        {
+            let dependencies = dependencies.ones().map(|index| tasks[index].id.clone()).collect();
             execution_graph
                 .tasks
-                .get_mut(&pkg_to_task[&src].id)
-                .expect("every task in pkg_to_task was added above")
-                .dependencies
-                .insert(dependency);
+                .insert(task.id.clone(), QueriedTask { node: task, dependencies, requested: true });
         }
         Ok(())
     }
@@ -287,5 +247,186 @@ impl IndexedTaskGraph<'_> {
             frontier = next_frontier;
         }
         Ok(())
+    }
+}
+
+/// For each of `packages`, which are the nodes of `package_subgraph` that have the
+/// task, find the ones that a path leads to through task-lacking packages only.
+/// Each result is a set of indices into `packages`.
+///
+/// Packages with the task often share the task-lacking ones behind them, so what those
+/// lead to is computed once per package, dependencies first, rather than once per path
+/// or per package with the task. Task-lacking packages on a cycle all lead to the same
+/// packages, so each strongly connected component of them shares one set.
+fn find_dependencies(
+    package_subgraph: &DiGraphMap<PackageNodeIndex, ()>,
+    packages: &[PackageNodeIndex],
+) -> impl Iterator<Item = FixedBitSet> {
+    let index_by_package: FxHashMap<PackageNodeIndex, usize> =
+        packages.iter().enumerate().map(|(index, &package)| (package, index)).collect();
+
+    let mut lacking_components = Vec::<FixedBitSet>::new();
+    let mut component_by_lacking = FxHashMap::<PackageNodeIndex, usize>::default();
+
+    let lacking =
+        NodeFiltered::from_fn(package_subgraph, |package| !index_by_package.contains_key(&package));
+    // `kosaraju_scc` returns a component after all the components it leads to.
+    // Unlike `tarjan_scc`, it doesn't recurse, so a long chain can't overflow the stack.
+    for component in kosaraju_scc(&lacking) {
+        let mut found = FixedBitSet::with_capacity(packages.len());
+        for dependency in component.iter().flat_map(|&package| package_subgraph.neighbors(package))
+        {
+            if let Some(&index) = index_by_package.get(&dependency) {
+                found.insert(index);
+            } else if let Some(&other) = component_by_lacking.get(&dependency) {
+                found.union_with(&lacking_components[other]);
+            }
+            // Otherwise, `dependency` is in this same component.
+        }
+        component_by_lacking
+            .extend(component.into_iter().map(|package| (package, lacking_components.len())));
+        lacking_components.push(found);
+    }
+
+    packages.iter().map(move |&package| {
+        let mut found = FixedBitSet::with_capacity(packages.len());
+        for dependency in package_subgraph.neighbors(package) {
+            if let Some(&index) = index_by_package.get(&dependency) {
+                found.insert(index);
+            } else {
+                found.union_with(&lacking_components[component_by_lacking[&dependency]]);
+            }
+        }
+        found
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use petgraph::Direction;
+
+    use super::*;
+
+    type Edges = BTreeSet<(usize, usize)>;
+
+    /// The definition of the edges: remove the task-lacking packages one by one, each
+    /// time connecting all predecessors of the removed package to all its successors.
+    fn edges_by_removal(graph: &DiGraphMap<PackageNodeIndex, ()>, has_task: &[bool]) -> Edges {
+        let mut remaining = graph.clone();
+        for package in graph.nodes().filter(|package| !has_task[package.index()]) {
+            let predecessors: Vec<_> =
+                remaining.neighbors_directed(package, Direction::Incoming).collect();
+            let successors: Vec<_> =
+                remaining.neighbors_directed(package, Direction::Outgoing).collect();
+            for &predecessor in &predecessors {
+                for &successor in &successors {
+                    remaining.add_edge(predecessor, successor, ());
+                }
+            }
+            remaining.remove_node(package);
+        }
+        remaining.all_edges().map(|(from, to, ())| (from.index(), to.index())).collect()
+    }
+
+    /// Check `find_dependencies` against [`edges_by_removal`], and return the edges.
+    #[track_caller]
+    fn check(edges: &[(usize, usize)], has_task: &[bool]) -> Edges {
+        let mut graph = DiGraphMap::new();
+        for package in 0..has_task.len() {
+            graph.add_node(PackageNodeIndex::new(package));
+        }
+        for &(from, to) in edges {
+            graph.add_edge(PackageNodeIndex::new(from), PackageNodeIndex::new(to), ());
+        }
+        let packages: Vec<_> = graph.nodes().filter(|package| has_task[package.index()]).collect();
+
+        let found: Edges = packages
+            .iter()
+            .zip(find_dependencies(&graph, &packages))
+            .flat_map(|(from, dependencies)| {
+                dependencies
+                    .ones()
+                    .map(|to| (from.index(), packages[to].index()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(found, edges_by_removal(&graph, has_task), "{edges:?} {has_task:?}");
+        found
+    }
+
+    fn bits(value: usize, count: usize) -> Vec<bool> {
+        (0..count).map(|bit| value >> bit & 1 == 1).collect()
+    }
+
+    /// Every graph of up to 3 packages, self-edges included, with every choice of the
+    /// packages that have the task.
+    #[test]
+    fn all_graphs_of_three_packages() {
+        for count in 0..=3 {
+            let pairs: Vec<_> =
+                (0..count).flat_map(|from| (0..count).map(move |to| (from, to))).collect();
+            for present in 0..1 << pairs.len() {
+                let present = bits(present, pairs.len());
+                let edges: Vec<_> = pairs
+                    .iter()
+                    .zip(present)
+                    .filter_map(|(&pair, is)| is.then_some(pair))
+                    .collect();
+                for has_task in 0..1 << count {
+                    check(&edges, &bits(has_task, count));
+                }
+            }
+        }
+    }
+
+    /// Larger graphs, where several cycles and shared task-lacking packages can meet.
+    #[test]
+    fn generated_graphs() {
+        let mut state = 1_u64;
+        let mut random = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap() % bound
+        };
+        for _ in 0..5000 {
+            let count = 4 + random(12);
+            let edges: Vec<_> =
+                (0..random(count * 3)).map(|_| (random(count), random(count))).collect();
+            // None have the task at 0, and all at 4.
+            let share = random(5);
+            let has_task: Vec<_> = (0..count).map(|_| random(4) < share).collect();
+            check(&edges, &has_task);
+        }
+    }
+
+    #[test]
+    fn long_task_lacking_chain() {
+        const COUNT: usize = 20_000;
+        let mut has_task = vec![false; COUNT];
+        has_task[0] = true;
+        has_task[COUNT - 1] = true;
+
+        let mut edges: Vec<_> = (1..COUNT).map(|to| (to - 1, to)).collect();
+        assert_eq!(check(&edges, &has_task), Edges::from([(0, COUNT - 1)]));
+
+        // Closing the chain into a cycle through both tasks.
+        edges.push((COUNT - 1, 0));
+        assert_eq!(check(&edges, &has_task), Edges::from([(0, COUNT - 1), (COUNT - 1, 0)]));
+    }
+
+    /// A self-edge makes the planner report a cycle, so it matters when there is one.
+    #[test]
+    fn self_edges() {
+        // On a cycle whose other packages lack the task.
+        assert_eq!(check(&[(0, 1), (1, 2), (2, 0)], &[true, false, false]), Edges::from([(0, 0)]));
+        // On a cycle with another package that has the task.
+        assert_eq!(
+            check(&[(0, 1), (1, 2), (2, 0)], &[true, false, true]),
+            Edges::from([(0, 2), (2, 0)])
+        );
+        // Leading to a cycle, but not on it.
+        assert_eq!(check(&[(0, 1), (1, 2), (2, 1)], &[true, false, false]), Edges::new());
+        assert_eq!(check(&[(0, 1), (1, 1)], &[true, false]), Edges::new());
     }
 }

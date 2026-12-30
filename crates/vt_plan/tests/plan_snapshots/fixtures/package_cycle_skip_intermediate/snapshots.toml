@@ -1,0 +1,19 @@
+# Tests package cycles that pass through packages lacking the requested task.
+# Topology: d → a → b → c → a
+# a and c have `build`; only a has `test`; only d has `check`.
+
+# b lacks build, but still connects a to c, so the cycle is reported.
+[[plan]]
+name = "cycle_through_package_without_task"
+args = ["run", "-r", "build"]
+
+# Through b and c, a's test depends on itself.
+[[plan]]
+name = "cycle_back_to_only_package_with_task"
+args = ["run", "-r", "test"]
+
+# No package on the cycle has check, so there is nothing to report.
+[[plan]]
+compact = true
+name = "cycle_without_task"
+args = ["run", "-r", "check"]

@@ -1,0 +1,11 @@
+{
+  "name": "@test/a",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "echo 'build @test/a'",
+    "test": "echo 'test @test/a'"
+  },
+  "dependencies": {
+    "@test/b": "workspace:*"
+  }
+}

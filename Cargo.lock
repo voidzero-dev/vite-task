@@ -5423,6 +5423,7 @@ dependencies = [
  "async-trait",
  "cow-utils",
  "elsa",
+ "fixedbitset 0.5.9",
  "hashbrown 0.17.2",
  "petgraph",
  "pretty_assertions",
