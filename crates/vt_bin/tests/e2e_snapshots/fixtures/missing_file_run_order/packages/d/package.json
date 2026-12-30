@@ -1,0 +1,6 @@
+{
+  "name": "d",
+  "scripts": {
+    "nested": "vt run c#check"
+  }
+}

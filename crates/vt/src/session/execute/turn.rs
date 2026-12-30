@@ -7,14 +7,22 @@
 //! misses if it's looked up before the build's cached outputs are restored,
 //! although it would hit a moment later. Running it doesn't help the next clean
 //! checkout: by the time it lists the folder, `dist` is back.
+//!
+//! So the task waits while others are looked up and restored in its turn. That
+//! mostly takes milliseconds, but running a task or asking a remote cache can
+//! take much longer. A task about to do that lets one that waits go first.
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
-use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, oneshot},
+    time::{Instant, timeout_at},
+};
 
 /// The tasks of a run that are being looked up in the cache or whose outputs are
 /// being restored. A run schedules its tasks on one thread, so they share this
@@ -22,20 +30,35 @@ use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 #[derive(Default)]
 pub struct Lookups {
     started: Cell<u64>,
-    /// The numbers, counted by `started`, of those that haven't finished.
-    unfinished: RefCell<BTreeSet<u64>>,
+    /// The numbers, counted by `started`, of those that haven't finished, and
+    /// whether each asks a remote cache.
+    unfinished: RefCell<BTreeMap<u64, bool>>,
     finished: Notify,
 }
 
 impl Lookups {
     /// Wait until the lookups that have started by now, and the restores that
-    /// follow them, have finished.
-    async fn wait_for_started(&self) {
+    /// follow them, have finished. From `patience_ends` on, those that ask a
+    /// remote cache don't count.
+    async fn wait_for_started(&self, patience_ends: Instant) {
         let last = self.started.get();
-        while self.unfinished.borrow().first().is_some_and(|first| *first <= last) {
+        loop {
+            let is_patient = Instant::now() < patience_ends;
+            let (mut any, mut any_local) = (false, false);
+            for &asks_remote in self.unfinished.borrow().range(..=last).map(|(_, remote)| remote) {
+                any = true;
+                any_local |= !asks_remote;
+            }
             // No other task runs between the check and the wait, so none can
             // finish unnoticed in between.
-            self.finished.notified().await;
+            let finished = self.finished.notified();
+            if any_local {
+                finished.await;
+            } else if any && is_patient {
+                let _ = timeout_at(patience_ends, finished).await;
+            } else {
+                return;
+            }
         }
     }
 }
@@ -54,13 +77,65 @@ impl Drop for Lookup<'_> {
     }
 }
 
+/// The turns of the tasks of one graph: as many at a time as the concurrency
+/// limit allows.
+pub struct Turns {
+    semaphore: Arc<Semaphore>,
+    /// The tasks that have given up their turn, the first one first. One that
+    /// has got a turn again doesn't listen anymore.
+    waiting: RefCell<VecDeque<Waiting>>,
+}
+
+struct Waiting {
+    permit: oneshot::Sender<OwnedSemaphorePermit>,
+    /// Until when it lets others ask a remote cache first.
+    patience_ends: Instant,
+}
+
+/// What a task is about to do in its turn that can take long.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LongStep {
+    AskRemote,
+    Run,
+}
+
+impl Turns {
+    pub fn new(concurrency_limit: usize) -> Self {
+        let permits = concurrency_limit.min(Semaphore::MAX_PERMITS);
+        Self { semaphore: Arc::new(Semaphore::new(permits)), waiting: RefCell::default() }
+    }
+
+    /// Wait for a turn. Returns `None` once the graph has stopped.
+    pub async fn start<'a>(&'a self, lookups: &'a Lookups) -> Option<Turn<'a>> {
+        let permit = Arc::clone(&self.semaphore).acquire_owned().await.ok()?;
+        let (permit, copy_guard) = (Cell::new(Some(permit)), Cell::new(None));
+        Some(Turn { turns: self, permit, lookups, has_waited: Cell::new(false), copy_guard })
+    }
+
+    /// The task that goes before another one's `step`, if one does.
+    fn take_waiting(&self, step: LongStep) -> Option<Waiting> {
+        let now = Instant::now();
+        let mut waiting = self.waiting.borrow_mut();
+        waiting.retain(|task| !task.permit.is_closed());
+        let goes_first = |task: &Waiting| step == LongStep::Run || task.patience_ends <= now;
+        waiting.iter().position(goes_first).and_then(|next| waiting.remove(next))
+    }
+
+    /// The graph has stopped: nobody gets a turn anymore.
+    pub fn stop(&self) {
+        self.semaphore.close();
+    }
+}
+
 /// A task's turn: a permit of its graph's semaphore.
 pub struct Turn<'a> {
-    semaphore: Arc<Semaphore>,
+    turns: &'a Turns,
     /// `None` while the task has given up its turn, or once the graph has
     /// stopped.
     permit: Cell<Option<OwnedSemaphorePermit>>,
     lookups: &'a Lookups,
+    /// Whether the task has given up its turn, other than to ask a remote cache.
+    has_waited: Cell<bool>,
     /// Holds up the other copies of the task (see [`ExecutionCache::lock_task`]).
     ///
     /// [`ExecutionCache::lock_task`]: crate::session::cache::ExecutionCache::lock_task
@@ -68,39 +143,84 @@ pub struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    pub const fn new(
-        semaphore: Arc<Semaphore>,
-        permit: OwnedSemaphorePermit,
-        lookups: &'a Lookups,
-    ) -> Self {
-        Self { semaphore, permit: Cell::new(Some(permit)), lookups, copy_guard: Cell::new(None) }
-    }
-
     pub fn hold_up_copies(&self, guard: OwnedMutexGuard<()>) {
         self.copy_guard.set(Some(guard));
     }
 
     pub fn start_lookup(&self) -> Lookup<'a> {
+        self.start(false)
+    }
+
+    /// Start a lookup that asks a remote cache.
+    pub fn start_remote_lookup(&self) -> Lookup<'a> {
+        self.start(true)
+    }
+
+    fn start(&self, asks_remote: bool) -> Lookup<'a> {
         let number = self.lookups.started.get() + 1;
         self.lookups.started.set(number);
-        self.lookups.unfinished.borrow_mut().insert(number);
+        self.lookups.unfinished.borrow_mut().insert(number, asks_remote);
         Lookup { lookups: self.lookups, number }
     }
 
-    /// Let other tasks go first: those whose lookup has started finish it, with
-    /// the restore that follows, and those that are ready to run get their turn.
-    /// Returns right away once the graph has stopped.
-    pub async fn give_up(&self) {
+    /// Whether the task has given up its turn, which it does only once.
+    pub const fn has_waited(&self) -> bool {
+        self.has_waited.get()
+    }
+
+    /// Give up the turn until other tasks may have restored files. Those that are
+    /// ready get their turn, and lookups that have started finish, with the
+    /// restores that follow. This ends early when another task lets this one go
+    /// first (see [`Self::let_waiting_go_first`]), and right away once the graph
+    /// has stopped. `patience` is how long others can ask a remote cache first.
+    pub async fn give_up(&self, patience: Duration) {
+        self.has_waited.set(true);
+        self.wait(patience, || drop(self.permit.take())).await;
+    }
+
+    /// Before `step`, give the turn to the task that waits the longest, if one
+    /// does and hasn't the patience for it, and wait for another turn. Returns
+    /// whether it did: the task's copies can have run meanwhile.
+    pub async fn let_waiting_go_first(&self, step: LongStep) -> bool {
+        if self.has_waited.get() {
+            return false;
+        }
+        let Some(next) = self.turns.take_waiting(step) else {
+            return false;
+        };
+        self.has_waited.set(step == LongStep::Run);
+        let hand_over = || {
+            if let Some(permit) = self.permit.take() {
+                // If it has just got another one, this one is for anyone.
+                let _ = next.permit.send(permit);
+            }
+        };
+        self.wait(Duration::ZERO, hand_over).await;
+        true
+    }
+
+    /// Wait for another turn after `give_away` gave this one away.
+    async fn wait(&self, patience: Duration, give_away: impl FnOnce()) {
+        let patience_ends = Instant::now() + patience;
+        let (sender, handed_over) = oneshot::channel();
         // Copies that wait for this one have turns that this one may wait for.
         let copies = self.copy_guard.take().map(|guard| Arc::clone(OwnedMutexGuard::mutex(&guard)));
-        self.permit.take();
-        self.lookups.wait_for_started().await;
-        // The semaphore is fair, so this waits behind the tasks that are ready.
-        self.permit.set(Arc::clone(&self.semaphore).acquire_owned().await.ok());
-        // One of those can still be restoring files if another task made room for
-        // this one. Each lookup that has started has its own permit, so this can
-        // wait for them while it keeps the one it just got.
-        self.lookups.wait_for_started().await;
+        give_away();
+        self.turns.waiting.borrow_mut().push_back(Waiting { permit: sender, patience_ends });
+        let queued = async {
+            self.lookups.wait_for_started(patience_ends).await;
+            // The semaphore is fair, so this waits behind the tasks that are ready.
+            let permit = Arc::clone(&self.turns.semaphore).acquire_owned().await.ok();
+            // One of those can still be restoring files if another task made room
+            // for this one. Each lookup that has started has its own permit, so
+            // this can wait for them while it keeps the one it just got.
+            self.lookups.wait_for_started(patience_ends).await;
+            permit
+        };
+        self.permit.set(tokio::select! {
+            Ok(permit) = handed_over => Some(permit),
+            permit = queued => permit,
+        });
         if let Some(copies) = copies {
             self.copy_guard.set(Some(copies.lock_owned().await));
         }
@@ -115,20 +235,17 @@ mod tests {
 
     use super::*;
 
-    fn turn<'a>(semaphore: &Arc<Semaphore>, lookups: &'a Lookups) -> Turn<'a> {
-        let permit = Arc::clone(semaphore).try_acquire_owned().unwrap();
-        Turn::new(Arc::clone(semaphore), permit, lookups)
+    fn start<'a>(turns: &'a Turns, lookups: &'a Lookups) -> Turn<'a> {
+        turns.start(lookups).now_or_never().unwrap().unwrap()
     }
 
     #[test]
     fn waits_for_lookups_that_have_started() {
-        let (semaphore, lookups) = (Arc::new(Semaphore::new(3)), Lookups::default());
+        let (turns, lookups) = (Turns::new(3), Lookups::default());
         let (first, second, third) =
-            (turn(&semaphore, &lookups), turn(&semaphore, &lookups), turn(&semaphore, &lookups));
+            (start(&turns, &lookups), start(&turns, &lookups), start(&turns, &lookups));
         let started = [second.start_lookup(), third.start_lookup()];
-        let mut given_up = pin!(first.give_up());
-        assert!(given_up.as_mut().now_or_never().is_none());
-
+        let mut given_up = pin!(first.give_up(Duration::ZERO));
         for lookup in started {
             assert!(given_up.as_mut().now_or_never().is_none());
             drop(lookup);
@@ -138,45 +255,44 @@ mod tests {
 
     #[test]
     fn later_lookups_do_not_prolong_a_wait() {
-        let (semaphore, lookups) = (Arc::new(Semaphore::new(2)), Lookups::default());
-        let (first, second) = (turn(&semaphore, &lookups), turn(&semaphore, &lookups));
+        let (turns, lookups) = (Turns::new(2), Lookups::default());
+        let (first, second) = (start(&turns, &lookups), start(&turns, &lookups));
         let started = first.start_lookup();
-        let mut wait = pin!(lookups.wait_for_started());
+        let mut wait = pin!(lookups.wait_for_started(Instant::now()));
         assert!(wait.as_mut().now_or_never().is_none());
         let _later = second.start_lookup();
         drop(started);
         assert!(wait.now_or_never().is_some());
     }
 
-    #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
     #[test]
+    #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
     fn waits_for_tasks_that_are_ready() {
-        let (semaphore, lookups) = (Arc::new(Semaphore::new(1)), Lookups::default());
-        let first = turn(&semaphore, &lookups);
-        let mut ready = pin!(Arc::clone(&semaphore).acquire_owned());
+        let (turns, lookups) = (Turns::new(1), Lookups::default());
+        let first = start(&turns, &lookups);
+        let mut ready = pin!(turns.start(&lookups));
         assert!(ready.as_mut().now_or_never().is_none());
 
-        let mut given_up = pin!(first.give_up());
+        let mut given_up = pin!(first.give_up(Duration::ZERO));
         assert!(given_up.as_mut().now_or_never().is_none());
-        let permit = ready.now_or_never().unwrap().unwrap();
+        let ready = ready.now_or_never().unwrap().unwrap();
         assert!(given_up.as_mut().now_or_never().is_none());
-        drop(permit);
+        drop(ready);
         assert!(given_up.now_or_never().is_some());
-        assert_eq!(semaphore.available_permits(), 0);
+        assert_eq!(turns.semaphore.available_permits(), 0);
     }
 
-    #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
     #[test]
+    #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
     fn waits_for_lookups_of_tasks_that_went_first() {
-        let (semaphore, lookups) = (Arc::new(Semaphore::new(2)), Lookups::default());
-        let (first, second) = (turn(&semaphore, &lookups), turn(&semaphore, &lookups));
-        let mut ready = pin!(Arc::clone(&semaphore).acquire_owned());
+        let (turns, lookups) = (Turns::new(2), Lookups::default());
+        let (first, second) = (start(&turns, &lookups), start(&turns, &lookups));
+        let mut ready = pin!(turns.start(&lookups));
         assert!(ready.as_mut().now_or_never().is_none());
 
-        let mut given_up = pin!(first.give_up());
+        let mut given_up = pin!(first.give_up(Duration::ZERO));
         assert!(given_up.as_mut().now_or_never().is_none());
-        let permit = ready.now_or_never().unwrap().unwrap();
-        let ready = Turn::new(Arc::clone(&semaphore), permit, &lookups);
+        let ready = ready.now_or_never().unwrap().unwrap();
         let lookup = ready.start_lookup();
         // There's room for the first task again, but not all files are back.
         drop(second);
@@ -185,12 +301,94 @@ mod tests {
         assert!(given_up.now_or_never().is_some());
     }
 
+    /// Running takes long, so the task that was ready before goes first.
+    #[test]
+    #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
+    fn task_that_runs_lets_a_waiting_one_go_first() {
+        let (turns, lookups) = (Turns::new(1), Lookups::default());
+        let first = start(&turns, &lookups);
+        let mut second = pin!(turns.start(&lookups));
+        let mut third = pin!(turns.start(&lookups));
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(third.as_mut().now_or_never().is_none());
+        let mut given_up = pin!(first.give_up(Duration::ZERO));
+        assert!(given_up.as_mut().now_or_never().is_none());
+
+        let second = second.now_or_never().unwrap().unwrap();
+        {
+            let mut makes_way = pin!(second.let_waiting_go_first(LongStep::Run));
+            assert!(makes_way.as_mut().now_or_never().is_none());
+            assert!(third.as_mut().now_or_never().is_none());
+            assert!(given_up.now_or_never().is_some());
+            // The second one is next once another task is about to run.
+            drop(first.permit.take());
+            let third = third.now_or_never().unwrap().unwrap();
+            let mut third_makes_way = pin!(third.let_waiting_go_first(LongStep::Run));
+            assert!(third_makes_way.as_mut().now_or_never().is_none());
+            assert_eq!(makes_way.now_or_never(), Some(true));
+        }
+        // It doesn't wait again.
+        assert_eq!(second.let_waiting_go_first(LongStep::Run).now_or_never(), Some(false));
+    }
+
+    #[test]
+    fn runs_at_once_if_none_waits() {
+        let (turns, lookups) = (Turns::new(1), Lookups::default());
+        let first = start(&turns, &lookups);
+        first.give_up(Duration::ZERO).now_or_never().unwrap();
+        drop(first);
+        let second = start(&turns, &lookups);
+        assert_eq!(second.let_waiting_go_first(LongStep::Run).now_or_never(), Some(false));
+        assert_eq!(turns.semaphore.available_permits(), 0);
+    }
+
+    /// Asking a remote cache can take long too, but it can also bring back the
+    /// files, so a task with patience lets others do it.
+    #[tokio::test]
+    async fn remote_lookups_go_first_until_patience_ends() {
+        let (turns, lookups) = (Turns::new(2), Lookups::default());
+        let (first, second) = (start(&turns, &lookups), start(&turns, &lookups));
+        let mut third = pin!(turns.start(&lookups));
+        assert!(third.as_mut().now_or_never().is_none());
+        let asking = second.start_remote_lookup();
+
+        let mut patient = pin!(first.give_up(Duration::from_secs(3600)));
+        assert!(patient.as_mut().now_or_never().is_none());
+        let third = third.now_or_never().unwrap().unwrap();
+        let asks = third.let_waiting_go_first(LongStep::AskRemote);
+        assert_eq!(asks.now_or_never(), Some(false));
+        drop(third);
+        assert!(patient.as_mut().now_or_never().is_none());
+        drop(asking);
+        assert!(patient.now_or_never().is_some());
+
+        let _asking = second.start_remote_lookup();
+        first.give_up(Duration::from_millis(1)).await;
+    }
+
+    #[test]
+    #[expect(clippy::significant_drop_tightening, reason = "a turn that ends lets others go")]
+    fn remote_lookups_do_not_go_first_without_patience() {
+        let (turns, lookups) = (Turns::new(2), Lookups::default());
+        let (first, second) = (start(&turns, &lookups), start(&turns, &lookups));
+        let _asking = second.start_remote_lookup();
+        assert!(first.give_up(Duration::ZERO).now_or_never().is_some());
+
+        let mut third = pin!(turns.start(&lookups));
+        assert!(third.as_mut().now_or_never().is_none());
+        let mut given_up = pin!(first.give_up(Duration::ZERO));
+        assert!(given_up.as_mut().now_or_never().is_none());
+        let third = third.now_or_never().unwrap().unwrap();
+        assert!(third.let_waiting_go_first(LongStep::AskRemote).now_or_never().is_none());
+        assert!(given_up.now_or_never().is_some());
+    }
+
     #[test]
     fn returns_once_the_graph_has_stopped() {
-        let (semaphore, lookups) = (Arc::new(Semaphore::new(1)), Lookups::default());
-        let first = turn(&semaphore, &lookups);
-        semaphore.close();
-        assert!(first.give_up().now_or_never().is_some());
+        let (turns, lookups) = (Turns::new(1), Lookups::default());
+        let first = start(&turns, &lookups);
+        turns.stop();
+        assert!(first.give_up(Duration::ZERO).now_or_never().is_some());
         drop(first);
     }
 }

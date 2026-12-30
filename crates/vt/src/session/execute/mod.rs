@@ -38,7 +38,7 @@ use self::{
     glob::compute_globbed_inputs,
     pipe::{PipeSinks, StdOutput, pipe_stdio},
     spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
-    turn::Turn,
+    turn::{LongStep, Turn},
 };
 use super::{
     cache::{
@@ -402,7 +402,8 @@ impl SpawnReport {
 ///
 /// If the task misses only because files or folders are missing, it gives up its
 /// `turn`, if it has one, since another task may be about to restore them, and
-/// is looked up again before it runs.
+/// is looked up again before it runs. Before a task runs or asks the remote
+/// cache, which can take long, it lets one that has given up its turn go first.
 ///
 /// Cancelling `kill_token` kills the process. This function cancels it too
 /// when forwarding the process's output fails, so it must belong to this
@@ -492,24 +493,50 @@ async fn run(
             &stop_token,
         )
     };
-    let start_lookup = || cache_metadata.and(turn).map(Turn::start_lookup);
-    let mut started_lookup = start_lookup();
-    let mut lookup = check_cache(CacheSources::All).await?;
-    if run_kind == RunKind::Real
-        && let Some(turn) = turn
-        && let Some(missing) = lookup.missing_files()
-    {
-        drop(started_lookup);
-        turn.give_up().await;
-        started_lookup = start_lookup();
-        // With a file still missing, the remote cache would answer as before, and
-        // asking it can be slow. The local lookup hashes the inputs and lists the
-        // folders again, which other tasks may have changed meanwhile.
-        let is_restored = missing
-            .iter()
-            .all(|path| workspace_root.join(path).as_path().symlink_metadata().is_ok());
-        let sources = if is_restored { CacheSources::All } else { CacheSources::Local };
-        lookup = check_cache(sources).await?.or_miss_of(lookup);
+    let mut started_lookup = cache_metadata.and(turn).map(Turn::start_lookup);
+    let mut lookup;
+    if let Some(turn) = turn.filter(|_| run_kind == RunKind::Real) {
+        lookup = check_cache(CacheSources::Local).await?;
+        if lookup.missing_files().is_some() {
+            drop(started_lookup);
+            turn.give_up(Duration::ZERO).await;
+            started_lookup = Some(turn.start_lookup());
+            lookup = check_cache(CacheSources::Local).await?;
+        }
+        if cache_metadata.is_some_and(|metadata| metadata.remote_cache.is_some())
+            && matches!(lookup, CacheLookup::Miss { .. })
+        {
+            drop(started_lookup);
+            turn.let_waiting_go_first(LongStep::AskRemote).await;
+            started_lookup = Some(turn.start_remote_lookup());
+            lookup = check_cache(CacheSources::All).await?.or_miss_of(lookup);
+            if let Some(missing) = lookup.missing_files()
+                && !turn.has_waited()
+            {
+                drop(started_lookup);
+                turn.give_up(lookup.cached_run_duration()).await;
+                started_lookup = Some(turn.start_lookup());
+                // With a file still missing, the remote cache would answer as
+                // before, and asking it can be slow. The local lookup hashes the
+                // inputs and lists the folders again, which other tasks may have
+                // changed meanwhile.
+                let is_restored = missing
+                    .iter()
+                    .all(|path| workspace_root.join(path).as_path().symlink_metadata().is_ok());
+                let sources = if is_restored { CacheSources::All } else { CacheSources::Local };
+                lookup = check_cache(sources).await?.or_miss_of(lookup);
+            }
+        }
+        if !matches!(lookup, CacheLookup::Hit { .. }) {
+            started_lookup = None;
+            // A copy of the task can have run meanwhile.
+            if turn.let_waiting_go_first(LongStep::Run).await {
+                started_lookup = cache_metadata.map(|_| turn.start_lookup());
+                lookup = check_cache(CacheSources::Local).await?.or_miss_of(lookup);
+            }
+        }
+    } else {
+        lookup = check_cache(CacheSources::All).await?;
     }
     if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
@@ -686,6 +713,16 @@ impl CacheLookup<'_> {
                 _ => None,
             })
             .collect()
+    }
+
+    /// How long the cached run took that the lookup compared the task with.
+    fn cached_run_duration(&self) -> Duration {
+        match self {
+            Self::Miss { miss: CacheMiss::Changed(comparison), .. } => {
+                comparison.baseline_duration.unwrap_or_default()
+            }
+            _ => Duration::ZERO,
+        }
     }
 
     /// This lookup, with the reason of `earlier` if it's a miss without one:

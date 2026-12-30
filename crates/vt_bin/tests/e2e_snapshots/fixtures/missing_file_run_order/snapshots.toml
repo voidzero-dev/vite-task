@@ -1,0 +1,67 @@
+# a's file is gone, so a waits in case another task restores it. That may take
+# as long as others are looked up, but not until they have run, which would
+# delay a for nothing. One task at a time shows the order.
+
+[[e2e]]
+name = "runs_before_tasks_that_were_ready_after_it"
+steps = [
+  [
+    "vt",
+    "run",
+    "--concurrency-limit",
+    "1",
+    "-r",
+    "check",
+  ],
+  [
+    "vtt",
+    "rm",
+    "packages/a/input.txt",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "packages/c/input.txt",
+    "changed",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "--concurrency-limit",
+    "1",
+    "-r",
+    "check",
+  ], comment = "a runs before c does" },
+]
+
+[[e2e]]
+name = "runs_before_a_nested_run"
+steps = [
+  [
+    "vt",
+    "run",
+    "--concurrency-limit",
+    "1",
+    "-r",
+    "nested",
+  ],
+  [
+    "vtt",
+    "rm",
+    "packages/a/input.txt",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "packages/c/input.txt",
+    "changed",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "--concurrency-limit",
+    "1",
+    "-r",
+    "nested",
+  ], comment = "a runs before d's script does" },
+]

@@ -7,7 +7,6 @@ use std::{cell::RefCell, ffi::OsStr, io::Write as _, num::NonZeroUsize, sync::Ar
 use futures_util::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use petgraph::Direction;
 use rustc_hash::FxHashMap;
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_path::AbsolutePath;
@@ -20,7 +19,7 @@ use super::{
     SpawnOutcome,
     cancel::CancelScope,
     execute_spawn,
-    turn::{Lookups, Turn},
+    turn::{LongStep, Lookups, Turn, Turns},
 };
 use crate::{
     Session,
@@ -95,6 +94,7 @@ impl ExecutionContext<'_> {
         skip_all,
         fields(tasks = graph.graph.node_count(), concurrency_limit = graph.concurrency_limit)
     )]
+    #[expect(clippy::significant_drop_tightening, reason = "the tasks borrow their turns")]
     async fn execute_expanded_graph(
         &self,
         graph: &ExecutionGraph,
@@ -105,8 +105,7 @@ impl ExecutionContext<'_> {
             return false;
         }
 
-        let semaphore =
-            Arc::new(Semaphore::new(graph.concurrency_limit.min(Semaphore::MAX_PERMITS)));
+        let turns = Turns::new(graph.concurrency_limit);
 
         // Compute dependency count for each node.
         // Edge A→B means "A depends on B", so A's dependency count = outgoing edge count.
@@ -120,7 +119,7 @@ impl ExecutionContext<'_> {
         // Schedule initially ready nodes (no dependencies).
         for (&node_ix, &count) in &dep_count {
             if count == 0 {
-                futures.push(self.spawn_node(graph, path, node_ix, &semaphore, scope));
+                futures.push(self.spawn_node(graph, path, node_ix, &turns, scope));
             }
         }
 
@@ -137,7 +136,7 @@ impl ExecutionContext<'_> {
                 scope.fail();
             }
             if scope.is_stopped() {
-                semaphore.close();
+                turns.stop();
                 continue;
             }
 
@@ -154,14 +153,14 @@ impl ExecutionContext<'_> {
                 let count = dep_count.get_mut(&dependent).expect("all nodes are in dep_count");
                 *count -= 1;
                 if *count == 0 {
-                    futures.push(self.spawn_node(graph, path, dependent, &semaphore, scope));
+                    futures.push(self.spawn_node(graph, path, dependent, &turns, scope));
                 }
             }
         }
         any_failed
     }
 
-    /// Create a future that acquires a semaphore permit, then executes a graph node.
+    /// Create a future that waits for a turn, then executes a graph node.
     ///
     /// The future resolves to the node and whether it failed; the caller acts
     /// on a failure. On semaphore closure or once `scope` has stopped, the node
@@ -171,13 +170,12 @@ impl ExecutionContext<'_> {
         graph: &'a ExecutionGraph,
         path: &'a LeafPath,
         node_ix: ExecutionNodeIndex,
-        semaphore: &Arc<Semaphore>,
+        turns: &'a Turns,
         scope: &'a CancelScope,
     ) -> LocalBoxFuture<'a, (ExecutionNodeIndex, bool)> {
-        let sem = semaphore.clone();
         async move {
             let start = Instant::now();
-            let failed = if let Ok(permit) = Arc::clone(&sem).acquire_owned().await
+            let failed = if let Some(turn) = turns.start(&self.lookups).await
                 && !scope.is_stopped()
             {
                 tracing::debug!(
@@ -185,7 +183,6 @@ impl ExecutionContext<'_> {
                     waited = ?start.elapsed(),
                     "acquired a concurrency permit"
                 );
-                let turn = Turn::new(sem, permit, &self.lookups);
                 self.execute_node(graph, path, node_ix, scope, &turn).await
             } else {
                 false
@@ -246,6 +243,11 @@ impl ExecutionContext<'_> {
                         .await
                 }
                 ExecutionItemKind::Expanded(nested_graph) => {
+                    // Its tasks take turns of their own, so none of them can let a
+                    // task of this graph go first.
+                    if self.run_kind == RunKind::Real {
+                        turn.let_waiting_go_first(LongStep::Run).await;
+                    }
                     let nested_scope = scope.child(nested_graph.bail);
                     self.execute_expanded_graph(nested_graph, &item_path, &nested_scope)
                         .boxed_local()
