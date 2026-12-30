@@ -17,6 +17,21 @@
       "command": "vtt print-file input.txt",
       "dependsOn": ["reads-held"]
     },
+    "test-store": {
+      "command": "vtt print done",
+      "dependsOn": ["hold-reads", "write", "release-after-write"],
+      "cache": false
+    },
+    "write": {
+      "command": "vtt barrier .barrier written 2",
+      "dependsOn": ["reads-held"],
+      "cache": { "input": [], "output": ["input.txt"] }
+    },
+    "release-after-write": {
+      "command": "vtt barrier .barrier written 2 && vtt print one && vtt print two && vtt print three && vtt barrier .barrier released 2",
+      "dependsOn": ["reads-held"],
+      "cache": false
+    },
     "other": {
       "command": "vtt print other",
       "dependsOn": ["reads-held"],

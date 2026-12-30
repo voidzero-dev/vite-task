@@ -34,7 +34,7 @@ use vt_str::Str;
 #[derive(Debug, Serialize)]
 pub struct SpawnExecution {
     /// Cache metadata for this execution. `None` means caching is disabled.
-    pub cache_metadata: Option<cache_metadata::CacheMetadata>,
+    pub cache_metadata: Option<Arc<cache_metadata::CacheMetadata>>,
 
     /// All information about a command to be spawned
     pub spawn_command: SpawnCommand,
@@ -132,7 +132,6 @@ pub struct ExecutionItem {
 
 /// The kind of a leaf execution item, which cannot be expanded further.
 #[derive(Debug, Serialize)]
-#[expect(clippy::large_enum_variant, reason = "SpawnExecution is large but not worth boxing")]
 pub enum LeafExecutionKind {
     /// The execution is a spawn of a child process
     Spawn(SpawnExecution),
@@ -142,10 +141,6 @@ pub enum LeafExecutionKind {
 
 /// An execution item, from a split subcommand in a task's command (`item1 && item2 && ...`).
 #[derive(Debug, Serialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "SpawnExecution in Leaf is large but not worth boxing"
-)]
 pub enum ExecutionItemKind {
     /// Expanded from a known vp subcommand, like `vp run ...` or a synthesized task.
     Expanded(ExecutionGraph),

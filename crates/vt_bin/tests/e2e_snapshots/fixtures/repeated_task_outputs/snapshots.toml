@@ -1,0 +1,27 @@
+# Every use task runs build through its own `vt run`, so one run has 16 copies of
+# it, up to 4 at once. They restore the same files.
+[[e2e]]
+name = "copies_of_a_task_restore_the_same_outputs"
+steps = [
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "Every copy of build hits the cache and restores dist." },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "The same with dist gone." },
+]

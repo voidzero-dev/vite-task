@@ -38,7 +38,10 @@ use self::{
     spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
 };
 use super::{
-    cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
+    cache::{
+        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck,
+        RestoreAccess,
+    },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
         CacheUpdateOutcome, ExecutionError, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -103,7 +106,7 @@ enum ExecutionMode<'a> {
 /// phase. `std_outputs` starts empty and is written in place during drain via
 /// a borrow inside [`PipeSinks::capture`].
 struct CacheState<'a> {
-    metadata: &'a CacheMetadata,
+    metadata: &'a Arc<CacheMetadata>,
     globbed_inputs: BTreeMap<RelativePathBuf, u64>,
     /// Captured stdout/stderr for cache replay. Written in place during drain;
     /// always present (possibly empty) once we reach the cache-update phase.
@@ -112,7 +115,7 @@ struct CacheState<'a> {
     /// available, and fspy path tracing is attached only when auto input or
     /// output inference needs it. Parts are borrowed in place during the
     /// wait/join; the struct is never moved out.
-    tracking: Tracking<'a>,
+    tracking: Tracking,
 }
 
 /// The IPC server's driver future: resolves with the recorded reports after
@@ -122,21 +125,21 @@ type IpcDriver = LocalBoxFuture<'static, Result<Recorder, vt_server::Error>>;
 /// fspy path-tracking state, present only when a cached task needs automatic
 /// input or output inference.
 #[cfg_attr(not(fspy), expect(dead_code, reason = "the globs only filter fspy's accesses"))]
-struct FspyTracking<'a> {
-    input_negative_globs: PathGlobSet<'a>,
-    output_negative_globs: PathGlobSet<'a>,
+struct FspyTracking {
+    input_negative_globs: PathGlobSet<'static>,
+    output_negative_globs: PathGlobSet<'static>,
 }
 
 /// Per-task runner-aware tracking: IPC server handle plus optional fspy state.
 /// Lifetime-tied to a single `execute_spawn` call.
-struct Tracking<'a> {
-    fspy: Option<FspyTracking<'a>>,
+struct Tracking {
+    fspy: Option<FspyTracking>,
     ipc_envs: Vec<(&'static OsStr, OsString)>,
     ipc_server_fut: IpcDriver,
     stop_accepting: StopAccepting,
 }
 
-impl Tracking<'_> {
+impl Tracking {
     /// The extra envs to inject into the child: IPC connection info + the
     /// napi addon path runner-aware tools `require()`.
     fn injected_envs(&self) -> Vec<(&OsStr, &OsStr)> {
@@ -166,7 +169,7 @@ impl<'a> ExecutionMode<'a> {
     ///  `cache_metadata.is_some_and(_)`) at every downstream use site.
     /// ─────────────────────────────────────────────────────────────────────
     fn build(
-        cache_metadata: Option<&'a CacheMetadata>,
+        cache_metadata: Option<&'a Arc<CacheMetadata>>,
         stdio_config: StdioConfig,
         globbed_inputs: BTreeMap<RelativePathBuf, u64>,
     ) -> Result<Self, ExecutionError> {
@@ -181,9 +184,11 @@ impl<'a> ExecutionMode<'a> {
             // Resolve negative globs for fspy path filtering (already
             // workspace-root-relative).
             let input_negative_globs = PathGlobSet::new(&metadata.input_config.negative_globs)
-                .map_err(|err| ExecutionError::PostRunFingerprint(err.into()))?;
+                .map_err(|err| ExecutionError::PostRunFingerprint(err.into()))?
+                .into_owned();
             let output_negative_globs = PathGlobSet::new(&metadata.output_config.negative_globs)
-                .map_err(|err| ExecutionError::PostRunFingerprint(err.into()))?;
+                .map_err(|err| ExecutionError::PostRunFingerprint(err.into()))?
+                .into_owned();
             Some(FspyTracking { input_negative_globs, output_negative_globs })
         } else {
             None
@@ -448,6 +453,10 @@ pub async fn execute_spawn(
 /// pure control flow and a value on either side is equally valid.
 #[expect(clippy::too_many_arguments, reason = "forwarded verbatim from `execute_spawn`")]
 #[expect(clippy::too_many_lines, reason = "the phases of one spawn, in order")]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "a hit is restored with the access from its lookup"
+)]
 async fn run(
     reporter: &mut dyn LeafExecutionReporter,
     spawn_execution: &SpawnExecution,
@@ -467,8 +476,9 @@ async fn run(
     //    error, `start()` is never called — there is no valid status to show.
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
+    //    A hit can be restored by now, so once displayed, it is, to the end.
     let lookup = lookup_cache(
-        cache_metadata,
+        cache_metadata.map(Arc::as_ref),
         cache,
         workspace_root,
         cache_dir,
@@ -485,7 +495,7 @@ async fn run(
     //    runs exactly once on every arm) and either replay the hit — no need
     //    to execute the command — or carry the globbed inputs into the run.
     let (stdio_config, spawn_cache_status, globbed_inputs) = match lookup {
-        CacheLookup::Hit { hit, metadata } => {
+        CacheLookup::Hit { hit, metadata, restore_access } => {
             let mut stdio_config = reporter.start(&CacheStatus::Hit {
                 replayed_duration: hit.value.duration,
                 source: hit.source,
@@ -502,6 +512,7 @@ async fn run(
             return Ok(replay_cache_hit(
                 &mut stdio_config,
                 hit,
+                restore_access,
                 cache,
                 metadata,
                 workspace_root,
@@ -601,8 +612,8 @@ async fn run(
                 cache_dir,
                 *state,
                 #[cfg(fspy)]
-                outcome.path_accesses.as_ref(),
-                Some(&reports),
+                outcome.path_accesses,
+                reports,
                 duration,
                 &stop_token,
             )
@@ -627,7 +638,12 @@ async fn run(
 enum CacheLookup<'a> {
     /// Cache hit — the cached entry to replay, where it came from, and the
     /// metadata that looked it up.
-    Hit { hit: CacheHit, metadata: &'a CacheMetadata },
+    Hit {
+        hit: CacheHit,
+        metadata: &'a CacheMetadata,
+        /// `Some` if the hit has outputs to restore.
+        restore_access: Option<RestoreAccess>,
+    },
     /// Cache miss — the detailed reason (`NotFound`, `Changed`, or a failed
     /// remote read).
     Miss { miss: CacheMiss, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
@@ -636,7 +652,8 @@ enum CacheLookup<'a> {
 }
 
 /// Phase 1: compute the globbed inputs and try to hit the cache. A remote hit
-/// downloads its output archive into `cache_dir`, except in a dry run. The
+/// downloads its output archive into `cache_dir`, except in a dry run. A hit with
+/// outputs then waits until they can be restored, before it's displayed. The
 /// inputs are hashed, and entries checked, off the scheduler's thread (see
 /// [`ExecutionCache::run_off_thread`]). The lookup stops when `stop_token` is
 /// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
@@ -676,12 +693,13 @@ async fn lookup_cache<'a>(
         })
         .await
         .ok_or(SpawnReport::Cancelled)?;
-    let globbed_inputs = Arc::new(hashed.map_err(|err| {
+    let lookup_failed = |source| {
         SpawnReport::FailedBeforeStart(ExecutionError::Cache {
             kind: CacheErrorKind::Lookup,
-            source: err,
+            source,
         })
-    })?);
+    };
+    let globbed_inputs = Arc::new(hashed.map_err(lookup_failed)?);
 
     match cache
         .try_hit(
@@ -695,25 +713,39 @@ async fn lookup_cache<'a>(
         )
         .await
     {
-        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit, metadata: cache_metadata }),
+        Ok(Some(Ok(hit))) => {
+            let restore_access = if run_kind == RunKind::Real && hit.value.output_archive.is_some()
+            {
+                let Some(access) = cache.output_access().restore(stop_token).await else {
+                    ExecutionCache::discard(&hit, cache_dir);
+                    return Err(SpawnReport::Cancelled);
+                };
+                Some(access)
+            } else {
+                None
+            };
+            Ok(CacheLookup::Hit { hit, metadata: cache_metadata, restore_access })
+        }
         // Unless the lookup was cancelled, its checks have finished and
         // dropped their references, so the inputs aren't copied.
         Ok(Some(Err(miss))) => {
+            // Another copy of the task may have finished since the lookup.
+            let waited = cache.wait_for_update(cache_metadata, stop_token).await;
+            waited.map_err(lookup_failed)?.ok_or(SpawnReport::Cancelled)?;
             Ok(CacheLookup::Miss { miss, globbed_inputs: Arc::unwrap_or_clone(globbed_inputs) })
         }
         Ok(None) => Err(SpawnReport::Cancelled),
-        Err(err) => Err(SpawnReport::FailedBeforeStart(ExecutionError::Cache {
-            kind: CacheErrorKind::Lookup,
-            source: err,
-        })),
+        Err(err) => Err(lookup_failed(err)),
     }
 }
 
 /// Phase 3 (cache hit): replay the captured stdout/stderr and restore the
 /// output files.
+#[expect(clippy::too_many_arguments, reason = "forwarded to `ExecutionCache::restore`")]
 async fn replay_cache_hit(
     stdio_config: &mut StdioConfig,
     hit: CacheHit,
+    restore_access: Option<RestoreAccess>,
     cache: &ExecutionCache,
     cache_metadata: &CacheMetadata,
     workspace_root: &Arc<AbsolutePath>,
@@ -729,10 +761,13 @@ async fn replay_cache_hit(
         let _ = writer.flush();
     }
 
+    let hit = Arc::new(hit);
     // Failure here means the archive is missing or unreadable, or its files
     // can't be written. The task fails because the cache promised the
     // outputs would be restored.
-    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root, cache_dir).await {
+    if let Err(err) =
+        cache.restore(cache_metadata, &hit, restore_access, workspace_root, cache_dir).await
+    {
         let error = match hit.source {
             CacheHitSource::Local => {
                 ExecutionError::LocalCacheRestore { program_name: program_name.into(), source: err }
@@ -748,7 +783,7 @@ async fn replay_cache_hit(
     SpawnReport::CacheHit {
         replayed_duration: hit.value.duration,
         source: hit.source,
-        baseline: hit.baseline,
+        baseline: hit.baseline.clone(),
     }
 }
 

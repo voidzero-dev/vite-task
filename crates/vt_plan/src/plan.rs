@@ -723,7 +723,7 @@ fn plan_spawn_execution(
             env_fingerprints,
         };
         if let Some(execution_cache_key) = execution_cache_key {
-            resolved_cache_metadata = Some(CacheMetadata {
+            resolved_cache_metadata = Some(Arc::new(CacheMetadata {
                 spawn_fingerprint,
                 execution_cache_key,
                 input_config: cache_config.input_config.clone(),
@@ -734,7 +734,7 @@ fn plan_spawn_execution(
                     None
                 },
                 unfiltered_envs: envs,
-            });
+            }));
         }
     }
 

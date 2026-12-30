@@ -20,8 +20,10 @@ use super::spawn::TrackedAccesses;
 use super::{
     CacheState,
     fingerprint::{PathRead, PostRunFingerprint, TrackedEnvQuery},
+    fingerprint_reader::FingerprintReader,
     glob,
     ignored_paths::relative_cache_root,
+    pipe::StdOutput,
     rebuildable::Rebuildable,
 };
 use crate::{
@@ -59,7 +61,11 @@ type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHas
 /// this function never reports by itself. The guard clauses run in priority
 /// order — each names the reason the run is *not* cached, and only a run that
 /// passes them all is stored. A run cancelled by Ctrl-C or fast-fail
-/// (`stop_token`) isn't cached.
+/// (`stop_token`) isn't cached, unless storing it has already begun.
+///
+/// The caller waits for this before it starts the task's dependents, which
+/// could change the files. The work on them runs off the scheduler's thread
+/// (see [`create_entry`]).
 #[cfg_attr(
     fspy,
     expect(
@@ -72,33 +78,87 @@ pub(super) async fn update_cache(
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
     state: CacheState<'_>,
-    #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
-    reports: Option<&Reports>,
+    #[cfg(fspy)] path_accesses: Option<TrackedAccesses>,
+    reports: Reports,
     duration: Duration,
     stop_token: &CancellationToken,
 ) -> CacheUpdateOutcome {
     let CacheState { metadata, globbed_inputs, std_outputs, tracking } = state;
-    let fspy = tracking.fspy.as_ref();
+    let fspy = tracking.fspy;
 
-    if let Some(reports) = reports
-        && reports.cache_disabled
-    {
+    if reports.cache_disabled {
         // A runner-aware tool short-circuited caching via `disableCache()`
         // (e.g. a dev server with no deterministic output).
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::ToolRequested);
     }
 
+    let failed = |source| {
+        CacheUpdateOutcome::Failed(ExecutionError::Cache { kind: CacheErrorKind::Update, source })
+    };
+    let _update = match cache.start_update(metadata).await {
+        Ok(update) => update,
+        Err(err) => return failed(err),
+    };
+    let Some(access) = cache.output_access().update(stop_token).await else {
+        // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
+        return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled);
+    };
+    let entry = {
+        let (metadata, reader) = (Arc::clone(metadata), Arc::clone(cache.fingerprint_reader()));
+        let (root, dir) = (Arc::clone(workspace_root), cache_dir.to_absolute_path_buf());
+        cache.run_to_completion(move || {
+            let _access = access;
+            create_entry(
+                &reader,
+                &root,
+                &dir,
+                &metadata,
+                fspy.as_ref(),
+                globbed_inputs,
+                std_outputs,
+                #[cfg(fspy)]
+                path_accesses.as_ref(),
+                &reports,
+                duration,
+            )
+        })
+    };
+    let new_cache_value = match entry.await {
+        Ok(value) => value,
+        Err(outcome) => return outcome,
+    };
+    match cache.update(metadata, new_cache_value, cache_dir).await {
+        Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error },
+        Err(err) => failed(err),
+    }
+}
+
+/// The part of [`update_cache`] that works on the files of the task: create
+/// its cache entry, and archive its outputs in `cache_dir`. It can read a lot,
+/// so it doesn't run on the scheduler's thread, where it would hold up every
+/// other task. Returns the update's outcome if the run can't be cached.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the run's full context is genuinely needed to create the cache entry"
+)]
+fn create_entry(
+    reader: &FingerprintReader,
+    workspace_root: &AbsolutePath,
+    cache_dir: &AbsolutePath,
+    metadata: &CacheMetadata,
+    fspy: Option<&super::FspyTracking>,
+    globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+    std_outputs: Vec<StdOutput>,
+    #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
+    reports: &Reports,
+    duration: Duration,
+) -> Result<CacheEntryValue, CacheUpdateOutcome> {
     // Tool-reported paths to exclude from auto input tracking. Absolute paths
     // are normalized to workspace-relative; anything outside is dropped.
     let ignored_input_rels: FxHashSet<RelativePathBuf> =
-        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root));
+        normalize_ignored_paths(&reports.ignored_inputs, workspace_root);
     let ignored_output_rels: FxHashSet<RelativePathBuf> =
-        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root));
-
-    if stop_token.is_cancelled() {
-        // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
-        return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled);
-    }
+        normalize_ignored_paths(&reports.ignored_outputs, workspace_root);
 
     // The accesses, or `None` when the task was not tracked at all. An
     // `Err` means tracking could not record everything it did, so what
@@ -108,12 +168,12 @@ pub(super) async fn update_cache(
     let path_accesses = match path_accesses {
         Some(TrackedAccesses::Recorded(accesses)) => Some(accesses),
         Some(TrackedAccesses::Incomplete(reason)) => {
-            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
+            return Err(CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
                 reason.clone(),
-            ));
+            )));
         }
         Some(TrackedAccesses::NestedTracking) => {
-            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking);
+            return Err(CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking));
         }
         None => None,
     };
@@ -136,15 +196,18 @@ pub(super) async fn update_cache(
         // Task requested fspy auto-inference but this binary was built without
         // `cfg(fspy)`. Task ran, but we can't compute a valid cache entry
         // without tracked path accesses.
-        return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::FspyUnsupported);
+        return Err(CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::FspyUnsupported));
     }
 
     // Collect tool-reported tracked envs for the post-run fingerprint. Env
     // names that the user already declared are skipped because their values
     // are already part of the spawn fingerprint.
-    let (tracked_envs, tracked_env_queries) = match collect_tracked_reports(reports, metadata) {
+    let (tracked_envs, tracked_env_queries) = match collect_tracked_reports(Some(reports), metadata)
+    {
         Ok(tracked_reports) => tracked_reports,
-        Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
+        Err(err) => {
+            return Err(CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)));
+        }
     };
 
     // Paths already in globbed_inputs are skipped: they are hashed before
@@ -157,7 +220,7 @@ pub(super) async fn update_cache(
     // Listings leave out the entries input exclusions match, as reads do.
     let input_negative_globs = fspy.map_or(&no_globs, |fspy| &fspy.input_negative_globs);
     let post_run_fingerprint = match PostRunFingerprint::create(
-        cache.fingerprint_reader(),
+        reader,
         path_reads,
         rebuildable,
         input_negative_globs,
@@ -169,7 +232,9 @@ pub(super) async fn update_cache(
         tracked_env_queries,
     ) {
         Ok(fingerprint) => fingerprint,
-        Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
+        Err(err) => {
+            return Err(CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)));
+        }
     };
 
     let output_archive = match collect_and_archive_outputs(
@@ -180,27 +245,20 @@ pub(super) async fn update_cache(
     ) {
         Ok(archive) => archive,
         Err(err) => {
-            return CacheUpdateOutcome::Failed(ExecutionError::Cache {
+            return Err(CacheUpdateOutcome::Failed(ExecutionError::Cache {
                 kind: CacheErrorKind::Update,
                 source: err,
-            });
+            }));
         }
     };
 
-    let new_cache_value = CacheEntryValue {
+    Ok(CacheEntryValue {
         post_run_fingerprint,
         std_outputs: std_outputs.into(),
         duration,
         globbed_inputs,
         output_archive,
-    };
-    match cache.update(metadata, new_cache_value, cache_dir).await {
-        Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error },
-        Err(err) => CacheUpdateOutcome::Failed(ExecutionError::Cache {
-            kind: CacheErrorKind::Update,
-            source: err,
-        }),
-    }
+    })
 }
 
 /// Summarize the run's fspy observations. `Some` iff tracking was both
@@ -225,7 +283,7 @@ pub(super) async fn update_cache(
 fn observe_fspy(
     #[cfg(fspy)] path_accesses: Option<&fspy::PathAccessIterable>,
     metadata: &CacheMetadata,
-    fspy: Option<&super::FspyTracking<'_>>,
+    fspy: Option<&super::FspyTracking>,
     ignored_input_rels: &FxHashSet<RelativePathBuf>,
     ignored_output_rels: &FxHashSet<RelativePathBuf>,
     workspace_root: &AbsolutePath,

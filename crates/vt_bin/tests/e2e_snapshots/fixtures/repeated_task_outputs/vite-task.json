@@ -1,0 +1,93 @@
+{
+  "tasks": {
+    "build": {
+      "command": "vtt cp -r src dist"
+    },
+    "check": {
+      "command": "vtt print-file dist/0.txt dist/7.txt",
+      "cache": false,
+      "dependsOn": [
+        "use00",
+        "use01",
+        "use02",
+        "use03",
+        "use04",
+        "use05",
+        "use06",
+        "use07",
+        "use08",
+        "use09",
+        "use10",
+        "use11",
+        "use12",
+        "use13",
+        "use14",
+        "use15"
+      ]
+    },
+    "use00": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use01": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use02": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use03": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use04": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use05": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use06": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use07": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use08": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use09": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use10": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use11": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use12": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use13": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use14": {
+      "command": "vt run build",
+      "cache": false
+    },
+    "use15": {
+      "command": "vt run build",
+      "cache": false
+    }
+  }
+}

@@ -1,5 +1,6 @@
 //! Execution cache for storing and retrieving cached command results.
 
+mod access;
 pub mod archive;
 pub mod display;
 pub mod remote;
@@ -19,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use access::OutputAccess;
+pub use access::RestoreAccess;
 // Re-export display functions for convenience
 pub use display::{format_cache_status_inline, format_change};
 use once_cell::sync::OnceCell;
@@ -138,6 +141,7 @@ pub struct ExecutionCache {
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
     finish_order: Arc<FinishOrder>,
+    output_access: OutputAccess,
     fingerprint_reader: Arc<FingerprintReader>,
 }
 
@@ -523,6 +527,9 @@ impl ExecutionCache {
     /// checking an entry already hashes its inferred inputs in parallel on it,
     /// and a pool thread takes part in that work instead of waiting for it.
     ///
+    /// No restore runs at the same time, since `work` would see files that it
+    /// is replacing (see [`OutputAccess`]).
+    ///
     /// Results are taken in the order their work finished, whichever task the
     /// scheduler polls first (see [`FinishOrder`]). With one thread
     /// (`RAYON_NUM_THREADS=1`, as in the e2e tests), work finishes in the order
@@ -538,7 +545,26 @@ impl ExecutionCache {
         cancel_token: &CancellationToken,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
+        // The access ends with the work, even if nothing waits for it anymore.
+        let access = self.output_access.lookup(cancel_token).await?;
+        let work = move || {
+            let _access = access;
+            work()
+        };
         run_off_thread(&self.finish_order, cancel_token, work, rayon::spawn_fifo).await
+    }
+
+    /// Run `work`, which nothing cancels, as [`Self::run_off_thread`] does, but
+    /// on one of tokio's blocking threads: archiving or restoring outputs can
+    /// take seconds, and would keep other tasks' lookups off rayon's pool.
+    pub async fn run_to_completion<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let submit = |job: Box<dyn FnOnce() + Send>| drop(tokio::task::spawn_blocking(job));
+        run_off_thread(&self.finish_order, &CancellationToken::new(), work, submit)
+            .await
+            .expect("nothing cancels it")
     }
 }
 
@@ -722,6 +748,7 @@ impl ExecutionCache {
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
+            output_access: OutputAccess::default(),
             fingerprint_reader: Arc::default(),
         })
     }
@@ -730,6 +757,45 @@ impl ExecutionCache {
     /// and to save them.
     pub const fn fingerprint_reader(&self) -> &Arc<FingerprintReader> {
         &self.fingerprint_reader
+    }
+
+    /// Keeps restores and updates from working on the same files.
+    pub const fn output_access(&self) -> &OutputAccess {
+        &self.output_access
+    }
+
+    /// Make other copies of the task wait (see [`Self::wait_for_update`]) until
+    /// the guard is dropped, which is once [`Self::update`] is done.
+    pub async fn start_update(
+        &self,
+        cache_metadata: &CacheMetadata,
+    ) -> anyhow::Result<impl Drop + use<>> {
+        let cache_key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
+        Ok(self.output_access.update_entry(cache_key).await)
+    }
+
+    /// Wait until no other copy of the task has its outputs archived. Its entry
+    /// can be looked up then, and running the task doesn't change them.
+    /// Returns `None` if `cancel_token` is cancelled first.
+    pub async fn wait_for_update(
+        &self,
+        cache_metadata: &CacheMetadata,
+        cancel_token: &CancellationToken,
+    ) -> anyhow::Result<Option<()>> {
+        let cache_key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
+        let updated = self.output_access.wait_for_entry(&cache_key);
+        Ok(cancel_token.run_until_cancelled(updated).await)
+    }
+
+    /// Remove what looking up `hit` left on disk, if the run stopped before it
+    /// was restored.
+    pub fn discard(hit: &CacheHit, cache_dir: &AbsolutePath) {
+        if hit.source == CacheHitSource::Remote
+            && let Some(archive_name) = &hit.value.output_archive
+        {
+            // Best-effort: the file is only in the way.
+            let _ = std::fs::remove_file(cache_dir.join(archive_name.as_str()).as_path());
+        }
     }
 
     /// The database connection, opened on first use.
@@ -799,6 +865,10 @@ impl ExecutionCache {
         file_check: FileCheck,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
+        // Another copy of the task may have just run.
+        if self.wait_for_update(cache_metadata, cancel_token).await?.is_none() {
+            return Ok(None);
+        }
         let cache_key = CacheEntryKey::from_metadata(cache_metadata);
         let validation = Validation {
             reader: Arc::clone(&self.fingerprint_reader),
@@ -1117,6 +1187,8 @@ impl ExecutionCache {
         cache_value: &CacheEntryValue,
         cache_dir: &AbsolutePath,
     ) -> anyhow::Result<()> {
+        let _archives = self.output_access.remove_archives().await;
+
         // If a previous entry exists with a stale output archive, delete the
         // old file so the cache directory doesn't accumulate orphaned archives.
         if let Some(old_value) = self.get_by_cache_key(cache_key).await?
@@ -1200,6 +1272,9 @@ impl ExecutionCache {
 
     /// Restore the output files of `hit` into `workspace_root`.
     ///
+    /// It runs off the scheduler's thread, with `access`, which a hit without
+    /// outputs doesn't need.
+    ///
     /// A remote hit is recorded locally once its outputs are restored. If
     /// they can't be, its downloaded archive is removed instead, so the next
     /// run fetches it again. Returns an error if the outputs can't be
@@ -1207,6 +1282,37 @@ impl ExecutionCache {
     pub async fn restore(
         &self,
         cache_metadata: &CacheMetadata,
+        hit: &Arc<CacheHit>,
+        access: Option<RestoreAccess>,
+        workspace_root: &Arc<AbsolutePath>,
+        cache_dir: &AbsolutePath,
+    ) -> anyhow::Result<()> {
+        let start = Instant::now();
+        if access.is_some() {
+            let (hit, root, dir) =
+                (Arc::clone(hit), Arc::clone(workspace_root), cache_dir.to_absolute_path_buf());
+            self.run_to_completion(move || Self::restore_outputs(&hit, &root, &dir)).await?;
+        }
+
+        if hit.source == CacheHitSource::Remote {
+            // Recording waits for every restore.
+            drop(access);
+            let cache_key = CacheEntryKey::from_metadata(cache_metadata);
+            if let Err(err) = self
+                .record(&cache_key, &cache_metadata.execution_cache_key, &hit.value, cache_dir)
+                .await
+            {
+                // The outputs are restored, so the task still succeeds. The
+                // next run fetches the entry from the remote cache again.
+                tracing::warn!(?err, "failed to record a remote cache hit locally");
+            }
+        }
+        tracing::debug!(source = ?hit.source, elapsed = ?start.elapsed(), "restored the outputs");
+        Ok(())
+    }
+
+    /// The part of [`Self::restore`] that works on files.
+    fn restore_outputs(
         hit: &CacheHit,
         workspace_root: &AbsolutePath,
         cache_dir: &AbsolutePath,
@@ -1227,19 +1333,6 @@ impl ExecutionCache {
                 "extracted the output archive"
             );
         }
-
-        if hit.source == CacheHitSource::Remote {
-            let cache_key = CacheEntryKey::from_metadata(cache_metadata);
-            if let Err(err) = self
-                .record(&cache_key, &cache_metadata.execution_cache_key, &hit.value, cache_dir)
-                .await
-            {
-                // The outputs are restored, so the task still succeeds. The
-                // next run fetches the entry from the remote cache again.
-                tracing::warn!(?err, "failed to record a remote cache hit locally");
-            }
-        }
-        tracing::debug!(source = ?hit.source, elapsed = ?start.elapsed(), "restored the outputs");
         Ok(())
     }
 }
@@ -1396,6 +1489,7 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    use futures_util::FutureExt as _;
     use rusqlite::Connection;
     use tempfile::TempDir;
     use vt_path::AbsolutePathBuf;
@@ -1443,6 +1537,85 @@ mod tests {
 
     fn open_raw(db: &AbsolutePath) -> Connection {
         Connection::open(db.as_path()).unwrap()
+    }
+
+    /// The work that nothing cancels runs off the scheduler's thread, which
+    /// gets on with other tasks, and its panics reach the task that waits.
+    #[test]
+    fn blocking_work_leaves_the_scheduler_free() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (_tmp, dir) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&dir).unwrap();
+        runtime.block_on(async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            // It would wait forever if it ran before `sender` is used.
+            let blocked = cache.run_to_completion(move || receiver.recv().unwrap());
+            let (output, ()) = tokio::join!(blocked, async { sender.send(1).unwrap() });
+            assert_eq!(output, 1);
+
+            let panicking = cache.run_to_completion(|| panic!("the work failed"));
+            let panic = AssertUnwindSafe(panicking).catch_unwind().await.unwrap_err();
+            assert_eq!(panic.downcast_ref(), Some(&"the work failed"));
+        });
+    }
+
+    #[test]
+    fn discarding_a_hit_only_removes_a_download() {
+        let (_tmp, dir) = temp_dir();
+        for (source, stays) in [(CacheHitSource::Remote, false), (CacheHitSource::Local, true)] {
+            let archive = dir.join("a.tar.zst");
+            std::fs::write(&archive, "").unwrap();
+            let hit = CacheHit { value: value_with_archive("a.tar.zst"), source, baseline: None };
+            ExecutionCache::discard(&hit, &dir);
+            assert_eq!(archive.as_path().exists(), stays);
+        }
+    }
+
+    fn value_with_archive(name: &str) -> CacheEntryValue {
+        CacheEntryValue {
+            post_run_fingerprint: PostRunFingerprint::default(),
+            std_outputs: Arc::new([]),
+            duration: Duration::ZERO,
+            globbed_inputs: BTreeMap::new(),
+            output_archive: Some(Str::from(name)),
+        }
+    }
+
+    /// Copies of a task in one run restore the same files. Run at once, one
+    /// would find a file that another one has just made.
+    #[tokio::test]
+    async fn restores_of_the_same_outputs_take_turns() {
+        let (_tmp, dir) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&dir.join("cache")).unwrap();
+        let root: Arc<AbsolutePath> = dir.join("workspace").into();
+        std::fs::create_dir(&*root).unwrap();
+        let files: Vec<_> = (0..20)
+            .map(|i| RelativePathBuf::new(vt_str::format!("{i}.txt").as_str()).unwrap())
+            .collect();
+        for file in &files {
+            std::fs::write(root.join(file), file.as_str().repeat(10_000)).unwrap();
+        }
+        archive::create_output_archive(&root, &files, &[], &cache.dir.join("a.tar.zst")).unwrap();
+
+        let value = value_with_archive("a.tar.zst");
+        let hit = &Arc::new(CacheHit { value, source: CacheHitSource::Local, baseline: None });
+        let stop = CancellationToken::new();
+        let restores = (0..20).map(async |_| {
+            let access = cache.output_access().restore(&stop).await.unwrap();
+            let (hit, root, dir) = (Arc::clone(hit), Arc::clone(&root), cache.dir.clone());
+            cache
+                .run_to_completion(move || {
+                    let _access = access;
+                    ExecutionCache::restore_outputs(&hit, &root, &dir)
+                })
+                .await
+                .unwrap();
+        });
+        futures_util::future::join_all(restores).await;
+        for file in &files {
+            let content = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(content == file.as_str().repeat(10_000), "{file} is incomplete");
+        }
     }
 
     /// Loading the cache creates only its folder. The first use opens the
