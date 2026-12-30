@@ -47,8 +47,12 @@ pub(super) struct Version {
 impl Version {
     /// Always `None`, since it isn't clear that every file system updates the
     /// times of a folder as soon as its entries change.
-    #[expect(clippy::unused_self, reason = "other platforms tell the time")]
-    pub(super) const fn changed(&self) -> Option<SystemTime> {
+    #[expect(
+        clippy::unused_self,
+        clippy::missing_const_for_fn,
+        reason = "other platforms tell the time, which isn't const"
+    )]
+    pub(super) fn changed(&self) -> Option<SystemTime> {
         None
     }
 }
