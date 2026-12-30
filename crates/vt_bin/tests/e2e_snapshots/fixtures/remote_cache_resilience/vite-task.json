@@ -38,6 +38,45 @@
         "output": []
       }
     },
+    "restore1": {
+      "command": "vtt write-file dist/1.txt restore1",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/1.txt"]
+      }
+    },
+    "restore2": {
+      "command": "vtt write-file dist/2.txt restore2",
+      "dependsOn": ["restore1"],
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/2.txt"]
+      }
+    },
+    "restore3": {
+      "command": "vtt write-file dist/3.txt restore3",
+      "dependsOn": ["restore2"],
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/3.txt"]
+      }
+    },
+    "restore4": {
+      "command": "vtt write-file dist/4.txt restore4",
+      "dependsOn": ["restore3"],
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/4.txt"]
+      }
+    },
+    "no-archive": {
+      "command": "vtt print no-archive",
+      "dependsOn": ["restore4"],
+      "cache": {
+        "input": ["src/**"],
+        "output": []
+      }
+    },
     "t1": {
       "command": "vtt print t1",
       "cache": {

@@ -179,3 +179,68 @@ steps = [
     "stop",
   ],
 ]
+
+[[e2e]]
+name = "download_circuit_breaker"
+comment = "Three consecutive exhausted downloads open their circuit breaker although every fetch succeeds, and fetches go on while it's open."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--summary",
+    "vt",
+    "run",
+    "no-archive",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "restore1..restore4 are stored with an output archive, and no-archive without one." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--always-fail",
+    "/blob=503",
+    "--summary",
+    "vt",
+    "run",
+    "no-archive",
+  ], envs = [
+    [
+      "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
+      "1",
+    ],
+  ], comment = "restore1..restore3 exhaust 3 download attempts each and open the download breaker. restore4 skips the download after its fetch, and no-archive is still a hit." },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "restore1..restore3 report HTTP status 503; restore4 reports remote cache temporarily unavailable." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
