@@ -48,8 +48,12 @@ const signingKey = createSigningKey();
 const requests: string[] = [];
 /** Problems on the backend's side, which make `stop` fail. */
 const anomalies: string[] = [];
-/** The ID of each stored blob, in upload order. Blob number `n` is at `n - 1`. */
-const blobs: string[] = [];
+/**
+ * Each stored blob, in the order in which the uploads arrived, whichever
+ * finishes first. Blob number `n` is at `n - 1`. The ID is known once the
+ * upload has finished.
+ */
+const blobs: Array<{ id: string | undefined }> = [];
 /** The blobs whose entries expire when the blob is next requested. */
 const expireBeforeDownload = new Set<string>();
 /** Per-run FIFO fault queues configured by `POST /configure`. */
@@ -156,7 +160,7 @@ function entryBlobs(entries: unknown): string | undefined {
         ? (entry as Record<string, unknown>)['blob_id']
         : undefined;
     if (id === null) return '-';
-    const index = typeof id === 'string' ? blobs.indexOf(id) : -1;
+    const index = typeof id === 'string' ? blobs.findIndex((blob) => blob.id === id) : -1;
     return index === -1 ? '?' : String(index + 1);
   });
   return `[${numbers.join(', ')}]`;
@@ -165,7 +169,7 @@ function entryBlobs(entries: unknown): string | undefined {
 /** `route` with a stored blob's ID replaced by its number. */
 function numbered(route: string): string {
   const id = /^\/blob\/(.+)$/.exec(route)?.[1];
-  const index = id === undefined ? -1 : blobs.indexOf(id);
+  const index = id === undefined ? -1 : blobs.findIndex((blob) => blob.id === id);
   return index === -1 ? route : `/blob/${index + 1}`;
 }
 
@@ -294,6 +298,12 @@ function pass(
         return;
       }
     }
+    // Rejected uploads take no number.
+    const blob = { id: undefined as string | undefined };
+    if (route === '/store' && payload.includes('name="blob"')) blobs.push(blob);
+    response.on('close', () => {
+      if (blob.id === undefined && blobs.includes(blob)) blobs.splice(blobs.indexOf(blob), 1);
+    });
     upstream = forward(
       `${backend.origin}${request.url}`,
       { method: request.method!, headers: endToEnd(request.headers) },
@@ -332,7 +342,7 @@ function pass(
         response.on('finish', () => {
           const fields = chunks.length > 0 ? cborFields(Buffer.concat(chunks)) : {};
           const blobId = fields['blob_id'];
-          if (route === '/store' && typeof blobId === 'string') blobs.push(blobId);
+          if (route === '/store' && typeof blobId === 'string') blob.id = blobId;
           const kind = route === '/fetch' ? fields['kind'] : undefined;
           const entries = route === '/fetch' ? entryBlobs(fields['entries']) : undefined;
           requests.push(
@@ -424,7 +434,7 @@ const control = createServer((request, response) => {
     resetRunConfig();
     reply(lines);
   } else if (request.method === 'POST' && number !== undefined) {
-    const id = blobs[Number(number) - 1];
+    const id = blobs[Number(number) - 1]?.id;
     if (id === undefined) {
       response.writeHead(404).end();
       return;
