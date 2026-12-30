@@ -6,7 +6,10 @@ pub mod auth;
 mod test_server;
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -16,11 +19,13 @@ pub use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use reqwest::{
-    Response,
+    RequestBuilder, Response,
     header::{CONTENT_TYPE, RETRY_AFTER},
     multipart::{Form, Part},
 };
 use serde::{Deserialize, Deserializer, Serialize};
+use tower::util::MapFutureLayer;
+use tracing::Instrument as _;
 use url::{ParseError, Url};
 use vt_path::AbsolutePath;
 use vt_str::Str;
@@ -284,6 +289,33 @@ impl Default for TlsRoots {
     }
 }
 
+tokio::task_local! {
+    /// Set in the requests to the cache itself, so that [`record_connection`]
+    /// leaves out those that `auth` makes.
+    static CONNECTED: Arc<AtomicBool>;
+}
+
+/// Run `connect`, which establishes a connection, including its TLS handshake,
+/// and record in [`CONNECTED`] if it succeeds.
+fn record_connection<T, E>(
+    connect: impl Future<Output = Result<T, E>>,
+) -> impl Future<Output = Result<T, E>> {
+    // The connection may outlive the request that started it, so get this now.
+    let connected = CONNECTED.try_with(Arc::clone).ok();
+    async move {
+        let connection = connect.await?;
+        if let Some(connected) = connected {
+            connected.store(true, Ordering::Relaxed);
+        }
+        Ok(connection)
+    }
+}
+
+/// Send a request to the cache.
+async fn send(request: RequestBuilder, connected: Arc<AtomicBool>) -> Result<Response, Error> {
+    CONNECTED.scope(connected, request.send()).await.map_err(network_error)
+}
+
 /// A client for one remote cache endpoint.
 ///
 /// Each method sends a single HTTP/1.1 request and leaves retry, rate-limit,
@@ -300,6 +332,7 @@ pub struct Client {
     store_url: Url,
     /// `{endpoint}/blob`, to which each download appends a blob ID.
     blob_url: Url,
+    connected: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -358,6 +391,7 @@ impl Client {
         let builder = reqwest::Client::builder()
             .http1_only()
             .connect_timeout(CONNECT_TIMEOUT)
+            .connector_layer(MapFutureLayer::new(record_connection))
             .read_timeout(READ_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -373,7 +407,23 @@ impl Client {
         #[cfg(not(windows))]
         let builder = builder.tls_backend_rustls();
         let http = builder.build().map_err(Error::HttpClient)?;
-        Ok(Self { http, auth, headers: sanitized_headers, fetch_url, store_url, blob_url })
+        Ok(Self {
+            http,
+            auth,
+            headers: sanitized_headers,
+            fetch_url,
+            store_url,
+            blob_url,
+            connected: Arc::default(),
+        })
+    }
+
+    /// Set as soon as a request to the cache has established a connection,
+    /// before its response arrives. Requests that `auth` makes don't count. If
+    /// an HTTP proxy forwards the requests, the connection is the proxy's.
+    #[must_use]
+    pub const fn connected(&self) -> &Arc<AtomicBool> {
+        &self.connected
     }
 
     async fn request_headers(&self, operation: Operation) -> Result<HeaderMap, Error> {
@@ -405,16 +455,14 @@ impl Client {
         let start = Instant::now();
         let headers = self.request_headers(Operation::Fetch).await?;
         let body = encode_cbor(&FetchRequest { key, secondary_key });
-        let response = self
+        let request = self
             .http
             .post(self.fetch_url.clone())
             .headers(headers)
             .header(CONTENT_TYPE, "application/cbor")
             .timeout(FETCH_TIMEOUT)
-            .body(body)
-            .send()
-            .await
-            .map_err(network_error)?;
+            .body(body);
+        let response = send(request, Arc::clone(&self.connected)).await?;
         log_response(&response, start);
         if response.status() == StatusCode::NOT_FOUND {
             // Read the body so the connection can be reused. It doesn't matter
@@ -445,28 +493,30 @@ impl Client {
         let mut url = self.blob_url.clone();
         url.path_segments_mut().map_err(|()| Error::InvalidEndpoint(None))?.push(blob_id);
         let headers = self.request_headers(Operation::Download).await?;
-        let response = self.http.get(url).headers(headers).send().await.map_err(network_error)?;
+        let request = self.http.get(url).headers(headers);
+        let response = send(request, Arc::clone(&self.connected)).await?;
         log_response(&response, start);
         Ok(Download { response: check_status(response).await? })
     }
 
-    /// Store `value` under `key` with `POST {endpoint}/store`, uploading the
-    /// file at `blob` as its blob. Fetches that match no key fall back to this
-    /// entry through `secondary_key`.
+    /// Prepare to store `value` under `key` with `POST {endpoint}/store`,
+    /// uploading the file at `blob` as its blob. Fetches that match no key fall
+    /// back to this entry through `secondary_key`. The returned future sends
+    /// the request, which nothing else delays.
     ///
     /// # Errors
     ///
-    /// Returns an error if the credentials can't be obtained, the blob file
-    /// can't be opened, the request fails, or the server responds with a
-    /// status other than 200.
-    #[tracing::instrument(level = "debug", skip_all)]
-    pub async fn store(
+    /// Returns an error if the credentials can't be obtained or the blob file
+    /// can't be opened. The future returns one if the request fails or the
+    /// server responds with a status other than 200.
+    #[tracing::instrument(level = "debug", name = "store", skip_all)]
+    pub async fn prepare_store(
         &self,
         key: &[u8],
         secondary_key: &[u8],
         value: &[u8],
         blob: Option<&AbsolutePath>,
-    ) -> Result<(), Error> {
+    ) -> Result<impl Future<Output = Result<(), Error>> + use<>, Error> {
         let start = Instant::now();
         let headers = self.request_headers(Operation::Store).await?;
         let auth = start.elapsed();
@@ -485,19 +535,28 @@ impl Client {
             ?auth,
             "sending a remote cache store"
         );
-        let response = self
-            .http
-            .post(self.store_url.clone())
-            .headers(headers)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(network_error)?;
-        log_response(&response, start);
-        // The response's blob ID isn't needed. Read the body anyway, so the
-        // connection can be reused.
-        check_status(response).await?.bytes().await.map_err(network_error)?;
-        Ok(())
+        let request = self.http.post(self.store_url.clone()).headers(headers).multipart(form);
+        let connected = Arc::clone(&self.connected);
+        let send = async move {
+            let response = send(request, connected).await?;
+            log_response(&response, start);
+            // The response's blob ID isn't needed. Read the body anyway, so the
+            // connection can be reused.
+            check_status(response).await?.bytes().await.map_err(network_error)?;
+            Ok(())
+        };
+        Ok(send.in_current_span())
+    }
+
+    #[cfg(test)]
+    async fn store(
+        &self,
+        key: &[u8],
+        secondary_key: &[u8],
+        value: &[u8],
+        blob: Option<&AbsolutePath>,
+    ) -> Result<(), Error> {
+        self.prepare_store(key, secondary_key, value, blob).await?.await
     }
 }
 
@@ -672,6 +731,48 @@ mod tests {
                 Client::new(endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default());
             assert!(matches!(client, Err(Error::InvalidEndpoint(_))), "{endpoint}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_counts_before_the_response_arrives() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = vt_str::format!("http://{}", listener.local_addr().unwrap());
+        let client =
+            Client::new(&endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default())
+                .unwrap();
+        let store = client.prepare_store(b"k", b"s", b"v", None).await.unwrap();
+        assert!(!client.connected().load(Ordering::Relaxed));
+
+        // The server reads the request and doesn't respond until it's told to.
+        let (request_sender, request_received) = tokio::sync::oneshot::channel();
+        let (respond, responding) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_ne!(stream.read(&mut [0; 1024]).unwrap(), 0);
+            request_sender.send(()).unwrap();
+            // Dropping the stream ends the request with an error.
+            let _ = responding.recv();
+        });
+        let (stored, ()) = tokio::join!(store, async {
+            request_received.await.unwrap();
+            assert!(client.connected().load(Ordering::Relaxed));
+            drop(respond);
+        });
+        assert!(!stored.unwrap_err().is_connect());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_accepted_connection_without_a_tls_handshake_does_not_count() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = vt_str::format!("https://{}", listener.local_addr().unwrap());
+        let client =
+            Client::new(&endpoint, Arc::new(Anonymous), HeaderMap::new(), &TlsConfig::default())
+                .unwrap();
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        assert!(client.fetch(b"k", b"s").await.unwrap_err().is_connect());
+        assert!(!client.connected().load(Ordering::Relaxed));
+        server.join().unwrap();
     }
 
     #[test]

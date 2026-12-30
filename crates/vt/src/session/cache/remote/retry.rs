@@ -234,6 +234,15 @@ impl OutageBreaker {
         }
     }
 
+    /// Whether [`Self::enter`] would return `None`.
+    pub fn is_open(&self) -> bool {
+        match self.state.lock().unwrap_or_else(PoisonError::into_inner).phase {
+            OutagePhase::Closed { .. } => false,
+            OutagePhase::Open { until } => Instant::now() < until,
+            OutagePhase::HalfOpen => true,
+        }
+    }
+
     /// Try to enter the breaker. Returns `None` while the circuit is open or
     /// another half-open probe is already in flight.
     pub fn enter(&self) -> Option<OutagePermit<'_>> {
@@ -473,7 +482,7 @@ fn random_up_to(max: Duration) -> Duration {
     clippy::disallowed_methods,
     reason = "intentional backoff delay between remote cache retry attempts"
 )]
-async fn sleep(duration: Duration) {
+pub(super) async fn sleep(duration: Duration) {
     if !duration.is_zero() {
         tokio::time::sleep(duration).await;
     }
