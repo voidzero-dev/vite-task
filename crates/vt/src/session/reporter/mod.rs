@@ -140,9 +140,10 @@ impl ColorSupport {
     }
 }
 
-/// Wrap a writer with [`StripWriter`] when `color_support` is `false`. Used by reporter builders to ensure ANSI escape sequences emitted
-/// by the reporter or by spawned tasks are stripped at display time when the
-/// user's terminal cannot render them.
+/// Wrap a writer with [`StripWriter`] when `color_support` is `false`. Used by
+/// reporter builders to ensure ANSI escape sequences emitted by the reporter or
+/// by spawned tasks are stripped at display time when the user's terminal
+/// cannot render them.
 ///
 /// [`StripWriter`] is incremental: a single escape sequence split across
 /// multiple `write` calls is still removed correctly.
