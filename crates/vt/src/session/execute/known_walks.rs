@@ -51,7 +51,7 @@ type Versions = Box<[(Arc<AbsolutePath>, FileVersion)]>;
 
 #[derive(Debug)]
 struct Walk {
-    files: Files,
+    files: Arc<Files>,
     dependencies: Versions,
 }
 
@@ -66,33 +66,30 @@ impl Default for KnownWalks {
 }
 
 impl KnownWalks {
-    /// Passes the files that `glob` matches to `use_files`. Unless they're known,
-    /// `walk` finds them, and adds what it depends on.
-    pub fn with_files(
+    /// The files that `glob` matches. Unless they're known, `walk` finds them, and
+    /// adds what it depends on.
+    pub fn files(
         &self,
         glob: &Str,
         negative_globs: &BTreeSet<Str>,
         walk: impl FnOnce(&mut Dependencies) -> anyhow::Result<Files>,
-        use_files: impl FnOnce(&Files),
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Arc<Files>> {
         let key = (glob.clone(), negative_globs.clone());
         // Other lookups needn't wait while this one looks at the files.
         let known = self.walks.get(&key).map(|known| known.clone());
         if let Some(Some(known)) = &known
             && known.is_current()
         {
-            use_files(&known.files);
-            return Ok(());
+            return Ok(Arc::clone(&known.files));
         }
         let started = SystemTime::now();
         let mut dependencies = Dependencies(known.map(|_| FxHashSet::default()));
-        let files = walk(&mut dependencies)?;
-        use_files(&files);
+        let files = Arc::new(walk(&mut dependencies)?);
         let walk = dependencies
             .versions(started, self.settled_for)
-            .map(|dependencies| Arc::new(Walk { files, dependencies }));
+            .map(|dependencies| Arc::new(Walk { files: Arc::clone(&files), dependencies }));
         self.walks.insert(key, walk);
-        Ok(())
+        Ok(files)
     }
 }
 
@@ -105,6 +102,11 @@ impl Walk {
 }
 
 impl Dependencies {
+    /// Whether [`Self::add`] does anything.
+    pub const fn are_needed(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Adds a folder that the walk reads, or a file that it matched.
     pub fn add(&mut self, path: &AbsolutePath) {
         if let Some(paths) = &mut self.0
@@ -277,7 +279,7 @@ mod tests {
             dependencies.add(root);
             Ok(Files::new())
         };
-        known.with_files(&"*".into(), &BTreeSet::new(), walk, |_| {}).unwrap();
+        known.files(&"*".into(), &BTreeSet::new(), walk).unwrap();
         walked.get()
     }
 

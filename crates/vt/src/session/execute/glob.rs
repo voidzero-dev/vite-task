@@ -5,7 +5,7 @@
 //! negative globs filter them out. The input path adds per-file content
 //! hashing on top; the output path only needs the paths.
 
-use std::{collections::BTreeMap, io, mem, ops::ControlFlow};
+use std::{collections::BTreeMap, io, mem, ops::ControlFlow, sync::Arc};
 
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
@@ -54,7 +54,9 @@ fn walk_glob_files(
         let walk = walk.not(negation.clone())?.filter_entry(|entry| {
             // The first entry is where the walk starts, which may be a link.
             let is_start = mem::take(&mut is_start);
-            if let Some(path) = AbsolutePath::new(entry.path()) {
+            if dependencies.are_needed()
+                && let Some(path) = AbsolutePath::new(entry.path())
+            {
                 if is_start || entry.file_type().is_dir() {
                     dependencies.add(path);
                 }
@@ -104,12 +106,16 @@ pub fn compute_globbed_inputs(
 ) -> anyhow::Result<BTreeMap<RelativePathBuf, u64>> {
     let mut result = BTreeMap::new();
     for glob in positive_globs {
-        reader.known_walks().with_files(
-            glob,
-            negative_globs,
-            |dependencies| hash_files_of_glob(reader, root, glob, negative_globs, dependencies),
-            |files| result.extend(files.iter().map(|(path, hash)| (path.clone(), *hash))),
-        )?;
+        let files = reader.known_walks().files(glob, negative_globs, |dependencies| {
+            hash_files_of_glob(reader, root, glob, negative_globs, dependencies)
+        })?;
+        // Only copies them if the walk is known now.
+        let files = Arc::unwrap_or_clone(files);
+        if result.is_empty() {
+            result = files;
+        } else {
+            result.extend(files);
+        }
     }
     Ok(result)
 }
@@ -143,8 +149,10 @@ fn hash_files_of_glob(
         }
         Ok(ControlFlow::Continue(()))
     })?;
-    for path in files.keys() {
-        dependencies.add(&root.join(path));
+    if dependencies.are_needed() {
+        for path in files.keys() {
+            dependencies.add(&root.join(path));
+        }
     }
     Ok(files)
 }
