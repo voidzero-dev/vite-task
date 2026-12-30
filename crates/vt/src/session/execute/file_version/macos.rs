@@ -37,6 +37,24 @@ pub(super) enum Version {
     Times(unix::Version),
 }
 
+impl Version {
+    pub(super) fn is_rewritten_since(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (
+                Self::Generation { device, file_id, generation, changed: _ },
+                Self::Generation {
+                    device: earlier_device,
+                    file_id: earlier_id,
+                    generation: earlier_generation,
+                    changed: _,
+                },
+            ) => (device, file_id, generation) != (earlier_device, earlier_id, earlier_generation),
+            (Self::Times(version), Self::Times(earlier)) => version.is_rewritten_since(earlier),
+            _ => true,
+        }
+    }
+}
+
 pub(super) fn of_file(file: &File) -> Option<Version> {
     let attributes = Attributes::get(|request, reply, size| {
         // SAFETY: the descriptor is open, and `get` passes valid buffers.

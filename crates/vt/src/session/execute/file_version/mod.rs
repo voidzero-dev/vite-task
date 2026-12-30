@@ -42,6 +42,15 @@ impl FileVersion {
     pub(super) fn of_path(path: &AbsolutePath) -> Option<Self> {
         platform::of_path(path).map(Self)
     }
+
+    /// Whether the file was written or replaced since `earlier`. Unlike a
+    /// comparison, this leaves out changes of the metadata alone, such as a new
+    /// hard link, other permissions or an extended attribute. A program that
+    /// sets the old modification time after a write goes unnoticed, except on
+    /// macOS file systems that count writes.
+    pub(super) fn is_rewritten_since(&self, earlier: &Self) -> bool {
+        self.0.is_rewritten_since(&earlier.0)
+    }
 }
 
 #[cfg(test)]
@@ -51,6 +60,37 @@ mod tests {
     use vt_path::AbsolutePathBuf;
 
     use super::*;
+
+    #[test]
+    fn only_writes_count_as_rewriting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = |name: &str| AbsolutePathBuf::new(dir.path().join(name)).unwrap();
+        let path = file("a.txt");
+        fs::write(&path, "one").unwrap();
+        let version = || FileVersion::of_path(&path).unwrap();
+
+        let before = version();
+        fs::hard_link(&path, file("link")).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions.clone()).unwrap();
+        assert_ne!(version(), before);
+        assert!(!version().is_rewritten_since(&before));
+        #[expect(clippy::permissions_set_readonly_false, reason = "a test file")]
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+
+        fs::write(&path, "two").unwrap();
+        assert!(version().is_rewritten_since(&before));
+
+        // A replacement can have the same size and modification time.
+        let before = version();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(file("new"), "two").unwrap();
+        fs::File::options().write(true).open(file("new")).unwrap().set_modified(modified).unwrap();
+        fs::rename(file("new"), &path).unwrap();
+        assert!(version().is_rewritten_since(&before));
+    }
 
     /// The two ways to look a version up must agree, or no read is ever reused.
     #[test]

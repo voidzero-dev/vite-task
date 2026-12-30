@@ -463,7 +463,7 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
     Ok(tracked_env_queries)
 }
 
-/// Differs once an output has changed.
+/// What tells whether an output was written, replaced or removed.
 #[derive(Debug, PartialEq, Eq)]
 enum OutputVersion {
     Missing,
@@ -484,6 +484,13 @@ impl OutputVersion {
         }
         std::fs::symlink_metadata(path.as_path())
             .map_or(Self::Missing, |metadata| Self::Times(metadata.len(), metadata.modified().ok()))
+    }
+
+    fn is_rewritten_since(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (Self::File(version), Self::File(earlier)) => version.is_rewritten_since(earlier),
+            _ => self != earlier,
+        }
     }
 
     fn of_folder(path: &AbsolutePath) -> Self {
@@ -562,7 +569,10 @@ impl Outputs {
         versions
     }
 
-    /// The first output whose version isn't the one in `versions` anymore.
+    /// The first output that was rewritten since `versions` were looked up. Tools
+    /// often change only the metadata of a fresh output: pnpm makes the files of
+    /// `bin` executable, for example, or links them. That mustn't keep the task
+    /// from being cached.
     fn changed_since(
         &self,
         versions: &[OutputVersion],
@@ -572,7 +582,7 @@ impl Outputs {
         let outputs = self.files.iter().chain(&self.folders);
         outputs
             .zip(versions.iter().zip(&now))
-            .find(|(_, (before, now))| before != now)
+            .find(|(_, (before, now))| now.is_rewritten_since(before))
             .map(|(path, _)| path)
     }
 
@@ -667,6 +677,9 @@ mod tests {
         assert_eq!(outputs.changed_since(&versions, root), None);
         // Reading doesn't count.
         assert_eq!(std::fs::read(root.join("b")).unwrap(), b"two");
+        assert_eq!(outputs.changed_since(&versions, root), None);
+        // Nor does another link to the file, as package managers make.
+        std::fs::hard_link(root.join("a"), root.join("link")).unwrap();
         assert_eq!(outputs.changed_since(&versions, root), None);
 
         rewrite("b");
