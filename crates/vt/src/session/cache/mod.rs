@@ -25,7 +25,7 @@ use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension as _};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
@@ -127,6 +127,8 @@ pub struct CacheEntryValue {
     pub output_archive: Option<Str>,
 }
 
+type TaskLocks = std::sync::Mutex<FxHashMap<Vec<u8>, Arc<Mutex<()>>>>;
+
 #[derive(Debug)]
 pub struct ExecutionCache {
     /// The database, opened by the first lookup or update (see [`Self::conn`]).
@@ -138,6 +140,8 @@ pub struct ExecutionCache {
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
     finish_order: Arc<FinishOrder>,
+    /// One lock per task, by its encoded key (see [`Self::lock_task`]).
+    task_locks: TaskLocks,
     fingerprint_reader: Arc<FingerprintReader>,
 }
 
@@ -548,6 +552,29 @@ impl ExecutionCache {
     ) -> Option<T> {
         run_off_thread(&self.finish_order, cancel_token, work, rayon::spawn_fifo).await
     }
+
+    /// Wait for the other copies of `task` in this run, and hold up those that
+    /// come later until the guard is dropped. Returns `None` if `cancel_token`
+    /// is cancelled first.
+    ///
+    /// One run has the same task several times when the scripts of several
+    /// packages call it, such as with `vp run lib#build`. Copies write the same
+    /// files, so one that ran or was restored next to another could store them
+    /// incomplete. One after another, the first one runs, and the others hit its
+    /// entries.
+    pub async fn lock_task(
+        &self,
+        task: &ExecutionCacheKey,
+        cancel_token: &CancellationToken,
+    ) -> anyhow::Result<Option<OwnedMutexGuard<()>>> {
+        let task = serialize_cache(task)?;
+        let lock = {
+            let locks = self.task_locks.lock();
+            let mut locks = locks.unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(locks.entry(task).or_default())
+        };
+        Ok(cancel_token.run_until_cancelled(lock.lock_owned()).await)
+    }
 }
 
 /// [`ExecutionCache::run_off_thread`], with `submit` starting the job that
@@ -738,6 +765,7 @@ impl ExecutionCache {
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
+            task_locks: TaskLocks::default(),
             fingerprint_reader: Arc::default(),
         })
     }

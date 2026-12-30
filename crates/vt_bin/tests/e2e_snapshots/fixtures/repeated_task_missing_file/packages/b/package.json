@@ -1,0 +1,6 @@
+{
+  "name": "b",
+  "scripts": {
+    "check": "vt run a-lib#check"
+  }
+}

@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 /// The tasks of a run that are being looked up in the cache or whose outputs are
 /// being restored. A run schedules its tasks on one thread, so they share this
@@ -61,6 +61,10 @@ pub struct Turn<'a> {
     /// stopped.
     permit: Cell<Option<OwnedSemaphorePermit>>,
     lookups: &'a Lookups,
+    /// Holds up the other copies of the task (see [`ExecutionCache::lock_task`]).
+    ///
+    /// [`ExecutionCache::lock_task`]: crate::session::cache::ExecutionCache::lock_task
+    copy_guard: Cell<Option<OwnedMutexGuard<()>>>,
 }
 
 impl<'a> Turn<'a> {
@@ -69,7 +73,11 @@ impl<'a> Turn<'a> {
         permit: OwnedSemaphorePermit,
         lookups: &'a Lookups,
     ) -> Self {
-        Self { semaphore, permit: Cell::new(Some(permit)), lookups }
+        Self { semaphore, permit: Cell::new(Some(permit)), lookups, copy_guard: Cell::new(None) }
+    }
+
+    pub fn hold_up_copies(&self, guard: OwnedMutexGuard<()>) {
+        self.copy_guard.set(Some(guard));
     }
 
     pub fn start_lookup(&self) -> Lookup<'a> {
@@ -83,10 +91,15 @@ impl<'a> Turn<'a> {
     /// the restore that follows, and those that are ready to run get their turn.
     /// Returns right away once the graph has stopped.
     pub async fn give_up(&self) {
+        // Copies that wait for this one have turns that this one may wait for.
+        let copies = self.copy_guard.take().map(|guard| Arc::clone(OwnedMutexGuard::mutex(&guard)));
         self.permit.take();
         self.lookups.wait_for_started().await;
         // The semaphore is fair, so this waits behind the tasks that are ready.
         self.permit.set(Arc::clone(&self.semaphore).acquire_owned().await.ok());
+        if let Some(copies) = copies {
+            self.copy_guard.set(Some(copies.lock_owned().await));
+        }
     }
 }
 
