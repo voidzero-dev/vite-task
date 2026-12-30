@@ -1,0 +1,83 @@
+# lint lists the package folder, which build makes `dist` in. Its cached result
+# is from when `dist` was there. It's checked at the same time as build's, or
+# before it, when `dist` isn't back yet.
+
+[[e2e]]
+name = "clean_checkout_hits"
+steps = [
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vt",
+    "run",
+    "lint",
+  ],
+  { argv = [
+    "vtt",
+    "rm",
+    "-r",
+    "dist",
+  ], comment = "as on a clean checkout with the cache kept" },
+  { argv = [
+    "vt",
+    "run",
+    "ci",
+  ], comment = "lint is checked again once `dist` is restored" },
+]
+
+[[e2e]]
+name = "clean_checkout_hits_one_task_at_a_time"
+steps = [
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vt",
+    "run",
+    "lint",
+  ],
+  [
+    "vtt",
+    "rm",
+    "-r",
+    "dist",
+  ],
+  [
+    "vt",
+    "run",
+    "--concurrency-limit",
+    "1",
+    "ci",
+  ],
+]
+
+[[e2e]]
+name = "clean_checkout_without_the_other_task_misses"
+steps = [
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vt",
+    "run",
+    "lint",
+  ],
+  [
+    "vtt",
+    "rm",
+    "-r",
+    "dist",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "lint",
+  ], comment = "nothing restores `dist`" },
+]

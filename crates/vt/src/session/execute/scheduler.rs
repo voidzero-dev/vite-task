@@ -16,7 +16,12 @@ use vt_plan::{
     execution_graph::ExecutionNodeIndex,
 };
 
-use super::{SpawnOutcome, cancel::CancelScope, execute_spawn};
+use super::{
+    SpawnOutcome,
+    cancel::CancelScope,
+    execute_spawn,
+    turn::{Lookups, Turn},
+};
 use crate::{
     Session,
     session::{
@@ -62,6 +67,7 @@ struct ExecutionContext<'a> {
     run_kind: RunKind,
     /// How many changed files a cache miss lists.
     file_check: FileCheck,
+    lookups: Lookups,
 }
 
 impl ExecutionContext<'_> {
@@ -171,7 +177,7 @@ impl ExecutionContext<'_> {
         let sem = semaphore.clone();
         async move {
             let start = Instant::now();
-            let failed = if let Ok(_permit) = sem.acquire_owned().await
+            let failed = if let Ok(permit) = Arc::clone(&sem).acquire_owned().await
                 && !scope.is_stopped()
             {
                 tracing::debug!(
@@ -179,7 +185,8 @@ impl ExecutionContext<'_> {
                     waited = ?start.elapsed(),
                     "acquired a concurrency permit"
                 );
-                self.execute_node(graph, path, node_ix, scope).await
+                let turn = Turn::new(sem, permit, &self.lookups);
+                self.execute_node(graph, path, node_ix, scope, &turn).await
             } else {
                 false
             };
@@ -193,13 +200,15 @@ impl ExecutionContext<'_> {
     /// A node may have multiple items (from `&&`-split commands). Items are executed
     /// in order; if any item fails, remaining items are skipped (preserving `&&`
     /// semantics). An `Expanded` item runs in a scope nested in `scope`, and
-    /// fails if any node in its graph fails.
+    /// fails if any node in its graph fails. An item can give up `turn` for a
+    /// while.
     async fn execute_node(
         &self,
         graph: &ExecutionGraph,
         path: &LeafPath,
         node_ix: ExecutionNodeIndex,
         scope: &CancelScope,
+        turn: &Turn<'_>,
     ) -> bool {
         let task_execution = &graph.graph[node_ix];
 
@@ -210,7 +219,8 @@ impl ExecutionContext<'_> {
             let item_path: Vec<_> = path.iter().copied().chain([(node_ix, item_index)]).collect();
             let failed = match &item.kind {
                 ExecutionItemKind::Leaf(leaf_kind) => {
-                    self.execute_leaf(&item_path, &item.execution_item_display, leaf_kind, scope)
+                    let display = &item.execution_item_display;
+                    self.execute_leaf(&item_path, display, leaf_kind, scope, turn)
                         .boxed_local()
                         .await
                 }
@@ -249,6 +259,7 @@ impl ExecutionContext<'_> {
         item_display: &ExecutionItemDisplay,
         leaf_kind: &LeafExecutionKind,
         scope: &CancelScope,
+        turn: &Turn<'_>,
     ) -> bool {
         let start = Instant::now();
         // Borrow the reporter briefly to create the leaf reporter, then drop
@@ -285,6 +296,7 @@ impl ExecutionContext<'_> {
                     self.file_check,
                     scope.spawn_kill_token(),
                     scope.stop_token(),
+                    Some(turn),
                 )
                 .await;
                 match outcome {
@@ -355,6 +367,7 @@ impl Session<'_> {
             program_name: self.program_name.as_str(),
             run_kind,
             file_check,
+            lookups: Lookups::default(),
         };
 
         // Execute the graph, fast-failing on a task failure at each level that

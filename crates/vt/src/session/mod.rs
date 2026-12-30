@@ -806,6 +806,7 @@ impl<'a> Session<'a> {
             FileCheck::First,
             scope.spawn_kill_token(),
             scope.stop_token(),
+            None,
         )
         .await;
         // Nothing interrupts the upload, if any. The plain reporter has no

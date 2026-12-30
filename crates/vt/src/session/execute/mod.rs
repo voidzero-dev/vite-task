@@ -14,6 +14,7 @@ mod scheduler;
 pub mod spawn;
 #[cfg(fspy)]
 pub mod tracked_accesses;
+pub mod turn;
 #[cfg(windows)]
 mod win_job;
 
@@ -37,9 +38,13 @@ use self::{
     glob::compute_globbed_inputs,
     pipe::{PipeSinks, StdOutput, pipe_stdio},
     spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
+    turn::Turn,
 };
 use super::{
-    cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
+    cache::{
+        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, Change, ExecutionCache, FileCheck,
+        InputChangeKind,
+    },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
         CacheUpdateOutcome, ExecutionError, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -395,6 +400,10 @@ impl SpawnReport {
 ///
 /// `file_check` says how many changed files a cache miss lists.
 ///
+/// If the task misses only because files or folders are missing, it gives up its
+/// `turn`, if it has one, since another task may be about to restore them, and
+/// is looked up again before it runs.
+///
 /// Cancelling `kill_token` kills the process. This function cancels it too
 /// when forwarding the process's output fails, so it must belong to this
 /// spawn alone. Cancelling `stop_token` stops cache lookups and prevents
@@ -421,6 +430,7 @@ pub async fn execute_spawn(
     file_check: FileCheck,
     kill_token: CancellationToken,
     stop_token: CancellationToken,
+    turn: Option<&Turn<'_>>,
 ) -> SpawnOutcome {
     let pipeline = run(
         leaf_reporter.as_mut(),
@@ -433,6 +443,7 @@ pub async fn execute_spawn(
         file_check,
         kill_token,
         stop_token,
+        turn,
     );
     let report = match pipeline.await {
         Ok(report) | Err(report) => report,
@@ -460,6 +471,7 @@ async fn run(
     file_check: FileCheck,
     kill_token: CancellationToken,
     stop_token: CancellationToken,
+    turn: Option<&Turn<'_>>,
 ) -> Result<SpawnReport, SpawnReport> {
     let cache_metadata = spawn_execution.cache_metadata.as_ref();
 
@@ -468,16 +480,29 @@ async fn run(
     //    error, `start()` is never called — there is no valid status to show.
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
-    let lookup = lookup_cache(
-        cache_metadata,
-        cache,
-        workspace_root,
-        cache_dir,
-        run_kind,
-        file_check,
-        &stop_token,
-    )
-    .await?;
+    let check_cache = || {
+        lookup_cache(
+            cache_metadata,
+            cache,
+            workspace_root,
+            cache_dir,
+            run_kind,
+            file_check,
+            &stop_token,
+        )
+    };
+    let start_lookup = || cache_metadata.and(turn).map(Turn::start_lookup);
+    let mut started_lookup = start_lookup();
+    let mut lookup = check_cache().await?;
+    if run_kind == RunKind::Real
+        && let Some(turn) = turn
+        && lookup.misses_only_missing_files()
+    {
+        drop(started_lookup);
+        turn.give_up().await;
+        started_lookup = start_lookup();
+        lookup = check_cache().await?;
+    }
     if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
     }
@@ -521,6 +546,8 @@ async fn run(
             (stdio_config, LiveSpawnCacheStatus::Disabled, BTreeMap::new())
         }
     };
+    // Nothing is restored after a miss.
+    drop(started_lookup);
     if run_kind == RunKind::Dry {
         return Ok(SpawnReport::Spawned {
             cache_status: spawn_cache_status,
@@ -634,6 +661,20 @@ enum CacheLookup<'a> {
     Miss { miss: CacheMiss, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
     /// Caching is disabled for this task (no cache metadata).
     Disabled,
+}
+
+impl CacheLookup<'_> {
+    /// Whether the task would hit if some files and folders weren't missing, as
+    /// far as the lookup checked: without `-v`, it stops at the first change.
+    fn misses_only_missing_files(&self) -> bool {
+        let Self::Miss { miss: CacheMiss::Changed(comparison), .. } = self else {
+            return false;
+        };
+        comparison
+            .changes
+            .iter()
+            .all(|change| matches!(change, Change::File { kind: InputChangeKind::Removed, .. }))
+    }
 }
 
 /// Phase 1: compute the globbed inputs and try to hit the cache. A remote hit
