@@ -5,7 +5,12 @@
 //! negative globs filter them out. The input path adds per-file content
 //! hashing on top; the output path only needs the paths.
 
-use std::{collections::BTreeMap, io, ops::ControlFlow};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    io,
+    ops::ControlFlow,
+    sync::Arc,
+};
 
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
@@ -14,7 +19,10 @@ use wax::{
     walk::{Entry as _, FileIterator as _},
 };
 
-use super::fingerprint_reader::{FingerprintReader, ReadError};
+use super::{
+    file_workers::{Start, try_filter_map_files},
+    fingerprint_reader::{FingerprintReader, ReadError},
+};
 
 /// Walk positive globs (rooted at `root`), filtering with negative globs, and
 /// call `for_each_file` with the absolute path and type of each file or symlink. Stripping
@@ -80,29 +88,35 @@ pub fn compute_globbed_inputs(
     positive_globs: &std::collections::BTreeSet<Str>,
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<BTreeMap<RelativePathBuf, u64>> {
-    let mut result = BTreeMap::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, file_type| {
+    // The files in the order they're found, and the place of each one there.
+    let mut files = Vec::<Arc<AbsolutePath>>::new();
+    let mut places = BTreeMap::new();
+    let walked = walk_glob_files(root, positive_globs, negative_globs, |absolute, file_type| {
         if !file_type.is_file() {
             return Ok(ControlFlow::Continue(()));
         }
         let Some(relative) = strip_root(root, &absolute)? else {
             return Ok(ControlFlow::Continue(())); // outside root
         };
-        let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(relative) else {
-            return Ok(ControlFlow::Continue(())); // already hashed via earlier pattern
-        };
-        match reader.hash_file(&absolute.into()) {
-            Ok(hash) => {
-                vacant.insert(hash);
-            }
-            Err(ReadError::Open(err)) if err.kind() == io::ErrorKind::NotFound => {
-                // File was deleted between walk and hash, skip it
-            }
-            Err(err) => return Err(err.into()),
+        // An earlier pattern can have found it too.
+        if let Entry::Vacant(vacant) = places.entry(relative) {
+            vacant.insert(files.len());
+            files.push(absolute.into());
         }
         Ok(ControlFlow::Continue(()))
+    });
+    let hashes = try_filter_map_files(&files, Start::Alone, |file| match reader.hash_file(file) {
+        Ok(hash) => Ok(Some(Some(hash))),
+        // File was deleted between walk and hash, skip it
+        Err(ReadError::Open(err)) if err.kind() == io::ErrorKind::NotFound => Ok(Some(None)),
+        Err(err) => Err(err),
     })?;
-    Ok(result)
+    // An error of the walk comes after those of the files found before it.
+    walked?;
+    Ok(places
+        .into_iter()
+        .filter_map(|(relative, place)| hashes[place].map(|hash| (relative, hash)))
+        .collect())
 }
 
 /// Collect file and symlink paths matching positive globs, filtered by negative globs.
@@ -411,6 +425,38 @@ mod tests {
             !result.contains_key(&RelativePathBuf::new("packages/shared/dist/output.js").unwrap()),
             "should exclude dist via packages/shared/dist/**"
         );
+    }
+
+    /// Enough files that several threads hash them.
+    #[test]
+    fn many_files_get_their_own_hashes() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = AbsolutePathBuf::new(temp_dir.path().to_path_buf()).unwrap();
+        let mut expected = BTreeMap::new();
+        for index in 0..2_000 {
+            let folder = vt_str::format!("src/{}", index % 7);
+            fs::create_dir_all(workspace.join(&folder)).unwrap();
+            for name in [vt_str::format!("{index}.ts"), vt_str::format!("{index}.test.ts")] {
+                let path = RelativePathBuf::new(vt_str::format!("{folder}/{name}")).unwrap();
+                let file: Arc<AbsolutePath> = workspace.join(&path).into();
+                fs::write(&*file, name.as_str()).unwrap();
+                if !name.ends_with(".test.ts") {
+                    expected.insert(path, FingerprintReader::default().hash_file(&file).unwrap());
+                }
+            }
+        }
+        // A folder that a pattern for files matches.
+        fs::create_dir_all(workspace.join("src/folder.ts")).unwrap();
+        // The patterns overlap, so files are found up to three times.
+        let positive: std::collections::BTreeSet<Str> =
+            ["src/**/*.ts".into(), "src/**".into(), "src/3/*".into()].into_iter().collect();
+        let negative: std::collections::BTreeSet<Str> =
+            std::iter::once("**/*.test.ts".into()).collect();
+
+        let result =
+            compute_globbed_inputs(&FingerprintReader::default(), &workspace, &positive, &negative)
+                .unwrap();
+        assert_eq!(result, expected);
     }
 
     fn symlink(target: &str, link: &AbsolutePath, directory: bool) {

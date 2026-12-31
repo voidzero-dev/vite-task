@@ -6,11 +6,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
+    ops::ControlFlow,
     sync::Arc,
     time::Instant,
 };
 
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use vt_casefold::EnvName;
@@ -21,7 +21,9 @@ use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite};
 
 use super::{
-    fingerprint_reader::FingerprintReader, ignored_paths::IgnoredDirEntries,
+    file_workers::{Start, filter_map_files, try_filter_map_files},
+    fingerprint_reader::FingerprintReader,
+    ignored_paths::IgnoredDirEntries,
     rebuildable::Rebuildable,
 };
 use crate::{
@@ -164,17 +166,19 @@ impl PostRunFingerprint {
         tracked_env_queries: BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>,
     ) -> anyhow::Result<Self> {
         let start = Instant::now();
-        // Rayon's threads don't run in this thread's span, so the per-input
+        // The other threads don't run in this thread's span, so the per-input
         // events name it as their parent, which keeps them under the task.
         let span = tracing::Span::current();
-        let inferred_inputs = inferred_path_reads
-            .par_iter()
-            .filter(|(path, _)| {
-                !globbed_inputs.contains_key(*path) && !rebuildable.is_rebuildable_folder(path)
-            })
-            .map(|(relative_path, path_read)| {
+        let path_reads: Vec<_> = inferred_path_reads.iter().collect();
+        let inferred_inputs: HashMap<_, _> =
+            try_filter_map_files(&path_reads, Start::Together, |&(relative_path, &path_read)| {
+                if globbed_inputs.contains_key(relative_path)
+                    || rebuildable.is_rebuildable_folder(relative_path)
+                {
+                    return Ok(None);
+                }
                 let full_path = Arc::<AbsolutePath>::from(base_dir.join(relative_path));
-                let mut fingerprint = reader.fingerprint_path(&full_path, *path_read)?;
+                let mut fingerprint = reader.fingerprint_path(&full_path, path_read)?;
                 tracing::trace!(
                     parent: &span,
                     path = relative_path.as_str(),
@@ -205,9 +209,11 @@ impl PostRunFingerprint {
                 }
                 let may_be_missing =
                     rebuildable.may_be_missing(relative_path, &fingerprint, base_dir);
-                Ok((relative_path.clone(), InferredInput { fingerprint, may_be_missing }))
-            })
-            .collect::<anyhow::Result<HashMap<_, _>>>()?;
+                let input = InferredInput { fingerprint, may_be_missing };
+                anyhow::Ok(Some((relative_path.clone(), input)))
+            })?
+            .into_iter()
+            .collect();
         tracing::debug!(
             reads = inferred_path_reads.len(),
             inputs = inferred_inputs.len(),
@@ -295,19 +301,22 @@ impl PostRunFingerprint {
                 })
                 .collect()
         };
-        let changes: Vec<_> = match file_check {
-            FileCheck::First => self
-                .inferred_inputs
-                .par_iter()
-                .find_map_any(|input| check_input(input, 1).pop())
-                .into_iter()
-                .collect(),
-            FileCheck::All | FileCheck::AllAndBaseline => self
-                .inferred_inputs
-                .par_iter()
-                .flat_map_iter(|input| check_input(input, usize::MAX))
-                .collect(),
+        let limit = match file_check {
+            FileCheck::First => 1,
+            FileCheck::All | FileCheck::AllAndBaseline => usize::MAX,
         };
+        let inputs: Vec<_> = self.inferred_inputs.iter().collect();
+        let changes: Vec<_> = filter_map_files(&inputs, Start::Together, |&input| {
+            let changes = check_input(input, limit);
+            if changes.len() < limit {
+                ControlFlow::Continue((!changes.is_empty()).then_some(changes))
+            } else {
+                ControlFlow::Break(changes)
+            }
+        })
+        .into_iter()
+        .flatten()
+        .collect();
         tracing::debug!(
             inputs = self.inferred_inputs.len(),
             valid = changes.is_empty(),
@@ -784,6 +793,70 @@ mod tests {
             validate(&written),
             Some(Change::File { kind: InputChangeKind::ContentModified, .. })
         ));
+    }
+
+    /// Enough inputs that several threads check them.
+    #[test]
+    fn changes_among_many_inputs_are_found() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let paths: Vec<_> = (0..2_000)
+            .map(|index| RelativePathBuf::new(vt_str::format!("{index}.txt")).unwrap())
+            .collect();
+        for path in &paths {
+            std::fs::write(workspace_root.join(path).as_path(), path.as_str()).unwrap();
+        }
+        let path_reads: HashMap<_, _> =
+            paths.iter().map(|path| (path.clone(), PathRead { read_dir_entries: false })).collect();
+        let globbed_inputs = BTreeMap::from([(paths[0].clone(), 0)]);
+        let fingerprint = PostRunFingerprint::create(
+            &FingerprintReader::default(),
+            &path_reads,
+            &Rebuildable::default(),
+            &PathGlobSet::default(),
+            &FxHashSet::default(),
+            &workspace_root,
+            None,
+            &globbed_inputs,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(fingerprint.inferred_inputs.len(), paths.len() - 1);
+        assert!(!fingerprint.inferred_inputs.contains_key(&paths[0]));
+        let changes = |file_check| {
+            let mut changes: Vec<_> = fingerprint
+                .input_changes(
+                    &FingerprintReader::default(),
+                    &workspace_root,
+                    &PathGlobSet::default(),
+                    None,
+                    file_check,
+                )
+                .into_iter()
+                .map(|change| match change.unwrap() {
+                    Change::File { kind, path } => (path, kind),
+                    change => panic!("expected a file change, got {change:?}"),
+                })
+                .collect();
+            changes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            changes
+        };
+        assert_eq!(changes(FileCheck::First), []);
+        assert_eq!(changes(FileCheck::All), []);
+
+        std::fs::write(workspace_root.join(&paths[1500]).as_path(), "changed").unwrap();
+        let edited = (paths[1500].clone(), InputChangeKind::ContentModified);
+        assert_eq!(changes(FileCheck::First), std::slice::from_ref(&edited));
+        assert_eq!(changes(FileCheck::All), std::slice::from_ref(&edited));
+
+        std::fs::remove_file(workspace_root.join(&paths[300]).as_path()).unwrap();
+        std::fs::remove_file(workspace_root.join(&paths[1700]).as_path()).unwrap();
+        let removed = |index: usize| (paths[index].clone(), InputChangeKind::Removed);
+        let all = [edited, removed(1700), removed(300)];
+        assert_eq!(changes(FileCheck::All), all);
+        let first = changes(FileCheck::First);
+        assert!(first.len() == 1 && all.contains(&first[0]), "{first:?}");
     }
 
     #[test]
