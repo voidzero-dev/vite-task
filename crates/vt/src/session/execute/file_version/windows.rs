@@ -43,6 +43,12 @@ pub(super) struct Version {
     changed: i64,
 }
 
+impl Version {
+    pub(super) fn is_rewritten_since(&self, earlier: &Self) -> bool {
+        Self { changed: earlier.changed, ..*self } != *earlier
+    }
+}
+
 pub(super) fn of_file(file: &File) -> Option<Version> {
     // SAFETY: each class is paired with the struct Windows fills for it.
     let (id, basic, standard) = unsafe {

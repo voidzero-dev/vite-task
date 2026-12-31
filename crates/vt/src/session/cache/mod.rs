@@ -13,9 +13,11 @@ use std::{
     future,
     io::Write,
     mem,
+    num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     sync::{Arc, OnceLock},
     task::{Context, Poll, Waker},
+    thread::available_parallelism,
     time::{Duration, Instant},
 };
 
@@ -25,7 +27,7 @@ use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension as _};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
@@ -127,6 +129,8 @@ pub struct CacheEntryValue {
     pub output_archive: Option<Str>,
 }
 
+type TaskLocks = std::sync::Mutex<FxHashMap<Vec<u8>, Arc<Mutex<()>>>>;
+
 #[derive(Debug)]
 pub struct ExecutionCache {
     /// The database, opened by the first lookup or update (see [`Self::conn`]).
@@ -138,6 +142,11 @@ pub struct ExecutionCache {
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
     finish_order: Arc<FinishOrder>,
+    /// One lock per task, by its encoded key (see [`Self::lock_task`]).
+    task_locks: TaskLocks,
+    /// How many updates can still start. Each keeps a CPU busy, and takes
+    /// memory to compress an archive.
+    updates: Arc<Semaphore>,
     fingerprint_reader: Arc<FingerprintReader>,
 }
 
@@ -540,6 +549,58 @@ impl ExecutionCache {
     ) -> Option<T> {
         run_off_thread(&self.finish_order, cancel_token, work, rayon::spawn_fifo).await
     }
+
+    /// Run `update`, which reads the files of a task that just ran, as
+    /// [`Self::run_off_thread`] does, but on one of tokio's blocking threads:
+    /// archiving outputs can take seconds, and would keep other tasks' lookups
+    /// off rayon's pool. At most one update per CPU runs at once.
+    ///
+    /// Returns `None` if `cancel_token` is cancelled before `update` starts.
+    /// Once started, it's waited for.
+    pub async fn run_update<T: Send + 'static>(
+        &self,
+        cancel_token: &CancellationToken,
+        update: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let slot = cancel_token
+            .run_until_cancelled(Arc::clone(&self.updates).acquire_owned())
+            .await
+            // Both can be ready at once.
+            .filter(|_| !cancel_token.is_cancelled())?;
+        run_off_thread(
+            &self.finish_order,
+            &CancellationToken::new(),
+            move || {
+                let _slot = slot;
+                update()
+            },
+            |job| drop(tokio::task::spawn_blocking(job)),
+        )
+        .await
+    }
+
+    /// Wait for the other copies of `task` in this run, and hold up those that
+    /// come later until the guard is dropped. Returns `None` if `cancel_token`
+    /// is cancelled first.
+    ///
+    /// One run has the same task several times when the scripts of several
+    /// packages call it, such as with `vp run lib#build`. Copies write the same
+    /// files, so one that ran or was restored next to another could store them
+    /// incomplete. One after another, the first one runs, and the others hit its
+    /// entries.
+    pub async fn lock_task(
+        &self,
+        task: &ExecutionCacheKey,
+        cancel_token: &CancellationToken,
+    ) -> anyhow::Result<Option<OwnedMutexGuard<()>>> {
+        let task = serialize_cache(task)?;
+        let lock = {
+            let locks = self.task_locks.lock();
+            let mut locks = locks.unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(locks.entry(task).or_default())
+        };
+        Ok(cancel_token.run_until_cancelled(lock.lock_owned()).await)
+    }
 }
 
 /// [`ExecutionCache::run_off_thread`], with `submit` starting the job that
@@ -722,6 +783,8 @@ impl ExecutionCache {
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
+            task_locks: TaskLocks::default(),
+            updates: Arc::new(Semaphore::new(available_parallelism().map_or(1, NonZeroUsize::get))),
             fingerprint_reader: Arc::default(),
         })
     }
@@ -1396,6 +1459,7 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    use futures_util::FutureExt as _;
     use rusqlite::Connection;
     use tempfile::TempDir;
     use vt_path::AbsolutePathBuf;
@@ -1443,6 +1507,63 @@ mod tests {
 
     fn open_raw(db: &AbsolutePath) -> Connection {
         Connection::open(db.as_path()).unwrap()
+    }
+
+    /// An update runs off the scheduler's thread, which gets on with other
+    /// tasks, and its panics reach the task that waits.
+    #[test]
+    fn updates_leave_the_scheduler_free() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (_tmp, dir) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&dir).unwrap();
+        let token = CancellationToken::new();
+        runtime.block_on(async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            // It would wait forever if it ran before `sender` is used.
+            let blocked = cache.run_update(&token, move || receiver.recv().unwrap());
+            let (output, ()) = tokio::join!(blocked, async { sender.send(1).unwrap() });
+            assert_eq!(output, Some(1));
+
+            let panicking = cache.run_update(&token, || panic!("the update failed"));
+            let panic = AssertUnwindSafe(panicking).catch_unwind().await.unwrap_err();
+            assert_eq!(panic.downcast_ref(), Some(&"the update failed"));
+        });
+    }
+
+    /// Only as many updates as there are CPUs run at once, each one that has
+    /// started is waited for, and none starts once the run has stopped.
+    #[tokio::test]
+    async fn updates_are_bounded_and_finish_once_started() {
+        let (_tmp, dir) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&dir).unwrap();
+        let token = CancellationToken::new();
+        let limit = cache.updates.available_permits();
+        assert_eq!(limit, available_parallelism().unwrap().get());
+
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        let mut updates: Vec<_> = (0..=limit)
+            .map(|_| {
+                let receiver = Arc::clone(&receiver);
+                Box::pin(cache.run_update(&token, move || receiver.lock().unwrap().recv().is_err()))
+            })
+            .collect();
+        for update in &mut updates {
+            assert!(futures_util::poll!(update).is_pending());
+        }
+        assert_eq!(cache.updates.available_permits(), 0);
+        token.cancel();
+        assert_eq!(updates.pop().unwrap().await, None);
+        for update in &mut updates {
+            assert!(futures_util::poll!(update).is_pending());
+        }
+        drop(sender);
+        // Results arrive in the order in which the updates finish, whichever
+        // that is, so wait for all of them together.
+        let finished = futures_util::future::join_all(updates).await;
+        assert!(finished.iter().all(|update| *update == Some(true)));
+        assert_eq!(cache.updates.available_permits(), limit);
+        assert_eq!(cache.run_update(&token, || ()).await, None);
     }
 
     /// Loading the cache creates only its folder. The first use opens the

@@ -25,6 +25,21 @@ steps = [
   ], comment = "Other tasks run while read's local entry is checked, and then it misses because input.txt changed.", redact = { '\n\n+' = "\n" } },
 ]
 
+# input.txt is an output of write, and its reads are held once write has exited,
+# so archiving it waits. release-after-write joins write's barrier, so write
+# exits while it still has commands to run, and the last one releases the reads.
+# If the scheduler's thread archived the outputs, it would wait there before it
+# got to those commands, and the step would time out.
+[[e2e]]
+name = "storing_result_doesnt_block_other_tasks"
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "test-store",
+  ], comment = "Other tasks run while write's output is archived.", redact = { '\n\n+' = "\n" } },
+]
+
 [[e2e]]
 name = "checking_remote_cache_entry_doesnt_block_other_tasks"
 cfg = 'not(target_env = "musl")'

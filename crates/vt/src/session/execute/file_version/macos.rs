@@ -11,8 +11,8 @@ use nix::{
     NixPath as _,
     libc::{
         ATTR_BIT_MAP_COUNT, ATTR_CMN_CHGTIME, ATTR_CMN_DEVID, ATTR_CMN_FILEID, ATTR_CMN_GEN_COUNT,
-        ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS, FSOPT_ATTR_CMN_EXTENDED, attribute_set_t,
-        attrlist, dev_t, fgetattrlist, getattrlist, timespec,
+        ATTR_CMN_MODTIME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS, FSOPT_ATTR_CMN_EXTENDED,
+        attribute_set_t, attrlist, dev_t, fgetattrlist, getattrlist, timespec,
     },
 };
 use vt_path::AbsolutePath;
@@ -27,14 +27,29 @@ pub(super) enum Version {
         file_id: u64,
         /// The number of times the content was modified.
         generation: u32,
-        /// When the content or the metadata last changed, in seconds and
-        /// nanoseconds. `write` updates the count before the content, but this
-        /// after it, so a write that a read overlaps shows here.
+        /// When the content was last written, in seconds and nanoseconds. `write`
+        /// updates the count before the content, but this after it, so a write
+        /// that a read overlaps shows here.
+        modified: (i64, i64),
+        /// When the content or the metadata last changed.
         changed: (i64, i64),
     },
     /// Other file systems, such as `ExFAT`, don't keep counts, so they have the
     /// gaps that [`unix::Version`] lists.
     Times(unix::Version),
+}
+
+impl Version {
+    pub(super) fn is_rewritten_since(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (
+                &Self::Generation { device, file_id, generation, modified, changed: _ },
+                &Self::Generation { changed, .. },
+            ) => Self::Generation { device, file_id, generation, modified, changed } != *earlier,
+            (Self::Times(version), Self::Times(earlier)) => version.is_rewritten_since(earlier),
+            _ => true,
+        }
+    }
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {
@@ -68,6 +83,7 @@ struct Attributes {
     returned: attribute_set_t,
     device: dev_t,
     object_type: u32,
+    modified: timespec,
     changed: timespec,
     generation: u32,
     file_id: u64,
@@ -77,6 +93,7 @@ impl Attributes {
     const REQUESTED: u32 = ATTR_CMN_RETURNED_ATTRS
         | ATTR_CMN_DEVID
         | ATTR_CMN_OBJTYPE
+        | ATTR_CMN_MODTIME
         | ATTR_CMN_CHGTIME
         | ATTR_CMN_GEN_COUNT
         | ATTR_CMN_FILEID;
@@ -120,6 +137,7 @@ impl Attributes {
             device: self.device,
             file_id: self.file_id,
             generation: self.generation,
+            modified: (self.modified.tv_sec, self.modified.tv_nsec),
             changed: (self.changed.tv_sec, self.changed.tv_nsec),
         })
     }

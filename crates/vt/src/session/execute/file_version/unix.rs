@@ -35,6 +35,12 @@ pub(super) struct Version {
     changed: (i64, i64),
 }
 
+impl Version {
+    pub(super) fn is_rewritten_since(&self, earlier: &Self) -> bool {
+        Self { changed: earlier.changed, ..*self } != *earlier
+    }
+}
+
 pub(super) fn of_file(file: &File) -> Option<Version> {
     from_metadata(&file.metadata().ok()?)
 }

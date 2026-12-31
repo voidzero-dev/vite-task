@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use vt_path::RelativePathBuf;
 use vt_server::Error as IpcServerError;
 use vt_str::Str;
 
@@ -109,6 +110,9 @@ pub enum CacheNotUpdatedReason {
     /// A runner-aware tool explicitly requested that this run not be cached
     /// (e.g. vite dev-server, a watch task).
     ToolRequested,
+    /// An output changed while it was archived, so the archive may have an
+    /// incomplete file, or one that isn't from this run.
+    OutputChanged(RelativePathBuf),
     /// A tracked process could not record everything it did. For example,
     /// the channel it reports file accesses through had no room left, or
     /// the seccomp filter could not be installed and an exec continued

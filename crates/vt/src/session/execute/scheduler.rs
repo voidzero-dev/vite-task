@@ -40,7 +40,9 @@ const HIDE_PENDING_UPLOADS_ENV: &str = "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS";
 /// Since all futures run on a single thread (no `tokio::spawn`), `RefCell`
 /// is sufficient for interior mutability. That thread also runs any blocking
 /// work done inside them, so a cache lookup hashes inputs and checks entries
-/// on rayon's pool instead (see [`ExecutionCache::run_off_thread`]).
+/// on rayon's pool instead (see [`ExecutionCache::run_off_thread`]), and a
+/// task's cache entry is created on one of tokio's blocking threads (see
+/// [`ExecutionCache::run_update`]).
 ///
 /// Cache fields are passed through to [`execute_spawn`] for cache-aware execution.
 struct ExecutionContext<'a> {
@@ -202,6 +204,29 @@ impl ExecutionContext<'_> {
         scope: &CancelScope,
     ) -> bool {
         let task_execution = &graph.graph[node_ix];
+
+        // Copies of a cached task run one after another. This can't deadlock: the
+        // copy that others wait for has its own slot, and waits itself only for
+        // tasks nested in it, which never have the task nested in them.
+        // The key of its last cached command has the arguments of the task.
+        let cached = task_execution.items.iter().rev().find_map(|item| match &item.kind {
+            ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn)) => {
+                spawn.cache_metadata.as_ref()
+            }
+            _ => None,
+        });
+        let _copy_guard = match cached {
+            Some(cached) if self.run_kind == RunKind::Real => {
+                let task = &cached.execution_cache_key;
+                match self.cache.lock_task(task, &scope.stop_token()).await {
+                    Ok(Some(guard)) => Some(guard),
+                    Ok(None) => return false,
+                    // The key can't be encoded, which fails the task's lookup.
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
 
         for (item_index, item) in task_execution.items.iter().enumerate() {
             if scope.is_stopped() {

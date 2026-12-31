@@ -3,10 +3,12 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
+use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 use rustc_hash::FxHashSet;
 use tokio_util::sync::CancellationToken;
 use vt_glob::path::PathGlobSet;
@@ -19,9 +21,12 @@ use vt_str::Str;
 use super::spawn::TrackedAccesses;
 use super::{
     CacheState,
+    file_version::FileVersion,
     fingerprint::{PathRead, PostRunFingerprint, TrackedEnvQuery},
+    fingerprint_reader::FingerprintReader,
     glob,
     ignored_paths::relative_cache_root,
+    pipe::StdOutput,
     rebuildable::Rebuildable,
 };
 use crate::{
@@ -59,7 +64,11 @@ type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHas
 /// this function never reports by itself. The guard clauses run in priority
 /// order — each names the reason the run is *not* cached, and only a run that
 /// passes them all is stored. A run cancelled by Ctrl-C or fast-fail
-/// (`stop_token`) isn't cached.
+/// (`stop_token`) isn't cached, unless storing it has already begun.
+///
+/// The caller waits for this before it starts the task's dependents, which
+/// could change the files. The work on them runs off the scheduler's thread
+/// (see [`create_entry`]).
 #[cfg_attr(
     fspy,
     expect(
@@ -72,33 +81,80 @@ pub(super) async fn update_cache(
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
     state: CacheState<'_>,
-    #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
-    reports: Option<&Reports>,
+    #[cfg(fspy)] path_accesses: Option<TrackedAccesses>,
+    reports: Reports,
     duration: Duration,
     stop_token: &CancellationToken,
 ) -> CacheUpdateOutcome {
     let CacheState { metadata, globbed_inputs, std_outputs, tracking } = state;
-    let fspy = tracking.fspy.as_ref();
+    let fspy = tracking.fspy;
 
-    if let Some(reports) = reports
-        && reports.cache_disabled
-    {
+    if reports.cache_disabled {
         // A runner-aware tool short-circuited caching via `disableCache()`
         // (e.g. a dev server with no deterministic output).
         return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::ToolRequested);
     }
 
+    let entry = {
+        let (metadata, reader) = (Arc::clone(metadata), Arc::clone(cache.fingerprint_reader()));
+        let (root, dir) = (Arc::clone(workspace_root), cache_dir.to_absolute_path_buf());
+        cache.run_update(stop_token, move || {
+            create_entry(
+                &reader,
+                &root,
+                &dir,
+                &metadata,
+                fspy.as_ref(),
+                globbed_inputs,
+                std_outputs,
+                #[cfg(fspy)]
+                path_accesses.as_ref(),
+                &reports,
+                duration,
+            )
+        })
+    };
+    let new_cache_value = match entry.await {
+        Some(Ok(value)) => value,
+        Some(Err(outcome)) => return outcome,
+        // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
+        None => return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled),
+    };
+    match cache.update(metadata, new_cache_value, cache_dir).await {
+        Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error },
+        Err(err) => CacheUpdateOutcome::Failed(ExecutionError::Cache {
+            kind: CacheErrorKind::Update,
+            source: err,
+        }),
+    }
+}
+
+/// The part of [`update_cache`] that works on the files of the task: create
+/// its cache entry, and archive its outputs in `cache_dir`. It can read a lot,
+/// so it doesn't run on the scheduler's thread, where it would hold up every
+/// other task. Returns the update's outcome if the run can't be cached.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the run's full context is genuinely needed to create the cache entry"
+)]
+fn create_entry(
+    reader: &FingerprintReader,
+    workspace_root: &AbsolutePath,
+    cache_dir: &AbsolutePath,
+    metadata: &CacheMetadata,
+    fspy: Option<&super::FspyTracking>,
+    globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+    std_outputs: Vec<StdOutput>,
+    #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
+    reports: &Reports,
+    duration: Duration,
+) -> Result<CacheEntryValue, CacheUpdateOutcome> {
     // Tool-reported paths to exclude from auto input tracking. Absolute paths
     // are normalized to workspace-relative; anything outside is dropped.
     let ignored_input_rels: FxHashSet<RelativePathBuf> =
-        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_inputs, workspace_root));
+        normalize_ignored_paths(&reports.ignored_inputs, workspace_root);
     let ignored_output_rels: FxHashSet<RelativePathBuf> =
-        reports.map_or_default(|r| normalize_ignored_paths(&r.ignored_outputs, workspace_root));
-
-    if stop_token.is_cancelled() {
-        // Cancelled (Ctrl-C or sibling failure) — result is untrustworthy.
-        return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::Cancelled);
-    }
+        normalize_ignored_paths(&reports.ignored_outputs, workspace_root);
 
     // The accesses, or `None` when the task was not tracked at all. An
     // `Err` means tracking could not record everything it did, so what
@@ -108,12 +164,12 @@ pub(super) async fn update_cache(
     let path_accesses = match path_accesses {
         Some(TrackedAccesses::Recorded(accesses)) => Some(accesses),
         Some(TrackedAccesses::Incomplete(reason)) => {
-            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
+            return Err(CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::TrackingIncomplete(
                 reason.clone(),
-            ));
+            )));
         }
         Some(TrackedAccesses::NestedTracking) => {
-            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking);
+            return Err(CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking));
         }
         None => None,
     };
@@ -136,16 +192,28 @@ pub(super) async fn update_cache(
         // Task requested fspy auto-inference but this binary was built without
         // `cfg(fspy)`. Task ran, but we can't compute a valid cache entry
         // without tracked path accesses.
-        return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::FspyUnsupported);
+        return Err(CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::FspyUnsupported));
     }
 
     // Collect tool-reported tracked envs for the post-run fingerprint. Env
     // names that the user already declared are skipped because their values
     // are already part of the spawn fingerprint.
-    let (tracked_envs, tracked_env_queries) = match collect_tracked_reports(reports, metadata) {
+    let (tracked_envs, tracked_env_queries) = match collect_tracked_reports(Some(reports), metadata)
+    {
         Ok(tracked_reports) => tracked_reports,
-        Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
+        Err(err) => {
+            return Err(CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)));
+        }
     };
+
+    let update_failed = |source| {
+        CacheUpdateOutcome::Failed(ExecutionError::Cache { kind: CacheErrorKind::Update, source })
+    };
+    let outputs =
+        Outputs::collect(metadata, fspy_outcome.as_ref(), workspace_root).map_err(update_failed)?;
+    // Another task can change the outputs from here on. It includes the
+    // fingerprint, since a task can read files that it writes.
+    let versions = outputs.versions(workspace_root);
 
     // Paths already in globbed_inputs are skipped: they are hashed before
     // the run, so one that the task rewrote makes the next run miss instead
@@ -157,7 +225,7 @@ pub(super) async fn update_cache(
     // Listings leave out the entries input exclusions match, as reads do.
     let input_negative_globs = fspy.map_or(&no_globs, |fspy| &fspy.input_negative_globs);
     let post_run_fingerprint = match PostRunFingerprint::create(
-        cache.fingerprint_reader(),
+        reader,
         path_reads,
         rebuildable,
         input_negative_globs,
@@ -169,38 +237,29 @@ pub(super) async fn update_cache(
         tracked_env_queries,
     ) {
         Ok(fingerprint) => fingerprint,
-        Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
-    };
-
-    let output_archive = match collect_and_archive_outputs(
-        metadata,
-        fspy_outcome.as_ref(),
-        workspace_root,
-        cache_dir,
-    ) {
-        Ok(archive) => archive,
         Err(err) => {
-            return CacheUpdateOutcome::Failed(ExecutionError::Cache {
-                kind: CacheErrorKind::Update,
-                source: err,
-            });
+            return Err(CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)));
         }
     };
 
-    let new_cache_value = CacheEntryValue {
+    let output_archive = outputs.archive(workspace_root, cache_dir).map_err(update_failed)?;
+    if let Some(path) = outputs.changed_since(&versions, workspace_root) {
+        if let Some(name) = output_archive {
+            // Best-effort: nothing refers to it.
+            let _ = std::fs::remove_file(cache_dir.join(name.as_str()).as_path());
+        }
+        return Err(CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::OutputChanged(
+            path.clone(),
+        )));
+    }
+
+    Ok(CacheEntryValue {
         post_run_fingerprint,
         std_outputs: std_outputs.into(),
         duration,
         globbed_inputs,
         output_archive,
-    };
-    match cache.update(metadata, new_cache_value, cache_dir).await {
-        Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error },
-        Err(err) => CacheUpdateOutcome::Failed(ExecutionError::Cache {
-            kind: CacheErrorKind::Update,
-            source: err,
-        }),
-    }
+    })
 }
 
 /// Summarize the run's fspy observations. `Some` iff tracking was both
@@ -225,7 +284,7 @@ pub(super) async fn update_cache(
 fn observe_fspy(
     #[cfg(fspy)] path_accesses: Option<&fspy::PathAccessIterable>,
     metadata: &CacheMetadata,
-    fspy: Option<&super::FspyTracking<'_>>,
+    fspy: Option<&super::FspyTracking>,
     ignored_input_rels: &FxHashSet<RelativePathBuf>,
     ignored_output_rels: &FxHashSet<RelativePathBuf>,
     workspace_root: &AbsolutePath,
@@ -405,74 +464,161 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
     Ok(tracked_env_queries)
 }
 
-/// Collect output files and create a tar.zst archive in the cache directory.
+/// What tells whether an output was written, replaced or removed.
+#[derive(Debug, PartialEq, Eq)]
+enum OutputVersion {
+    Missing,
+    /// Where a symlink leads, since the archive stores the link and not the file
+    /// behind it.
+    Link(OsString),
+    File(FileVersion),
+    /// The size and the modification time of a file, if its file system or a
+    /// program that maps it keeps [`FileVersion`] from telling. Then a change
+    /// that keeps both goes unnoticed.
+    Times(u64, Option<SystemTime>),
+    /// Only whether there is one matters, since the archive doesn't record what
+    /// is in it.
+    Folder,
+}
+
+impl OutputVersion {
+    fn of_file(path: &AbsolutePath) -> Self {
+        let Ok(metadata) = std::fs::symlink_metadata(path.as_path()) else {
+            return Self::Missing;
+        };
+        if metadata.is_symlink() {
+            return std::fs::read_link(path.as_path())
+                .map_or(Self::Missing, |target| Self::Link(target.into_os_string()));
+        }
+        FileVersion::of_path(path)
+            .map_or_else(|| Self::Times(metadata.len(), metadata.modified().ok()), Self::File)
+    }
+
+    fn is_rewritten_since(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (Self::File(version), Self::File(earlier)) => version.is_rewritten_since(earlier),
+            _ => self != earlier,
+        }
+    }
+
+    fn of_folder(path: &AbsolutePath) -> Self {
+        let metadata = std::fs::symlink_metadata(path.as_path());
+        if metadata.is_ok_and(|metadata| metadata.is_dir()) { Self::Folder } else { Self::Missing }
+    }
+}
+
+/// The outputs of a task that just ran, sorted.
 ///
 /// Output files are determined by:
 /// - fspy-tracked writes (already empty when `output_config.includes_auto` is false)
 /// - Positive output globs (always, if configured)
 /// - Negative output globs and tool-reported `ignoreOutput` paths filter
-///   fspy-tracked writes before this function receives them
+///   fspy-tracked writes before [`Self::collect`] receives them
 ///
 /// The empty folders the task made are archived as folders, filtered the
 /// same way: all of them when `output_config.includes_auto`, otherwise those
 /// a positive output glob matches, since the glob walk yields files only.
-///
-/// Returns `Some(archive_filename)` if files or folders were archived, `None`
-/// if there are no outputs.
-fn collect_and_archive_outputs(
-    cache_metadata: &CacheMetadata,
-    tracking: Option<&TrackingOutcome>,
-    workspace_root: &AbsolutePath,
-    cache_dir: &AbsolutePath,
-) -> anyhow::Result<Option<Str>> {
-    let output_config = &cache_metadata.output_config;
+struct Outputs {
+    files: Vec<RelativePathBuf>,
+    folders: Vec<RelativePathBuf>,
+}
 
-    let mut output_files: FxHashSet<RelativePathBuf> = FxHashSet::default();
-    let mut output_folders: Vec<RelativePathBuf> = Vec::new();
+impl Outputs {
+    fn collect(
+        cache_metadata: &CacheMetadata,
+        tracking: Option<&TrackingOutcome>,
+        workspace_root: &AbsolutePath,
+    ) -> anyhow::Result<Self> {
+        let output_config = &cache_metadata.output_config;
 
-    if let Some(t) = tracking {
-        output_files.extend(t.path_writes.iter().cloned());
-        if output_config.includes_auto {
-            output_folders.extend(t.empty_folders.iter().cloned());
-        } else if !output_config.positive_globs.is_empty() && !t.empty_folders.is_empty() {
-            let positive_globs = PathGlobSet::new(&output_config.positive_globs)?;
-            output_folders.extend(
-                t.empty_folders.iter().filter(|dir| positive_globs.is_match(dir.as_str())).cloned(),
-            );
+        let mut output_files: FxHashSet<RelativePathBuf> = FxHashSet::default();
+        let mut output_folders: Vec<RelativePathBuf> = Vec::new();
+
+        if let Some(t) = tracking {
+            output_files.extend(t.path_writes.iter().cloned());
+            if output_config.includes_auto {
+                output_folders.extend(t.empty_folders.iter().cloned());
+            } else if !output_config.positive_globs.is_empty() && !t.empty_folders.is_empty() {
+                let positive_globs = PathGlobSet::new(&output_config.positive_globs)?;
+                output_folders.extend(
+                    t.empty_folders
+                        .iter()
+                        .filter(|dir| positive_globs.is_match(dir.as_str()))
+                        .cloned(),
+                );
+            }
         }
+
+        if !output_config.positive_globs.is_empty() {
+            let glob_paths = glob::collect_glob_paths(
+                workspace_root,
+                &output_config.positive_globs,
+                &output_config.negative_globs,
+            )?;
+            output_files.extend(glob_paths);
+        }
+
+        let mut files: Vec<RelativePathBuf> = output_files.into_iter().collect();
+        files.sort();
+        output_folders.sort();
+        Ok(Self { files, folders: output_folders })
     }
 
-    if !output_config.positive_globs.is_empty() {
-        let glob_paths = glob::collect_glob_paths(
-            workspace_root,
-            &output_config.positive_globs,
-            &output_config.negative_globs,
-        )?;
-        output_files.extend(glob_paths);
+    /// The version of each file, then of each folder.
+    fn versions(&self, workspace_root: &AbsolutePath) -> Vec<OutputVersion> {
+        let mut versions: Vec<_> = self
+            .files
+            .par_iter()
+            .map(|path| OutputVersion::of_file(&workspace_root.join(path)))
+            .collect();
+        versions.extend(
+            self.folders.iter().map(|path| OutputVersion::of_folder(&workspace_root.join(path))),
+        );
+        versions
     }
 
-    if output_files.is_empty() && output_folders.is_empty() {
-        return Ok(None);
+    /// The first output that was rewritten since `versions` were looked up. Tools
+    /// often change only the metadata of a fresh output: pnpm makes the files of
+    /// `bin` executable, for example, or links them. That mustn't keep the task
+    /// from being cached.
+    fn changed_since(
+        &self,
+        versions: &[OutputVersion],
+        workspace_root: &AbsolutePath,
+    ) -> Option<&RelativePathBuf> {
+        let now = self.versions(workspace_root);
+        let outputs = self.files.iter().chain(&self.folders);
+        outputs
+            .zip(versions.iter().zip(&now))
+            .find(|(_, (before, now))| now.is_rewritten_since(before))
+            .map(|(path, _)| path)
     }
 
-    let mut sorted_files: Vec<RelativePathBuf> = output_files.into_iter().collect();
-    sorted_files.sort();
-    output_folders.sort();
+    /// Create a tar.zst archive in the cache directory. Returns its file name,
+    /// or `None` if there are no outputs.
+    fn archive(
+        &self,
+        workspace_root: &AbsolutePath,
+        cache_dir: &AbsolutePath,
+    ) -> anyhow::Result<Option<Str>> {
+        let Self { files, folders } = self;
+        if files.is_empty() && folders.is_empty() {
+            return Ok(None);
+        }
+        let archive_name: Str = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
+        let archive_path = cache_dir.join(archive_name.as_str());
 
-    let archive_name: Str = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
-    let archive_path = cache_dir.join(archive_name.as_str());
-
-    let start = Instant::now();
-    archive::create_output_archive(workspace_root, &sorted_files, &output_folders, &archive_path)?;
-    tracing::debug!(
-        files = sorted_files.len(),
-        folders = output_folders.len(),
-        bytes = archive::file_size(&archive_path),
-        elapsed = ?start.elapsed(),
-        "archived the outputs"
-    );
-
-    Ok(Some(archive_name))
+        let start = Instant::now();
+        archive::create_output_archive(workspace_root, files, folders, &archive_path)?;
+        tracing::debug!(
+            files = files.len(),
+            folders = folders.len(),
+            bytes = archive::file_size(&archive_path),
+            elapsed = ?start.elapsed(),
+            "archived the outputs"
+        );
+        Ok(Some(archive_name))
+    }
 }
 
 #[cfg(test)]
@@ -482,7 +628,114 @@ mod tests {
     use rustc_hash::FxHashSet;
     use vt_path::{AbsolutePath, RelativePathBuf};
 
-    use super::normalize_ignored_paths;
+    use super::{OutputVersion, Outputs, normalize_ignored_paths};
+
+    /// An empty output folder that is gone, or isn't a folder anymore, is
+    /// noticed. Files in it are outputs of their own.
+    #[test]
+    fn output_folders_that_go_missing_are_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsolutePath::new(tmp.path()).unwrap();
+        let folder = RelativePathBuf::new("empty").unwrap();
+        let full_path = root.join(&folder);
+        std::fs::create_dir(&full_path).unwrap();
+        let outputs = Outputs { files: Vec::new(), folders: vec![folder.clone()] };
+        let versions = outputs.versions(root);
+        std::fs::write(full_path.join("other"), "").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), None);
+        std::fs::remove_dir_all(&full_path).unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&folder));
+        std::fs::write(&full_path, "").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&folder));
+    }
+
+    /// A file whose [`super::FileVersion`] is unknown isn't taken for a missing
+    /// one, and still shows most changes.
+    #[test]
+    fn times_tell_files_without_a_version_apart() {
+        let times = |size, seconds| {
+            OutputVersion::Times(
+                size,
+                Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            )
+        };
+        assert_eq!(times(1, 1), times(1, 1));
+        for other in [times(2, 1), times(1, 2), OutputVersion::Missing] {
+            assert_ne!(times(1, 1), other);
+        }
+    }
+
+    /// An output that another program truncates, replaces or removes while it's
+    /// archived is noticed, even if its size ends up the same.
+    #[test]
+    fn outputs_that_change_while_archived_are_noticed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = AbsolutePath::new(tmp.path()).unwrap();
+        let path = |name: &str| RelativePathBuf::new(name).unwrap();
+        let outputs =
+            Outputs { files: vec![path("a"), path("b"), path("missing")], folders: Vec::new() };
+        std::fs::write(root.join("a"), "one").unwrap();
+        let rewrite = |name: &str| {
+            std::fs::write(root.join("new"), "two").unwrap();
+            std::fs::rename(root.join("new"), root.join(name)).unwrap();
+        };
+        rewrite("b");
+
+        let versions = outputs.versions(root);
+        assert_eq!(outputs.changed_since(&versions, root), None);
+        // Reading doesn't count.
+        assert_eq!(std::fs::read(root.join("b")).unwrap(), b"two");
+        assert_eq!(outputs.changed_since(&versions, root), None);
+        // Nor does another link to the file, as package managers make.
+        std::fs::hard_link(root.join("a"), root.join("link")).unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), None);
+
+        rewrite("b");
+        assert_eq!(outputs.changed_since(&versions, root), Some(&path("b")));
+        let versions = outputs.versions(root);
+        std::fs::write(root.join("a"), "").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&path("a")));
+        let versions = outputs.versions(root);
+        std::fs::remove_file(root.join("a")).unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&path("a")));
+        let versions = outputs.versions(root);
+        std::fs::write(root.join("missing"), "").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&path("missing")));
+    }
+
+    /// The archive stores the link, so replacing it with the file behind it is a
+    /// change, and writing to that file isn't.
+    #[test]
+    fn output_links_are_told_apart_from_their_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsolutePath::new(tmp.path()).unwrap();
+        let link = RelativePathBuf::new("link").unwrap();
+        let link_to = |target: &str| {
+            let _ = std::fs::remove_file(root.join(&link));
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, root.join(&link)).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(target, root.join(&link)).unwrap();
+        };
+        std::fs::write(root.join("target"), "one").unwrap();
+        std::fs::hard_link(root.join("target"), root.join("same")).unwrap();
+        link_to("target");
+        let outputs = Outputs { files: vec![link.clone()], folders: Vec::new() };
+
+        let versions = outputs.versions(root);
+        std::fs::write(root.join("target"), "longer").unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), None);
+        link_to("same");
+        assert_eq!(outputs.changed_since(&versions, root), Some(&link));
+
+        let versions = outputs.versions(root);
+        std::fs::remove_file(root.join(&link)).unwrap();
+        std::fs::hard_link(root.join("target"), root.join(&link)).unwrap();
+        assert_eq!(outputs.changed_since(&versions, root), Some(&link));
+        let versions = outputs.versions(root);
+        link_to("target");
+        assert_eq!(outputs.changed_since(&versions, root), Some(&link));
+    }
 
     #[test]
     fn normalize_ignored_paths_cleans_relative_components() {
