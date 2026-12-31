@@ -268,7 +268,7 @@ struct ClientKey {
 }
 
 /// Per-endpoint client and session resilience state (upload concurrency cap,
-/// `429` cooldown gates, and read/store outage circuit breakers).
+/// `429` cooldown gates, and fetch/download/store outage circuit breakers).
 #[derive(Debug)]
 struct RemoteEndpoint {
     client: Client,
@@ -279,10 +279,16 @@ struct RemoteEndpoint {
     read_rate_limit: RateLimit,
     /// Shared cooldown for `429 Too Many Requests` on store operations.
     store_rate_limit: RateLimit,
-    /// Circuit breaker that short-circuits read requests (fetch and download)
-    /// during sustained outages. Kept separate from stores so store failures
-    /// do not block the task-critical read path.
-    read_outage: OutageBreaker,
+    /// Circuit breaker that short-circuits fetches during sustained outages.
+    /// Kept separate from stores so store failures do not block the
+    /// task-critical read path.
+    fetch_outage: OutageBreaker,
+    /// Circuit breaker that short-circuits downloads during sustained outages.
+    /// Kept separate from fetches because each download follows a successful
+    /// fetch, which would reset consecutive download failures. Fetches go on
+    /// while it's open: an entry without an archive is still a hit, and a
+    /// download needs the blob ID from a fetch to probe for recovery.
+    download_outage: OutageBreaker,
     /// Circuit breaker that short-circuits store requests during sustained
     /// outages. Kept separate from reads so successful reads cannot reset
     /// consecutive store failures.
@@ -304,7 +310,9 @@ impl RemoteEndpoint {
             store_permits: Semaphore::new(MAX_CONCURRENT_STORES),
             read_rate_limit: RateLimit::default(),
             store_rate_limit: RateLimit::default(),
-            read_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
+            fetch_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
+            download_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown)
+                .with_min_cooldown(retry.min_download_cooldown),
             store_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
             retry,
         })
@@ -320,7 +328,7 @@ impl RemoteEndpoint {
             "fetch",
             self.retry.read,
             &self.read_rate_limit,
-            &self.read_outage,
+            &self.fetch_outage,
             cancel_token,
             || async {
                 cancel_token
@@ -346,7 +354,7 @@ impl RemoteEndpoint {
             "download",
             self.retry.read,
             &self.read_rate_limit,
-            &self.read_outage,
+            &self.download_outage,
             cancel_token,
             || download_once(&self.client, blob_id, path, cancel_token),
         )
@@ -1740,6 +1748,109 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ReadError::Unavailable), "{err:?}");
         assert_eq!(err.to_string(), "remote cache temporarily unavailable");
+        assert!(no_request_waiting(&listener));
+    }
+
+    #[tokio::test]
+    async fn failing_downloads_open_their_breaker_although_fetches_succeed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let server = {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                // Each download fails after a successful fetch, before or
+                // during the response body.
+                for response in [
+                    b"HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".as_slice(),
+                    b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 100\r\n\r\n",
+                    b"",
+                ] {
+                    let request = serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+                    assert!(request.starts_with(b"POST /projects/test/fetch "));
+                    let request = serve_raw_once(&listener, response);
+                    assert!(request.starts_with(b"GET /projects/test/blob/1 "));
+                }
+                // The next download is skipped, but its fetch isn't.
+                let request = serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
+                assert!(request.starts_with(b"POST /projects/test/fetch "));
+            })
+        };
+
+        let clients = RemoteClients::with_retry(NO_RETRY);
+        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let cancel_token = CancellationToken::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+
+        for _ in 0..NO_RETRY.outage_threshold {
+            let fetched = clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await;
+            assert_eq!(fetched.unwrap(), None);
+            let err = clients
+                .download_archive(&remote_config, "1", &cache_dir, &cancel_token)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ReadError::Download(ref r) if r.retry_hint() == RetryHint::Outage),
+                "{err:?}"
+            );
+        }
+        let fetched = clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await;
+        assert_eq!(fetched.unwrap(), None);
+        server.join().unwrap();
+
+        let err = clients
+            .download_archive(&remote_config, "1", &cache_dir, &cancel_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ReadError::Unavailable), "{err:?}");
+        assert!(no_request_waiting(&listener));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn downloads_resume_soon_after_recovery_while_fetches_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let server = {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
+                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
+                serve_once(&listener, "HTTP/1.1 200 OK", &build_valid_archive());
+            })
+        };
+
+        let clients = RemoteClients::with_retry(RetryConfig {
+            outage_threshold: 1,
+            min_download_cooldown: Duration::ZERO,
+            ..NO_RETRY
+        });
+        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let cancel_token = CancellationToken::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+
+        // Each failure opens a breaker.
+        clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await.unwrap_err();
+        clients.download_archive(&remote_config, "1", &cache_dir, &cancel_token).await.unwrap_err();
+
+        // Downloads are skipped only for as long as the failed one took.
+        let archive_name = loop {
+            match clients.download_archive(&remote_config, "1", &cache_dir, &cancel_token).await {
+                Err(ReadError::Unavailable) => tokio::task::yield_now().await,
+                downloaded => break downloaded.unwrap(),
+            }
+        };
+        assert!(cache_dir.join(archive_name.as_str()).as_path().is_file());
+        server.join().unwrap();
+
+        let err =
+            clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await.unwrap_err();
+        assert!(matches!(err, ReadError::Unavailable), "{err:?}");
         assert!(no_request_waiting(&listener));
     }
 
