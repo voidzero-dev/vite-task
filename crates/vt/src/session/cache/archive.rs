@@ -8,6 +8,8 @@ use std::{
 use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_str::Str;
 
+use super::output_versions::{Check, OutputChecker};
+
 /// Create a tar.zst archive from workspace-relative output paths and output
 /// folder paths.
 ///
@@ -81,9 +83,11 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
 }
 
 /// Extract a tar.zst archive, restoring files, folders and symbolic links
-/// relative to workspace root.
+/// relative to workspace root, except those that are already in place (see
+/// [`super::output_versions`]).
 ///
-/// Parent directories are created automatically. Existing files are overwritten.
+/// Parent directories are created automatically. Other existing files are
+/// overwritten.
 ///
 /// # Errors
 ///
@@ -92,40 +96,76 @@ pub fn extract_output_archive(
     workspace_root: &AbsolutePath,
     archive_path: &AbsolutePath,
 ) -> anyhow::Result<()> {
+    let mut checker = OutputChecker::new(workspace_root, archive_path);
+    // Without its archive, the entry is broken, even if nothing has to be
+    // restored from it.
     let file = File::open(archive_path.as_path())?;
-    let decoder = zstd::Decoder::new(file)?;
-    let mut archive = tar::Archive::new(decoder);
-
-    #[cfg(not(windows))]
-    archive.unpack(workspace_root.as_path())?;
-    #[cfg(windows)]
-    unpack_with_directory_links(&mut archive, workspace_root)?;
+    if checker.are_all_in_place() {
+        return Ok(());
+    }
+    if unpack(workspace_root, file, Some(&mut checker))? {
+        checker.save();
+    } else {
+        // An entry was read to compare it, and can't be read again. This takes
+        // an edit that neither the size nor the modified time shows, so it's
+        // too rare to unpack only what changed.
+        unpack(workspace_root, File::open(archive_path.as_path())?, None)?;
+    }
     Ok(())
 }
 
-/// [`tar::Archive::unpack`], except that a restored link whose target is a
-/// directory becomes a directory link: `tar` creates every link with
-/// `symlink_file` on Windows, and Windows doesn't follow a file link to a
-/// directory. Links are fixed up once every entry is unpacked, so their targets
-/// exist when they are checked.
-#[cfg(windows)]
-fn unpack_with_directory_links(
-    archive: &mut tar::Archive<impl Read>,
+/// [`tar::Archive::unpack`], except that it leaves the outputs alone that
+/// `checker` finds in place, and that on Windows a restored link whose target is
+/// a directory becomes a directory link: `tar` creates every link with
+/// `symlink_file` there, and Windows doesn't follow a file link to a directory.
+/// Links are fixed up once every entry is unpacked, so their targets exist when
+/// they are checked.
+///
+/// Returns `false` if it stopped at an entry that it can't unpack anymore.
+fn unpack(
     workspace_root: &AbsolutePath,
-) -> anyhow::Result<()> {
+    archive_file: File,
+    mut checker: Option<&mut OutputChecker<'_>>,
+) -> anyhow::Result<bool> {
+    let decoder = zstd::Decoder::new(archive_file)?;
+    let mut archive = tar::Archive::new(decoder);
     // As `tar::Archive::unpack` does: the canonical root is a verbatim (`\\?\`)
-    // path, which lifts Windows' path length limit.
+    // path on Windows, which lifts its path length limit.
     let root = std::fs::canonicalize(workspace_root.as_path())
         .unwrap_or_else(|_| workspace_root.as_path().to_path_buf());
+    let mut folders = Vec::new();
+    #[cfg(windows)]
     let mut links = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let is_link = entry.header().entry_type().is_symlink();
-        let link = root.join(entry.path()?);
-        if entry.unpack_in(&root)? && is_link {
-            links.push(link);
+        if let Some(checker) = &mut checker {
+            match checker.check(&mut entry)? {
+                Check::InPlace => continue,
+                Check::Changed => {}
+                Check::ContentChanged => return Ok(false),
+            }
+        }
+        if entry.header().entry_type().is_dir() {
+            folders.push(entry);
+            continue;
+        }
+        #[cfg_attr(
+            not(windows),
+            expect(unused_variables, reason = "only links on Windows need it")
+        )]
+        let is_unpacked = entry.unpack_in(&root)?;
+        #[cfg(windows)]
+        if is_unpacked && entry.header().entry_type().is_symlink() {
+            links.push(root.join(entry.path()?));
         }
     }
+    // Last and deepest first, as `tar::Archive::unpack` does, so that a
+    // read-only folder doesn't get in the way of what goes into it.
+    folders.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut folder in folders {
+        folder.unpack_in(&root)?;
+    }
+    #[cfg(windows)]
     for link in links {
         let target = std::fs::read_link(&link)?;
         if link.parent().is_some_and(|parent| parent.join(&target).is_dir()) {
@@ -133,7 +173,7 @@ fn unpack_with_directory_links(
             std::os::windows::fs::symlink_dir(&target, &link)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Read a tar.zst output archive from `reader` to the end without writing any

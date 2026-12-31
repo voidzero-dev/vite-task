@@ -33,6 +33,61 @@ steps = [
 ]
 
 [[e2e]]
+name = "output_globs___edited_file_restored_on_cache_hit"
+comment = """
+A cache hit leaves output files that are still in place alone, but one that was edited is restored, even if its size is the same, both right after the task ran and after an earlier hit restored it.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "first run — cache miss, writes dist/output.txt" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "dist/output.txt",
+    "BUILT",
+  ], comment = "edit the output" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "second run — cache hit, restores the file" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "dist/output.txt",
+  ], comment = "file restored from archive" },
+  { argv = [
+    "vtt",
+    "write-file",
+    "dist/output.txt",
+    "BUILT",
+  ], comment = "edit the restored output" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "third run — cache hit, restores the file again" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "dist/output.txt",
+  ], comment = "file restored from archive" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "fourth run — cache hit, with the file in place" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "dist/output.txt",
+  ], comment = "file still as built" },
+]
+
+[[e2e]]
 name = "output_globs___missing_archive_fails_cache_hit"
 comment = """
 When the archive of a cache hit is missing, its output files can't be restored. The run fails and suggests clearing the cache, after which the task executes again.

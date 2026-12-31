@@ -1,7 +1,8 @@
 //! Versions from file IDs, sizes and times.
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
+    io,
     mem::{self, MaybeUninit},
     os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
     sync::LazyLock,
@@ -21,6 +22,7 @@ use winapi::{
         },
     },
 };
+use wincode::{SchemaRead, SchemaWrite};
 
 /// Some changes that keep the size can still go unnoticed:
 ///
@@ -31,7 +33,7 @@ use winapi::{
 ///
 /// On a network drive, any change from another computer can go unnoticed while
 /// this one still has the metadata cached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]
 pub(super) struct Version {
     volume: u64,
     /// Tells a file from one moved over it.
@@ -41,6 +43,12 @@ pub(super) struct Version {
     modified: i64,
     /// When the content or the metadata last changed.
     changed: i64,
+}
+
+impl Version {
+    pub(super) const fn is_older_than(&self, later: &Self) -> bool {
+        self.volume == later.volume && self.changed < later.changed
+    }
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {
@@ -73,6 +81,24 @@ pub(super) fn of_path(path: &AbsolutePath) -> Option<Version> {
             .ok()?;
         of_file(&file)
     })
+}
+
+pub(super) fn with_metadata(path: &AbsolutePath) -> io::Result<(Metadata, Option<Version>)> {
+    // The version first: it must not be of a later change than the metadata.
+    let version = of_path(path);
+    let metadata = std::fs::symlink_metadata(path.as_path())?;
+    let version = version.filter(|_| metadata.is_file());
+    Ok((metadata, version))
+}
+
+/// Never: Windows doesn't promise that a write through a memory map updates the
+/// times.
+pub(super) const fn can_be_kept(_path: &AbsolutePath) -> bool {
+    false
+}
+
+pub(super) const fn may_have_writer(_file: &File) -> bool {
+    true
 }
 
 /// # Safety
