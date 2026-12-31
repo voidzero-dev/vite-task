@@ -1,0 +1,2 @@
+# Tests that a mistyped setting in a task, `outputs` for `output`, fails to
+# load with an error that names the task as well as the setting
