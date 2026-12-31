@@ -87,10 +87,10 @@ the task cache system is able to hit the same cache for the `test` task and for 
 
 ### 1. Cache Entry Key
 
-The cache entry key uniquely identifies a command execution context:
+The cache entry key is an `ExecutionConfig`, which uniquely identifies a command execution context:
 
 ```rust
-pub struct CacheEntryKey {
+pub struct ExecutionConfig {
     pub spawn_fingerprint: SpawnFingerprint,
     pub input_config: ResolvedInputConfig,
 }
@@ -288,14 +288,14 @@ conn.pragma_update(None, "synchronous", "NORMAL")?; // Balance speed/safety
 ```sql
 -- Cache entries keyed by spawn fingerprint + input config
 CREATE TABLE cache_entries (
-    key BLOB PRIMARY KEY,    -- Serialized CacheEntryKey
+    key BLOB PRIMARY KEY,    -- Serialized ExecutionConfig
     value BLOB               -- Serialized CacheEntryValue
 );
 
 -- Maps task identity to its cache entry key
 CREATE TABLE task_fingerprints (
     key BLOB PRIMARY KEY,    -- Serialized ExecutionCacheKey
-    value BLOB               -- Serialized CacheEntryKey
+    value BLOB               -- Serialized ExecutionConfig
 );
 ```
 
@@ -314,7 +314,7 @@ Cache entries are serialized using `bincode` for efficient storage.
 │                                                              │
 │  1. Generate Cache Keys                                      │
 │  ──────────────────────                                      │
-│    CacheEntryKey {                                           │
+│    ExecutionConfig {                                         │
 │        spawn_fingerprint: SpawnFingerprint { ... },          │
 │        input_config: ResolvedInputConfig { ... },            │
 │    }                                                         │
@@ -593,7 +593,7 @@ Each `&&` separated command is cached independently. If only terser config chang
 ```
 crates/vt/src/session/
 ├── cache/
-│   ├── mod.rs            # ExecutionCache, CacheEntryKey/Value, Change
+│   ├── mod.rs            # ExecutionCache, ExecutionConfig, CacheEntryValue, Change
 │   └── display.rs        # Cache status display formatting
 ├── execute/
 │   ├── mod.rs            # execute_spawn, SpawnOutcome

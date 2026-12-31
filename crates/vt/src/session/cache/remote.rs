@@ -4,7 +4,7 @@
 //!
 //! | Field           | Contents                              |
 //! | --------------- | ------------------------------------- |
-//! | `key`           | Header + wincode(`CacheEntryKey`)     |
+//! | `key`           | Header + wincode(`ExecutionConfig`)   |
 //! | `secondary_key` | Header + wincode(`ExecutionCacheKey`) |
 //! | `value`         | zstd(wincode(`CacheEntryValue`))      |
 //! | blob            | The `.tar.zst` output archive         |
@@ -45,8 +45,8 @@ use wincode::{
 
 use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableError};
 use super::{
-    BaselineDetails, CACHE_SCHEMA_VERSION, CacheEntryKey, CacheEntryValue, CacheMiss, Checked,
-    Comparison, TaskCacheConfig, archive, deserialize_cache, serialize_cache,
+    BaselineDetails, CACHE_SCHEMA_VERSION, CacheEntryValue, CacheMiss, Checked, Comparison,
+    ExecutionConfig, TaskCacheConfig, archive, deserialize_cache, serialize_cache,
 };
 
 /// If set, remote cache retries use zero backoff delay while keeping
@@ -197,19 +197,20 @@ pub(super) struct Restore {
 /// `describe` describes it for `vp run -vv`. If no entry passes, the miss is
 /// the newest entry's: the changes it found, or a read failure if it doesn't
 /// decode, its blob doesn't match its value, or it can't be validated. A
-/// fallback's miss reason compares its key with `cache_key`, and no match is
-/// a miss without an entry. A failed fetch is a read failure.
+/// fallback's miss reason compares the config in its key with
+/// `execution_config`, and no match is a miss without an entry. A failed fetch
+/// is a read failure.
 pub(super) fn resolve(
     fetched: Result<Option<Fetched>, ReadError>,
-    cache_key: &CacheEntryKey,
+    execution_config: &ExecutionConfig,
     mut validate: impl FnMut(&CacheEntryValue) -> anyhow::Result<Checked>,
     mut describe: impl FnMut(&CacheEntryValue) -> Option<Arc<BaselineDetails>>,
 ) -> Result<Restore, CacheMiss> {
     let entries = match fetched.map_err(ReadError::into_miss)? {
         Some(Fetched::Exact { entries }) => entries,
         Some(Fetched::Fallback { key }) => {
-            let key = decode_key(&key).map_err(ReadError::into_miss)?;
-            return Err(CacheMiss::Changed(Comparison::of_key(&key, cache_key)));
+            let old_config = decode_key(&key).map_err(ReadError::into_miss)?;
+            return Err(CacheMiss::Changed(Comparison::of_config(&old_config, execution_config)));
         }
         None => return Err(CacheMiss::NotFound),
     };
@@ -445,7 +446,7 @@ impl RemoteClients {
     pub(super) async fn fetch(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
-        cache_key: &CacheEntryKey,
+        cache_key: &ExecutionConfig,
         execution_cache_key: &ExecutionCacheKey,
         cancel_token: &CancellationToken,
     ) -> Result<Option<Fetched>, ReadError> {
@@ -499,7 +500,7 @@ impl RemoteClients {
     pub(super) fn prepare_upload(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
-        cache_key: &CacheEntryKey,
+        cache_key: &ExecutionConfig,
         execution_cache_key: &ExecutionCacheKey,
         cache_value: &CacheEntryValue,
         cache_dir: &AbsolutePath,
@@ -787,7 +788,7 @@ fn encode_key<K: SchemaWrite<TaskCacheConfig, Src = K>>(key: &K) -> WriteResult<
 }
 
 /// Decode a key stored with the header for this build.
-fn decode_key(bytes: &[u8]) -> Result<CacheEntryKey, ReadError> {
+fn decode_key(bytes: &[u8]) -> Result<ExecutionConfig, ReadError> {
     let header = encode_header()?;
     let key = bytes.strip_prefix(header.as_slice()).ok_or(ReadError::CorruptKey(None))?;
     deserialize_cache(key).map_err(|err| ReadError::CorruptKey(Some(err)))
@@ -832,10 +833,10 @@ mod tests {
         ..FAST_RETRY
     };
 
-    /// A key whose spawn fingerprint runs `vtt build`. `SpawnFingerprint`'s
+    /// A config whose spawn fingerprint runs `vtt build`. `SpawnFingerprint`'s
     /// fields are private to `vt_plan`, so it's decoded from types with the
     /// same encoding. Update them if `SpawnFingerprint` changes.
-    fn cache_key(input_config: ResolvedGlobConfig) -> CacheEntryKey {
+    fn execution_config(input_config: ResolvedGlobConfig) -> ExecutionConfig {
         #[derive(SchemaWrite)]
         enum ProgramFingerprintLayout {
             OutsideWorkspace { program_name: Str },
@@ -860,7 +861,7 @@ mod tests {
         };
         let spawn_fingerprint: SpawnFingerprint =
             deserialize_cache(&serialize_cache(&layout).unwrap()).unwrap();
-        CacheEntryKey {
+        ExecutionConfig {
             spawn_fingerprint,
             input_config,
             output_config: ResolvedGlobConfig::default_auto(),
@@ -949,9 +950,9 @@ mod tests {
     /// The read failure of an exact match whose only entry is `value`, without
     /// a blob. It must be "remote cache value is corrupt".
     fn corrupt_value(value: Vec<u8>) -> Arc<ReadError> {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let fetched = Ok(Some(Fetched::Exact { entries: vec![Entry { value, blob_id: None }] }));
-        match resolve(fetched, &key, not_validated, no_baseline).unwrap_err() {
+        match resolve(fetched, &config, not_validated, no_baseline).unwrap_err() {
             CacheMiss::RemoteReadFailed(error) => {
                 assert_eq!(vt_str::format!("{error}"), "remote cache value is corrupt");
                 error
@@ -962,10 +963,10 @@ mod tests {
 
     #[test]
     fn exact_entry_that_validates_is_restored() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let restore = resolve(
             Ok(Some(exact(&cache_value()))),
-            &key,
+            &config,
             validate_against(BTreeMap::new()),
             no_baseline,
         )
@@ -980,7 +981,7 @@ mod tests {
         let current_inputs = BTreeMap::from([(RelativePathBuf::new("src/a.txt").unwrap(), 1)]);
         let miss = resolve(
             Ok(Some(exact(&cache_value()))),
-            &cache_key(ResolvedGlobConfig::default_auto()),
+            &execution_config(ResolvedGlobConfig::default_auto()),
             validate_against(current_inputs),
             no_baseline,
         )
@@ -997,11 +998,11 @@ mod tests {
 
     #[test]
     fn newest_entry_that_validates_is_restored() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let entries = vec![entry(&cache_value(), "2"), entry(&cache_value(), "1")];
         let restore = resolve(
             Ok(Some(Fetched::Exact { entries })),
-            &key,
+            &config,
             validate_against(BTreeMap::new()),
             no_baseline,
         )
@@ -1011,7 +1012,7 @@ mod tests {
 
     #[test]
     fn older_entry_that_validates_is_restored_after_newer_ones_fail() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let entries = vec![
             entry(&with_inputs(&["src/c.txt"]), "4"),
             Entry { value: b"not a cache value".to_vec(), blob_id: Some(Str::from("3")) },
@@ -1022,7 +1023,7 @@ mod tests {
         let mut validate = validate_against(inputs(&["src/a.txt"]));
         let restore = resolve(
             Ok(Some(Fetched::Exact { entries })),
-            &key,
+            &config,
             |value| {
                 validated += 1;
                 validate(value)
@@ -1038,11 +1039,11 @@ mod tests {
 
     #[test]
     fn newest_entry_explains_the_miss_when_none_validates() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let entries = vec![entry(&cache_value(), "2"), entry(&with_inputs(&["src/b.txt"]), "1")];
         let miss = resolve(
             Ok(Some(Fetched::Exact { entries })),
-            &key,
+            &config,
             validate_against(inputs(&["src/a.txt"])),
             no_baseline,
         )
@@ -1055,7 +1056,7 @@ mod tests {
         ];
         let miss = resolve(
             Ok(Some(Fetched::Exact { entries })),
-            &key,
+            &config,
             validate_against(inputs(&["src/a.txt"])),
             no_baseline,
         )
@@ -1073,7 +1074,7 @@ mod tests {
             .insert(TrackedEnvQuery::Glob(Str::from("PROBE_[")), BTreeMap::new());
         let miss = resolve(
             Ok(Some(exact(&value))),
-            &cache_key(ResolvedGlobConfig::default_auto()),
+            &execution_config(ResolvedGlobConfig::default_auto()),
             validate_against(BTreeMap::new()),
             no_baseline,
         )
@@ -1083,17 +1084,17 @@ mod tests {
 
     #[test]
     fn fallback_is_a_mismatch_with_the_stored_key() {
-        let stored_key = encode_key(&cache_key(ResolvedGlobConfig::default_auto())).unwrap();
+        let stored_key = encode_key(&execution_config(ResolvedGlobConfig::default_auto())).unwrap();
         let mut input_config = ResolvedGlobConfig::default_auto();
         input_config.positive_globs.insert(Str::from("src/**"));
         let miss = resolve(
             Ok(Some(Fetched::Fallback { key: stored_key })),
-            &cache_key(input_config),
+            &execution_config(input_config),
             not_validated,
             no_baseline,
         )
         .unwrap_err();
-        // Only the keys are compared, so the files may have changed too, and
+        // Only the configs are compared, so the files may have changed too, and
         // there's no run to take a duration from.
         assert!(
             matches!(
@@ -1108,16 +1109,16 @@ mod tests {
 
     #[test]
     fn no_match_is_a_miss_without_an_entry() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
-        let miss = resolve(Ok(None), &key, not_validated, no_baseline).unwrap_err();
+        let config = execution_config(ResolvedGlobConfig::default_auto());
+        let miss = resolve(Ok(None), &config, not_validated, no_baseline).unwrap_err();
         assert!(matches!(miss, CacheMiss::NotFound), "{miss:?}");
     }
 
     #[test]
     fn failed_fetch_is_a_read_failure() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let fetched = Err(ReadError::Fetch(vt_remote_cache::Error::InvalidEndpoint(None)));
-        let miss = resolve(fetched, &key, not_validated, no_baseline).unwrap_err();
+        let miss = resolve(fetched, &config, not_validated, no_baseline).unwrap_err();
         assert_eq!(read_failure(miss), "remote cache fetch failed");
     }
 
@@ -1179,19 +1180,19 @@ mod tests {
 
     #[test]
     fn blob_that_does_not_match_the_value_is_a_read_failure() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let without_archive = CacheEntryValue { output_archive: None, ..cache_value() };
         for (value, blob_id) in [(cache_value(), None), (without_archive, Some(Str::from("1")))] {
             let value = encode_value(&value).unwrap();
             let fetched = Ok(Some(Fetched::Exact { entries: vec![Entry { value, blob_id }] }));
-            let miss = resolve(fetched, &key, not_validated, no_baseline).unwrap_err();
+            let miss = resolve(fetched, &config, not_validated, no_baseline).unwrap_err();
             assert_eq!(read_failure(miss), "remote cache entry's blob doesn't match its value");
         }
     }
 
     #[test]
     fn fallback_key_that_does_not_decode_is_a_corrupt_entry() {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let other_header = |cache_schema_version, remote_value_format| {
             let mut stored_key = serialize_cache(&KeyHeader {
                 cache_schema_version,
@@ -1200,7 +1201,7 @@ mod tests {
                 arch: Str::from(std::env::consts::ARCH),
             })
             .unwrap();
-            stored_key.extend(serialize_cache(&key).unwrap());
+            stored_key.extend(serialize_cache(&config).unwrap());
             stored_key
         };
         let other_schema = other_header(CACHE_SCHEMA_VERSION + 1, REMOTE_VALUE_FORMAT);
@@ -1209,7 +1210,7 @@ mod tests {
         garbage.extend(b"not a cache key");
         for stored_key in [b"not a cache key".to_vec(), other_schema, other_format, garbage] {
             let fetched = Ok(Some(Fetched::Fallback { key: stored_key }));
-            let miss = resolve(fetched, &key, not_validated, no_baseline).unwrap_err();
+            let miss = resolve(fetched, &config, not_validated, no_baseline).unwrap_err();
             assert_eq!(read_failure(miss), "remote cache key is corrupt");
         }
     }
@@ -1272,7 +1273,7 @@ mod tests {
     async fn cancelling_stops_a_fetch() {
         let (remote_config, requested) = serve_stalled(b"");
         let cancel_token = CancellationToken::new();
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let key = execution_config(ResolvedGlobConfig::default_auto());
         let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
 
         let clients = RemoteClients::default();
@@ -1315,7 +1316,7 @@ mod tests {
         clients: &RemoteClients,
         remote_config: &ResolvedRemoteCacheConfig,
     ) -> Result<impl Future<Output = Result<(), UploadError>> + use<>, UploadError> {
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let key = execution_config(ResolvedGlobConfig::default_auto());
         let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
         let value = CacheEntryValue { output_archive: None, ..cache_value() };
         let cache_dir = vt_path::current_dir().unwrap();
@@ -1450,7 +1451,7 @@ mod tests {
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
         });
 
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let key = execution_config(ResolvedGlobConfig::default_auto());
         let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
         let start = Instant::now();
         let fetched = RemoteClients::with_retry(FAST_RETRY)
@@ -1535,7 +1536,7 @@ mod tests {
         });
 
         let clients = RemoteClients::with_retry(FAST_RETRY);
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let key = execution_config(ResolvedGlobConfig::default_auto());
         let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
         clients
             .prepare_upload(&remote_config, &key, &execution_key, &cache_value(), &cache_dir)
@@ -1635,7 +1636,7 @@ mod tests {
             "{err:?}"
         );
 
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let key = execution_config(ResolvedGlobConfig::default_auto());
         let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
         assert_eq!(
             clients
@@ -1687,7 +1688,7 @@ mod tests {
         };
 
         let clients = RemoteClients::with_retry(retry);
-        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let key = execution_config(ResolvedGlobConfig::default_auto());
         let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
 
         let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
