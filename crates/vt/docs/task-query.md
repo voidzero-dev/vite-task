@@ -190,11 +190,11 @@ Task execution plan:
 
 Only `bottom#build` runs.
 
-### Mutating the subgraph during reconnection
+### Computing the edges
 
-The package subgraph is already a lightweight `DiGraphMap<PackageNodeIndex, ()>` — just node indices and edges, not a copy of the full package graph. But reconnection adds bridge edges and removes nodes, and we need those edits to be visible within the same pass. If two consecutive packages lack the task, the second removal needs to see the bridge edge from the first.
+Reconnection doesn't edit the subgraph: bridging packages one by one adds edges between packages that are about to be removed too, and in a dense workspace those far outnumber the rest. Instead, we go through the packages that lack the task, dependencies first, and compute for each one the set of packages with the task that it leads to through other lacking packages. The dependencies of a package with the task are then its direct dependencies that have the task, plus the sets of those that don't.
 
-So we clone the `DiGraphMap` once and mutate the clone. We iterate the original (stable node order) while modifying the clone.
+Lacking packages that form a cycle all lead to the same packages, so they share one set. A package with the task that leads back to itself through lacking packages depends on itself, which is reported as a cycle.
 
 ## Explicit dependency expansion
 

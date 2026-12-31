@@ -1,0 +1,4 @@
+// run -r check
+{
+  "packages/d#check": []
+}
