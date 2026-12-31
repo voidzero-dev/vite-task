@@ -13,5 +13,12 @@ loads the program in-process, and reports the paths of the file-system
 syscalls it traps. A trapped `execve` re-enters the launcher, which keeps
 tracking the new program; static executables are tracked like dynamic ones.
 
+The launcher handles each trapped syscall in a signal handler, on the thread
+that made it, which may itself be in a signal handler, in the child of
+`fork()`, or in a `vfork` child that shares its parent's memory. So the
+handler links no libc, takes no lock, and never waits for another thread,
+which may be stopped or killed at any point. It allocates in
+`fspy_os::pooled_bump`; the global allocator fails to link.
+
 When seccomp is unavailable, the launcher reports the loss and execs the
 program untracked.

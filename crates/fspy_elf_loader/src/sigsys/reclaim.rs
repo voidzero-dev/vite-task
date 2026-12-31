@@ -16,12 +16,16 @@
 //! the target has a seccomp filter of its own, which may trap the syscalls
 //! that register the word. Such an exec, or one that finds every slot busy,
 //! leaves its memory behind as before.
+//!
+//! All of this runs in a signal handler, so no step waits for another task,
+//! which may be stopped or killed at any point. A thread that fails to claim a
+//! slot moves on, and only the thread that parked in a slot can claim it while
+//! the word is set.
 
 use core::{
     cell::UnsafeCell,
-    hint::spin_loop,
     mem::{MaybeUninit, size_of},
-    sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicUsize, Ordering},
 };
 
 use fspy_os::{
@@ -76,17 +80,23 @@ impl Drop for Scratch {
 
 const SLOTS: usize = 32;
 
+// A slot's state is one of the phases below, plus `USE` for every time a
+// thread parked in it. Counting them keeps a reclaim that read the word of one
+// parking from claiming a later one.
+
 /// Holds nothing.
-const FREE: u8 = 0;
+const FREE: usize = 0;
 /// A thread is filling or emptying the slot, which only it accesses.
-const CLAIMED: u8 = 1;
+const CLAIMED: usize = 1;
 /// Holds a child's stack and scratch until the kernel clears the word.
-const PARKED: u8 = 2;
-/// A thread is checking the word before freeing what the slot holds.
-const RECLAIMING: u8 = 3;
+const PARKED: usize = 2;
+/// The bits of a state that hold the phase.
+const PHASE: usize = 3;
+/// What one parking adds to a state. The count wraps around.
+const USE: usize = PHASE + 1;
 
 struct Slot {
-    state: AtomicU8,
+    state: AtomicUsize,
     /// The parking thread's clear-tid address: 1 while the child may still
     /// run in this memory, 0 once the kernel cleared it.
     word: AtomicI32,
@@ -97,13 +107,28 @@ struct Slot {
 }
 
 // SAFETY: `scratch` is accessed only by the thread that moved `state` to
-// `CLAIMED` or `RECLAIMING`, after an acquire and before a release of
-// `state`.
+// `CLAIMED`, after an acquire and before a release of `state`.
 unsafe impl Sync for Slot {}
+
+impl Slot {
+    /// Claims the slot if its state is still `state`, which was just read.
+    fn claim(&self, state: usize) -> bool {
+        let claimed = state & !PHASE | CLAIMED;
+        self.state.compare_exchange(state, claimed, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    /// Ends the claim of a slot that holds nothing anymore.
+    fn free(&self) {
+        PARKED_COUNT.fetch_sub(1, Ordering::Relaxed);
+        // Only this thread writes the state of a slot it claimed.
+        let uses = self.state.load(Ordering::Relaxed) & !PHASE;
+        self.state.store(uses | FREE, Ordering::Release);
+    }
+}
 
 static PARKING: [Slot; SLOTS] = [const {
     Slot {
-        state: AtomicU8::new(FREE),
+        state: AtomicUsize::new(FREE),
         word: AtomicI32::new(0),
         stack: AtomicUsize::new(0),
         scratch: UnsafeCell::new(MaybeUninit::uninit()),
@@ -150,7 +175,8 @@ fn park(stack: usize, scratch: Scratch) -> Result<&'static Slot, Scratch> {
         return Err(scratch);
     }
     let Some(slot) = PARKING.iter().find(|slot| {
-        slot.state.compare_exchange(FREE, CLAIMED, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        let state = slot.state.load(Ordering::Relaxed);
+        state & PHASE == FREE && slot.claim(state)
     }) else {
         return Err(scratch);
     };
@@ -160,7 +186,9 @@ fn park(stack: usize, scratch: Scratch) -> Result<&'static Slot, Scratch> {
     slot.word.store(1, Ordering::Relaxed);
     set_tid_address(Some(&slot.word));
     PARKED_COUNT.fetch_add(1, Ordering::Relaxed);
-    slot.state.store(PARKED, Ordering::Release);
+    // Only this thread writes the state of a slot it claimed.
+    let uses = slot.state.load(Ordering::Relaxed) & !PHASE;
+    slot.state.store(uses.wrapping_add(USE) | PARKED, Ordering::Release);
     Ok(slot)
 }
 
@@ -170,19 +198,14 @@ fn unpark(slot: &'static Slot) -> Scratch {
     // another exec may park in the slot by then, and the cleared word would
     // free its memory while its child still runs.
     set_tid_address(None);
-    // A reclaim holds the slot only to see the word still set.
-    while slot
-        .state
-        .compare_exchange_weak(PARKED, CLAIMED, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        spin_loop();
-    }
+    // The word is still 1 and nothing will clear it, so no reclaim claims the
+    // slot.
+    let claimed = slot.claim(slot.state.load(Ordering::Relaxed));
+    assert!(claimed, "a reclaim took the slot of a running child");
     // SAFETY: claiming the slot gave this thread back the scratch `park`
     // wrote.
     let scratch = unsafe { (*slot.scratch.get()).assume_init_read() };
-    PARKED_COUNT.fetch_sub(1, Ordering::Relaxed);
-    slot.state.store(FREE, Ordering::Release);
+    slot.free();
     scratch
 }
 
@@ -193,18 +216,10 @@ pub fn reclaim() {
         return;
     }
     for slot in &PARKING {
-        if slot.word.load(Ordering::Acquire) != 0
-            || slot
-                .state
-                .compare_exchange(PARKED, RECLAIMING, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
-            continue;
-        }
-        // The slot may have been freed and parked again since the word was
-        // read.
-        if slot.word.load(Ordering::Acquire) != 0 {
-            slot.state.store(PARKED, Ordering::Release);
+        let state = slot.state.load(Ordering::Acquire);
+        // The word is read after the state, so it belongs to this parking or a
+        // later one, and `claim` fails for a later one.
+        if state & PHASE != PARKED || slot.word.load(Ordering::Acquire) != 0 || !slot.claim(state) {
             continue;
         }
         // SAFETY: claiming the slot gave this thread the scratch `park`
@@ -215,7 +230,6 @@ pub fn reclaim() {
         if top != 0 {
             stack::release(top);
         }
-        PARKED_COUNT.fetch_sub(1, Ordering::Relaxed);
-        slot.state.store(FREE, Ordering::Release);
+        slot.free();
     }
 }

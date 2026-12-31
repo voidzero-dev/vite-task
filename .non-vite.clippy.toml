@@ -3,7 +3,7 @@
 #
 # This is a subset of the root .clippy.toml, with rules recommending vt_str/vt_path
 # alternatives removed. Generic rules (cow_utils, rustc-hash) still apply.
-# `fspy_os::pooled_bump` is disallowed only here.
+# `fspy_os::pooled_bump` and `libc::getenv` are disallowed only here.
 #
 # To use: symlink as `.clippy.toml` in the crate's directory:
 #   ln -s ../../.non-vite.clippy.toml .clippy.toml
@@ -12,6 +12,7 @@ avoid-breaking-exported-api = false
 
 disallowed-methods = [
   { path = "fspy_os::pooled_bump", reason = "Take an `Allocator` instead. Each interception creates one bump, at the top, and passes it down." },
+  { path = "libc::getenv", reason = "It takes a lock on macOS, so it isn't async-signal-safe. Use `fspy_os::env::envs` instead." },
   { path = "str::to_ascii_lowercase", reason = "To avoid memory allocation, use `cow_utils::CowUtils::cow_to_ascii_lowercase` instead." },
   { path = "str::to_ascii_uppercase", reason = "To avoid memory allocation, use `cow_utils::CowUtils::cow_to_ascii_uppercase` instead." },
   { path = "str::to_lowercase", reason = "To avoid memory allocation, use `cow_utils::CowUtils::cow_to_lowercase` instead." },
