@@ -1,0 +1,35 @@
+# Every use task runs build through its own `vt run`, so one run has 16 copies of
+# it. They write or restore the same files, so they run one after another. Both
+# commands of build have dist as their outputs, so a copy's first command mustn't
+# restore an old dist while another copy's second command is making a new one.
+[[e2e]]
+name = "copies_of_a_task_take_turns"
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "The first copy of build runs. The others hit its entries." },
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/0.txt",
+    "changed",
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "Again, only the first copy runs, and dist has the change." },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "check",
+  ], comment = "Every copy restores dist." },
+]
