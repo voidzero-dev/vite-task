@@ -17,7 +17,7 @@
     "@playwright/browser-chromium": "catalog:",
     "@playwright/browser-firefox": "catalog:",
     "@vitest/browser-playwright": "catalog:",
-    "@voidzero-dev/vite-plus-remote-cache-cloudflare": "github:voidzero-dev/vite-plus-remote-cache-cloudflare#8cf6b7c66b18c5b7a23aa78f5f481a11ca442851",
+    "@voidzero-dev/vite-plus-remote-cache-cloudflare": "github:voidzero-dev/vite-plus-remote-cache-cloudflare#6973e420d6a496cb292022577af25235714714b1",
     "@voidzero-dev/vite-task-client": "workspace:*",
     "astro": "catalog:",
     "bun": "catalog:",
