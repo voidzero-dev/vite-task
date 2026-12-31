@@ -153,6 +153,7 @@ thiserror = { version = "2.0.24", default-features = false }
 tokio = "1.55.0"
 tokio-util = "0.7.20"
 toml = "1.2.3"
+tower = "0.5.3"
 tracing = "0.1.45"
 tracing-error = "0.2.1"
 tracing-subscriber = "0.3.24"

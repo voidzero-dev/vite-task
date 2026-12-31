@@ -13,6 +13,7 @@
 //! remote value format, and the target OS and architecture. Platforms share an
 //! endpoint's namespace, but their keys differ.
 
+mod reachability;
 mod retry;
 
 use std::{
@@ -43,7 +44,10 @@ use wincode::{
     error::{WriteError, WriteResult},
 };
 
-use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableError};
+use self::{
+    reachability::{Reachability, Unreachable},
+    retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableError},
+};
 use super::{
     BaselineDetails, CACHE_SCHEMA_VERSION, CacheEntryKey, CacheEntryValue, CacheMiss, Checked,
     Comparison, TaskCacheConfig, archive, deserialize_cache, serialize_cache,
@@ -81,6 +85,8 @@ pub enum UploadError {
     /// was skipped during the outage cooldown window.
     #[error("remote cache temporarily unavailable")]
     Unavailable,
+    #[error(transparent)]
+    Unreachable(#[from] Unreachable),
 }
 
 impl RetryableError for UploadError {
@@ -88,9 +94,11 @@ impl RetryableError for UploadError {
         match self {
             Self::Remote(err) => RetryAction::Failed(err.retry_hint()),
             Self::Interrupted => RetryAction::Cancelled,
-            Self::Encode(_) | Self::Compress(_) | Self::TooLarge | Self::Unavailable => {
-                RetryAction::Failed(RetryHint::Local)
-            }
+            Self::Encode(_)
+            | Self::Compress(_)
+            | Self::TooLarge
+            | Self::Unavailable
+            | Self::Unreachable(_) => RetryAction::Failed(RetryHint::Local),
         }
     }
 
@@ -136,6 +144,8 @@ pub enum ReadError {
     /// skipped during the outage cooldown window.
     #[error("remote cache temporarily unavailable")]
     Unavailable,
+    #[error(transparent)]
+    Unreachable(#[from] Unreachable),
 }
 
 impl RetryableError for ReadError {
@@ -143,7 +153,9 @@ impl RetryableError for ReadError {
         match self {
             Self::Fetch(err) | Self::Download(err) => RetryAction::Failed(err.retry_hint()),
             Self::Cancelled => RetryAction::Cancelled,
-            Self::Encode(_) | Self::Unavailable => RetryAction::Failed(RetryHint::Local),
+            Self::Encode(_) | Self::Unavailable | Self::Unreachable(_) => {
+                RetryAction::Failed(RetryHint::Local)
+            }
             // `WriteArchive` happens only after `GET /blob` returned `200 OK`,
             // so the endpoint is healthy and should close a half-open probe.
             Self::WriteArchive(_)
@@ -287,6 +299,9 @@ struct RemoteEndpoint {
     /// outages. Kept separate from reads so successful reads cannot reset
     /// consecutive store failures.
     store_outage: OutageBreaker,
+    /// Whether the endpoint can be connected to, shared by fetches and stores.
+    /// Downloads don't need it, since each follows a successful fetch.
+    reachability: Reachability,
     retry: RetryConfig,
 }
 
@@ -299,6 +314,7 @@ impl RemoteEndpoint {
         let headers = build_headers(&remote_config.headers)?;
         let client =
             Client::new(&remote_config.url, build_auth(&remote_config.auth), headers, tls)?;
+        let connected = Arc::clone(client.connected());
         Ok(Self {
             client,
             store_permits: Semaphore::new(MAX_CONCURRENT_STORES),
@@ -306,6 +322,7 @@ impl RemoteEndpoint {
             store_rate_limit: RateLimit::default(),
             read_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
             store_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
+            reachability: Reachability::new(connected, retry.outage_cooldown),
             retry,
         })
     }
@@ -323,10 +340,11 @@ impl RemoteEndpoint {
             &self.read_outage,
             cancel_token,
             || async {
+                let fetch = self.reachability.fetch(|| self.client.fetch(key, secondary_key));
                 cancel_token
-                    .run_until_cancelled(self.client.fetch(key, secondary_key))
+                    .run_until_cancelled(self.reachability.attempt(fetch))
                     .await
-                    .ok_or(ReadError::Cancelled)?
+                    .ok_or(ReadError::Cancelled)??
                     .map_err(ReadError::Fetch)
             },
         )
@@ -374,10 +392,9 @@ impl RemoteEndpoint {
             &self.store_outage,
             &never_cancel,
             || async {
-                self.client
-                    .store(key, secondary_key, value, blob)
-                    .await
-                    .map_err(UploadError::Remote)
+                self.reachability.check()?;
+                let request = self.client.prepare_store(key, secondary_key, value, blob).await?;
+                self.reachability.attempt(request).await?.map_err(UploadError::Remote)
             },
         )
         .await;
@@ -1366,6 +1383,79 @@ mod tests {
             assert_eq!(uploads.pending(), 0);
             assert_eq!(upload_error(&error).as_deref(), Some(message));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_endpoint_is_waited_for_once() {
+        // Nothing answers the TLS handshake, so connecting takes until its
+        // timeout, which is at once with a paused clock.
+        let cache = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = vt_str::format!("https://{}/projects/test", cache.local_addr().unwrap());
+        let remote_config = ResolvedRemoteCacheConfig {
+            auth: RemoteCacheAuth::GithubOidc(GithubOidcAuth {
+                request_url: Arc::from(
+                    vt_str::format!("https://{}/token", token.local_addr().unwrap()).as_str(),
+                ),
+                request_token: Secret::new(Arc::from("request-token")),
+                audience: Arc::from(url.as_str()),
+            }),
+            ..anonymous(&url)
+        };
+        let clients = RemoteClients::default();
+        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let cancel_token = CancellationToken::new();
+
+        let err =
+            clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await.unwrap_err();
+        assert_eq!(err.to_string(), "remote cache unreachable");
+        let source = std::error::Error::source(&err).unwrap();
+        assert_eq!(source.to_string(), "network error");
+
+        // The next fetch and upload don't connect, not even for a token.
+        while !no_request_waiting(&cache) {}
+        let err =
+            clients.fetch(&remote_config, &key, &execution_key, &cancel_token).await.unwrap_err();
+        assert!(matches!(err, ReadError::Unreachable(_)), "{err:?}");
+        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
+        assert_eq!(err.to_string(), "remote cache unreachable");
+        assert!(no_request_waiting(&cache));
+        assert!(no_request_waiting(&token));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_without_a_token_leaves_the_probe_to_the_next_request() {
+        // Nothing answers the TLS handshake of either, so connecting takes
+        // until its timeout, which is at once with a paused clock.
+        let cache = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = vt_str::format!("https://{}/projects/test", cache.local_addr().unwrap());
+        let remote_config = ResolvedRemoteCacheConfig {
+            auth: RemoteCacheAuth::GithubOidc(GithubOidcAuth {
+                request_url: Arc::from(
+                    vt_str::format!("https://{}/token", token.local_addr().unwrap()).as_str(),
+                ),
+                request_token: Secret::new(Arc::from("request-token")),
+                audience: Arc::from(url.as_str()),
+            }),
+            ..anonymous(&url)
+        };
+        let clients = RemoteClients::default();
+        let key = cache_key(ResolvedGlobConfig::default_auto());
+        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
+        let cancel_token = CancellationToken::new();
+        let fetch = || clients.fetch(&remote_config, &key, &execution_key, &cancel_token);
+
+        assert!(matches!(fetch().await, Err(ReadError::Unreachable(_))));
+        tokio::time::advance(RetryConfig::DEFAULT.outage_cooldown).await;
+        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
+        assert_eq!(err.to_string(), "failed to authenticate");
+
+        // The fetch isn't skipped: it finds out itself, so it knows why.
+        let err = fetch().await.unwrap_err();
+        assert!(matches!(err, ReadError::Unreachable(_)), "{err:?}");
+        assert!(std::error::Error::source(&err).is_some(), "{err:?}");
     }
 
     /// Read one complete HTTP/1.1 request (head + `Content-Length` body) from

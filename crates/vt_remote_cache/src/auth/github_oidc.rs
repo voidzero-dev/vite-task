@@ -428,6 +428,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_connections_do_not_count_as_connected() {
+        let endpoints = Endpoints::new();
+        let token = jwt(Duration::from_secs(300), "a");
+        let tokens = endpoints.serve_tokens(vec![("HTTP/1.1 200 OK", token_response(&token))]);
+        let connected = || endpoints.client.connected().load(std::sync::atomic::Ordering::Relaxed);
+
+        let store = endpoints.client.prepare_store(b"k", b"s", b"v", None).await.unwrap();
+        tokens.join().unwrap();
+        assert!(!connected());
+
+        let stores = endpoints.serve_stores(1);
+        store.await.unwrap();
+        stores.join().unwrap();
+        assert!(connected());
+    }
+
+    #[tokio::test]
     async fn malformed_token_responses_fail_the_store() {
         for body in [
             b"not json".to_vec(),
