@@ -161,7 +161,7 @@ pub fn spawn_piped(
     }
     tokio_cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     PipedChild::new(
-        tokio_cmd.spawn()?,
+        spawn_untracked(&mut tokio_cmd)?,
         #[cfg(fspy)]
         tracking,
     )
@@ -169,27 +169,53 @@ pub fn spawn_piped(
 
 /// Spawn a command with stdin/stdout/stderr inherited from the parent.
 ///
-/// Inherited spawns never run under fspy tracking. On Unix, this also clears
-/// `FD_CLOEXEC` on fds 0-2 (libuv workaround —
-/// <https://github.com/libuv/libuv/issues/2062>).
+/// Inherited spawns never run under fspy tracking.
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn spawn_inherited(cmd: &SpawnCommand) -> anyhow::Result<TaskProcess> {
     let mut tokio_cmd = build_tokio_command(cmd, &[]);
+    #[cfg(not(unix))]
     tokio_cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    // libuv (used by Node.js) marks stdin/stdout/stderr as close-on-exec;
-    // without this fix the child reopens fds 0-2 as /dev/null after exec.
-    // See: https://github.com/libuv/libuv/issues/2062
-    // SAFETY: the pre_exec closure only performs fcntl operations on
-    // stdio fds, which is safe in a post-fork context.
+    // libuv (used by Node.js) marks stdin/stdout/stderr as close-on-exec
+    // (https://github.com/libuv/libuv/issues/2062), and `Stdio::inherit()`
+    // keeps the flag, so the child would lose them. Duplicates passed
+    // explicitly don't have it in the child, and this process's own stdio
+    // stays as it is.
+    //
+    // Don't clear the flag in a `pre_exec` hook instead: with one, std forks
+    // rather than using `posix_spawn`, and a fork copies the page tables of
+    // this process, which takes longer the more memory it uses.
     #[cfg(unix)]
-    unsafe {
-        tokio_cmd.pre_exec(clear_stdio_cloexec);
-    }
+    tokio_cmd
+        .stdin(duplicate(io::stdin())?)
+        .stdout(duplicate(io::stdout())?)
+        .stderr(duplicate(io::stderr())?);
     Ok(TaskProcess::new(
-        tokio_cmd.spawn()?,
+        spawn_untracked(&mut tokio_cmd)?,
         #[cfg(fspy)]
         None,
     )?)
+}
+
+#[cfg(unix)]
+fn duplicate(stream: impl std::os::fd::AsFd) -> io::Result<Stdio> {
+    stream.as_fd().try_clone_to_owned().map(Stdio::from)
+}
+
+/// Spawns `cmd`, running a script without a `#!` line with `sh` where
+/// `execvp` does.
+fn spawn_untracked(cmd: &mut Command) -> io::Result<Child> {
+    let result = cmd.spawn();
+    // `posix_spawn`, which std uses when it can, fails such a script in glibc.
+    #[cfg(unix)]
+    if let Err(err) = &result
+        && err.raw_os_error() == Some(nix::libc::ENOEXEC)
+    {
+        // SAFETY: the hook does nothing. Setting one makes std fork and call
+        // `execvp`.
+        unsafe { cmd.pre_exec(|| Ok(())) };
+        return cmd.spawn();
+    }
+    result
 }
 
 impl PipedChild {
@@ -304,28 +330,114 @@ fn build_tokio_command(cmd: &SpawnCommand, extra_envs: &[(&OsStr, &OsStr)]) -> C
     tokio_cmd
 }
 
-#[cfg(unix)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "signature matches Command::pre_exec's FnMut() -> io::Result<()> contract"
-)]
-fn clear_stdio_cloexec() -> io::Result<()> {
-    use std::os::fd::BorrowedFd;
-
-    use nix::{
-        fcntl::{FcntlArg, FdFlag, fcntl},
-        libc::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO},
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::OsStr,
+        io::Write as _,
+        process::{Command, Stdio},
+        sync::Arc,
     };
-    for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
-        // SAFETY: fds 0-2 are always valid in a post-fork context
-        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-        if let Ok(flags) = fcntl(borrowed, FcntlArg::F_GETFD) {
-            let mut fd_flags = FdFlag::from_bits_retain(flags);
-            if fd_flags.contains(FdFlag::FD_CLOEXEC) {
-                fd_flags.remove(FdFlag::FD_CLOEXEC);
-                let _ = fcntl(borrowed, FcntlArg::F_SETFD(fd_flags));
-            }
+
+    use fspy_subprocess_test::command_for_fn;
+    use tokio_util::sync::CancellationToken;
+    use vt_path::AbsolutePathBuf;
+    use vt_plan::SpawnCommand;
+
+    use super::spawn_inherited;
+
+    /// How a runner that `node` hosts sees its stdio, and whether it forks.
+    #[cfg(unix)]
+    mod host {
+        use std::{
+            os::fd::AsFd,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        use nix::{
+            fcntl::{FcntlArg, FdFlag, fcntl},
+            libc,
+        };
+
+        static FORKED: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn on_fork() {
+            FORKED.store(true, Ordering::Relaxed);
+        }
+
+        fn on_stdio(mut f: impl FnMut(&dyn AsFd)) {
+            f(&std::io::stdin());
+            f(&std::io::stdout());
+            f(&std::io::stderr());
+        }
+
+        pub fn set_up() {
+            on_stdio(|fd| {
+                fcntl(fd.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+            });
+            // SAFETY: the handler only stores to an atomic.
+            assert_eq!(unsafe { libc::pthread_atfork(Some(on_fork), None, None) }, 0);
+        }
+
+        pub fn check() {
+            on_stdio(|fd| {
+                let flags = fcntl(fd.as_fd(), FcntlArg::F_GETFD).unwrap();
+                assert_eq!(flags, FdFlag::FD_CLOEXEC.bits(), "the runner's stdio changed");
+            });
+            // libc calls the handler in `fork`, but not in `posix_spawn`.
+            assert!(!FORKED.load(Ordering::Relaxed), "the runner forked to start the task");
         }
     }
-    Ok(())
+
+    /// The task reads the runner's stdin and writes to its stdout and stderr,
+    /// even when the runner's own are close-on-exec, as in Node.js.
+    #[test]
+    fn inherited_stdio_reaches_the_task() {
+        let runner = command_for_fn!((), |()| {
+            #[cfg(unix)]
+            host::set_up();
+
+            let task = command_for_fn!((), |()| {
+                let input = std::io::read_to_string(std::io::stdin()).unwrap();
+                anstream::print!("stdout {input}");
+                anstream::eprint!("stderr {input}");
+            });
+            let absolute = |path| Arc::from(AbsolutePathBuf::new(path).unwrap());
+            let spawn_command = SpawnCommand {
+                program_path: absolute(task.program.into()),
+                args: task.args.iter().map(|arg| arg.to_str().unwrap().into()).collect(),
+                spawn_envs: Arc::new(
+                    task.envs
+                        .iter()
+                        .map(|(name, value)| {
+                            (Arc::<OsStr>::from(name.as_os_str()).into(), value.as_os_str().into())
+                        })
+                        .collect(),
+                ),
+                cwd: absolute(task.cwd),
+            };
+
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            runtime.unwrap().block_on(async {
+                let mut process = spawn_inherited(&spawn_command).unwrap();
+                let outcome = process.wait(&CancellationToken::new()).await.unwrap();
+                assert!(outcome.exit_status.success());
+            });
+
+            #[cfg(unix)]
+            host::check();
+        });
+
+        let mut runner = Command::from(runner)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        runner.stdin.take().unwrap().write_all(b"input").unwrap();
+        let output = runner.wait_with_output().unwrap();
+        assert_eq!(std::str::from_utf8(&output.stderr), Ok("stderr input"));
+        assert_eq!(std::str::from_utf8(&output.stdout), Ok("stdout input"));
+        assert!(output.status.success());
+    }
 }
