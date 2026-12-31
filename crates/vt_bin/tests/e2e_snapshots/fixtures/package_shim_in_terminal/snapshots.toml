@@ -1,0 +1,148 @@
+[[e2e]]
+name = "terminal_reuses_run_without_terminal"
+comment = """
+A task that runs a shim in `node_modules/.bin` has the same cache entry with a terminal and without one, as in CI, in a Git hook or under a coding agent, whether its inputs are tracked or listed. `vtt pipe-stdin` runs it without one: stdin is a pipe. The shims are what pnpm generates for a tool whose interpreter is `vtt print-file`. `-v` prints why a run misses.
+"""
+steps = [
+  { argv = [
+    "vtt",
+    "pipe-stdin",
+    "",
+    "--",
+    "vt",
+    "run",
+    "-v",
+    "tracked",
+  ], comment = "cache miss" },
+  { argv = [
+    "vtt",
+    "pipe-stdin",
+    "",
+    "--",
+    "vt",
+    "run",
+    "-v",
+    "tracked",
+  ], comment = "cache hit without a terminal" },
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "tracked",
+  ], comment = "cache hit in a terminal" },
+  { argv = [
+    "vtt",
+    "pipe-stdin",
+    "",
+    "--",
+    "vt",
+    "run",
+    "-v",
+    "listed",
+  ], comment = "cache miss" },
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "listed",
+  ], comment = "cache hit in a terminal" },
+  [
+    "vtt",
+    "replace-file-content",
+    "input.txt",
+    "initial",
+    "changed",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "tracked",
+  ], comment = "cache miss: the input changed" },
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "listed",
+  ], comment = "cache miss: the input changed" },
+]
+
+[[e2e]]
+name = "run_without_terminal_reuses_terminal"
+comment = """
+The other way round: a run without a terminal finds the entries of runs in a terminal.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "tracked",
+  ], comment = "cache miss" },
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "tracked",
+  ], comment = "cache hit in a terminal" },
+  { argv = [
+    "vtt",
+    "pipe-stdin",
+    "",
+    "--",
+    "vt",
+    "run",
+    "-v",
+    "tracked",
+  ], comment = "cache hit without a terminal" },
+  { argv = [
+    "vt",
+    "run",
+    "-v",
+    "listed",
+  ], comment = "cache miss" },
+  { argv = [
+    "vtt",
+    "pipe-stdin",
+    "",
+    "--",
+    "vt",
+    "run",
+    "-v",
+    "listed",
+  ], comment = "cache hit without a terminal" },
+]
+
+[[e2e]]
+name = "ctrl_c_ends_cached_shim"
+cfg = "unix"
+comment = """
+Ctrl+C ends a cached task that runs a package shim.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "wait",
+  ], interactions = [
+    { "expect-milestone" = "ready" },
+    { "write-key" = "ctrl-c" },
+  ] },
+]
+
+[[e2e]]
+name = "ctrl_c_ends_cached_shim_windows"
+cfg = "windows"
+comment = """
+On Windows, Ctrl+C makes `cmd.exe` ask "Terminate batch job (Y/N)?" while it runs a `.cmd` shim. A cached task's stdin is null, so the question is only printed and doesn't keep the run from ending.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "wait",
+  ], interactions = [
+    { "expect-milestone" = "ready" },
+    { "write-key" = "ctrl-c" },
+  ] },
+]

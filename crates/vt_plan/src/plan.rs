@@ -318,13 +318,6 @@ async fn plan_task_as_execution_node(
                             &script_command.envs,
                             &script_command.cwd,
                         )?;
-                        let (program_path, spawn_args) =
-                            crate::ps1_shim::rewrite_cmd_shim_with_args(
-                                program_path,
-                                script_command.args,
-                                &script_command.cwd,
-                                context.workspace_path(),
-                            );
                         let resolved_options = ResolvedTaskOptions {
                             cwd: Arc::clone(&script_command.cwd),
                             cache_config: effective_cache_config(
@@ -341,7 +334,7 @@ async fn plan_task_as_execution_node(
                             context.resolved_remote_cache(),
                             &script_command.envs,
                             program_path,
-                            spawn_args,
+                            script_command.args,
                         )?;
                         ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn_execution))
                     }
@@ -572,8 +565,6 @@ pub fn plan_synthetic_request(
     let SyntheticPlanRequest { program, args, cache_config, envs } = synthetic_plan_request;
 
     let program_path = which(&program, &envs, cwd)?;
-    let (program_path, args) =
-        crate::ps1_shim::rewrite_cmd_shim_with_args(program_path, args, cwd, workspace_path);
     let resolved_cache_config = resolve_synthetic_cache_config(
         parent_cache_config,
         cache_config,
@@ -613,10 +604,6 @@ fn strip_prefix_for_cache(
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "program_path ownership is needed for Arc construction"
-)]
 #[expect(
     clippy::too_many_arguments,
     reason = "remote policy is separate from local cache configuration"
@@ -754,10 +741,19 @@ fn plan_spawn_execution(
         spawn_envs.insert(name, OsStr::new(value.as_str()).into());
     }
 
+    // A cached task's stdin is null, so the prompt that PowerShell avoids can't
+    // wait for an answer. Its entries are shared with runs that have no
+    // terminal, so it has to run the same command as they do.
+    let (program_path, args) = if resolved_cache_metadata.is_none() {
+        crate::ps1_shim::rewrite_cmd_shim_with_args(program_path, args, &cwd, workspace_path)
+    } else {
+        (program_path, args)
+    };
+
     Ok(SpawnExecution {
         spawn_command: SpawnCommand {
             program_path,
-            args: Arc::clone(&args),
+            args,
             cwd,
             spawn_envs: Arc::new(spawn_envs.into_iter().collect()),
         },

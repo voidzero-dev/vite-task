@@ -1,13 +1,13 @@
 # powershell_package_shim_keeps_pathext
 
-Cached Windows tasks run with a sanitized environment, and pnpm-style package `.cmd` shims in `node_modules/.bin` are rewritten at plan time to invoke their `.ps1` sibling via `powershell.exe -File`. PowerShell needs `PATHEXT` in that environment to launch native executables — even when the executable name is written out with a `.exe` extension — so `PATHEXT` must be preserved in the default untracked env passthrough.
+Cached Windows tasks run with a sanitized environment. PowerShell needs `PATHEXT` in that environment to launch native executables — even when the executable name is written out with a `.exe` extension — so `PATHEXT` must be preserved in the default untracked env passthrough.
 
-## `vt run probe`
+## `vt run probe-powershell`
 
-rewritten to `powershell.exe -File probe-cli.ps1`; the shim launches `vtt.exe write-file` to write `marker.txt`
+the script launches `vtt.exe write-file` to write `marker.txt`
 
 ```
-$ probe-cli
+$ powershell -NoProfile -ExecutionPolicy Bypass -File node_modules/.bin/probe-cli.ps1
 shim-ran
 ```
 

@@ -1,0 +1,16 @@
+{
+  "tasks": {
+    "tracked": {
+      "command": "tool input.txt",
+      "cache": true
+    },
+    "listed": {
+      "command": "tool input.txt",
+      "cache": { "input": ["input.txt"] }
+    },
+    "wait": {
+      "command": "waiter",
+      "cache": true
+    }
+  }
+}

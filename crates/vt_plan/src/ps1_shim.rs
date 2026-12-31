@@ -6,14 +6,18 @@
 //! batch job (Y/N)?" on Ctrl+C, which leaves the terminal corrupt. Rewriting
 //! to the `.ps1` sibling, invoked via `powershell.exe -File`, sidesteps that
 //! prompt. Doing the rewrite at plan time (rather than at spawn time) means
-//! the command shown in the task graph and cache fingerprint is the command
-//! that actually runs.
+//! the command shown in the plan is the command that actually runs.
 //!
-//! The `.ps1` path recorded in args is **relative to the task's cwd**, with
-//! `/` as the separator. That keeps `SpawnFingerprint.args` portable across
-//! machines (no absolute paths leak into cache keys) and PowerShell resolves
-//! `-File <relative>` against its own working directory, which is the task's
-//! cwd, so the spawn lands on the correct file.
+//! Only tasks that aren't cached are rewritten. A cached task's stdin is null,
+//! so `cmd.exe` can't wait there for an answer. It must also do the same with a
+//! terminal as without one, where nothing is rewritten, since both use the same
+//! cache entries. PowerShell doesn't: it changes some arguments
+//! (`--url=http://a` becomes `--url=http` and `//a`), gives the tool a pipe as
+//! stdin, and exits with 0 if the shim's interpreter is missing.
+//!
+//! The `.ps1` path in args is **relative to the task's cwd**, with `/` as the
+//! separator. PowerShell resolves `-File <relative>` against its own working
+//! directory, which is the task's cwd, so the spawn lands on the correct file.
 //!
 //! The rewrite is limited to `node_modules/.bin/` triplets **inside the
 //! workspace** and produced by npm/pnpm/yarn (via cmd-shim, which only emits
