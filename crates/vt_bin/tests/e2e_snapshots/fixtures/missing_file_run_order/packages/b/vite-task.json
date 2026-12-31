@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "check": {
+      "command": "vtt print-file input.txt",
+      "cache": true
+    }
+  }
+}

@@ -31,6 +31,11 @@ const USAGE: &str = "Usage: vtt fs <op> <arg>... [<op> <arg>...]...";
 /// - `copy-folder <from> <to>`: copy the folder `<from>` to `<to>`, which must
 ///   not exist. On macOS, this is one `clonefile` call, as in Bun's
 ///   `fs.cpSync`, which opens nothing in the folder.
+/// - `barrier <dir> <prefix> <count>`: join a barrier, as `vtt barrier` does.
+/// - `wait-tick <path> <file>`: wait until the clock that the file system takes
+///   times from has moved on since the path last changed, so that its next
+///   change gets a later time. Makes `<file>` to read the clock, which must be
+///   in another folder.
 ///
 /// Prints nothing. The first call that fails stops the sequence with an error
 /// naming the operation.
@@ -53,6 +58,11 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ["mkdir", dir, rest @ ..] => (fs::create_dir_all(dir), rest),
             ["rename", from, to, rest @ ..] => (fs::rename(from, to), rest),
             ["copy-folder", from, to, rest @ ..] => (copy_folder(from, to), rest),
+            ["barrier", dir, prefix, count, rest @ ..] => {
+                crate::barrier::wait(Path::new(dir), prefix, count.parse()?)?;
+                (Ok(()), rest)
+            }
+            ["wait-tick", path, file, rest @ ..] => (wait_tick(path, file), rest),
             _ => return Err(format!("{USAGE}\nunexpected arguments: {}", ops.join(" ")).into()),
         };
         let op = &ops[..ops.len() - rest.len()];
@@ -71,6 +81,25 @@ fn walk(dir: &Path) -> io::Result<()> {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             walk(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn wait_tick(path: &str, file: &str) -> io::Result<()> {
+    let mut time = fs::metadata(path)?.modified()?;
+    // The clock may have moved on already when the path changed, so wait for it
+    // to do so twice. A new file has the clock's time, while one that changes
+    // after its times were read can have a more exact one.
+    for _ in 0..2 {
+        loop {
+            allow_missing(fs::remove_file(file))?;
+            fs::write(file, "")?;
+            let now = fs::metadata(file)?.modified()?;
+            if now > time {
+                time = now;
+                break;
+            }
         }
     }
     Ok(())

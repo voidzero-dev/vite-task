@@ -37,6 +37,15 @@ pub(super) enum Version {
     Times(unix::Version),
 }
 
+pub(super) use super::unix::{TEN_MILLISECONDS, clock};
+
+pub(super) fn change_time(version: Version) -> Option<i64> {
+    match version {
+        Version::Generation { changed, .. } => unix::nanoseconds(changed),
+        Version::Times(version) => unix::change_time(version),
+    }
+}
+
 pub(super) fn of_file(file: &File) -> Option<Version> {
     let attributes = Attributes::get(|request, reply, size| {
         // SAFETY: the descriptor is open, and `get` passes valid buffers.

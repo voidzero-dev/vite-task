@@ -2,13 +2,18 @@ use core::slice;
 
 use fspy_os::Error;
 use fspy_protocol::access::AccessMode;
+use ntapi::ntioapi::FILE_DIRECTORY_FILE;
 use widestring::{U16CStr, U16Str};
 use winapi::{
     ctypes::c_long,
-    shared::{ntdef::UNICODE_STRING, winerror::NO_ERROR},
+    shared::{
+        ntdef::{ULONG, UNICODE_STRING},
+        winerror::NO_ERROR,
+    },
     um::winnt::{
-        ACCESS_MASK, DELETE, FILE_APPEND_DATA, FILE_EXECUTE, FILE_READ_DATA, FILE_WRITE_DATA,
-        GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, MAXIMUM_ALLOWED,
+        ACCESS_MASK, DELETE, FILE_APPEND_DATA, FILE_EXECUTE, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, GENERIC_ALL, GENERIC_EXECUTE,
+        GENERIC_READ, GENERIC_WRITE, MAXIMUM_ALLOWED,
     },
 };
 
@@ -67,8 +72,54 @@ pub const fn access_mask_to_mode(desired_access: ACCESS_MASK) -> Option<AccessMo
     })
 }
 
+/// The access to open a folder with, if an open asks to list one without asking
+/// to read its attributes. `FindFirstFile`, and with it Rust's `read_dir`, does.
+/// With that right, its handle also tells when the folder last changed. Other
+/// opens of folders have it already: `CreateFile` always asks for it.
+pub const fn folder_access(
+    desired_access: ACCESS_MASK,
+    open_options: ULONG,
+) -> Option<ACCESS_MASK> {
+    /// What these stand for includes `FILE_READ_ATTRIBUTES`.
+    const READS_ATTRIBUTES: ACCESS_MASK =
+        FILE_READ_ATTRIBUTES | GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED;
+
+    if open_options & FILE_DIRECTORY_FILE != 0
+        && desired_access & FILE_LIST_DIRECTORY != 0
+        && desired_access & READS_ATTRIBUTES == 0
+    {
+        Some(desired_access | FILE_READ_ATTRIBUTES)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn listed_folder_is_opened_with_its_attributes() {
+        use ntapi::ntioapi::{FILE_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT};
+        use winapi::um::winnt::{
+            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, GENERIC_READ, SYNCHRONIZE,
+        };
+
+        use super::folder_access;
+
+        let options = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+        let list = FILE_LIST_DIRECTORY | SYNCHRONIZE;
+        assert_eq!(folder_access(list, options), Some(list | FILE_READ_ATTRIBUTES));
+        for (access, options) in [
+            // It can read them already.
+            (list | FILE_READ_ATTRIBUTES, options),
+            (GENERIC_READ, options),
+            // It doesn't list the folder, or isn't one.
+            (FILE_TRAVERSE | SYNCHRONIZE, options),
+            (list, FILE_SYNCHRONOUS_IO_NONALERT),
+        ] {
+            assert_eq!(folder_access(access, options), None);
+        }
+    }
+
     #[test]
     fn generic_all_reads_and_writes() {
         use fspy_protocol::access::AccessMode;

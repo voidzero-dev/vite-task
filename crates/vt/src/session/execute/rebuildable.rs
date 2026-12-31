@@ -128,6 +128,11 @@ impl Rebuildable {
         &self.written
     }
 
+    /// The folders the task made, or tried to make.
+    pub const fn mkdirs(&self) -> &FxHashSet<RelativePathBuf> {
+        &self.mkdirs
+    }
+
     /// The empty folders the task made. No written file recreates them, so
     /// they're archived as folders.
     pub const fn empty_folders(&self) -> &FxHashSet<RelativePathBuf> {

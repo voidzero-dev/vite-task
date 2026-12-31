@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "check": {
+      "command": "vtt fs list .",
+      "cache": true
+    }
+  }
+}

@@ -78,13 +78,36 @@ pub(super) fn fstat(fd: BorrowedFd<'_>) -> Result<Stat> {
         return Err(Error::last_os_error());
     }
     // SAFETY: a successful `fstat` initialized the complete structure.
-    let raw = unsafe { raw.assume_init() };
+    Ok(from_raw_stat(&unsafe { raw.assume_init() }))
+}
+
+/// Returns the size, kind and last change of the file at `path`, following
+/// links.
+///
+/// Available on macOS.
+///
+/// # Errors
+///
+/// Returns the error from `stat(2)`.
+#[expect(clippy::needless_pass_by_value, reason = "CStr is a borrowed value type")]
+pub fn stat<R>(path: CStr<'_, R>) -> Result<Stat> {
+    let mut raw = core::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `path` is NUL-terminated and `raw` is writable for the call.
+    if unsafe { libc::stat(path.as_ptr().cast(), raw.as_mut_ptr()) } == -1 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: a successful `stat` initialized the complete structure.
+    Ok(from_raw_stat(&unsafe { raw.assume_init() }))
+}
+
+fn from_raw_stat(raw: &libc::stat) -> Stat {
     let file_type = raw.st_mode & libc::S_IFMT;
-    Ok(Stat {
+    Stat {
         st_size: raw.st_size,
         is_file: file_type == libc::S_IFREG,
         is_dir: file_type == libc::S_IFDIR,
-    })
+        changed: Stat::changed_from(raw.st_ctime, raw.st_ctime_nsec),
+    }
 }
 
 pub(super) fn ftruncate(fd: BorrowedFd<'_>, len: u64) -> Result<()> {

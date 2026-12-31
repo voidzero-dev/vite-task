@@ -4,7 +4,11 @@ use core::{
     mem::{offset_of, size_of, size_of_val},
 };
 
-use fspy_os::{BorrowedHandle, Error, fs::get_final_path_name_in, pooled_bump};
+use fspy_os::{
+    BorrowedHandle, Error,
+    fs::{get_change_time, get_final_path_name_in},
+    pooled_bump,
+};
 use fspy_protocol::access::{AccessMode, IpcStr, Path, PathAccess};
 use ntapi::{
     ntioapi::{
@@ -26,6 +30,7 @@ use winapi::{
             BOOLEAN, HANDLE, NTSTATUS, OBJECT_ATTRIBUTES, PHANDLE, PLARGE_INTEGER,
             POBJECT_ATTRIBUTES, PUNICODE_STRING, PVOID, ULONG, UNICODE_STRING,
         },
+        ntstatus::STATUS_ACCESS_DENIED,
     },
     um::winnt::{ACCESS_MASK, GENERIC_READ},
 };
@@ -36,6 +41,7 @@ use crate::windows::{
     convert::{ToAbsolutePath, ToAccessMode},
     detour::{Detour, DetourAny},
     verbatim::to_verbatim_in,
+    winapi_utils::folder_access,
 };
 
 // CreateProcess ultimately asks NtCreateUserProcess to open the executable image. Some Windows
@@ -474,17 +480,28 @@ static DETOUR_NT_OPEN_FILE: Detour<
                     handle_open(desired_access, object_attributes);
                 }
 
-                // SAFETY: calling the original NtOpenFile with all original arguments
-                unsafe {
-                    (DETOUR_NT_OPEN_FILE.real())(
-                        file_handle,
-                        desired_access,
-                        object_attributes,
-                        io_status_block,
-                        share_access,
-                        open_options,
-                    )
+                let open = |desired_access| {
+                    // SAFETY: calling the original NtOpenFile with all original
+                    // arguments, except that a folder's handle can get the right
+                    // to read its attributes
+                    unsafe {
+                        (DETOUR_NT_OPEN_FILE.real())(
+                            file_handle,
+                            desired_access,
+                            object_attributes,
+                            io_status_block,
+                            share_access,
+                            open_options,
+                        )
+                    }
+                };
+                if let Some(folder_access) = folder_access(desired_access, open_options) {
+                    let status = open(folder_access);
+                    if status != STATUS_ACCESS_DENIED {
+                        return status;
+                    }
                 }
+                open(desired_access)
             }
             new_nt_open_file
         })
@@ -564,7 +581,7 @@ unsafe fn handle_open_in<A: Allocator>(
                 .map_err(|_| Error::NOMEM)?;
             let tracked_path = Path::from_ipc_str(&tracked_path);
             client.send(if wildcard_pos.is_some() {
-                PathAccess::ReadDir(tracked_path)
+                PathAccess::ReadDir { path: tracked_path, changed: None }
             } else {
                 access_mode.with_path(tracked_path)
             });
@@ -572,6 +589,22 @@ unsafe fn handle_open_in<A: Allocator>(
         })
     }
     .unwrap();
+}
+
+/// Records that the entries of the folder open as `folder` are read.
+///
+/// # Safety
+///
+/// As for [`handle_open`].
+unsafe fn handle_read_dir(folder: HANDLE) {
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+    let bump = pooled_bump();
+    // SAFETY: the caller passes the call's folder handle
+    let handle = unsafe { BorrowedHandle::borrow_raw(folder.cast()) };
+    // It fails if the handle can't read attributes (see `folder_access`).
+    let changed = get_change_time(handle).ok();
+    // SAFETY: as above
+    unsafe { handle_open_in(AccessMode::ReadDir { changed }, folder, &bump) };
 }
 
 /// Records a move of the file or folder open as `source`. A target that can't
@@ -749,7 +782,7 @@ static DETOUR_NT_QUERY_DIRECTORY_FILE: Detour<
                 restart_scan: BOOLEAN,
             ) -> NTSTATUS {
                 // SAFETY: intercepting directory query to record directory read access
-                unsafe { handle_open(AccessMode::ReadDir, file_handle) };
+                unsafe { handle_read_dir(file_handle) };
                 // SAFETY: calling the original NtQueryDirectoryFile
                 unsafe {
                     (DETOUR_NT_QUERY_DIRECTORY_FILE.real())(
@@ -803,7 +836,7 @@ static DETOUR_NT_QUERY_DIRECTORY_FILE_EX: Detour<NtQueryDirectoryFileExFn> =
                 file_name: PUNICODE_STRING,
             ) -> NTSTATUS {
                 // SAFETY: intercepting directory query to record directory read access
-                unsafe { handle_open(AccessMode::ReadDir, file_handle) };
+                unsafe { handle_read_dir(file_handle) };
                 // SAFETY: calling the original NtQueryDirectoryFileEx
                 unsafe {
                     (DETOUR_NT_QUERY_DIRECTORY_FILE_EX.real())(

@@ -1,0 +1,27 @@
+# The scripts of b and c run a-lib's check again, so the same task is in the
+# run three times, and its copies wait for each other. With one task at a time,
+# a copy that lets others go first because a file is missing must also let its
+# copies go first. Otherwise, it waits for b, which waits for it.
+
+[[e2e]]
+name = "copies_go_first_too"
+steps = [
+  [
+    "vt",
+    "run",
+    "a-lib#check",
+  ],
+  [
+    "vtt",
+    "rm",
+    "packages/a-lib/extra.txt",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "--concurrency-limit",
+    "1",
+    "-r",
+    "check",
+  ], comment = "one copy runs, and the others hit the cache" },
+]

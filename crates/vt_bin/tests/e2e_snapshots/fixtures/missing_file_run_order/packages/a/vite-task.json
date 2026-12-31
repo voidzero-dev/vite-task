@@ -1,0 +1,10 @@
+{
+  "tasks": {
+    "check": {
+      "command": "vtt fs read input.txt"
+    },
+    "nested": {
+      "command": "vtt fs read input.txt"
+    }
+  }
+}

@@ -56,7 +56,7 @@ async fn readdir() -> anyhow::Result<()> {
         );
     })
     .await?;
-    assert_contains(&accesses, tmpdir_path.join("hello_dir").as_path(), PathAccess::ReadDir);
+    assert_contains(&accesses, tmpdir_path.join("hello_dir").as_path(), test_utils::read_dir);
 
     Ok(())
 }

@@ -1,0 +1,17 @@
+{
+  "tasks": {
+    "lint": {
+      "command": "vtt fs list .",
+      "cache": true
+    },
+    "build": {
+      "command": "vtt fs mkdir dist write dist/index.js built",
+      "cache": true
+    },
+    "ci": {
+      "command": "vtt print done",
+      "dependsOn": ["lint", "build"],
+      "cache": false
+    }
+  }
+}

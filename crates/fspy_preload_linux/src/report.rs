@@ -149,6 +149,15 @@ const fn open_mode(flags: u32) -> AccessMode {
     }
 }
 
+/// The mode of reading the entries of the folder open at `fd`.
+fn read_dir_mode(fd: i32) -> AccessMode {
+    // SAFETY: a descriptor that isn't open only fails the call.
+    let changed = unsafe { BorrowedFd::try_borrow_raw(fd) }
+        .and_then(|fd| fspy_os::fs::fstat(fd).ok())
+        .map(|stat| stat.changed);
+    AccessMode::ReadDir { changed }
+}
+
 /// Reports the access of a trapped file-system syscall other than exec.
 ///
 /// # Safety
@@ -177,11 +186,11 @@ pub unsafe fn syscall(sysno: Sysno, args: [usize; 6]) {
         Sysno::creat => (AT_FDCWD, args[0], AccessMode::Write),
         #[cfg(target_arch = "x86_64")]
         Sysno::getdents => {
-            path_bytes_at(&bump, dirfd(0), b"", AccessMode::ReadDir);
+            path_bytes_at(&bump, dirfd(0), b"", read_dir_mode(dirfd(0)));
             return;
         }
         Sysno::getdents64 => {
-            path_bytes_at(&bump, dirfd(0), b"", AccessMode::ReadDir);
+            path_bytes_at(&bump, dirfd(0), b"", read_dir_mode(dirfd(0)));
             return;
         }
         #[cfg(target_arch = "x86_64")]

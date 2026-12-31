@@ -3,6 +3,7 @@ mod test_utils;
 use std::{
     env::current_dir,
     fs::{self, File, OpenOptions},
+    path::Path,
     process::Stdio,
 };
 
@@ -279,7 +280,76 @@ async fn readdir() -> anyhow::Result<()> {
         let _ = std::fs::read_dir("hello_dir").unwrap().next();
     })
     .await?;
-    assert_contains(&accesses, tmpdir_path.join("hello_dir").as_path(), PathAccess::ReadDir);
+    assert_contains(&accesses, tmpdir_path.join("hello_dir").as_path(), test_utils::read_dir);
+
+    Ok(())
+}
+
+/// Lists the folder at `path`.
+fn list(path: &Path) {
+    assert!(std::fs::read_dir(path).unwrap().all(|entry| entry.is_ok()));
+}
+
+#[test(tokio::test)]
+async fn readdir_reports_when_the_folder_last_changed() -> anyhow::Result<()> {
+    let tmpdir = tempfile::tempdir()?;
+    let tmpdir_path = std::fs::canonicalize(tmpdir.path())?;
+    let (kept, changing) = (tmpdir_path.join("kept"), tmpdir_path.join("changing"));
+    std::fs::create_dir(&kept)?;
+    std::fs::create_dir(&changing)?;
+
+    let accesses = track_fn!(tmpdir_path.to_str().unwrap().to_owned(), |tmpdir_path: String| {
+        let (kept, changing) =
+            (Path::new(&tmpdir_path).join("kept"), Path::new(&tmpdir_path).join("changing"));
+        list(&kept);
+        list(&changing);
+        // Changes within one tick of the clock can have the same time.
+        let start = std::time::Instant::now();
+        let mut added = 0;
+        while start.elapsed() < std::time::Duration::from_millis(100) {
+            std::fs::write(changing.join(added.to_string()), "").unwrap();
+            added += 1;
+        }
+        list(&kept);
+        list(&changing);
+    })
+    .await?;
+
+    let changes_of = |folder: &Path| {
+        let folder = test_utils::reported_path(folder);
+        accesses
+            .iter()
+            .filter_map(|access| match access {
+                PathAccess::ReadDir { path, changed } if path.to_path() == folder => Some(changed),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (kept_changes, changing_changes) = (changes_of(&kept), changes_of(&changing));
+    assert_eq!(kept_changes.len(), 1);
+    assert_eq!(changing_changes.len(), 2);
+    assert!(!kept_changes.contains(&None) && !changing_changes.contains(&None));
+    // Looking the time up takes no more opens than the two listings.
+    #[cfg(windows)]
+    {
+        let kept = test_utils::reported_path(&kept);
+        let opens = accesses
+            .iter()
+            .filter(|access| matches!(access, PathAccess::Read(path) if path.to_path() == kept))
+            .count();
+        assert_eq!(opens, 2);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let changed = |folder: &Path| {
+            let metadata = std::fs::metadata(folder).unwrap();
+            Some(metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec())
+        };
+        assert_eq!(kept_changes.last(), Some(&changed(&kept)));
+        assert_eq!(changing_changes.last(), Some(&changed(&changing)));
+    }
 
     Ok(())
 }

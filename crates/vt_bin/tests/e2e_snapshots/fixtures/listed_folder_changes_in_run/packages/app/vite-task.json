@@ -1,0 +1,81 @@
+{
+  "tasks": {
+    "lint": {
+      "command": "vtt fs list . barrier ../../.barrier listed 2 barrier ../../.barrier built 2",
+      "cache": {
+        "input": [
+          {
+            "auto": true
+          },
+          {
+            "pattern": "!.barrier/**",
+            "base": "workspace"
+          }
+        ],
+        "output": []
+      }
+    },
+    "build": {
+      "command": "vtt fs barrier ../../.barrier listed 2 mkdir dist write dist/index.js built barrier ../../.barrier built 2",
+      "cache": false
+    },
+    "lint-and-build": {
+      "command": "vtt print done",
+      "dependsOn": ["lint", "build"],
+      "cache": false
+    },
+    "rebuild": {
+      "command": "vtt fs barrier ../../.barrier listed 2 rm dist mkdir dist write dist/index.js built barrier ../../.barrier built 2",
+      "cache": false
+    },
+    "lint-and-rebuild": {
+      "command": "vtt print done",
+      "dependsOn": ["lint", "rebuild"],
+      "cache": false
+    },
+    "lint-src": {
+      "command": "vtt fs list src barrier ../../.barrier listed 2 barrier ../../.barrier built 2",
+      "cache": {
+        "input": [
+          {
+            "auto": true
+          },
+          {
+            "pattern": "!.barrier/**",
+            "base": "workspace"
+          }
+        ],
+        "output": []
+      }
+    },
+    "build-src": {
+      "command": "vtt fs barrier ../../.barrier listed 2 mkdir src/dist write src/dist/index.js built barrier ../../.barrier built 2",
+      "cache": false
+    },
+    "lint-and-build-src": {
+      "command": "vtt print done",
+      "dependsOn": ["lint-src", "build-src"],
+      "cache": false
+    },
+    "test": {
+      "command": "vtt fs list . barrier ../../.barrier listed 2 barrier ../../.barrier built 2 read dist/index.js",
+      "cache": {
+        "input": [
+          {
+            "auto": true
+          },
+          {
+            "pattern": "!.barrier/**",
+            "base": "workspace"
+          }
+        ],
+        "output": []
+      }
+    },
+    "test-and-build": {
+      "command": "vtt print done",
+      "dependsOn": ["test", "build"],
+      "cache": false
+    }
+  }
+}

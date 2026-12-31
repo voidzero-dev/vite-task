@@ -22,7 +22,7 @@ use wincode::{SchemaRead, SchemaWrite};
 
 use super::{
     fingerprint_reader::FingerprintReader, ignored_paths::IgnoredDirEntries,
-    rebuildable::Rebuildable,
+    listed_folders::ListedFolders, rebuildable::Rebuildable,
 };
 use crate::{
     collections::HashMap,
@@ -133,11 +133,15 @@ impl PostRunFingerprint {
     /// the task left it, including a file the task rewrote, except that a
     /// folder listing leaves out the entries the task can rebuild and those
     /// that `input_negative_globs` or `ignored_inputs` exclude, and records
-    /// the names validation can't tell from the globs (see [`DirListing`]).
+    /// the names validation can't tell from the globs (see [`DirListing`]). It
+    /// also leaves out the entries that weren't there yet when the task listed
+    /// the folder (see [`super::listed_folders`]), so a later run must find
+    /// them missing.
     ///
     /// # Arguments
     /// * `reader` - Reads the paths' fingerprints
     /// * `inferred_path_reads` - Map of paths that were read during execution (from fspy)
+    /// * `listed_folders` - The folders the task listed, to tell which entries it can't have seen
     /// * `rebuildable` - What the task can rebuild, so a later run may find it missing
     /// * `input_negative_globs` - The input negative globs, which also exclude listing entries
     /// * `ignored_inputs` - Tool-reported `ignoreInput` paths, which also exclude listing entries
@@ -154,6 +158,7 @@ impl PostRunFingerprint {
     pub fn create(
         reader: &FingerprintReader,
         inferred_path_reads: &HashMap<RelativePathBuf, PathRead>,
+        listed_folders: Option<&ListedFolders>,
         rebuildable: &Rebuildable,
         input_negative_globs: &PathGlobSet<'_>,
         ignored_inputs: &FxHashSet<RelativePathBuf>,
@@ -193,6 +198,15 @@ impl PostRunFingerprint {
                             !ignored
                         });
                     }
+                    if let Some(listed_folders) = listed_folders {
+                        listed_folders.leave_out_later_entries(
+                            listing,
+                            relative_path,
+                            &full_path,
+                            reader,
+                            rebuildable,
+                        );
+                    }
                     listing
                         .ignored_entries
                         .extend(ignored_input_names(relative_path, ignored_inputs));
@@ -216,6 +230,16 @@ impl PostRunFingerprint {
         );
 
         Ok(Self { inferred_inputs, tracked_envs, tracked_env_queries })
+    }
+
+    /// Lists the folders among the inferred inputs, so `reader` knows what they
+    /// hold before the task runs again (see [`super::listed_folders`]).
+    pub fn list_folders(&self, reader: &FingerprintReader, base_dir: &AbsolutePath) {
+        self.inferred_inputs.par_iter().for_each(|(path, input)| {
+            if matches!(input.fingerprint, PathFingerprint::Folder(Some(_))) {
+                reader.list_folder(&base_dir.join(path).into());
+            }
+        });
     }
 
     /// What checking the inferred inputs against the filesystem found, one
@@ -746,6 +770,7 @@ mod tests {
             PostRunFingerprint::create(
                 &FingerprintReader::default(),
                 &path_reads,
+                None,
                 &Rebuildable::new(written, FxHashSet::default()),
                 &PathGlobSet::default(),
                 &FxHashSet::default(),
@@ -806,6 +831,7 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &path_reads,
+            None,
             &Rebuildable::new(written.into_iter().map(rel).collect(), FxHashSet::default())
                 .with_folders(&workspace_root, None),
             &PathGlobSet::default(),
@@ -879,6 +905,7 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &path_reads,
+            None,
             &rebuildable,
             &PathGlobSet::default(),
             &FxHashSet::default(),
@@ -919,6 +946,7 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &HashMap::from(path_reads),
+            None,
             &Rebuildable::new(
                 FxHashSet::from_iter([
                     rel(".vite/deps_temp_1a2b/package.json"),
@@ -970,6 +998,7 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &path_reads,
+            None,
             &rebuildable,
             &PathGlobSet::default(),
             &FxHashSet::default(),
@@ -1000,6 +1029,7 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &path_reads,
+            None,
             &Rebuildable::new(written.into_iter().map(rel).collect(), FxHashSet::default())
                 .with_folders(&workspace_root, None),
             &PathGlobSet::default(),
@@ -1065,6 +1095,7 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &path_reads,
+            None,
             &Rebuildable::default(),
             &input_negative_globs,
             &ignored_inputs,
@@ -1142,6 +1173,7 @@ mod tests {
         let fingerprint = PostRunFingerprint::create(
             &FingerprintReader::default(),
             &path_reads,
+            None,
             &Rebuildable::default(),
             &PathGlobSet::default(),
             &FxHashSet::default(),

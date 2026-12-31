@@ -6,6 +6,7 @@ pub mod fingerprint_reader;
 pub mod glob;
 mod hash;
 pub mod ignored_paths;
+mod listed_folders;
 pub mod pipe;
 mod rebuildable;
 mod redact;
@@ -13,6 +14,7 @@ mod scheduler;
 pub mod spawn;
 #[cfg(fspy)]
 pub mod tracked_accesses;
+pub mod turn;
 #[cfg(windows)]
 mod win_job;
 
@@ -36,9 +38,13 @@ use self::{
     glob::compute_globbed_inputs,
     pipe::{PipeSinks, StdOutput, pipe_stdio},
     spawn::{ChildOutcome, PipedChild, PipedMode, TaskProcess, spawn_inherited, spawn_piped},
+    turn::{LongStep, Turn},
 };
 use super::{
-    cache::{BaselineDetails, CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck},
+    cache::{
+        BaselineDetails, CacheHit, CacheHitSource, CacheMiss, CacheSources, Change, ExecutionCache,
+        FileCheck, InputChangeKind,
+    },
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus,
         CacheUpdateOutcome, ExecutionError, LeafOutcome, LiveSpawnCacheStatus, RunKind,
@@ -394,6 +400,11 @@ impl SpawnReport {
 ///
 /// `file_check` says how many changed files a cache miss lists.
 ///
+/// If the task misses only because files or folders are missing, it gives up its
+/// `turn`, if it has one, since another task may be about to restore them, and
+/// is looked up again before it runs. Before a task runs or asks the remote
+/// cache, which can take long, it lets one that has given up its turn go first.
+///
 /// Cancelling `kill_token` kills the process. This function cancels it too
 /// when forwarding the process's output fails, so it must belong to this
 /// spawn alone. Cancelling `stop_token` stops cache lookups and prevents
@@ -420,6 +431,7 @@ pub async fn execute_spawn(
     file_check: FileCheck,
     kill_token: CancellationToken,
     stop_token: CancellationToken,
+    turn: Option<&Turn<'_>>,
 ) -> SpawnOutcome {
     let pipeline = run(
         leaf_reporter.as_mut(),
@@ -432,6 +444,7 @@ pub async fn execute_spawn(
         file_check,
         kill_token,
         stop_token,
+        turn,
     );
     let report = match pipeline.await {
         Ok(report) | Err(report) => report,
@@ -459,6 +472,7 @@ async fn run(
     file_check: FileCheck,
     kill_token: CancellationToken,
     stop_token: CancellationToken,
+    turn: Option<&Turn<'_>>,
 ) -> Result<SpawnReport, SpawnReport> {
     let cache_metadata = spawn_execution.cache_metadata.as_ref();
 
@@ -467,16 +481,64 @@ async fn run(
     //    error, `start()` is never called — there is no valid status to show.
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
-    let lookup = lookup_cache(
-        cache_metadata,
-        cache,
-        workspace_root,
-        cache_dir,
-        run_kind,
-        file_check,
-        &stop_token,
-    )
-    .await?;
+    let check_cache = |sources| {
+        lookup_cache(
+            cache_metadata,
+            cache,
+            workspace_root,
+            cache_dir,
+            run_kind,
+            file_check,
+            sources,
+            &stop_token,
+        )
+    };
+    let mut started_lookup = cache_metadata.and(turn).map(Turn::start_lookup);
+    let mut lookup;
+    if let Some(turn) = turn.filter(|_| run_kind == RunKind::Real) {
+        lookup = check_cache(CacheSources::Local).await?;
+        if lookup.missing_files().is_some() {
+            drop(started_lookup);
+            // Others may be restoring the files from the remote cache already.
+            turn.give_up(lookup.cached_run_duration(), false).await;
+            started_lookup = Some(turn.start_lookup());
+            lookup = check_cache(CacheSources::Local).await?;
+        }
+        if cache_metadata.is_some_and(|metadata| metadata.remote_cache.is_some())
+            && matches!(lookup, CacheLookup::Miss { .. })
+        {
+            drop(started_lookup);
+            turn.let_waiting_go_first(LongStep::AskRemote).await;
+            started_lookup = Some(turn.start_remote_lookup());
+            lookup = check_cache(CacheSources::All).await?.or_miss_of(lookup);
+            if let Some(missing) = lookup.missing_files()
+                && !turn.has_waited()
+            {
+                drop(started_lookup);
+                turn.give_up(lookup.cached_run_duration(), true).await;
+                started_lookup = Some(turn.start_lookup());
+                // With a file still missing, the remote cache would answer as
+                // before, and asking it can be slow. The local lookup hashes the
+                // inputs and lists the folders again, which other tasks may have
+                // changed meanwhile.
+                let is_restored = missing
+                    .iter()
+                    .all(|path| workspace_root.join(path).as_path().symlink_metadata().is_ok());
+                let sources = if is_restored { CacheSources::All } else { CacheSources::Local };
+                lookup = check_cache(sources).await?.or_miss_of(lookup);
+            }
+        }
+        if !matches!(lookup, CacheLookup::Hit { .. }) {
+            started_lookup = None;
+            // A copy of the task can have run meanwhile.
+            if turn.let_waiting_go_first(LongStep::Run).await {
+                started_lookup = cache_metadata.map(|_| turn.start_lookup());
+                lookup = check_cache(CacheSources::Local).await?.or_miss_of(lookup);
+            }
+        }
+    } else {
+        lookup = check_cache(CacheSources::All).await?;
+    }
     if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
     }
@@ -520,6 +582,8 @@ async fn run(
             (stdio_config, LiveSpawnCacheStatus::Disabled, BTreeMap::new())
         }
     };
+    // Nothing is restored after a miss.
+    drop(started_lookup);
     if run_kind == RunKind::Dry {
         return Ok(SpawnReport::Spawned {
             cache_status: spawn_cache_status,
@@ -635,12 +699,53 @@ enum CacheLookup<'a> {
     Disabled,
 }
 
+impl CacheLookup<'_> {
+    /// The files and folders that are missing, if the task would hit with them,
+    /// as far as the lookup checked: without `-v`, it stops at the first change.
+    fn missing_files(&self) -> Option<Vec<RelativePathBuf>> {
+        let Self::Miss { miss: CacheMiss::Changed(comparison), .. } = self else {
+            return None;
+        };
+        comparison
+            .changes
+            .iter()
+            .map(|change| match change {
+                Change::File { kind: InputChangeKind::Removed, path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How long the cached run took that the lookup compared the task with.
+    fn cached_run_duration(&self) -> Duration {
+        match self {
+            Self::Miss { miss: CacheMiss::Changed(comparison), .. } => {
+                comparison.baseline_duration.unwrap_or_default()
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// This lookup, with the reason of `earlier` if it's a miss without one:
+    /// `earlier` may have found an entry in the remote cache.
+    fn or_miss_of(self, earlier: Self) -> Self {
+        match (self, earlier) {
+            (
+                Self::Miss { miss: CacheMiss::NotFound, globbed_inputs },
+                Self::Miss { miss, globbed_inputs: _ },
+            ) => Self::Miss { miss, globbed_inputs },
+            (lookup, _) => lookup,
+        }
+    }
+}
+
 /// Phase 1: compute the globbed inputs and try to hit the cache. A remote hit
 /// downloads its output archive into `cache_dir`, except in a dry run. The
 /// inputs are hashed, and entries checked, off the scheduler's thread (see
 /// [`ExecutionCache::run_off_thread`]). The lookup stops when `stop_token` is
 /// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
 /// reported.
+#[expect(clippy::too_many_arguments, reason = "each argument is part of one lookup")]
 async fn lookup_cache<'a>(
     cache_metadata: Option<&'a CacheMetadata>,
     cache: &ExecutionCache,
@@ -648,6 +753,7 @@ async fn lookup_cache<'a>(
     cache_dir: &AbsolutePath,
     run_kind: RunKind,
     file_check: FileCheck,
+    sources: CacheSources,
     stop_token: &CancellationToken,
 ) -> Result<CacheLookup<'a>, SpawnReport> {
     let Some(cache_metadata) = cache_metadata else {
@@ -691,6 +797,7 @@ async fn lookup_cache<'a>(
             cache_dir,
             run_kind,
             file_check,
+            sources,
             stop_token,
         )
         .await
@@ -699,6 +806,11 @@ async fn lookup_cache<'a>(
         // Unless the lookup was cancelled, its checks have finished and
         // dropped their references, so the inputs aren't copied.
         Ok(Some(Err(miss))) => {
+            if run_kind == RunKind::Real && cache_metadata.input_config.includes_auto {
+                let reader = Arc::clone(cache.fingerprint_reader());
+                let cwd = workspace_root.join(cache_metadata.spawn_fingerprint.cwd()).into();
+                cache.run_off_thread(stop_token, move || reader.list_folder(&cwd)).await;
+            }
             Ok(CacheLookup::Miss { miss, globbed_inputs: Arc::unwrap_or_clone(globbed_inputs) })
         }
         Ok(None) => Err(SpawnReport::Cancelled),

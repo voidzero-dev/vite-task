@@ -5,6 +5,7 @@ use std::{
     os::unix::fs::MetadataExt as _,
 };
 
+use nix::time::{ClockId, clock_gettime};
 use vt_path::AbsolutePath;
 
 /// Since Linux 6.13, ext4, XFS, Btrfs and tmpfs have multigrain timestamps: the
@@ -33,6 +34,30 @@ pub(super) struct Version {
     modified: (i64, i64),
     /// When the content or the metadata last changed.
     changed: (i64, i64),
+}
+
+/// In nanoseconds, as [`change_time`] is.
+pub(super) const TEN_MILLISECONDS: i64 = 10_000_000;
+
+/// The clock that file systems take times from, in nanoseconds since the Unix
+/// epoch.
+pub(super) fn clock() -> Option<i64> {
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK: ClockId = ClockId::CLOCK_REALTIME_COARSE;
+    #[cfg(target_os = "macos")]
+    const CLOCK: ClockId = ClockId::CLOCK_REALTIME;
+
+    let now = clock_gettime(CLOCK).ok()?;
+    nanoseconds((now.tv_sec(), now.tv_nsec()))
+}
+
+pub(super) fn change_time(version: Version) -> Option<i64> {
+    nanoseconds(version.changed)
+}
+
+/// A time in seconds and nanoseconds, in nanoseconds.
+pub(super) fn nanoseconds((seconds, nanoseconds): (i64, i64)) -> Option<i64> {
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanoseconds)
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {

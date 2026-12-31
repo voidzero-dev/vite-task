@@ -25,7 +25,7 @@ use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension as _};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
@@ -127,6 +127,8 @@ pub struct CacheEntryValue {
     pub output_archive: Option<Str>,
 }
 
+type TaskLocks = std::sync::Mutex<FxHashMap<Vec<u8>, Arc<Mutex<()>>>>;
+
 #[derive(Debug)]
 pub struct ExecutionCache {
     /// The database, opened by the first lookup or update (see [`Self::conn`]).
@@ -138,6 +140,8 @@ pub struct ExecutionCache {
     remote_clients: RemoteClients,
     uploads: RemoteUploads,
     finish_order: Arc<FinishOrder>,
+    /// One lock per task, by its encoded key (see [`Self::lock_task`]).
+    task_locks: TaskLocks,
     fingerprint_reader: Arc<FingerprintReader>,
 }
 
@@ -374,6 +378,14 @@ impl FileCheck {
     }
 }
 
+/// Which caches a lookup asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheSources {
+    /// The local cache, and after a miss the remote one, if the task has one.
+    All,
+    Local,
+}
+
 /// Where the cache records an env var.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvSource {
@@ -540,6 +552,29 @@ impl ExecutionCache {
     ) -> Option<T> {
         run_off_thread(&self.finish_order, cancel_token, work, rayon::spawn_fifo).await
     }
+
+    /// Wait for the other copies of `task` in this run, and hold up those that
+    /// come later until the guard is dropped. Returns `None` if `cancel_token`
+    /// is cancelled first.
+    ///
+    /// One run has the same task several times when the scripts of several
+    /// packages call it, such as with `vp run lib#build`. Copies write the same
+    /// files, so one that ran or was restored next to another could store them
+    /// incomplete. One after another, the first one runs, and the others hit its
+    /// entries.
+    pub async fn lock_task(
+        &self,
+        task: &ExecutionCacheKey,
+        cancel_token: &CancellationToken,
+    ) -> anyhow::Result<Option<OwnedMutexGuard<()>>> {
+        let task = serialize_cache(task)?;
+        let lock = {
+            let locks = self.task_locks.lock();
+            let mut locks = locks.unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(locks.entry(task).or_default())
+        };
+        Ok(cancel_token.run_until_cancelled(lock.lock_owned()).await)
+    }
 }
 
 /// [`ExecutionCache::run_off_thread`], with `submit` starting the job that
@@ -680,12 +715,16 @@ struct Validation {
     cache_root: Option<RelativePathBuf>,
     /// How many changed files to look for.
     file_check: FileCheck,
+    /// Whether the task runs after a miss.
+    run_kind: RunKind,
 }
 
 impl Validation {
-    /// Validate `cache_value` as [`CacheEntryValue::validate`] does.
+    /// Validate `cache_value` as [`CacheEntryValue::validate`] does. After a
+    /// miss, list the folders that the task listed the last time, since it will
+    /// most likely list them again.
     fn validate(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
-        cache_value.validate(
+        let checked = cache_value.validate(
             &self.reader,
             &self.unfiltered_envs,
             &self.globbed_inputs,
@@ -693,7 +732,11 @@ impl Validation {
             &self.workspace_root,
             self.cache_root.as_deref(),
             self.file_check,
-        )
+        )?;
+        if !checked.changes.is_empty() && self.run_kind == RunKind::Real {
+            cache_value.post_run_fingerprint.list_folders(&self.reader, &self.workspace_root);
+        }
+        Ok(checked)
     }
 }
 
@@ -722,6 +765,7 @@ impl ExecutionCache {
             remote_clients: RemoteClients::new(no_backoff, tls),
             uploads: RemoteUploads::default(),
             finish_order: Arc::default(),
+            task_locks: TaskLocks::default(),
             fingerprint_reader: Arc::default(),
         })
     }
@@ -786,7 +830,8 @@ impl ExecutionCache {
     ///
     /// A dry run (`RunKind::Dry`) writes nothing: a local hit isn't recorded,
     /// and a remote hit's archive isn't downloaded. `file_check` says how many
-    /// changed files a miss lists.
+    /// changed files a miss lists. The remote cache is left out with
+    /// [`CacheSources::Local`].
     #[tracing::instrument(level = "debug", skip_all)]
     #[expect(clippy::too_many_arguments, reason = "each argument is part of one lookup")]
     pub async fn try_hit(
@@ -797,6 +842,7 @@ impl ExecutionCache {
         cache_dir: &AbsolutePath,
         run_kind: RunKind,
         file_check: FileCheck,
+        sources: CacheSources,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
         let cache_key = CacheEntryKey::from_metadata(cache_metadata);
@@ -811,6 +857,7 @@ impl ExecutionCache {
             workspace_root: Arc::clone(workspace_root),
             cache_root: relative_cache_root(cache_dir, workspace_root),
             file_check,
+            run_kind,
         };
 
         let start = Instant::now();
@@ -846,6 +893,9 @@ impl ExecutionCache {
             ) => remote_config,
             None => return Ok(Some(Err(local_miss))),
         };
+        if sources == CacheSources::Local {
+            return Ok(Some(Err(local_miss)));
+        }
         let start = Instant::now();
         let remote_lookup = self
             .try_hit_remote(

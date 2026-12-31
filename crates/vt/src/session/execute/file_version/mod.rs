@@ -42,6 +42,26 @@ impl FileVersion {
     pub(super) fn of_path(path: &AbsolutePath) -> Option<Self> {
         platform::of_path(path).map(Self)
     }
+
+    /// The clock that file systems take times from, for [`Self::changed_before`].
+    pub(super) fn clock() -> Option<i64> {
+        platform::clock()
+    }
+
+    /// When the file last changed, as fspy reports it for the folders a program
+    /// lists.
+    pub(super) fn change_time(self) -> Option<i64> {
+        platform::change_time(self.0)
+    }
+
+    /// [`Self::change_time`], or `None` if a change since `clock`, an earlier
+    /// [`Self::clock`], may have the same time: the clock ticks every 1 to 16
+    /// milliseconds, and two changes within a tick have the same one.
+    pub(super) fn changed_before(self, clock: i64) -> Option<i64> {
+        // Some file systems keep times in units of 10 milliseconds or more.
+        self.change_time()
+            .filter(|changed| *changed < clock && changed % platform::TEN_MILLISECONDS != 0)
+    }
 }
 
 #[cfg(test)]
@@ -62,5 +82,21 @@ mod tests {
         let version = FileVersion::of_file(&File::open(&path).unwrap());
         assert!(version.is_some());
         assert_eq!(FileVersion::of_path(&path), version);
+    }
+
+    /// A change in the tick of the clock in which the lookup is made could have
+    /// the same time as the last one.
+    #[test]
+    fn change_counts_only_once_the_clock_has_ticked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+        let version = FileVersion::of_path(&path).unwrap();
+        let changed = version.change_time().unwrap();
+        assert_eq!(version.changed_before(changed), None);
+        assert_eq!(version.changed_before(changed + 1), Some(changed));
+
+        while version.changed_before(FileVersion::clock().unwrap()).is_none() {}
+        fs::write(path.join("a.txt"), "").unwrap();
+        assert_ne!(FileVersion::of_path(&path).unwrap().change_time(), Some(changed));
     }
 }
