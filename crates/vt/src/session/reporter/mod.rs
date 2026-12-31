@@ -36,6 +36,7 @@ mod json;
 mod labeled;
 mod plain;
 mod retrying_writer;
+mod strip_writer;
 pub mod summary;
 mod summary_reporter;
 
@@ -48,6 +49,7 @@ pub use labeled::LabeledReporterBuilder;
 use owo_colors::Style;
 pub use plain::PlainReporter;
 use retrying_writer::RetryingWriter;
+use strip_writer::StripWriter;
 pub use summary_reporter::SummaryReporterBuilder;
 use vt_graph::display::TaskDisplay;
 use vt_path::AbsolutePath;
@@ -138,15 +140,15 @@ impl ColorSupport {
     }
 }
 
-/// Wrap a writer with [`anstream::StripStream`] when `color_support` is
-/// `false`. Used by reporter builders to ensure ANSI escape sequences emitted
-/// by the reporter or by spawned tasks are stripped at display time when the
-/// user's terminal cannot render them.
+/// Wrap a writer with [`StripWriter`] when `color_support` is `false`. Used by
+/// reporter builders to ensure ANSI escape sequences emitted by the reporter or
+/// by spawned tasks are stripped at display time when the user's terminal
+/// cannot render them.
 ///
-/// [`anstream::StripStream`] is incremental: a single escape sequence split
-/// across multiple `write` calls is still removed correctly.
+/// [`StripWriter`] is incremental: a single escape sequence split across
+/// multiple `write` calls is still removed correctly.
 pub(super) fn maybe_strip_writer(writer: Box<dyn Write>, color_support: bool) -> Box<dyn Write> {
-    if color_support { writer } else { Box::new(anstream::StripStream::new(writer)) }
+    if color_support { writer } else { Box::new(StripWriter::new(writer)) }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
