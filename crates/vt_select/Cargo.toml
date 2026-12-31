@@ -15,6 +15,7 @@ anyhow = { workspace = true }
 console = { workspace = true }
 crossterm = { workspace = true }
 nucleo-matcher = { workspace = true }
+rustc-hash = { workspace = true }
 unicode-segmentation = { workspace = true }
 vt_str = { workspace = true }
 
