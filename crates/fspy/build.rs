@@ -70,6 +70,9 @@ struct BinaryDownload {
     expected_sha256: &'static str,
 }
 
+/// After a change here, run
+/// `node packages/tools/src/prebuilt/third-party-licenses.ts` to update the
+/// notices in `THIRD-PARTY-LICENSES`.
 const MACOS_BINARY_DOWNLOADS: &[(&str, &[BinaryDownload])] = &[
     (
         "aarch64",

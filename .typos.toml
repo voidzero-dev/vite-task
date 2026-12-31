@@ -9,6 +9,7 @@ ACCES = "ACCES"
 
 [files]
 extend-exclude = [
+  "crates/fspy/THIRD-PARTY-LICENSES",
   "crates/fspy_detours_sys/detours",
   "crates/fspy_detours_sys/src/generated_bindings.rs",
   # Intentional typos for testing fuzzy matching and "did you mean" suggestions
