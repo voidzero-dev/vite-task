@@ -48,8 +48,12 @@ const signingKey = createSigningKey();
 const requests: string[] = [];
 /** Problems on the backend's side, which make `stop` fail. */
 const anomalies: string[] = [];
-/** The ID of each stored blob, in upload order. Blob number `n` is at `n - 1`. */
-const blobs: string[] = [];
+/**
+ * The ID of each uploaded blob, in the order in which the uploads arrived. Blob
+ * number `n` is at `n - 1`. It has no ID until its upload finishes, and keeps
+ * its number if that fails, so that no other blob's number changes.
+ */
+const blobs: Array<string | undefined> = [];
 /** The blobs whose entries expire when the blob is next requested. */
 const expireBeforeDownload = new Set<string>();
 /** Per-run FIFO fault queues configured by `POST /configure`. */
@@ -279,6 +283,8 @@ function pass(
 
   async function forwardBuffered(payload: Buffer): Promise<void> {
     if (clientGone) return;
+    const hasBlob = route === '/store' && payload.includes('name="blob"');
+    const blobIndex = hasBlob ? blobs.push(undefined) - 1 : -1;
     if (activeGate !== undefined) {
       activeGate.inFlight += 1;
       activeGate.maxInFlight = Math.max(activeGate.maxInFlight, activeGate.inFlight);
@@ -332,7 +338,7 @@ function pass(
         response.on('finish', () => {
           const fields = chunks.length > 0 ? cborFields(Buffer.concat(chunks)) : {};
           const blobId = fields['blob_id'];
-          if (route === '/store' && typeof blobId === 'string') blobs.push(blobId);
+          if (hasBlob && typeof blobId === 'string') blobs[blobIndex] = blobId;
           const kind = route === '/fetch' ? fields['kind'] : undefined;
           const entries = route === '/fetch' ? entryBlobs(fields['entries']) : undefined;
           requests.push(

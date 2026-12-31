@@ -21,6 +21,8 @@ Also settable via the `VP_RUN_CONCURRENCY_LIMIT` env var. The CLI flag wins when
 
 **Why not support `concurrencyLimit` in `vite.config.*`**: The right limit usually depends on the machine, not the project. We reserve config-file concurrency settings for per-task hints (see above).
 
+**Remote cache hits**: A task with a hit in the remote cache may not count towards the limit while its outputs are downloaded, since it has nothing to run. At first 2 tasks can download this way, and up to 16 while the archives are smaller than 1 MiB, because unpacking larger ones would slow down the tasks that run. Any more count as usual. With a limit of 1, every task counts, so tasks still run one after another. They all count, too, once the server has answered with `429 Too Many Requests`.
+
 Equivalent flags in other tools:
 
 | pnpm                                                                               | Turborepo                                                                                    | Nx                                                                   |

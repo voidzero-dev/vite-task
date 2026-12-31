@@ -2,7 +2,9 @@
 //! (dependency order, concurrency limits, fast-fail), and hands each leaf to
 //! [`execute_spawn`] which owns *how* a single spawn runs.
 
-use std::{cell::RefCell, ffi::OsStr, io::Write as _, num::NonZeroUsize, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell, ffi::OsStr, future, io::Write as _, num::NonZeroUsize, sync::Arc, time::Instant,
+};
 
 use futures_util::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use petgraph::Direction;
@@ -13,10 +15,10 @@ use vt_casefold::EnvName;
 use vt_path::AbsolutePath;
 use vt_plan::{
     ExecutionGraph, ExecutionItemDisplay, ExecutionItemKind, LeafExecutionKind,
-    execution_graph::ExecutionNodeIndex,
+    cache_metadata::CacheMetadata, execution_graph::ExecutionNodeIndex,
 };
 
-use super::{SpawnOutcome, cancel::CancelScope, execute_spawn};
+use super::{SpawnOutcome, cancel::CancelScope, execute_spawn, slot::TaskSlot};
 use crate::{
     Session,
     session::{
@@ -102,12 +104,7 @@ impl ExecutionContext<'_> {
         let semaphore =
             Arc::new(Semaphore::new(graph.concurrency_limit.min(Semaphore::MAX_PERMITS)));
 
-        // Compute dependency count for each node.
-        // Edge A→B means "A depends on B", so A's dependency count = outgoing edge count.
-        let mut dep_count: FxHashMap<ExecutionNodeIndex, usize> = FxHashMap::default();
-        for node_ix in graph.graph.node_indices() {
-            dep_count.insert(node_ix, graph.graph.neighbors(node_ix).count());
-        }
+        let mut dep_count = count_dependencies(graph);
 
         let mut futures = FuturesUnordered::new();
 
@@ -171,7 +168,8 @@ impl ExecutionContext<'_> {
         let sem = semaphore.clone();
         async move {
             let start = Instant::now();
-            let failed = if let Ok(_permit) = sem.acquire_owned().await
+            let failed = if let Some(mut slot) =
+                TaskSlot::acquire(sem, graph.concurrency_limit).await
                 && !scope.is_stopped()
             {
                 tracing::debug!(
@@ -179,7 +177,7 @@ impl ExecutionContext<'_> {
                     waited = ?start.elapsed(),
                     "acquired a concurrency permit"
                 );
-                self.execute_node(graph, path, node_ix, scope).await
+                self.execute_node(graph, path, node_ix, &mut slot, scope).await
             } else {
                 false
             };
@@ -199,20 +197,28 @@ impl ExecutionContext<'_> {
         graph: &ExecutionGraph,
         path: &LeafPath,
         node_ix: ExecutionNodeIndex,
+        slot: &mut TaskSlot,
         scope: &CancelScope,
     ) -> bool {
         let task_execution = &graph.graph[node_ix];
 
         for (item_index, item) in task_execution.items.iter().enumerate() {
-            if scope.is_stopped() {
+            // A remote hit may have given the slot up.
+            if !slot.reacquire().await || scope.is_stopped() {
                 return false;
             }
             let item_path: Vec<_> = path.iter().copied().chain([(node_ix, item_index)]).collect();
             let failed = match &item.kind {
                 ExecutionItemKind::Leaf(leaf_kind) => {
-                    self.execute_leaf(&item_path, &item.execution_item_display, leaf_kind, scope)
-                        .boxed_local()
-                        .await
+                    self.execute_leaf(
+                        &item_path,
+                        &item.execution_item_display,
+                        leaf_kind,
+                        slot,
+                        scope,
+                    )
+                    .boxed_local()
+                    .await
                 }
                 ExecutionItemKind::Expanded(nested_graph) => {
                     let nested_scope = scope.child(nested_graph.bail);
@@ -248,6 +254,7 @@ impl ExecutionContext<'_> {
         path: &LeafPath,
         item_display: &ExecutionItemDisplay,
         leaf_kind: &LeafExecutionKind,
+        slot: &mut TaskSlot,
         scope: &CancelScope,
     ) -> bool {
         let start = Instant::now();
@@ -283,6 +290,7 @@ impl ExecutionContext<'_> {
                     self.program_name,
                     self.run_kind,
                     self.file_check,
+                    slot,
                     scope.spawn_kill_token(),
                     scope.stop_token(),
                 )
@@ -301,6 +309,37 @@ impl ExecutionContext<'_> {
     }
 }
 
+/// The number of dependencies of each node.
+fn count_dependencies(graph: &ExecutionGraph) -> FxHashMap<ExecutionNodeIndex, usize> {
+    // Edge A→B means "A depends on B", so A's dependency count = outgoing edge count.
+    graph
+        .graph
+        .node_indices()
+        .map(|node_ix| (node_ix, graph.graph.neighbors(node_ix).count()))
+        .collect()
+}
+
+/// Collect the tasks in `graph`, and in the graphs nested in it, that use the
+/// remote cache, in about the order they run: first those without
+/// dependencies, in the order [`ExecutionContext::execute_expanded_graph`]
+/// starts them, and then the others, dependencies before their dependents.
+fn collect_remote_cached<'a>(graph: &'a ExecutionGraph, tasks: &mut Vec<&'a CacheMetadata>) {
+    let dep_count = count_dependencies(graph);
+    let ready = dep_count.iter().filter(|(_, count)| **count == 0).map(|(node_ix, _)| *node_ix);
+    let order = graph.graph.compute_topological_order();
+    let waiting = order.into_iter().rev().filter(|node_ix| dep_count[node_ix] > 0);
+    for item in ready.chain(waiting).flat_map(|node_ix| &graph.graph[node_ix].items) {
+        match &item.kind {
+            ExecutionItemKind::Expanded(nested_graph) => collect_remote_cached(nested_graph, tasks),
+            ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn_execution)) => {
+                let metadata = spawn_execution.cache_metadata.as_ref();
+                tasks.extend(metadata.filter(|metadata| metadata.remote_cache.is_some()));
+            }
+            ExecutionItemKind::Leaf(LeafExecutionKind::InProcess(_)) => {}
+        }
+    }
+}
+
 impl Session<'_> {
     /// Execute an execution graph, reporting events through the provided reporter builder.
     ///
@@ -315,6 +354,9 @@ impl Session<'_> {
     ///
     /// `interrupt_token` is cancelled by Ctrl-C and nothing else. It stops the
     /// run (see [`CancelScope`]) without killing the running processes.
+    ///
+    /// In a real run, tasks' remote cache entries are fetched before the tasks
+    /// are ready (see [`ExecutionCache::prefetch`]).
     ///
     /// Uploads to the remote cache run in the background and can outlive
     /// their tasks. Once the graph is done, this waits for them before the
@@ -362,7 +404,21 @@ impl Session<'_> {
         // which also decides the exit status, so whether a task failed isn't
         // needed here.
         let scope = CancelScope::root(&interrupt_token, execution_graph.bail);
-        execution_context.execute_expanded_graph(&execution_graph, &[], &scope).await;
+        let mut remote_cached = Vec::new();
+        if run_kind == RunKind::Real {
+            collect_remote_cached(&execution_graph, &mut remote_cached);
+        }
+        let stop_token = scope.stop_token();
+        // Fetches still in flight when the graph is done are dropped, so the
+        // run doesn't wait for them.
+        tokio::select! {
+            biased;
+            _ = execution_context.execute_expanded_graph(&execution_graph, &[], &scope) => {}
+            () = async {
+                cache.prefetch(remote_cached, &stop_token).await;
+                future::pending::<()>().await;
+            } => {}
+        }
 
         // Nested graphs share the cache, so this waits for their uploads too.
         // After Ctrl-C, the uploads are cancelled without a message.

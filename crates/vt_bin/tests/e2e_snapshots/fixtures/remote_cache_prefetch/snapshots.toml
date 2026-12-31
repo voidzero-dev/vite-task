@@ -1,0 +1,222 @@
+# print depends on copy, whose output is its input. Its entry is fetched while
+# copy is still being looked up, so these cases check that what's fetched early
+# is only used if it fits the files once copy is done, and that it costs no
+# extra requests. The requests of the two tasks overlap, so each step prints
+# their counts instead of their order.
+
+[[e2e]]
+name = "input_changes_after_the_fetch"
+comment = "An entry that fit the files when it was fetched is not replayed once a dependency changed them."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--summary",
+    "vt",
+    "run",
+    "print",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "Both tasks run and are uploaded." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "two",
+  ], comment = "copy.txt still has the content that print's uploaded entry was made from." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--summary",
+    "vt",
+    "run",
+    "print",
+  ], comment = "copy misses and changes copy.txt, so print misses too and prints two." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "hits_and_other_modes"
+comment = "Fetching early sends the same requests as looking each task up in turn."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--summary",
+    "vt",
+    "run",
+    "print",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "Both tasks run and are uploaded." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "rm",
+    "copy.txt",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--summary",
+    "vt",
+    "run",
+    "--dry-run",
+    "print",
+  ], comment = "A dry run fetches each entry once and downloads nothing." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--summary",
+    "vt",
+    "run",
+    "--no-cache",
+    "print",
+  ], comment = "Without the cache, nothing is requested." },
+  [
+    "vtt",
+    "rm",
+    "copy.txt",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--summary",
+    "vt",
+    "run",
+    "print",
+  ], comment = "Both hit, although print's input only exists once copy's outputs are restored." },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--summary",
+    "vt",
+    "run",
+    "print",
+  ], comment = "Local hits request nothing." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "rm",
+    "copy.txt",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--summary",
+    "vt",
+    "run",
+    "--concurrency-limit",
+    "1",
+    "print",
+  ], comment = "One task at a time, with the same requests." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "failed_download_runs_the_task"
+comment = "A task that gave its slot up to download its outputs takes one again to run when the download fails."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--summary",
+    "vt",
+    "run",
+    "print",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "Both tasks run and are uploaded." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "rm",
+    "copy.txt",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--always-fail",
+    "/blob=503",
+    "--summary",
+    "vt",
+    "run",
+    "--concurrency-limit",
+    "2",
+    "print",
+  ], envs = [
+    [
+      "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
+      "1",
+    ],
+  ], comment = "copy's download fails, so it runs. print then hits." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]

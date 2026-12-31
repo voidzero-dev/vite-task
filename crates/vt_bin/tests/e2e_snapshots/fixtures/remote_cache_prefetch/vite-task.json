@@ -1,0 +1,19 @@
+{
+  "tasks": {
+    "copy": {
+      "command": "vtt cp src/a.txt copy.txt",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["copy.txt"]
+      }
+    },
+    "print": {
+      "command": "vtt print-file copy.txt",
+      "dependsOn": ["copy"],
+      "cache": {
+        "input": ["copy.txt"],
+        "output": []
+      }
+    }
+  }
+}

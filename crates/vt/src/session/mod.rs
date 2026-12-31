@@ -804,6 +804,7 @@ impl<'a> Session<'a> {
             self.program_name.as_str(),
             RunKind::Real,
             FileCheck::First,
+            &mut execute::slot::TaskSlot::unlimited(),
             scope.spawn_kill_token(),
             scope.stop_token(),
         )
