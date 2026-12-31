@@ -6,6 +6,7 @@ pub mod fingerprint_reader;
 pub mod glob;
 mod hash;
 pub mod ignored_paths;
+mod known_walks;
 pub mod pipe;
 mod rebuildable;
 mod redact;

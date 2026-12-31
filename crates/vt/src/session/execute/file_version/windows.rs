@@ -5,6 +5,7 @@ use std::{
     mem::{self, MaybeUninit},
     os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
     sync::LazyLock,
+    time::SystemTime,
 };
 
 use vt_path::AbsolutePath;
@@ -41,6 +42,19 @@ pub(super) struct Version {
     modified: i64,
     /// When the content or the metadata last changed.
     changed: i64,
+}
+
+impl Version {
+    /// Always `None`, since it isn't clear that every file system updates the
+    /// times of a folder as soon as its entries change.
+    #[expect(
+        clippy::unused_self,
+        clippy::missing_const_for_fn,
+        reason = "other platforms tell the time, which isn't const"
+    )]
+    pub(super) fn changed(&self) -> Option<SystemTime> {
+        None
+    }
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {

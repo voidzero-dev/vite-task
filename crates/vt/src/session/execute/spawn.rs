@@ -220,9 +220,15 @@ impl TaskProcess {
         // On Windows, assign the child to a Job Object so that killing the
         // child also kills all its descendants.
         #[cfg(windows)]
-        let job = super::win_job::assign_to_kill_on_close_job(
-            child.raw_handle().expect("a child that was just spawned has a process handle"),
-        )?;
+        let (child, job) = {
+            let mut child = child;
+            let handle =
+                child.raw_handle().expect("a child that was just spawned has a process handle");
+            // Dropping the child wouldn't kill it, and the task fails to start.
+            let job = super::win_job::assign_to_kill_on_close_job(handle)
+                .inspect_err(|_| drop(child.start_kill()))?;
+            (child, job)
+        };
         Ok(Self {
             child,
             #[cfg(fspy)]

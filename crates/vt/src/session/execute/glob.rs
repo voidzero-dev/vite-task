@@ -5,44 +5,80 @@
 //! negative globs filter them out. The input path adds per-file content
 //! hashing on top; the output path only needs the paths.
 
-use std::{collections::BTreeMap, io, ops::ControlFlow};
+use std::{collections::BTreeMap, io, mem, ops::ControlFlow, sync::Arc};
 
+use once_cell::unsync::OnceCell;
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
 use wax::{
-    Glob,
+    Glob, Program as _,
     walk::{Entry as _, FileIterator as _},
 };
 
-use super::fingerprint_reader::{FingerprintReader, ReadError};
+use super::{
+    fingerprint_reader::{FingerprintReader, ReadError},
+    known_walks::{Dependencies, Files},
+};
 
-/// Walk positive globs (rooted at `root`), filtering with negative globs, and
+/// Compiled negative globs.
+struct Negation {
+    all: wax::Any<'static>,
+    /// Those that match everything under a folder that they match, such as
+    /// `**/dist/**`. No file in such a folder is ever found.
+    of_whole_folders: Vec<Glob<'static>>,
+}
+
+impl Negation {
+    fn new(negative_globs: &std::collections::BTreeSet<Str>) -> anyhow::Result<Self> {
+        let globs: Vec<Glob<'static>> = negative_globs
+            .iter()
+            .map(|p| Ok(Glob::new(p.as_str())?.into_owned()))
+            .collect::<anyhow::Result<_>>()?;
+        let of_whole_folders =
+            globs.iter().filter(|glob| glob.is_exhaustive().is_always()).cloned().collect();
+        Ok(Self { all: wax::any(globs)?, of_whole_folders })
+    }
+}
+
+/// Walk positive globs (rooted at `root`), filtering with `negation`, and
 /// call `for_each_file` with the absolute path and type of each file or symlink. Stripping
 /// the root prefix (if needed) is the caller's responsibility.
 ///
 /// Walk errors for non-existent directories are skipped gracefully. Returning
 /// `Err` from `for_each_file` aborts the walk with that error; returning
 /// `Ok(ControlFlow::Break(()))` stops the walk cleanly.
+///
+/// `dependencies` gets every folder that decides which files are found.
 fn walk_glob_files(
     root: &AbsolutePath,
-    positive_globs: &std::collections::BTreeSet<Str>,
-    negative_globs: &std::collections::BTreeSet<Str>,
+    positive_globs: &[&Str],
+    negation: &Negation,
+    dependencies: &mut Dependencies,
     mut for_each_file: impl FnMut(AbsolutePathBuf, std::fs::FileType) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
-    if positive_globs.is_empty() {
-        return Ok(());
-    }
-
-    let negatives: Vec<Glob<'static>> = negative_globs
-        .iter()
-        .map(|p| Ok(Glob::new(p.as_str())?.into_owned()))
-        .collect::<anyhow::Result<_>>()?;
-    let negation = wax::any(negatives)?;
-
     for pattern in positive_globs {
         let glob = Glob::new(pattern.as_str())?.into_owned();
-        let walk = glob.walk(root.as_path());
-        for entry in walk.not(negation.clone())? {
+        let walk = glob.walk(root.as_path()).not(negation.all.clone())?;
+        let mut is_start = true;
+        let walk: Box<dyn Iterator<Item = _>> = if dependencies.are_needed() {
+            // This is called for every entry that the walk comes across, whether it
+            // matches or not. `None` keeps the entry as it is.
+            Box::new(walk.filter_entry(|entry| {
+                // The first entry is where the walk starts, which may be a link.
+                let is_start = mem::take(&mut is_start);
+                let relative = entry.root_relative_paths().1;
+                if (is_start || entry.file_type().is_dir())
+                    && !negation.of_whole_folders.iter().any(|glob| glob.is_match(relative))
+                    && let Some(path) = AbsolutePath::new(entry.path())
+                {
+                    dependencies.add(path);
+                }
+                None
+            }))
+        } else {
+            Box::new(walk)
+        };
+        for entry in walk {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
@@ -81,19 +117,44 @@ pub fn compute_globbed_inputs(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<BTreeMap<RelativePathBuf, u64>> {
     let mut result = BTreeMap::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, file_type| {
+    // Not needed if all the walks are known.
+    let negation = OnceCell::new();
+    for glob in positive_globs {
+        let files = reader.known_walks().files(glob, negative_globs, |dependencies| {
+            let negation = negation.get_or_try_init(|| Negation::new(negative_globs))?;
+            hash_files_of_glob(reader, root, glob, negation, dependencies)
+        })?;
+        // Only copies them if the walk is known now.
+        let files = Arc::unwrap_or_clone(files);
+        if result.is_empty() {
+            result = files;
+        } else {
+            result.extend(files);
+        }
+    }
+    Ok(result)
+}
+
+/// The files that one positive glob matches, with their hashes. `dependencies`
+/// gets them, and the folders that decide which files are found.
+fn hash_files_of_glob(
+    reader: &FingerprintReader,
+    root: &AbsolutePath,
+    positive_glob: &Str,
+    negation: &Negation,
+    dependencies: &mut Dependencies,
+) -> anyhow::Result<Files> {
+    let mut files = Files::new();
+    walk_glob_files(root, &[positive_glob], negation, dependencies, |absolute, file_type| {
         if !file_type.is_file() {
             return Ok(ControlFlow::Continue(()));
         }
         let Some(relative) = strip_root(root, &absolute)? else {
             return Ok(ControlFlow::Continue(())); // outside root
         };
-        let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(relative) else {
-            return Ok(ControlFlow::Continue(())); // already hashed via earlier pattern
-        };
         match reader.hash_file(&absolute.into()) {
             Ok(hash) => {
-                vacant.insert(hash);
+                files.insert(relative, hash);
             }
             Err(ReadError::Open(err)) if err.kind() == io::ErrorKind::NotFound => {
                 // File was deleted between walk and hash, skip it
@@ -102,7 +163,12 @@ pub fn compute_globbed_inputs(
         }
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok(result)
+    if dependencies.are_needed() {
+        for path in files.keys() {
+            dependencies.add(&root.join(path));
+        }
+    }
+    Ok(files)
 }
 
 /// Collect file and symlink paths matching positive globs, filtered by negative globs.
@@ -115,12 +181,18 @@ pub fn collect_glob_paths(
     negative_globs: &std::collections::BTreeSet<Str>,
 ) -> anyhow::Result<Vec<RelativePathBuf>> {
     let mut result = Vec::new();
-    walk_glob_files(root, positive_globs, negative_globs, |absolute, _| {
-        if let Some(relative) = strip_root(root, &absolute)? {
-            result.push(relative);
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
+    walk_glob_files(
+        root,
+        &positive_globs.iter().collect::<Vec<_>>(),
+        &Negation::new(negative_globs)?,
+        &mut Dependencies::default(),
+        |absolute, _| {
+            if let Some(relative) = strip_root(root, &absolute)? {
+                result.push(relative);
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
     result.sort();
     result.dedup();
     Ok(result)

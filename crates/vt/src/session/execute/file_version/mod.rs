@@ -10,7 +10,7 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-use std::fs::File;
+use std::{fs::File, time::SystemTime};
 
 use vt_path::AbsolutePath;
 
@@ -41,6 +41,12 @@ impl FileVersion {
     /// there is none or there's no telling whether it changed.
     pub(super) fn of_path(path: &AbsolutePath) -> Option<Self> {
         platform::of_path(path).map(Self)
+    }
+
+    /// When the file or folder last changed, or `None` if a later change might
+    /// not show in the version.
+    pub(super) fn changed(&self) -> Option<SystemTime> {
+        self.0.changed()
     }
 }
 

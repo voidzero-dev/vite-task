@@ -3,6 +3,7 @@
 use std::{
     fs::{File, Metadata},
     os::unix::fs::MetadataExt as _,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use vt_path::AbsolutePath;
@@ -33,6 +34,18 @@ pub(super) struct Version {
     modified: (i64, i64),
     /// When the content or the metadata last changed.
     changed: (i64, i64),
+}
+
+impl Version {
+    pub(super) fn changed(&self) -> Option<SystemTime> {
+        to_time(self.changed)
+    }
+}
+
+/// The time that is `seconds` and `nanoseconds` after 1970.
+pub(super) fn to_time((seconds, nanoseconds): (i64, i64)) -> Option<SystemTime> {
+    let since_1970 = Duration::new(u64::try_from(seconds).ok()?, u32::try_from(nanoseconds).ok()?);
+    UNIX_EPOCH.checked_add(since_1970)
 }
 
 pub(super) fn of_file(file: &File) -> Option<Version> {
