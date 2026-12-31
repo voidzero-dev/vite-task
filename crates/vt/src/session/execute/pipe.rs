@@ -2,7 +2,6 @@
 
 use std::io::Write;
 
-use serde::Serialize;
 use tokio::{
     io::AsyncReadExt as _,
     process::{ChildStderr, ChildStdout},
@@ -11,14 +10,14 @@ use tokio_util::sync::CancellationToken;
 use wincode::{SchemaRead, SchemaWrite};
 
 /// Output kind for stdout/stderr
-#[derive(Debug, PartialEq, Eq, Clone, Copy, SchemaWrite, SchemaRead, Serialize)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, SchemaWrite, SchemaRead)]
 pub enum OutputKind {
     StdOut,
     StdErr,
 }
 
 /// Output chunk with stream kind
-#[derive(Debug, SchemaWrite, SchemaRead, Serialize, Clone)]
+#[derive(Debug, SchemaWrite, SchemaRead, Clone)]
 pub struct StdOutput {
     pub kind: OutputKind,
     pub content: Vec<u8>,
