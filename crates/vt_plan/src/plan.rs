@@ -31,7 +31,7 @@ use crate::{
     ExecutionItem, ExecutionItemDisplay, ExecutionItemKind, LeafExecutionKind, PlanContext,
     SpawnCommand, SpawnExecution, TaskExecution,
     cache_metadata::{CacheMetadata, ExecutionCacheKey, ProgramFingerprint, SpawnFingerprint},
-    envs::{EnvFingerprints, EnvValueHash, MARKER_ENV_NAME},
+    envs::{EnvFingerprints, EnvGlobSets, EnvValueHash, MARKER_ENV_NAME},
     error::{CdCommandError, Error, PathFingerprintError, PathFingerprintErrorKind, PathType},
     execution_graph::{ExecutionGraph, ExecutionNodeIndex, InnerExecutionGraph},
     in_process::InProcessExecution,
@@ -308,6 +308,7 @@ async fn plan_task_as_execution_node(
                             parent_cache_config,
                             context.resolved_remote_cache(),
                             context.glob_resolver(),
+                            context.env_glob_sets(),
                         )?;
                         ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn_execution))
                     }
@@ -342,6 +343,7 @@ async fn plan_task_as_execution_node(
                             &script_command.envs,
                             program_path,
                             spawn_args,
+                            context.env_glob_sets(),
                         )?;
                         ExecutionItemKind::Leaf(LeafExecutionKind::Spawn(spawn_execution))
                     }
@@ -410,6 +412,7 @@ async fn plan_task_as_execution_node(
                 context.envs(),
                 Arc::clone(&*SHELL_PROGRAM_PATH),
                 SHELL_ARGS.iter().map(|s| Str::from(*s)).chain(std::iter::once(script)).collect(),
+                context.env_glob_sets(),
             )?;
             items.push(ExecutionItem {
                 execution_item_display,
@@ -568,6 +571,7 @@ pub fn plan_synthetic_request(
     parent_cache_config: ParentCacheConfig<'_>,
     resolved_remote_cache: Option<&ResolvedRemoteCacheConfig>,
     glob_resolver: &GlobResolver,
+    env_glob_sets: &EnvGlobSets,
 ) -> Result<SpawnExecution, Error> {
     let SyntheticPlanRequest { program, args, cache_config, envs } = synthetic_plan_request;
 
@@ -593,6 +597,7 @@ pub fn plan_synthetic_request(
         &envs,
         program_path,
         args,
+        env_glob_sets,
     )
 }
 
@@ -630,6 +635,7 @@ fn plan_spawn_execution(
     envs: &Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
     program_path: Arc<AbsolutePath>,
     args: Arc<[Str]>,
+    env_glob_sets: &EnvGlobSets,
 ) -> Result<SpawnExecution, Error> {
     let cwd = Arc::clone(&resolved_task_options.cwd);
 
@@ -669,7 +675,7 @@ fn plan_spawn_execution(
     if let Some(cache_config) = &resolved_task_options.cache_config {
         // Resolve envs according cache configs
         let mut env_fingerprints =
-            EnvFingerprints::resolve(&mut spawn_envs, &cache_config.env_config)
+            EnvFingerprints::resolve(&mut spawn_envs, &cache_config.env_config, env_glob_sets)
                 .map_err(Error::ResolveEnv)?;
 
         // Add prefix envs to fingerprinted envs. This map compares names
@@ -1042,7 +1048,7 @@ mod tests {
     use vt_path::AbsolutePathBuf;
     use vt_str::Str;
 
-    use super::{ParentCacheConfig, resolve_synthetic_cache_config};
+    use super::{EnvGlobSets, ParentCacheConfig, resolve_synthetic_cache_config};
 
     fn test_paths() -> (AbsolutePathBuf, AbsolutePathBuf) {
         if cfg!(windows) {
@@ -1347,6 +1353,7 @@ mod tests {
             EnvName::new(Arc::<OsStr>::from(OsStr::new("PWD"))),
             Arc::<OsStr>::from(OsStr::new("/caller")),
         )]));
+        let env_glob_sets = EnvGlobSets::default();
         let exec = plan_spawn_execution(
             &ws,
             Some(ExecutionCacheKey::ExecAPI(Arc::new([Str::from("k")]))),
@@ -1356,6 +1363,7 @@ mod tests {
             &inherited,
             Arc::clone(&program),
             Arc::new([]),
+            &env_glob_sets,
         )
         .unwrap();
         let meta = exec.cache_metadata.unwrap();
@@ -1379,6 +1387,7 @@ mod tests {
             &with_prefix,
             Arc::clone(&program),
             Arc::new([]),
+            &env_glob_sets,
         )
         .unwrap();
         let meta = exec.cache_metadata.unwrap();
@@ -1398,6 +1407,7 @@ mod tests {
             &empty,
             program,
             Arc::new([]),
+            &env_glob_sets,
         )
         .unwrap();
         let meta = exec.cache_metadata.unwrap();
@@ -1433,6 +1443,7 @@ mod tests {
                 &envs,
                 Arc::clone(&program),
                 Arc::new([]),
+                &EnvGlobSets::default(),
             )
             .unwrap();
             exec.spawn_command.spawn_envs.get(EnvName::from_ref(OsStr::new("PWD"))).cloned()

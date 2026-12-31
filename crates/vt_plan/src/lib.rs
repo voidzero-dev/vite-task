@@ -13,6 +13,7 @@ pub mod remote_cache;
 use std::{collections::BTreeMap, ffi::OsStr, fmt::Debug, rc::Rc, sync::Arc};
 
 use context::PlanContext;
+use envs::EnvGlobSets;
 pub use envs::MARKER_ENV_NAME;
 pub use error::Error;
 pub use execution_graph::{DEFAULT_CONCURRENCY_LIMIT, ExecutionGraph};
@@ -268,5 +269,6 @@ pub fn plan_synthetic(
         ParentCacheConfig::None { extra_untracked_env },
         None,
         glob_resolver,
+        &EnvGlobSets::default(),
     )
 }

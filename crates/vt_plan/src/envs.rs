@@ -1,10 +1,17 @@
-use std::{collections::BTreeMap, ffi::OsStr, fmt, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, hash_map::Entry},
+    ffi::OsStr,
+    fmt,
+    rc::Rc,
+    sync::Arc,
+};
 
 use rustc_hash::FxHashMap;
 use serde::{Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use vt_casefold::EnvName;
-use vt_glob::env::EnvGlobSet;
+use vt_glob::env::{EnvGlobError, EnvGlobSet};
 use vt_graph::config::EnvConfig;
 use vt_str::Str;
 use wincode::{SchemaRead, SchemaWrite};
@@ -63,6 +70,36 @@ impl Serialize for EnvValueHash {
     }
 }
 
+/// Compiles env patterns, each distinct set of them once.
+///
+/// Most commands in a plan have the same env patterns, and compiling them takes longer than
+/// matching a command's envs. The key holds every pattern in full, and whether a set matches a
+/// name depends on nothing else: not on the order of the patterns, nor on the envs, which
+/// differ between commands.
+///
+/// Pass one by reference to every resolve that should share the cache.
+#[derive(Debug, Default)]
+pub struct EnvGlobSets {
+    compiled: RefCell<FxHashMap<Vec<Str>, Rc<EnvGlobSet>>>,
+}
+
+impl EnvGlobSets {
+    fn get<'a>(
+        &self,
+        patterns: impl Iterator<Item = &'a Str> + Clone,
+    ) -> Result<Rc<EnvGlobSet>, EnvGlobError> {
+        // The lists come from hash sets, so equal ones can be in different orders.
+        let mut key: Vec<Str> = patterns.clone().cloned().collect();
+        key.sort_unstable();
+        let mut compiled = self.compiled.borrow_mut();
+        Ok(match compiled.entry(key) {
+            Entry::Occupied(entry) => Rc::clone(entry.get()),
+            // Compiled in the order given, which decides the pattern an error names.
+            Entry::Vacant(entry) => Rc::clone(entry.insert(Rc::new(EnvGlobSet::new(patterns)?))),
+        })
+    }
+}
+
 /// Environment variable fingerprints for a task execution.
 ///
 /// Contents of this struct are only for fingerprinting and cache key computation.
@@ -87,7 +124,7 @@ pub enum ResolveEnvError {
     GlobError {
         #[source]
         #[from]
-        glob_error: vt_glob::env::EnvGlobError,
+        glob_error: EnvGlobError,
     },
 
     #[error("Env value is not valid unicode: {key} = {value:?}")]
@@ -104,20 +141,17 @@ impl EnvFingerprints {
     /// Tasks that need a different value (e.g. `FORCE_COLOR=0` to suppress
     /// ANSI for a misbehaving tool) can opt in to passthrough by listing
     /// `FORCE_COLOR` in `env` or `untrackedEnv`.
+    ///
+    /// `glob_sets` keeps the compiled patterns for later calls and doesn't change the result.
     pub fn resolve(
         envs: &mut FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
         env_config: &EnvConfig,
+        glob_sets: &EnvGlobSets,
     ) -> Result<Self, ResolveEnvError> {
         // Collect all envs matching fingerprinted or untracked envs in env_config
-        *envs = resolve_envs_with_patterns(
-            envs.iter(),
-            &env_config
-                .untracked_env
-                .iter()
-                .map(std::convert::AsRef::as_ref)
-                .chain(env_config.fingerprinted_envs.iter().map(std::convert::AsRef::as_ref))
-                .collect::<Vec<&str>>(),
-        )?;
+        let patterns =
+            glob_sets.get(env_config.untracked_env.iter().chain(&env_config.fingerprinted_envs))?;
+        *envs = resolve_envs_with_patterns(envs.iter(), &patterns);
 
         // Ensure cached output is colored by default. Skipped if the user
         // opted into passing `FORCE_COLOR` through (via `env` / `untrackedEnv`)
@@ -129,7 +163,7 @@ impl EnvFingerprints {
         // Resolve fingerprinted envs
         let mut fingerprinted_envs = BTreeMap::<Str, EnvValueHash>::new();
         if !env_config.fingerprinted_envs.is_empty() {
-            let fingerprinted_env_patterns = EnvGlobSet::new(env_config.fingerprinted_envs.iter())?;
+            let fingerprinted_env_patterns = glob_sets.get(env_config.fingerprinted_envs.iter())?;
             for (name, value) in envs.iter() {
                 let Some(name) = name.inner().to_str() else {
                     continue;
@@ -161,16 +195,14 @@ impl EnvFingerprints {
 
 fn resolve_envs_with_patterns<'a>(
     env_vars: impl Iterator<Item = (&'a EnvName<Arc<OsStr>>, &'a Arc<OsStr>)>,
-    patterns: &[&str],
-) -> Result<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>, vt_glob::env::EnvGlobError> {
-    let patterns = EnvGlobSet::new(patterns.iter())?;
-    let envs: FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>> = env_vars
+    patterns: &EnvGlobSet,
+) -> FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>> {
+    env_vars
         .filter_map(|(name, value)| {
             let name_str = name.inner().to_str()?;
             if patterns.is_match(name_str) { Some((name.clone(), Arc::clone(value))) } else { None }
         })
-        .collect();
-    Ok(envs)
+        .collect()
 }
 
 #[cfg(test)]
@@ -193,6 +225,14 @@ mod tests {
         }
     }
 
+    /// Resolves with nothing compiled before.
+    fn resolve(
+        envs: &mut FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
+        env_config: &EnvConfig,
+    ) -> Result<EnvFingerprints, ResolveEnvError> {
+        EnvFingerprints::resolve(envs, env_config, &EnvGlobSets::default())
+    }
+
     fn hash(value: &str) -> EnvValueHash {
         EnvValueHash::new(value)
     }
@@ -206,7 +246,7 @@ mod tests {
         let mut envs = create_test_envs(vec![("PATH", "/usr/bin"), ("FORCE_COLOR", "2")]);
         let env_config = create_env_config(&[], &["PATH"]);
 
-        let _result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let _result = resolve(&mut envs, &env_config).unwrap();
 
         let force_color_value = envs
             .get(EnvName::from_ref(OsStr::new("FORCE_COLOR")))
@@ -221,7 +261,7 @@ mod tests {
         let mut envs = create_test_envs(vec![("PATH", "/usr/bin")]);
         let env_config = create_env_config(&[], &["PATH"]);
 
-        let _result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let _result = resolve(&mut envs, &env_config).unwrap();
 
         assert_eq!(
             envs.get(EnvName::from_ref(OsStr::new("FORCE_COLOR"))).unwrap().to_str().unwrap(),
@@ -236,7 +276,7 @@ mod tests {
         let mut envs = create_test_envs(vec![("FORCE_COLOR", "0")]);
         let env_config = create_env_config(&[], &["FORCE_COLOR"]);
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = resolve(&mut envs, &env_config).unwrap();
 
         assert_eq!(
             envs.get(EnvName::from_ref(OsStr::new("FORCE_COLOR"))).unwrap().to_str().unwrap(),
@@ -252,7 +292,7 @@ mod tests {
         let mut envs = create_test_envs(vec![("FORCE_COLOR", "3")]);
         let env_config = create_env_config(&["FORCE_COLOR"], &[]);
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = resolve(&mut envs, &env_config).unwrap();
 
         assert_eq!(
             envs.get(EnvName::from_ref(OsStr::new("FORCE_COLOR"))).unwrap().to_str().unwrap(),
@@ -269,7 +309,7 @@ mod tests {
         let mut envs = create_test_envs(vec![("force_color", "0")]);
         let env_config = create_env_config(&[], &["force_color"]);
 
-        EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        resolve(&mut envs, &env_config).unwrap();
 
         let mut envs: Vec<_> = envs
             .iter()
@@ -292,7 +332,7 @@ mod tests {
         let mut envs = create_test_envs(vec![]);
         let env_config = create_env_config(&["FORCE_COLOR"], &[]);
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = resolve(&mut envs, &env_config).unwrap();
 
         assert_eq!(
             envs.get(EnvName::from_ref(OsStr::new("FORCE_COLOR"))).unwrap().to_str().unwrap(),
@@ -332,9 +372,9 @@ mod tests {
         let mut envs2 = create_test_envs(mock_envs.clone());
         let mut envs3 = create_test_envs(mock_envs.clone());
 
-        let result1 = EnvFingerprints::resolve(&mut envs1, &env_config).unwrap();
-        let result2 = EnvFingerprints::resolve(&mut envs2, &env_config).unwrap();
-        let result3 = EnvFingerprints::resolve(&mut envs3, &env_config).unwrap();
+        let result1 = resolve(&mut envs1, &env_config).unwrap();
+        let result2 = resolve(&mut envs2, &env_config).unwrap();
+        let result3 = resolve(&mut envs3, &env_config).unwrap();
 
         // Convert to vecs for comparison (BTreeMap already maintains stable ordering)
         let fingerprinted_envs1: Vec<_> = result1.fingerprinted_envs.iter().collect();
@@ -384,7 +424,7 @@ mod tests {
             ("Test_Var", "mixed"),
         ]);
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = resolve(&mut envs, &env_config).unwrap();
         let fingerprinted_envs = &result.fingerprinted_envs;
 
         // On Unix, all three should be treated as separate variables
@@ -422,9 +462,9 @@ mod tests {
         let mut envs2 = create_test_envs(mock_envs.clone());
         let mut envs3 = create_test_envs(mock_envs.clone());
 
-        let result1 = EnvFingerprints::resolve(&mut envs1, &env_config).unwrap();
-        let result2 = EnvFingerprints::resolve(&mut envs2, &env_config).unwrap();
-        let result3 = EnvFingerprints::resolve(&mut envs3, &env_config).unwrap();
+        let result1 = resolve(&mut envs1, &env_config).unwrap();
+        let result2 = resolve(&mut envs2, &env_config).unwrap();
+        let result3 = resolve(&mut envs3, &env_config).unwrap();
 
         let fingerprinted_envs1: Vec<_> = result1.fingerprinted_envs.iter().collect();
         let fingerprinted_envs2: Vec<_> = result2.fingerprinted_envs.iter().collect();
@@ -461,8 +501,8 @@ mod tests {
         let mut envs2 =
             create_test_envs(vec![("ZZZ", "z"), ("BBB", "b"), ("AAA", "a"), ("MMM", "m")]);
 
-        let result1 = EnvFingerprints::resolve(&mut envs1, &env_config).unwrap();
-        let result2 = EnvFingerprints::resolve(&mut envs2, &env_config).unwrap();
+        let result1 = resolve(&mut envs1, &env_config).unwrap();
+        let result2 = resolve(&mut envs2, &env_config).unwrap();
 
         // Both should produce identical iteration order due to BTreeMap
         let keys1: Vec<_> = result1.fingerprinted_envs.keys().collect();
@@ -484,7 +524,7 @@ mod tests {
             ("CI", "true"),
         ]);
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = resolve(&mut envs, &env_config).unwrap();
 
         // Verify untracked_env names are stored
         assert_eq!(result.untracked_env_config.len(), 3);
@@ -505,7 +545,7 @@ mod tests {
             ("ANOTHER_FILTERED", "also filtered"),
         ]);
 
-        let _result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let _result = resolve(&mut envs, &env_config).unwrap();
 
         // envs should only contain fingerprinted + untracked envs (plus auto-added ones)
         assert!(envs.contains_key(EnvName::from_ref(OsStr::new("KEEP_THIS"))));
@@ -529,7 +569,7 @@ mod tests {
         ))
         .collect();
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config);
+        let result = resolve(&mut envs, &env_config);
 
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -557,7 +597,7 @@ mod tests {
             ("NORMAL_VAR", "normal_value"),
         ]);
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = resolve(&mut envs, &env_config).unwrap();
 
         assert_eq!(result.fingerprinted_envs.get("API_KEY").copied(), Some(hash("secret_key_123")));
         assert_eq!(result.fingerprinted_envs.get("MY_SECRET").copied(), Some(hash("secret_value")));
@@ -584,7 +624,7 @@ mod tests {
             ("OTHER_VAR", "should_be_filtered"),
         ]);
 
-        let _result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let _result = resolve(&mut envs, &env_config).unwrap();
 
         // PLAYWRIGHT_* envs should be passed through
         assert!(envs.contains_key(EnvName::from_ref(OsStr::new("PLAYWRIGHT_BROWSERS_PATH"))));
@@ -622,7 +662,7 @@ mod tests {
             ("CI", "true"),
         ]);
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = resolve(&mut envs, &env_config).unwrap();
 
         for excluded in [
             "VERCEL",
@@ -663,7 +703,7 @@ mod tests {
             ("VP_REMOTE_CACHE_HEADER_AUTHORIZATION", "Bearer secret"),
         ]);
 
-        let result = EnvFingerprints::resolve(&mut envs, &env_config).unwrap();
+        let result = resolve(&mut envs, &env_config).unwrap();
 
         assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("VP_HOME"))));
         assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("VP_VERSION"))));
@@ -674,5 +714,77 @@ mod tests {
             )))
         );
         assert!(result.fingerprinted_envs.is_empty());
+    }
+
+    /// The envs passed on and the fingerprints, or the error, as text.
+    fn outcome(
+        envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
+        env_config: &EnvConfig,
+        glob_sets: &EnvGlobSets,
+    ) -> Str {
+        let mut envs = envs.clone();
+        match EnvFingerprints::resolve(&mut envs, env_config, glob_sets) {
+            Ok(fingerprints) => {
+                vt_str::format!("{:?} {fingerprints:?}", envs.iter().collect::<BTreeMap<_, _>>())
+            }
+            // Debug, unlike Display, shows the pattern of a glob error.
+            Err(error) => vt_str::format!("{error:?}"),
+        }
+    }
+
+    /// Whatever was resolved before with the same `EnvGlobSets`, a resolve gives what it gives
+    /// with a new one. The configs differ from each other in one respect at a time: which list a
+    /// pattern is in, a `!`, the case, and what follows a shared start.
+    #[test]
+    fn shared_glob_sets_do_not_change_results() {
+        let configs = [
+            create_env_config(&[], &[]),
+            create_env_config(&[], &["PATH"]),
+            create_env_config(&["PATH"], &[]),
+            create_env_config(&["PATH"], &["PATH"]),
+            create_env_config(&["VITE_*"], &["PATH"]),
+            create_env_config(&["PATH"], &["VITE_*"]),
+            create_env_config(&["vite_*"], &["PATH"]),
+            create_env_config(&["VITE_*", "!VITE_SECRET"], &["PATH"]),
+            create_env_config(&["VITE_*"], &["PATH", "!VITE_SECRET"]),
+            create_env_config(&["VITE_*", "VITE_SECRET"], &["PATH"]),
+            create_env_config(&["!VITE_SECRET"], &["PATH"]),
+            create_env_config(&["VITE_?"], &["PATH"]),
+            create_env_config(&["VITE_{A,SECRET}"], &["PATH"]),
+            create_env_config(&["VITE_[A"], &["PATH"]),
+            create_env_config(&["PATH"], &["VITE_[A"]),
+            create_env_config(&["VITE_[A"], &["VITE_{A"]),
+            create_env_config(&["!VITE_[A"], &["PATH"]),
+        ];
+        let envs = [
+            create_test_envs(vec![("PATH", "/bin"), ("VITE_A", "1"), ("VITE_SECRET", "s")]),
+            // As with a `VITE_A=2` prefix, and in another package.
+            create_test_envs(vec![("PATH", "/pkg:/bin"), ("VITE_A", "2"), ("VITE_SECRET", "s")]),
+            create_test_envs(vec![("Path", "/bin"), ("Vite_A", "1"), ("OTHER", "o")]),
+            create_test_envs(vec![]),
+        ];
+        let shared = EnvGlobSets::default();
+        // The second round finds every set that compiles.
+        for _ in 0..2 {
+            for env_config in &configs {
+                for envs in &envs {
+                    assert_eq!(
+                        outcome(envs, env_config, &shared),
+                        outcome(envs, env_config, &EnvGlobSets::default()),
+                        "{env_config:?} {envs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Equal lists share a compiled set, in whatever order their hash sets yield them.
+    #[test]
+    fn equal_pattern_lists_are_compiled_once() {
+        let glob_sets = EnvGlobSets::default();
+        let patterns = ["VITE_*", "!VITE_SECRET", "PATH"].map(Str::from);
+        let compiled = glob_sets.get(patterns.iter()).unwrap();
+        assert!(Rc::ptr_eq(&compiled, &glob_sets.get(patterns.iter().rev()).unwrap()));
+        assert!(!Rc::ptr_eq(&compiled, &glob_sets.get(patterns[..2].iter()).unwrap()));
     }
 }
