@@ -1,0 +1,43 @@
+// run plain
+{
+  "graph": [
+    {
+      "key": [
+        "<workspace>/",
+        "plain"
+      ],
+      "node": {
+        "items": [
+          {
+            "execution_item_display": {
+              "command": "vpr hello",
+              "cwd": "<workspace>"
+            },
+            "kind": {
+              "Expanded": {
+                "graph": [
+                  {
+                    "key": [
+                      "<workspace>/",
+                      "hello"
+                    ],
+                    "node": {
+                      "items": [
+                        {
+                          "execution_item_display": {
+                            "command": "echo ROOT",
+                            "cwd": "<workspace>/"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
