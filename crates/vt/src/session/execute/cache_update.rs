@@ -115,6 +115,9 @@ pub(super) async fn update_cache(
         Some(TrackedAccesses::NestedTracking) => {
             return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::NestedTracking);
         }
+        Some(TrackedAccesses::Unavailable) => {
+            return CacheUpdateOutcome::NotUpdated(CacheNotUpdatedReason::FspyUnavailable);
+        }
         None => None,
     };
 

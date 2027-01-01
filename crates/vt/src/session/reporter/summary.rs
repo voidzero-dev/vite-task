@@ -164,6 +164,9 @@ pub enum SavedCacheNotUpdatedReason {
     /// The task required fspy auto-inference but the binary was built without
     /// `cfg(fspy)` (e.g., cross-compiled to an unsupported OS).
     FspyUnsupported,
+    /// fspy is compiled in, but the tracked spawn failed, so the task ran
+    /// untracked and cannot be cached without tracked path accesses.
+    FspyUnavailable,
     /// The runner's IPC server failed during execution.
     IpcServerError(SavedError),
     /// Automatic file tracking could not record everything the task did, so
@@ -337,6 +340,7 @@ impl SavedCacheNotUpdatedReason {
             CacheNotUpdatedReason::CacheDisabled => Self::CacheDisabled,
             CacheNotUpdatedReason::Cancelled => Self::Cancelled,
             CacheNotUpdatedReason::FspyUnsupported => Self::FspyUnsupported,
+            CacheNotUpdatedReason::FspyUnavailable => Self::FspyUnavailable,
             CacheNotUpdatedReason::IpcServerError(err) => {
                 Self::IpcServerError(SavedError::new(err))
             }
@@ -607,6 +611,13 @@ impl TaskResult {
                 SavedCacheNotUpdatedReason::FspyUnsupported => (
                     Str::from(
                         "→ Not cached: `input` auto-inference isn't supported on this OS. Configure `input` manually to enable caching.",
+                    ),
+                    Vec::new(),
+                    &[],
+                ),
+                SavedCacheNotUpdatedReason::FspyUnavailable => (
+                    Str::from(
+                        "→ Not cached: file access tracking failed to start, so the task ran untracked. Configure `input` manually to enable caching.",
                     ),
                     Vec::new(),
                     &[],
@@ -1954,6 +1965,7 @@ mod tests {
                 )),
             ),
             not_updated("no-fspy", SavedCacheNotUpdatedReason::FspyUnsupported),
+            not_updated("fspy-unavailable", SavedCacheNotUpdatedReason::FspyUnavailable),
             not_updated(
                 "ipc",
                 SavedCacheNotUpdatedReason::IpcServerError(saved_error(
@@ -1985,6 +1997,10 @@ mod tests {
             summary
                 .as_str()
                 .contains("→ Not cached: `input` auto-inference isn't supported on this OS.")
+        );
+        assert!(
+            summary.as_str().contains("file access tracking failed to start"),
+            "{summary}"
         );
         assert!(
             summary.as_str().contains(
