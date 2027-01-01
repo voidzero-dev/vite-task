@@ -111,7 +111,7 @@ Task Details:
                    'packages/ui/dist/index.js'
 ```
 
-Both lists are in path order. A folder the task listed reads `(listing)`, one it only opened `(folder)`, and a path it looked for and didn't find `(missing)`; the env names it depends on follow, as `env 'NODE_ENV'`. A dry run doesn't download the archive of a cached run from the remote cache, so its outputs read `(not downloaded)`; a real run downloads it and lists them. A miss after a command, config or env change lists neither, since only the key of the step's most recent cached run is compared, not the run itself.
+Both lists are in path order. A folder the task listed reads `(listing)`, one it only opened `(folder)`, and a path it looked for and didn't find `(missing)`; the env names it depends on follow, as `env 'NODE_ENV'`. A miss after a command, config or env change lists neither, since only the config of the step's most recent cached run is compared, not the rest of the run.
 
 ### `--json`
 
@@ -343,8 +343,8 @@ type RunPlan = {
                   /**
                    * The cached run the step is compared with: the one with the same command,
                    * config and env. Absent when the command, config or env changed: then only the
-                   * key of the step's most recent cached run is compared, not the run itself, so its
-                   * files aren't checked.
+                   * config of the step's most recent cached run is compared, not the rest of the run,
+                   * so its files aren't checked.
                    */
                   baseline?: {
                     /** How long the cached run took, in milliseconds. On a hit, the time a replay saves. */
@@ -409,10 +409,8 @@ type RunPlan = {
                      * With `-vv`: the files the cached run archived as its outputs, which a hit restores.
                      * Only files are listed: `packages/ui/dist/index.js` appears, but its directory
                      * `packages/ui/dist` doesn't get an entry of its own. Absent when there are none.
-                     * `'notDownloaded'` for a cached run from the remote cache that has outputs: a dry run
-                     * doesn't download its archive, so its files aren't known.
                      */
-                    outputs?: string[] | 'notDownloaded';
+                    outputs?: string[];
                   };
 
                   /**

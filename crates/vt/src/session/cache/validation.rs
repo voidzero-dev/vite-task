@@ -5,57 +5,68 @@ use std::{collections::BTreeMap, ffi::OsStr, sync::Arc};
 use rustc_hash::{FxHashMap, FxHashSet};
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
-use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
+use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_plan::cache_metadata::SpawnFingerprint;
 use vt_str::Str;
 
 use super::{
-    BaselineDetails, BaselineOutputs, BaselinePath, CacheEntryValue, CacheHit, CacheHitSource,
-    CacheMiss, Change, Checked, Comparison, EnvMismatch, EnvSource, ExecutionConfig, FileCheck,
-    InputChangeKind, list_outputs,
+    BaselineDetails, BaselinePath, CacheEntry, CacheEntryValue, CacheMiss, Change, Checked,
+    Comparison, EnvMismatch, EnvSource, ExecutionConfig, FileCheck, InputChangeKind,
 };
 use crate::session::execute::{
     fingerprint::PathFingerprint, fingerprint_reader::FingerprintReader,
 };
 
-/// What a lookup validates entries against: the execution's current envs and
-/// explicit inputs, and the files under the workspace root. It owns all of
-/// them, so that entries can be checked off the scheduler's thread.
+/// What a lookup validates entries against: the execution's current config,
+/// envs and explicit inputs, and the files under the workspace root. It owns
+/// all of them, so that entries can be checked off the scheduler's thread.
 #[derive(Clone)]
 pub(super) struct Validation {
+    pub config: Arc<ExecutionConfig>,
     pub reader: Arc<FingerprintReader>,
     /// The execution's `CacheMetadata::unfiltered_envs`.
     pub unfiltered_envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
     pub globbed_inputs: Arc<BTreeMap<RelativePathBuf, u64>>,
-    /// Leave paths out of listings, as the input config says.
+    /// Leave paths out of listings, as `config`'s input config says.
     pub input_negative_globs: Arc<PathGlobSet<'static>>,
     pub workspace_root: Arc<AbsolutePath>,
     /// Workspace-relative task cache root, left out of directory listings.
     pub cache_root: Option<RelativePathBuf>,
-    /// How many changed files to look for.
+    /// How many changed files the miss lists.
     pub file_check: FileCheck,
-    /// The local cache's folder, which holds its output archives.
-    pub dir: AbsolutePathBuf,
+}
+
+/// Why an entry isn't a hit.
+#[derive(Debug)]
+pub(super) enum EntryMiss {
+    /// The entry has another config, so nothing else of it was checked.
+    OtherConfig(Comparison),
+    /// The entry has the current config, but something else changed, or it
+    /// can't be read.
+    Invalid(CacheMiss),
 }
 
 impl Validation {
-    /// Check the entry `value`, run with `config`, in the cache `source`: a
-    /// hit if it's valid, or a miss with what changed. Fails if the entry
-    /// can't be validated (see [`Self::validate`]). It reads the entry's inputs
-    /// and archive, so lookups call it off the scheduler's thread.
+    /// Check whether `entry` is valid: its config first, then the rest of what
+    /// it depends on, looking for as many changed files as `file_check` says.
+    /// Fails if the entry can't be validated (see [`Self::validate`]). It reads
+    /// the entry's inputs, so lookups call it off the scheduler's thread.
     pub(super) fn check(
         &self,
-        config: &ExecutionConfig,
-        value: CacheEntryValue,
-        source: CacheHitSource,
-    ) -> anyhow::Result<Result<CacheHit, CacheMiss>> {
-        let checked = self.validate(&value)?;
-        let baseline = self.describe(config, &value, source);
-        Ok(if checked.changes.is_empty() {
-            Ok(CacheHit { value, source, baseline })
-        } else {
-            Err(CacheMiss::Changed(Comparison::of_value(&value, checked).with_baseline(baseline)))
-        })
+        entry: &CacheEntry,
+        file_check: FileCheck,
+    ) -> anyhow::Result<Result<(), EntryMiss>> {
+        let CacheEntry { config, value } = entry;
+        if *config != *self.config {
+            return Ok(Err(EntryMiss::OtherConfig(Comparison::of_config(config, &self.config))));
+        }
+        let checked = self.validate(value, file_check)?;
+        if checked.changes.is_empty() {
+            return Ok(Ok(()));
+        }
+        let comparison =
+            Comparison::of_value(value, checked).with_baseline(Self::describe(entry, file_check));
+        Ok(Err(EntryMiss::Invalid(CacheMiss::Changed(comparison))))
     }
 
     /// Compare the entry `value` with the current execution: explicit inputs,
@@ -70,43 +81,39 @@ impl Validation {
     /// Propagates errors from post-run fingerprint validation. Once a file
     /// changed, the entry misses whatever else changed, so an error checking
     /// the other files or the envs only leaves their changes out.
-    fn validate(&self, value: &CacheEntryValue) -> anyhow::Result<Checked> {
+    fn validate(&self, value: &CacheEntryValue, file_check: FileCheck) -> anyhow::Result<Checked> {
         // Without `-v`, the first changed file is enough to know it's a miss.
-        let limit = if self.file_check == FileCheck::First { 1 } else { usize::MAX };
+        let limit = if file_check == FileCheck::First { 1 } else { usize::MAX };
         let mut changes = globbed_input_changes(&value.globbed_inputs, &self.globbed_inputs, limit);
         let mut partial = false;
-        if changes.is_empty() || self.file_check != FileCheck::First {
+        if changes.is_empty() || file_check != FileCheck::First {
             let input_changes = value.post_run_fingerprint.input_changes(
                 &self.reader,
                 &self.workspace_root,
                 &self.input_negative_globs,
                 self.cache_root.as_deref(),
-                self.file_check,
+                file_check,
             );
             partial |= add_checked(&mut changes, input_changes, "inferred inputs")?;
         }
         let env_changes = value.post_run_fingerprint.env_changes(&self.unfiltered_envs);
         partial |= add_checked(&mut changes, env_changes, "tracked envs")?;
         // Without `-v`, the file check stops at the first changed file.
-        partial |= self.file_check == FileCheck::First
+        partial |= file_check == FileCheck::First
             && changes.iter().any(|change| matches!(change, Change::File { .. }));
         Ok(Checked { changes, partial })
     }
 
     /// With [`FileCheck::AllAndBaseline`], what `vp run -vv` shows of the
-    /// cached run `value`, run with `config`, in the cache `source`. A local
-    /// run's outputs are listed from its archive in [`Self::dir`]. A remote
-    /// run's archive isn't downloaded yet, so its outputs are
-    /// [`BaselineOutputs::NotDownloaded`] until a real run downloads it.
-    fn describe(
-        &self,
-        config: &ExecutionConfig,
-        value: &CacheEntryValue,
-        source: CacheHitSource,
+    /// cached run `entry`.
+    pub(super) fn describe(
+        entry: &CacheEntry,
+        file_check: FileCheck,
     ) -> Option<Arc<BaselineDetails>> {
-        if self.file_check != FileCheck::AllAndBaseline {
+        if file_check != FileCheck::AllAndBaseline {
             return None;
         }
+        let CacheEntry { config, value } = entry;
         let fingerprint = &value.post_run_fingerprint;
         // Env names compare by the platform's rules, so on Windows `FOO` in
         // `cache.env` and a tool's `getEnv('foo')` are one name.
@@ -143,33 +150,45 @@ impl Validation {
             };
             inputs.insert(path.clone(), recorded);
         }
-        let outputs = match (source, &value.output_archive) {
-            (_, None) => Some(BaselineOutputs::Listed(Vec::new())),
-            (CacheHitSource::Remote, Some(_)) => Some(BaselineOutputs::NotDownloaded),
-            (CacheHitSource::Local, Some(archive)) => {
-                list_outputs(&self.dir.join(archive.as_str()))
-            }
-        };
+        let outputs = value.outputs.clone().unwrap_or_default();
         Some(Arc::new(BaselineDetails { envs, inputs, outputs }))
     }
 }
 
-/// The first valid entry of `checks`, the results of checking a task's
-/// entries, newest first. The entries after it aren't checked. If none is
-/// valid, the miss is the newest entry's.
-pub(super) fn first_valid<T>(
-    checks: impl IntoIterator<Item = Result<T, CacheMiss>>,
-) -> Result<T, CacheMiss> {
-    let mut newest_miss = None;
-    for checked in checks {
-        match checked {
-            Ok(valid) => return Ok(valid),
-            Err(miss) => {
-                newest_miss.get_or_insert(miss);
+/// Why a lookup misses, picked from why each entry checked, newest first, isn't
+/// a hit. It's the newest entry's with the current config, which says which
+/// file or env changed. If all have other configs, the newest one says how the
+/// config changed.
+#[derive(Default)]
+pub(super) struct MissReason {
+    invalid: Option<CacheMiss>,
+    other_config: Option<Comparison>,
+}
+
+impl MissReason {
+    /// How far to check the next entry. Once the reason is known, its changes
+    /// aren't reported, so the first one is enough.
+    pub(super) const fn file_check(&self, validation: &Validation) -> FileCheck {
+        if self.invalid.is_some() { FileCheck::First } else { validation.file_check }
+    }
+
+    /// Add why the next entry isn't a hit.
+    pub(super) fn add(&mut self, miss: EntryMiss) {
+        match miss {
+            EntryMiss::Invalid(miss) => {
+                self.invalid.get_or_insert(miss);
+            }
+            EntryMiss::OtherConfig(comparison) => {
+                self.other_config.get_or_insert(comparison);
             }
         }
     }
-    Err(newest_miss.unwrap_or(CacheMiss::NotFound))
+
+    pub(super) fn into_miss(self) -> CacheMiss {
+        self.invalid
+            .or_else(|| self.other_config.map(CacheMiss::Changed))
+            .unwrap_or(CacheMiss::NotFound)
+    }
 }
 
 /// Add to `changes` what a later check of `what` found, one result per change
@@ -301,29 +320,94 @@ fn globbed_input_changes(
 pub(super) mod tests {
     use std::{ffi::OsString, time::Duration};
 
-    use super::*;
-    use crate::session::execute::fingerprint::PostRunFingerprint;
+    use vt_graph::config::ResolvedGlobConfig;
+    use vt_plan::cache_metadata::EnvValueHash;
+    use wincode::SchemaWrite;
 
-    /// A validation with no envs and `globbed_inputs` as the current inputs.
+    use super::*;
+    use crate::session::{
+        cache::{deserialize_cache, serialize_cache},
+        execute::fingerprint::PostRunFingerprint,
+    };
+
+    /// A config whose spawn fingerprint runs `vtt build`. `SpawnFingerprint`'s
+    /// fields are private to `vt_plan`, so it's decoded from types with the
+    /// same encoding. Update them if `SpawnFingerprint` changes.
+    pub fn execution_config(input_config: ResolvedGlobConfig) -> ExecutionConfig {
+        #[derive(SchemaWrite)]
+        enum ProgramFingerprintLayout {
+            OutsideWorkspace { program_name: Str },
+        }
+        #[derive(SchemaWrite)]
+        struct SpawnFingerprintLayout {
+            cwd: RelativePathBuf,
+            program_fingerprint: ProgramFingerprintLayout,
+            args: Arc<[Str]>,
+            fingerprinted_envs: BTreeMap<Str, EnvValueHash>,
+            untracked_env_config: Arc<[Str]>,
+        }
+
+        let layout = SpawnFingerprintLayout {
+            cwd: RelativePathBuf::default(),
+            program_fingerprint: ProgramFingerprintLayout::OutsideWorkspace {
+                program_name: Str::from("vtt"),
+            },
+            args: Arc::from([Str::from("build")]),
+            fingerprinted_envs: BTreeMap::new(),
+            untracked_env_config: Arc::from([]),
+        };
+        let spawn_fingerprint: SpawnFingerprint =
+            deserialize_cache(&serialize_cache(&layout).unwrap()).unwrap();
+        ExecutionConfig {
+            spawn_fingerprint,
+            input_config,
+            output_config: ResolvedGlobConfig::default_auto(),
+        }
+    }
+
+    /// A validation with no envs, the default config and `globbed_inputs` as the
+    /// current inputs.
     pub fn validation(globbed_inputs: BTreeMap<RelativePathBuf, u64>) -> Validation {
-        let dir = vt_path::current_dir().unwrap();
         Validation {
+            config: Arc::new(execution_config(ResolvedGlobConfig::default_auto())),
             reader: Arc::default(),
             unfiltered_envs: Arc::default(),
             globbed_inputs: Arc::new(globbed_inputs),
             input_negative_globs: Arc::default(),
-            workspace_root: Arc::from(dir.clone()),
+            workspace_root: Arc::from(vt_path::current_dir().unwrap()),
             cache_root: None,
             file_check: FileCheck::First,
-            dir,
         }
     }
 
     #[test]
-    fn entries_after_the_first_valid_one_are_not_checked() {
-        let mut checks = [Err(CacheMiss::NotFound), Ok(2), Ok(1)].into_iter();
-        assert_eq!(first_valid(checks.by_ref()).unwrap(), 2);
-        assert_eq!(checks.len(), 1);
+    fn newest_entry_with_the_current_config_explains_the_miss() {
+        let changed = |change| Comparison::new(vec![change], None, false);
+        let other_config = |change| EntryMiss::OtherConfig(changed(change));
+        let invalid = |change| EntryMiss::Invalid(CacheMiss::Changed(changed(change)));
+        let file = |path| Change::File {
+            kind: InputChangeKind::ContentModified,
+            path: RelativePathBuf::new(path).unwrap(),
+        };
+        let miss = |entries: Vec<_>| {
+            let mut reason = MissReason::default();
+            for entry in entries {
+                reason.add(entry);
+            }
+            reason.into_miss()
+        };
+        let reason = |entries| match miss(entries) {
+            CacheMiss::Changed(comparison) => comparison.changes,
+            miss => panic!("expected a changed entry, got {miss:?}"),
+        };
+
+        let configs =
+            || vec![other_config(Change::InputConfig), other_config(Change::OutputConfig)];
+        assert_eq!(reason(configs()), [Change::InputConfig]);
+        let mut checks = configs();
+        checks.extend([invalid(file("new.txt")), invalid(file("old.txt"))]);
+        assert_eq!(reason(checks), [file("new.txt")]);
+        assert!(matches!(miss(Vec::new()), CacheMiss::NotFound));
     }
 
     #[cfg(unix)]
@@ -353,7 +437,7 @@ pub(super) mod tests {
             std_outputs: Arc::new([]),
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::from([(path.clone(), 1)]),
-            output_archive: None,
+            outputs: None,
         };
         let unfiltered_envs = FxHashMap::from_iter([(
             EnvName::new(Arc::<OsStr>::from(OsStr::new("PROBE_ENV"))),
@@ -362,7 +446,7 @@ pub(super) mod tests {
         let unfiltered_envs = Arc::new(unfiltered_envs);
         let validate = |inputs| {
             let unfiltered_envs = Arc::clone(&unfiltered_envs);
-            Validation { unfiltered_envs, ..validation(inputs) }.validate(&value)
+            Validation { unfiltered_envs, ..validation(inputs) }.validate(&value, FileCheck::First)
         };
 
         assert!(validate(BTreeMap::from([(path.clone(), 1)])).is_err());
@@ -389,7 +473,7 @@ pub(super) mod tests {
             std_outputs: Arc::new([]),
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::new(),
-            output_archive: None,
+            outputs: None,
         };
         let env = |name: &str, value: OsString| {
             (EnvName::new(Arc::<OsStr>::from(OsStr::new(name))), Arc::<OsStr>::from(value))
@@ -402,7 +486,7 @@ pub(super) mod tests {
             unfiltered_envs: Arc::new(unfiltered_envs),
             ..validation(BTreeMap::new())
         };
-        let changes = validation.validate(&value).unwrap();
+        let changes = validation.validate(&value, FileCheck::First).unwrap();
         assert_eq!(
             changes.changes,
             [Change::Env {
@@ -423,12 +507,11 @@ pub(super) mod tests {
             std_outputs: Arc::new([]),
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::from([(rel("a.txt"), 1), (rel("b.txt"), 1)]),
-            output_archive: None,
+            outputs: None,
         };
         let current = BTreeMap::from([(rel("a.txt"), 2), (rel("c.txt"), 1)]);
-        let validate = |file_check| {
-            Validation { file_check, ..validation(current.clone()) }.validate(&value).unwrap()
-        };
+        let validate =
+            |file_check| validation(current.clone()).validate(&value, file_check).unwrap();
         let file = |kind, path| Change::File { kind, path: rel(path) };
 
         let first = validate(FileCheck::First);
@@ -478,15 +561,12 @@ pub(super) mod tests {
             std_outputs: Arc::new([]),
             duration: Duration::ZERO,
             globbed_inputs: BTreeMap::new(),
-            output_archive: None,
+            outputs: None,
         };
-        let validation = Validation {
-            workspace_root: Arc::from(workspace_root),
-            file_check: FileCheck::All,
-            ..validation(BTreeMap::new())
-        };
+        let validation =
+            Validation { workspace_root: Arc::from(workspace_root), ..validation(BTreeMap::new()) };
 
-        let checked = validation.validate(&value).unwrap();
+        let checked = validation.validate(&value, FileCheck::All).unwrap();
         assert_eq!(
             checked.changes,
             [Change::File { kind: InputChangeKind::Added, path: rel("dir/a.txt") }]

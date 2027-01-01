@@ -6,7 +6,6 @@ use std::{
 };
 
 use vt_path::{AbsolutePath, RelativePathBuf};
-use vt_str::Str;
 
 /// Create a tar.zst archive from workspace-relative output paths and output
 /// folder paths.
@@ -18,6 +17,8 @@ use vt_str::Str;
 /// Paths that no longer exist are silently skipped (the task may delete
 /// temporary files during execution).
 ///
+/// Returns the files and links it stored, in the order of `output_files`.
+///
 /// # Errors
 ///
 /// Returns an error if creating the archive file or adding entries fails.
@@ -26,7 +27,7 @@ pub fn create_output_archive(
     output_files: &[RelativePathBuf],
     output_folders: &[RelativePathBuf],
     archive_path: &AbsolutePath,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<RelativePathBuf>> {
     let file = File::create(archive_path.as_path())?;
     let encoder = zstd::Encoder::new(file, 0)?.auto_finish();
     let mut builder = tar::Builder::new(encoder);
@@ -45,6 +46,7 @@ pub fn create_output_archive(
         }
     }
 
+    let mut stored = Vec::with_capacity(output_files.len());
     for rel_path in output_files {
         let abs_path = workspace_root.join(rel_path);
         // Skip files that no longer exist (task may delete temp files between
@@ -67,11 +69,14 @@ pub fn create_output_archive(
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
             builder.append_link(&mut header, rel_path.as_str(), target)?;
+        } else {
+            continue;
         }
+        stored.push(rel_path.clone());
     }
 
     builder.finish()?;
-    Ok(())
+    Ok(stored)
 }
 
 /// The size of the file at `path`, such as an archive, or `None` if it can't
@@ -137,39 +142,20 @@ fn unpack_with_directory_links(
 }
 
 /// Read a tar.zst output archive from `reader` to the end without writing any
-/// files, which checks that it decodes, calling `on_file` with the path of
-/// each file and symbolic link in it. Folders, which are stored so that
-/// extracting recreates them, aren't passed.
+/// files, which checks that it decodes.
 ///
 /// # Errors
 ///
 /// Returns an error if reading fails or the archive doesn't decode.
-pub fn read_output_archive(reader: impl Read, mut on_file: impl FnMut(&str)) -> io::Result<()> {
+pub fn read_output_archive(reader: impl Read) -> io::Result<()> {
     let mut archive = tar::Archive::new(zstd::Decoder::new(reader)?);
     for entry in archive.entries()? {
-        let mut entry = entry?;
-        if !entry.header().entry_type().is_dir() {
-            on_file(&entry.path()?.to_string_lossy());
-        }
-        io::copy(&mut entry, &mut io::sink())?;
+        io::copy(&mut entry?, &mut io::sink())?;
     }
     // Decode the rest of the stream too, so a truncated zstd frame after the
     // end of the tar data is caught.
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     Ok(())
-}
-
-/// The files and symbolic links in the output archive at `archive_path`,
-/// sorted by path: see [`read_output_archive`].
-///
-/// # Errors
-///
-/// Returns an error if reading the archive fails or it doesn't decode.
-pub fn list_output_files(archive_path: &AbsolutePath) -> io::Result<Vec<Str>> {
-    let mut paths = Vec::new();
-    read_output_archive(File::open(archive_path.as_path())?, |path| paths.push(Str::from(path)))?;
-    paths.sort_unstable();
-    Ok(paths)
 }
 
 #[cfg(test)]
@@ -180,25 +166,23 @@ mod tests {
 
     use super::*;
 
+    /// Files that are gone by the time they'd be stored aren't listed, and
+    /// folders never are.
     #[test]
-    fn listing_names_files_but_not_folders() {
+    fn creating_returns_the_stored_files() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
         fs::create_dir_all(root.join("dist/empty").as_path()).unwrap();
-        fs::write(root.join("dist/b.js").as_path(), "b").unwrap();
         fs::write(root.join("dist/a.js").as_path(), "a").unwrap();
         let rel = |path: &str| RelativePathBuf::new(path).unwrap();
-        let archive = root.join("out.tar.zst");
-        create_output_archive(
+        let stored = create_output_archive(
             &root,
-            &[rel("dist/b.js"), rel("dist/a.js")],
-            &[rel("dist"), rel("dist/empty")],
-            &archive,
+            &[rel("dist/a.js"), rel("dist/gone.js")],
+            &[rel("dist/empty")],
+            &root.join("out.tar.zst"),
         )
         .unwrap();
-
-        let files = list_output_files(&archive).unwrap();
-        assert_eq!(files, [Str::from("dist/a.js"), Str::from("dist/b.js")]);
+        assert_eq!(stored, [rel("dist/a.js")]);
     }
 
     #[test]
@@ -210,10 +194,10 @@ mod tests {
         let archive_path = dir.join("output.tar.zst");
         create_output_archive(&dir, &[output], &[], &archive_path).unwrap();
         let archive = std::fs::read(archive_path.as_path()).unwrap();
-        read_output_archive(archive.as_slice(), |_| {}).unwrap();
+        read_output_archive(archive.as_slice()).unwrap();
 
         for corrupt in [&archive[..archive.len() - 1], b"corrupt"] {
-            assert!(read_output_archive(corrupt, |_| {}).is_err());
+            assert!(read_output_archive(corrupt).is_err());
         }
     }
 

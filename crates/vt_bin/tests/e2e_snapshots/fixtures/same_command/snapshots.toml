@@ -1,0 +1,58 @@
+[[e2e]]
+name = "tasks_with_the_same_command"
+comment = """
+Tasks don't share results, even when they run the same command.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "script1",
+  ], comment = "cache miss" },
+  { argv = [
+    "vt",
+    "run",
+    "script2",
+  ], comment = "cache miss without a reason: `script1`'s run isn't compared" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "package.json",
+    "\"script2\": \"vtt print hello\"",
+    "\"script2\": \"vtt print world\"",
+  ], comment = "change script2" },
+  { argv = [
+    "vt",
+    "run",
+    "script2",
+  ], comment = "cache miss, compared with the task's own run" },
+  { argv = [
+    "vt",
+    "run",
+    "script1",
+  ], comment = "cache hit" },
+]
+
+[[e2e]]
+name = "packages_with_their_own_tool"
+comment = """
+Two packages run the same shell command in the same directory, each with the `tool` in its own `node_modules/.bin`. The cache doesn't record which `tool` the shell finds, so one task must not replay the other's result.
+"""
+# Windows prints the directory without its `..`, and other platforms with it.
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "a#greet",
+  ], comment = "cache miss", redact = { '~/packages/\w/\.\./\.\.\$' = '$$' } },
+  { argv = [
+    "vt",
+    "run",
+    "b#greet",
+  ], comment = "cache miss: runs package b's tool", redact = { '~/packages/\w/\.\./\.\.\$' = '$$' } },
+  { argv = [
+    "vt",
+    "run",
+    "a#greet",
+  ], comment = "cache hit", redact = { '~/packages/\w/\.\./\.\.\$' = '$$' } },
+]

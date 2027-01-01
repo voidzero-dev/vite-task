@@ -1,6 +1,6 @@
 # ignore_input_keeps_cache_valid
 
-Exercises `ignoreInput` through `@voidzero-dev/vite-task-client`. The runner treats `cache_like/` as non-input for auto-inferred reads, but declared inputs under that path stay in the configured cache key.
+Exercises `ignoreInput` through `@voidzero-dev/vite-task-client`. The runner treats `cache_like/` as non-input for auto-inferred reads, but declared inputs under that path stay inputs.
 
 ## `vtt write-file cache_like/input.txt before`
 

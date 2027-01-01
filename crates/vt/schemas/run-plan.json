@@ -234,12 +234,11 @@
           ]
         },
         "outputs": {
-          "description": "With `-vv`: the files a hit restores, by path. Directories don't get entries of their own. Absent when there are none. `\"notDownloaded\"` for a cached run from the remote cache that has outputs: a dry run doesn't download its archive, so its files aren't known.",
-          "allOf": [
-            {
-              "$ref": "#/definitions/Outputs"
-            }
-          ]
+          "description": "With `-vv`: the files a hit restores, by path. Directories don't get entries of their own. Absent when there are none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -329,36 +328,6 @@
           "required": [
             "type"
           ]
-        }
-      ]
-    },
-    "Outputs": {
-      "description": "The files a hit restores, or why they aren't listed.",
-      "anyOf": [
-        {
-          "description": "The files, by path.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        {
-          "description": "Why the files aren't listed.",
-          "allOf": [
-            {
-              "$ref": "#/definitions/Unlisted"
-            }
-          ]
-        }
-      ]
-    },
-    "Unlisted": {
-      "description": "Why a hit's output files aren't listed.",
-      "oneOf": [
-        {
-          "description": "The cached run is in the remote cache, and a dry run doesn't download its archive.",
-          "type": "string",
-          "const": "notDownloaded"
         }
       ]
     },

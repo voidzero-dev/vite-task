@@ -251,8 +251,9 @@ steps = [
   ["vtt", "replace-file-content", "src/main.ts", "initial", "modified"],
   # Cache miss: direct file changed
   ["vt", "run", "folder-slash-input"],
-  # Reset and run again to re-establish cache
+  # Reset
   ["vtt", "replace-file-content", "src/main.ts", "modified", "initial"],
+  # Cache hit from the first run
   ["vt", "run", "folder-slash-input"],
   # Modify a nested file in src/sub/
   ["vtt", "replace-file-content", "src/sub/nested.ts", "initial", "modified"],

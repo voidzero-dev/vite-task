@@ -216,7 +216,7 @@ steps = [
       "UNRELATED",
       "two",
     ],
-  ], comment = "cache hit: UNRELATED changed, but it isn't in the cache key" },
+  ], comment = "cache hit: UNRELATED changed, but the task doesn't depend on it" },
   { argv = [
     "vt",
     "run",

@@ -48,12 +48,9 @@ remove first subtask
 
 ## `vt run task`
 
-cache hit
+cache miss: the remaining command is now the task's first, so it's compared with the last run of the first
 
 ```
-$ vtt print bar ◉ cache hit, replaying
+$ vtt print bar ○ cache miss: args changed, executing
 bar
-
----
-vt run: cache hit.
 ```

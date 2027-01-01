@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "greet": {
+      "command": "tool | vtt read-stdin",
+      "cwd": "../.."
+    }
+  }
+}

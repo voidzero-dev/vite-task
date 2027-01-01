@@ -158,9 +158,8 @@ pub struct Hit {
     pub baseline: Baseline,
 
     /// The cached run has output files, which a real run restores. Not printed: it only
-    /// decides which later steps are `unknown`. It comes from the cache entry, not from a list
-    /// of the files: a remote hit's archive isn't downloaded, so its files can't be listed, and
-    /// listing a local one decompresses the whole archive.
+    /// decides which later steps are `unknown`. It isn't the same as `baseline.outputs`, which
+    /// is only filled with `-vv` and leaves out empty folders.
     #[serde(skip)]
     pub restores_outputs: bool,
 }
@@ -205,32 +204,9 @@ pub struct Baseline {
     pub fingerprint: Option<Fingerprint>,
 
     /// With `-vv`: the files a hit restores, by path. Directories don't get entries of their
-    /// own. Absent when there are none. `"notDownloaded"` for a cached run from the remote
-    /// cache that has outputs: a dry run doesn't download its archive, so its files aren't
-    /// known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, schemars(with = "Outputs"))]
-    pub outputs: Option<Outputs>,
-}
-
-/// The files a hit restores, or why they aren't listed.
-#[derive(Debug, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(untagged)]
-pub enum Outputs {
-    /// The files, by path.
-    Files(Vec<Str>),
-    /// Why the files aren't listed.
-    Unlisted(Unlisted),
-}
-
-/// Why a hit's output files aren't listed.
-#[derive(Debug, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum Unlisted {
-    /// The cached run is in the remote cache, and a dry run doesn't download its archive.
-    NotDownloaded,
+    /// own. Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<Str>,
 }
 
 /// Everything a cached run depends on.

@@ -7,6 +7,13 @@
         "input": ["src/**"],
         "output": ["output.txt"]
       }
+    },
+    "bundle": {
+      "command": "vtt fs rm dist copy-folder src dist",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/**"]
+      }
     }
   }
 }

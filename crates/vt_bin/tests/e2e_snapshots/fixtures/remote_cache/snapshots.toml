@@ -1004,7 +1004,7 @@ steps = [
     "--dry-run",
     "-vv",
     "build",
-  ], comment = "A dry run doesn't download the archive, so the outputs aren't listed." },
+  ], comment = "A dry run doesn't download the archive, but the entry lists the outputs." },
   { argv = [
     "remote-cache-server",
     "run",
@@ -1017,7 +1017,7 @@ steps = [
     "--json",
     "-vv",
     "build",
-  ], comment = "In the JSON, they're `notDownloaded`. Hashes depend on file contents, so they're redacted.", redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"', '"durationMs":\d+' = '"durationMs":<ms>', '"hash":"[0-9a-f]{16}"' = '"hash":"<hash>"' } },
+  ], comment = "The JSON lists them too. Hashes depend on file contents, so they're redacted.", redact = { '"\$schema":"[^"]*"' = '"$$schema":"<schema>"', '"program":"[^"]*"' = '"program":"<vtt>"', '"durationMs":\d+' = '"durationMs":<ms>', '"hash":"[0-9a-f]{16}"' = '"hash":"<hash>"' } },
   { argv = [
     "remote-cache-server",
     "run",

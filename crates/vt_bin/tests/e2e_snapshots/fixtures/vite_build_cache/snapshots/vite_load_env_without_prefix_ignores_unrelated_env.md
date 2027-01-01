@@ -13,7 +13,7 @@ APP_LABEL=alpha UNRELATED=(unset)
 
 ## `APP_LABEL=alpha UNRELATED=two vt run --cache build-load-all-env`
 
-cache hit: UNRELATED changed, but it isn't in the cache key
+cache hit: UNRELATED changed, but the task doesn't depend on it
 
 ```
 $ vite build --config vite.load-all-env.config.js ◉ cache hit, replaying

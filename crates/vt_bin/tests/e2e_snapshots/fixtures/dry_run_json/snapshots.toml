@@ -352,7 +352,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "`after-build` runs the same command as `after-emit`, so that step hits the entry `after-emit`'s run stored, and nothing is fetched." },
+  ], comment = "`after-build` runs the same command as `after-emit`. Tasks share entries only in the remote cache, so that step fetches the entry that `after-emit`'s run uploaded." },
   [
     "vt",
     "cache",
