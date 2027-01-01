@@ -1,6 +1,6 @@
 use std::{ffi::OsStr, sync::Arc};
 
-use vt_graph::config::UserCacheConfig;
+use vt_graph::config::{GlobResolver, UserCacheConfig};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_plan::{SpawnExecution, plan_request::SyntheticPlanRequest, plan_synthetic};
 use vt_str::Str;
@@ -27,6 +27,8 @@ fn plan(
             envs: Arc::default(),
         },
         Arc::from([Str::from("tool")]),
+        &GlobResolver::default(),
+        &[],
     )
     .unwrap()
 }
@@ -185,6 +187,8 @@ fn tool_entry_rejects_non_utf8_without_lossy_conversion() {
                 envs: Arc::default(),
             },
             Arc::from([Str::from("tool")]),
+            &GlobResolver::default(),
+            &[],
         );
         assert!(matches!(result, Err(vt_plan::Error::NonUtf8ToolEntry { path }) if path == entry));
     }

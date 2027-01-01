@@ -1224,6 +1224,7 @@ mod tests {
             SyntheticPlanRequest {
                 program: Arc::from(OsStr::new(exe_name.as_str())),
                 args: Arc::from([]),
+                tool_entry: None,
                 cache_config: UserCacheConfig::default(),
                 envs: Arc::new(base_envs),
             },
