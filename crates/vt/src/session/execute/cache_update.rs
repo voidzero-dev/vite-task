@@ -1,11 +1,8 @@
 //! Post-run cache update: decide whether a finished spawn may be cached and,
-//! if so, store its fingerprint, captured output, and output archive.
+//! if so, collect what the cache stores of it: its fingerprint, captured
+//! output, and output files and folders.
 
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use rustc_hash::FxHashSet;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +24,7 @@ use super::{
 use crate::{
     collections::HashMap,
     session::{
-        cache::{CacheEntryValue, ExecutionCache, archive},
+        cache::{ExecutionCache, FinishedRun},
         event::{CacheErrorKind, CacheNotUpdatedReason, CacheUpdateOutcome, ExecutionError},
     },
 };
@@ -60,17 +57,9 @@ type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHas
 /// order — each names the reason the run is *not* cached, and only a run that
 /// passes them all is stored. A run cancelled by Ctrl-C or fast-fail
 /// (`stop_token`) isn't cached.
-#[cfg_attr(
-    fspy,
-    expect(
-        clippy::too_many_arguments,
-        reason = "the run's full context is genuinely needed to decide and store the cache entry"
-    )
-)]
 pub(super) async fn update_cache(
     cache: &ExecutionCache,
     workspace_root: &Arc<AbsolutePath>,
-    cache_dir: &AbsolutePath,
     state: CacheState<'_>,
     #[cfg(fspy)] path_accesses: Option<&TrackedAccesses>,
     reports: Option<&Reports>,
@@ -119,7 +108,7 @@ pub(super) async fn update_cache(
     };
 
     // Every schema version's folder is in the task cache, not only this one.
-    let cache_root = relative_cache_root(cache_dir, workspace_root);
+    let cache_root = relative_cache_root(cache.dir(), workspace_root);
 
     let fspy_outcome = observe_fspy(
         #[cfg(fspy)]
@@ -172,29 +161,26 @@ pub(super) async fn update_cache(
         Err(err) => return CacheUpdateOutcome::Failed(ExecutionError::PostRunFingerprint(err)),
     };
 
-    let output_archive = match collect_and_archive_outputs(
-        metadata,
-        fspy_outcome.as_ref(),
-        workspace_root,
-        cache_dir,
-    ) {
-        Ok(archive) => archive,
-        Err(err) => {
-            return CacheUpdateOutcome::Failed(ExecutionError::Cache {
-                kind: CacheErrorKind::Update,
-                source: err,
-            });
-        }
-    };
+    let (output_files, output_folders) =
+        match collect_outputs(metadata, fspy_outcome.as_ref(), workspace_root) {
+            Ok(outputs) => outputs,
+            Err(err) => {
+                return CacheUpdateOutcome::Failed(ExecutionError::Cache {
+                    kind: CacheErrorKind::Update,
+                    source: err,
+                });
+            }
+        };
 
-    let new_cache_value = CacheEntryValue {
+    let run = FinishedRun {
         post_run_fingerprint,
-        std_outputs: std_outputs.into(),
+        std_outputs,
         duration,
         globbed_inputs,
-        output_archive,
+        output_files,
+        output_folders,
     };
-    match cache.update(metadata, new_cache_value, cache_dir).await {
+    match cache.update(metadata, run, workspace_root).await {
         Ok(upload_error) => CacheUpdateOutcome::Updated { upload_error },
         Err(err) => CacheUpdateOutcome::Failed(ExecutionError::Cache {
             kind: CacheErrorKind::Update,
@@ -217,7 +203,7 @@ pub(super) async fn update_cache(
 /// user-configured output negatives and tool-reported `ignoreOutput` paths,
 /// which decide what is archived; `path_writes` is gated on
 /// `output_config.includes_auto`. Accesses in the task cache, the parent of
-/// the schema version folder `cache_dir`, are left out of all of them.
+/// the schema version folder, are left out of all of them.
 #[cfg_attr(
     not(fspy),
     expect(clippy::missing_const_for_fn, reason = "the body is a no-op without fspy")
@@ -405,7 +391,7 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
     Ok(tracked_env_queries)
 }
 
-/// Collect output files and create a tar.zst archive in the cache directory.
+/// Collect the output files and folders a hit restores, each sorted.
 ///
 /// Output files are determined by:
 /// - fspy-tracked writes (already empty when `output_config.includes_auto` is false)
@@ -413,18 +399,14 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
 /// - Negative output globs and tool-reported `ignoreOutput` paths filter
 ///   fspy-tracked writes before this function receives them
 ///
-/// The empty folders the task made are archived as folders, filtered the
+/// The empty folders the task made are collected as folders, filtered the
 /// same way: all of them when `output_config.includes_auto`, otherwise those
 /// a positive output glob matches, since the glob walk yields files only.
-///
-/// Returns `Some(archive_filename)` if files or folders were archived, `None`
-/// if there are no outputs.
-fn collect_and_archive_outputs(
+fn collect_outputs(
     cache_metadata: &CacheMetadata,
     tracking: Option<&TrackingOutcome>,
     workspace_root: &AbsolutePath,
-    cache_dir: &AbsolutePath,
-) -> anyhow::Result<Option<Str>> {
+) -> anyhow::Result<(Vec<RelativePathBuf>, Vec<RelativePathBuf>)> {
     let output_config = &cache_metadata.output_config;
 
     let mut output_files: FxHashSet<RelativePathBuf> = FxHashSet::default();
@@ -451,28 +433,10 @@ fn collect_and_archive_outputs(
         output_files.extend(glob_paths);
     }
 
-    if output_files.is_empty() && output_folders.is_empty() {
-        return Ok(None);
-    }
-
-    let mut sorted_files: Vec<RelativePathBuf> = output_files.into_iter().collect();
-    sorted_files.sort();
+    let mut output_files: Vec<RelativePathBuf> = output_files.into_iter().collect();
+    output_files.sort();
     output_folders.sort();
-
-    let archive_name: Str = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
-    let archive_path = cache_dir.join(archive_name.as_str());
-
-    let start = Instant::now();
-    archive::create_output_archive(workspace_root, &sorted_files, &output_folders, &archive_path)?;
-    tracing::debug!(
-        files = sorted_files.len(),
-        folders = output_folders.len(),
-        bytes = archive::file_size(&archive_path),
-        elapsed = ?start.elapsed(),
-        "archived the outputs"
-    );
-
-    Ok(Some(archive_name))
+    Ok((output_files, output_folders))
 }
 
 #[cfg(test)]

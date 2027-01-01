@@ -52,8 +52,6 @@ struct ExecutionContext<'a> {
     /// Workspace root that relative paths in cache entries (inputs, outputs,
     /// archives) are resolved against.
     workspace_root: &'a Arc<AbsolutePath>,
-    /// Directory where cache files (db, archives) are stored.
-    cache_dir: &'a AbsolutePath,
     /// Public-facing program name (e.g. `vp`), used in user-facing error
     /// messages that suggest a CLI command (e.g. `cache clean`).
     program_name: &'a str,
@@ -279,7 +277,6 @@ impl ExecutionContext<'_> {
                     spawn_execution,
                     self.cache,
                     self.workspace_root,
-                    self.cache_dir,
                     self.program_name,
                     self.run_kind,
                     self.file_check,
@@ -351,7 +348,6 @@ impl Session<'_> {
             reporter: &reporter,
             cache,
             workspace_root: &self.workspace_path,
-            cache_dir: &self.cache_path,
             program_name: self.program_name.as_str(),
             run_kind,
             file_check,

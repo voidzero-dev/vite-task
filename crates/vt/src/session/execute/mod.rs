@@ -414,7 +414,6 @@ pub async fn execute_spawn(
     spawn_execution: &SpawnExecution,
     cache: &ExecutionCache,
     workspace_root: &Arc<AbsolutePath>,
-    cache_dir: &AbsolutePath,
     program_name: &str,
     run_kind: RunKind,
     file_check: FileCheck,
@@ -426,7 +425,6 @@ pub async fn execute_spawn(
         spawn_execution,
         cache,
         workspace_root,
-        cache_dir,
         program_name,
         run_kind,
         file_check,
@@ -453,7 +451,6 @@ async fn run(
     spawn_execution: &SpawnExecution,
     cache: &ExecutionCache,
     workspace_root: &Arc<AbsolutePath>,
-    cache_dir: &AbsolutePath,
     program_name: &str,
     run_kind: RunKind,
     file_check: FileCheck,
@@ -467,16 +464,9 @@ async fn run(
     //    error, `start()` is never called — there is no valid status to show.
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
-    let lookup = lookup_cache(
-        cache_metadata,
-        cache,
-        workspace_root,
-        cache_dir,
-        run_kind,
-        file_check,
-        &stop_token,
-    )
-    .await?;
+    let lookup =
+        lookup_cache(cache_metadata, cache, workspace_root, run_kind, file_check, &stop_token)
+            .await?;
     if stop_token.is_cancelled() {
         return Err(SpawnReport::Cancelled);
     }
@@ -487,14 +477,14 @@ async fn run(
     let (stdio_config, spawn_cache_status, globbed_inputs) = match lookup {
         CacheLookup::Hit { hit, metadata } => {
             let mut stdio_config = reporter.start(&CacheStatus::Hit {
-                replayed_duration: hit.value.duration,
+                replayed_duration: hit.duration(),
                 source: hit.source,
-                restores_outputs: hit.value.output_archive.is_some(),
+                restores_outputs: hit.restores_outputs(),
                 baseline: hit.baseline.clone(),
             });
             if run_kind == RunKind::Dry {
                 return Ok(SpawnReport::CacheHit {
-                    replayed_duration: hit.value.duration,
+                    replayed_duration: hit.duration(),
                     source: hit.source,
                     baseline: hit.baseline,
                 });
@@ -505,7 +495,6 @@ async fn run(
                 cache,
                 metadata,
                 workspace_root,
-                cache_dir,
                 program_name,
             )
             .await);
@@ -598,7 +587,6 @@ async fn run(
             cache_update::update_cache(
                 cache,
                 workspace_root,
-                cache_dir,
                 *state,
                 #[cfg(fspy)]
                 outcome.path_accesses.as_ref(),
@@ -636,8 +624,8 @@ enum CacheLookup<'a> {
 }
 
 /// Phase 1: compute the globbed inputs and try to hit the cache. A remote hit
-/// downloads its output archive into `cache_dir`, except in a dry run. The
-/// inputs are hashed, and entries checked, off the scheduler's thread (see
+/// downloads its output archive, except in a dry run. The inputs are hashed,
+/// and entries checked, off the scheduler's thread (see
 /// [`ExecutionCache::run_off_thread`]). The lookup stops when `stop_token` is
 /// cancelled, and is then [`SpawnReport::Cancelled`] or a miss that isn't
 /// reported.
@@ -645,7 +633,6 @@ async fn lookup_cache<'a>(
     cache_metadata: Option<&'a CacheMetadata>,
     cache: &ExecutionCache,
     workspace_root: &Arc<AbsolutePath>,
-    cache_dir: &AbsolutePath,
     run_kind: RunKind,
     file_check: FileCheck,
     stop_token: &CancellationToken,
@@ -684,15 +671,7 @@ async fn lookup_cache<'a>(
     })?);
 
     match cache
-        .try_hit(
-            cache_metadata,
-            &globbed_inputs,
-            workspace_root,
-            cache_dir,
-            run_kind,
-            file_check,
-            stop_token,
-        )
+        .try_hit(cache_metadata, &globbed_inputs, workspace_root, run_kind, file_check, stop_token)
         .await
     {
         Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit, metadata: cache_metadata }),
@@ -717,10 +696,9 @@ async fn replay_cache_hit(
     cache: &ExecutionCache,
     cache_metadata: &CacheMetadata,
     workspace_root: &Arc<AbsolutePath>,
-    cache_dir: &AbsolutePath,
     program_name: &str,
 ) -> SpawnReport {
-    for output in hit.value.std_outputs.iter() {
+    for output in hit.std_outputs() {
         let writer: &mut dyn std::io::Write = match output.kind {
             pipe::OutputKind::StdOut => &mut stdio_config.writers.stdout_writer,
             pipe::OutputKind::StdErr => &mut stdio_config.writers.stderr_writer,
@@ -732,7 +710,7 @@ async fn replay_cache_hit(
     // Failure here means the archive is missing or unreadable, or its files
     // can't be written. The task fails because the cache promised the
     // outputs would be restored.
-    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root, cache_dir).await {
+    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root).await {
         let error = match hit.source {
             CacheHitSource::Local => {
                 ExecutionError::LocalCacheRestore { program_name: program_name.into(), source: err }
@@ -746,7 +724,7 @@ async fn replay_cache_hit(
     }
 
     SpawnReport::CacheHit {
-        replayed_duration: hit.value.duration,
+        replayed_duration: hit.duration(),
         source: hit.source,
         baseline: hit.baseline,
     }
