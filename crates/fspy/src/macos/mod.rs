@@ -101,26 +101,33 @@ impl SpyImpl {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, os::unix::process::ExitStatusExt as _, process};
+    use std::{env, process};
 
     use super::*;
 
-    /// The library doesn't link `std`, so its panic handler is fspy's own.
+    /// A preload loaded without a valid payload (for example a leaked
+    /// `DYLD_INSERT_LIBRARIES` in a sandbox that clears the environment)
+    /// must not abort its host process.
     #[test]
-    fn preload_panic_prints_its_message_and_aborts() {
+    fn preload_without_payload_runs_untracked() {
         let preload_path = SpyImpl::init().unwrap().preload_path;
-        // Any program that accepts the library: it aborts before `main`.
-        let output = process::Command::new(env::current_exe().unwrap())
-            .arg("--list")
-            .env("DYLD_INSERT_LIBRARIES", preload_path)
-            .env("FSPY_PAYLOAD", "invalid")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
-        assert!(
-            stderr.contains("Environment variable 'FSPY_PAYLOAD' is invalid"),
-            "unexpected stderr: {stderr}"
-        );
+        for payload in [None, Some("invalid")] {
+            let mut command = process::Command::new(env::current_exe().unwrap());
+            command.arg("--list").env("DYLD_INSERT_LIBRARIES", &preload_path);
+            match payload {
+                Some(value) => {
+                    command.env("FSPY_PAYLOAD", value);
+                }
+                None => {
+                    command.env_remove("FSPY_PAYLOAD");
+                }
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                output.status.success(),
+                "the preload aborted its host process ({payload:?}): {stderr}"
+            );
+        }
     }
 }

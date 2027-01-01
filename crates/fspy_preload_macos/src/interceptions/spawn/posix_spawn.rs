@@ -36,8 +36,11 @@ unsafe fn handle_posix_spawn(
         // SAFETY: the caller's arguments are forwarded unchanged
         return unsafe { original(pid, file, file_actions, attrp, argv, envp) };
     }
-    let client = global_client()
-        .expect("posix_spawn(p) unexpectedly called before client initialized in ctor");
+    let Some(client) = global_client() else {
+        // No payload: the preload was loaded without a tracking session.
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { original(pid, file, file_actions, attrp, argv, envp) };
+    };
 
     #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
@@ -85,6 +88,10 @@ unsafe extern "C" fn posix_spawnp(
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> libc::c_int {
+    if global_client().is_none() {
+        // SAFETY: all arguments are valid pointers forwarded from the interposed posix_spawnp function
+        return unsafe { posix_spawnp::original()(pid, file, file_actions, attrp, argv, envp) };
+    }
     // SAFETY: all arguments are valid pointers forwarded from the interposed posix_spawnp function
     unsafe {
         handle_posix_spawn(
@@ -109,6 +116,10 @@ unsafe extern "C" fn posix_spawn(
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> libc::c_int {
+    if global_client().is_none() {
+        // SAFETY: all arguments are valid pointers forwarded from the interposed posix_spawn function
+        return unsafe { posix_spawn::original()(pid, file, file_actions, attrp, argv, envp) };
+    }
     // SAFETY: all arguments are valid pointers forwarded from the interposed posix_spawn function
     unsafe {
         handle_posix_spawn(

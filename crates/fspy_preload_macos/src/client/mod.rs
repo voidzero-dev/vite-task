@@ -47,20 +47,25 @@ impl<'a> Client<'a> {
     /// with no further ceremony — and the client never retains the
     /// allocator itself (see the `Send + Sync` assertion above).
     ///
+    /// Returns `None` when the payload is missing, malformed, or cannot be
+    /// decoded, for example a leaked `DYLD_INSERT_LIBRARIES` in a sandbox
+    /// that clears the environment. The host process then runs untracked
+    /// rather than dying in its preload constructor.
+    ///
     /// # Panics
     ///
-    /// Panics when the payload is missing, malformed, or cannot be decoded,
-    /// and when the channel is there but cannot be attached to (see
+    /// Panics when the payload decodes but the channel is there and cannot
+    /// be attached to (see
     /// [`ChannelConf::sender`](fspy_protocol::channel::ChannelConf::sender)).
+    #[must_use]
     pub fn from_env(
         envs: impl Iterator<Item = fspy_os::env::Entry>,
         allocator: impl Allocator + Clone + 'a,
-    ) -> Self {
-        let injection =
-            Injection::from_env(envs, allocator.clone()).unwrap_or_else(|error| panic!("{error}"));
+    ) -> Option<Self> {
+        let injection = Injection::from_env(envs, allocator.clone()).ok()?;
         let sender = injection.channel().sender(allocator);
 
-        Self { injection, sender }
+        Some(Self { injection, sender })
     }
 
     /// Whether the supervisor verified that this macOS version's
@@ -257,10 +262,16 @@ fn init_client() {
     static BUMP: static_cell::StaticCell<fspy_os::PageBump> = static_cell::StaticCell::new();
     static STORAGE: static_cell::StaticCell<Client<'static>> = static_cell::StaticCell::new();
 
+    // Never panic here: a panic in a preload constructor aborts the host
+    // process. When the environment cannot be read or carries no valid
+    // payload, CLIENT stays unset and the process runs untracked.
+    let bump: &'static fspy_os::PageBump = BUMP.init(fspy_os::page_bump());
     // SAFETY: the ctor only reads the process environment while constructing
     // the client and does not retain borrowed environment views.
-    let current = unsafe { fspy_os::env::current() }.unwrap();
-    let bump: &'static fspy_os::PageBump = BUMP.init(fspy_os::page_bump());
-    let client = Client::from_env(current.envs(), bump);
-    CLIENT.store(STORAGE.init(client), Ordering::Release);
+    let client = unsafe { fspy_os::env::current() }
+        .ok()
+        .and_then(|current| Client::from_env(current.envs(), bump));
+    if let Some(client) = client {
+        CLIENT.store(STORAGE.init(client), Ordering::Release);
+    }
 }
