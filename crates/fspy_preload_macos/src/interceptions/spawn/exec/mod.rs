@@ -51,8 +51,11 @@ fn handle_exec(
         // SAFETY: the caller's arguments are forwarded unchanged
         return unsafe { execve::original()(prog, argv, envp) };
     }
-    let client =
-        global_client().expect("exec unexpectedly called before client initialized in ctor");
+    let Some(client) = global_client() else {
+        // No payload: the preload was loaded without a tracking session.
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { execve::original()(prog, argv, envp) };
+    };
     // SAFETY: prog, argv, and envp are valid pointers to C strings/arrays forwarded from the interposed exec function
     let handled = unsafe { client.handle_exec(config, RawExec { prog, argv, envp }, &allocator) };
     let raw_command = match handled {
@@ -77,6 +80,10 @@ unsafe extern "C" fn execve(
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
 ) -> libc::c_int {
+    if global_client().is_none() {
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { execve::original()(prog, argv, envp) };
+    }
     #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     handle_exec(&arena, ExecResolveConfig::search_path_disabled(), prog, argv, envp)
@@ -89,6 +96,10 @@ unsafe extern "C" fn execl(path: *const c_char, arg: *const c_char, mut valist: 
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execl::original;
+    if global_client().is_none() {
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { execl::original()(path, arg, valist) };
+    }
     #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     // SAFETY: valist holds execl's NULL-terminated argument list after arg,
@@ -104,6 +115,10 @@ unsafe extern "C" fn execlp(path: *const c_char, arg: *const c_char, mut valist:
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execlp::original;
+    if global_client().is_none() {
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { execlp::original()(path, arg, valist) };
+    }
     #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     // SAFETY: valist holds execlp's NULL-terminated argument list after arg,
@@ -125,6 +140,10 @@ unsafe extern "C" fn execle(path: *const c_char, arg: *const c_char, mut valist:
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execle::original;
+    if global_client().is_none() {
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { execle::original()(path, arg, valist) };
+    }
     #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     // SAFETY: valist holds execle's NULL-terminated argument list after arg,
@@ -143,6 +162,10 @@ unsafe extern "C" fn execv(path: *const c_char, argv: *const *const c_char) -> c
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execv::original;
+    if global_client().is_none() {
+        // SAFETY: path, argv are valid pointers forwarded from the interposed function
+        return unsafe { execv::original()(path, argv) };
+    }
     #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     // SAFETY: path, argv are valid pointers forwarded from the interposed function; environ() returns the process environment
@@ -159,6 +182,10 @@ unsafe extern "C" fn execvp(prog: *const c_char, argv: *const *const c_char) -> 
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execvp::original;
+    if global_client().is_none() {
+        // SAFETY: the caller's arguments are forwarded unchanged
+        return unsafe { execvp::original()(prog, argv) };
+    }
     #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     handle_exec(
