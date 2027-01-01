@@ -211,6 +211,7 @@ pub(super) async fn update_cache(
 /// `path_reads` is gated on `input_config.includes_auto`, filtered by
 /// user-configured input negatives, and by tool-reported `ignoreInput` paths.
 /// It includes the files and folders the task copied without opening them.
+/// `path_reads` also drops paths inside directories tagged with `CACHEDIR.TAG`.
 /// `rebuildable` takes every write and mkdir unfiltered, since what the task
 /// can rebuild doesn't depend on what is archived. `path_writes` and
 /// `empty_folders` are its written files and empty folders filtered by
@@ -243,6 +244,11 @@ fn observe_fspy(
                 metadata.input_config.includes_auto,
             );
             let mut rebuildable = Rebuildable::new(tracked.path_writes, tracked.mkdirs);
+            // Reads inside directories tagged with `CACHEDIR.TAG` aren't
+            // inputs, like `ignoreInput`. Writes there stay outputs, so a
+            // cache hit still restores them (e.g. Cargo tags `target/`).
+            let tagged_cache_dirs =
+                super::cachedir_tag::find_tagged_dirs(tracked.path_reads.keys(), workspace_root);
             let filtered_path_reads: HashMap<RelativePathBuf, PathRead> =
                 // fspy can be attached for auto-output-only tasks. In that
                 // mode reads must not become inferred inputs.
@@ -255,6 +261,7 @@ fn observe_fspy(
                         .filter(|(path, _)| {
                             !fspy.input_negative_globs.is_match(path.as_str())
                                 && !is_ignored(path, ignored_input_rels)
+                                && !is_ignored(path, &tagged_cache_dirs)
                         })
                         .map(|(path, read)| (path.clone(), *read))
                         .collect()
