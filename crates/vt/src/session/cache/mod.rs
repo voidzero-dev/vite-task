@@ -29,7 +29,7 @@ use vt_graph::config::ResolvedGlobConfig;
 use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_plan::{
     cache_metadata::{CacheMetadata, SpawnFingerprint},
-    remote_cache::{RemoteCacheAccess, ResolvedRemoteCacheConfig},
+    remote_cache::ResolvedRemoteCacheConfig,
 };
 use vt_remote_cache::TlsConfig;
 use vt_str::Str;
@@ -804,18 +804,8 @@ impl ExecutionCache {
             Lookup::Leftovers(miss) => return Ok(Some(Err(miss))),
             Lookup::Miss(miss) => miss,
         };
-        #[expect(
-            clippy::manual_let_else,
-            reason = "naming every access mode makes adding one a compile error here"
-        )]
-        let remote_config = match &cache_metadata.remote_cache {
-            Some(
-                remote_config @ ResolvedRemoteCacheConfig {
-                    access: RemoteCacheAccess::Read | RemoteCacheAccess::ReadWrite,
-                    ..
-                },
-            ) => remote_config,
-            None => return Ok(Some(Err(local_miss))),
+        let Some(remote_config) = &cache_metadata.remote_cache else {
+            return Ok(Some(Err(local_miss)));
         };
         let start = Instant::now();
         let remote_lookup =
@@ -974,19 +964,11 @@ impl ExecutionCache {
         tracing::debug!(elapsed = ?start.elapsed(), "recorded the cache entry locally");
 
         let upload_error = Arc::new(OnceLock::new());
-        let remote_config = match &cache_metadata.remote_cache {
-            Some(
-                remote_config @ ResolvedRemoteCacheConfig {
-                    access: RemoteCacheAccess::ReadWrite,
-                    ..
-                },
-            ) => remote_config,
-            Some(ResolvedRemoteCacheConfig { access: RemoteCacheAccess::Read, .. }) | None => {
-                return Ok(upload_error);
-            }
-        };
+        let Some(remote_config) = &cache_metadata.remote_cache else { return Ok(upload_error) };
+        let Some(branch) = &remote_config.upload else { return Ok(upload_error) };
         match self.remote_clients.prepare_upload(
             remote_config,
+            branch,
             &key,
             value,
             archive.map(|name| self.dir().join(name.as_str())),

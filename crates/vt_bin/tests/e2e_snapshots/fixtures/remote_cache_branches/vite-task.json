@@ -1,0 +1,18 @@
+{
+  "tasks": {
+    "build": {
+      "command": "vtt cp src/a.txt output.txt",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["output.txt"]
+      }
+    },
+    "check": {
+      "command": "vtt print-file src/a.txt && vtt print done",
+      "cache": {
+        "input": ["src/**"],
+        "output": []
+      }
+    }
+  }
+}

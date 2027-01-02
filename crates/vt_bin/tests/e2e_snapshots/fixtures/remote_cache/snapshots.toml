@@ -498,6 +498,12 @@ steps = [
 name = "unreachable_endpoint"
 steps = [
   { argv = [
+    "vtt",
+    "write-file",
+    ".git/HEAD",
+    "ref: refs/heads/main",
+  ], comment = "The entry is stored under the branch that's checked out." },
+  { argv = [
     "vt",
     "run",
     "build",
@@ -537,6 +543,22 @@ steps = [
     [
       "VP_REMOTE_CACHE_URL",
       "http://127.0.0.1:0/projects/test",
+    ],
+    [
+      "GITHUB_ACTIONS",
+      "true",
+    ],
+    [
+      "GITHUB_EVENT_NAME",
+      "push",
+    ],
+    [
+      "GITHUB_REF_TYPE",
+      "branch",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "main",
     ],
     [
       "ACTIONS_ID_TOKEN_REQUEST_URL",
@@ -580,6 +602,14 @@ steps = [
       "read-write",
     ],
     [
+      "GITHUB_HEAD_REF",
+      "feat",
+    ],
+    [
+      "GITHUB_BASE_REF",
+      "main",
+    ],
+    [
       "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
       "pull-request",
     ],
@@ -608,6 +638,12 @@ steps = [
     "remote-cache-server",
     "start",
   ],
+  { argv = [
+    "vtt",
+    "write-file",
+    ".git/HEAD",
+    "ref: refs/heads/main",
+  ], comment = "The entry is stored under the branch that's checked out." },
   { argv = [
     "remote-cache-server",
     "run",

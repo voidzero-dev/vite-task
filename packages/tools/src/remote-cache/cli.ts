@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crossSpawn from 'cross-spawn';
-import { defaultRequestToken } from './github.ts';
+import { defaultRequestToken, repository } from './github.ts';
 import {
+  eventFile,
   logFile,
   serverFile,
   stateDirectory,
@@ -18,10 +19,11 @@ import {
   type RequiredHeader,
   type RunConfig,
   type ServerInfo,
+  type StartOptions,
 } from './state.ts';
 
 const usage =
-  'Usage: remote-cache-server start [--entries-per-key N] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | stop';
+  'Usage: remote-cache-server start [--entries-per-key N] [--pull-requests] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | stop';
 const directory = resolve(stateDirectory);
 
 function fail(message: string): never {
@@ -78,15 +80,19 @@ function printRequests(lines: string[]): void {
 }
 
 async function start(argv: string[]): Promise<void> {
-  // The daemon takes the number of entries per key after the directory.
-  const [option, entriesPerKey] = argv;
-  if (
-    argv.length > 0 &&
-    (argv.length !== 2 || option !== '--entries-per-key' || !/^[1-9]\d*$/.test(entriesPerKey!))
-  ) {
-    fail(usage);
+  const options: StartOptions = { pullRequests: false };
+  let index = 0;
+  while (index < argv.length) {
+    if (argv[index] === '--entries-per-key') {
+      options.entriesPerKey = parsePositiveInt(argv[index + 1]);
+      index += 2;
+    } else if (argv[index] === '--pull-requests') {
+      options.pullRequests = true;
+      index += 1;
+    } else {
+      fail(usage);
+    }
   }
-  const options = argv.length > 0 ? [entriesPerKey!] : [];
   if (existsSync(serverFile(directory))) fail('a backend is already running here.');
   mkdirSync(directory, { recursive: true });
   const log = openSync(logFile(directory), 'a');
@@ -99,7 +105,7 @@ async function start(argv: string[]): Promise<void> {
       ...process.execArgv,
       fileURLToPath(new URL('daemon.ts', import.meta.url)),
       directory,
-      ...options,
+      JSON.stringify(options),
     ],
     { cwd: tmpdir(), detached: true, stdio: ['ignore', log, log, 'ipc'] },
   );
@@ -207,6 +213,17 @@ async function run(argv: string[]): Promise<void> {
     // As in a GitHub Actions job with `id-token: write`.
     env['ACTIONS_ID_TOKEN_REQUEST_URL'] = info.tokenRequestUrl;
     env['ACTIONS_ID_TOKEN_REQUEST_TOKEN'] ??= defaultRequestToken;
+    env['GITHUB_ACTIONS'] = 'true';
+    env['GITHUB_REF_TYPE'] ??= 'branch';
+    env['GITHUB_REF_NAME'] ??= 'main';
+    env['GITHUB_EVENT_NAME'] ??= env['GITHUB_HEAD_REF'] ? 'pull_request' : 'push';
+    env['GITHUB_EVENT_PATH'] = eventFile(directory);
+    const { id } = repository;
+    const event = {
+      repository: { id, default_branch: 'main' },
+      ...(env['GITHUB_HEAD_REF'] ? { pull_request: { head: { repo: { id } } } } : {}),
+    };
+    writeFileSync(eventFile(directory), JSON.stringify(event));
   }
   // Ctrl-C is left to the command.
   process.on('SIGINT', () => {});

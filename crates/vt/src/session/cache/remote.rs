@@ -2,11 +2,26 @@
 //! from the remote cache, and after a local update in `read-write` mode, the
 //! entry is uploaded to it. Entries are opaque bytes to the remote cache:
 //!
-//! | Field   | Contents                                                    |
-//! | ------- | ----------------------------------------------------------- |
-//! | key     | The cache schema version, then the task's local key         |
-//! | value   | The [`CacheEntry`], as in the local cache                   |
-//! | blob    | The `.tar.zst` output archive, named by a hash of its bytes |
+//! | Field   | Contents                                                      |
+//! | ------- | ------------------------------------------------------------- |
+//! | key     | The cache schema version, the task's local key, then a branch |
+//! | value   | The [`CacheEntry`], as in the local cache                     |
+//! | blob    | The `.tar.zst` output archive, named by a hash of its bytes   |
+//!
+//! The server keeps only a few entries per key. With the branch in the key,
+//! branches don't push out each other's entries, and builds of the default
+//! branch don't restore what a pull request built, maybe with other tools:
+//!
+//! | Run on             | Reads the entries of, in this order     | Stores under       |
+//! | ------------------ | --------------------------------------- | ------------------ |
+//! | the default branch | the default branch                      | the default branch |
+//! | another branch     | it, the default branch                  | it                 |
+//! | a pull request     | its head, its base, the default branch  | its head           |
+//! | no branch          | the default branch                      | nothing            |
+//!
+//! [`ResolvedRemoteCacheConfig`] has the branches of a run. Runs that may build
+//! something else than their branch, such as most events on GitHub Actions,
+//! store nothing.
 
 mod retry;
 
@@ -24,7 +39,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument as _;
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_plan::remote_cache::{
-    HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig,
+    HeaderName, NoUploadBranch, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig,
 };
 use vt_remote_cache::{
     Client, Entry, HeaderMap, HeaderName as HttpHeaderName, HeaderValue, RetryHint, TlsConfig,
@@ -62,6 +77,8 @@ const MAX_BLOB_SIZE: u64 = 64 * 1024 * 1024;
 pub enum UploadError {
     #[error(transparent)]
     Remote(#[from] vt_remote_cache::Error),
+    #[error(transparent)]
+    NoBranch(#[from] NoUploadBranch),
     #[error("cache entry is larger than {} MiB", MAX_VALUE_SIZE >> 20)]
     ValueTooLarge,
     #[error("output archive is larger than {} MiB", MAX_BLOB_SIZE >> 20)]
@@ -79,9 +96,11 @@ impl OperationError for UploadError {
     fn retry_hint(&self) -> RetryHint {
         match self {
             Self::Remote(err) => err.retry_hint(),
-            Self::ValueTooLarge | Self::ArchiveTooLarge | Self::Interrupted | Self::Unavailable => {
-                RetryHint::GiveUp
-            }
+            Self::NoBranch(_)
+            | Self::ValueTooLarge
+            | Self::ArchiveTooLarge
+            | Self::Interrupted
+            | Self::Unavailable => RetryHint::GiveUp,
         }
     }
 
@@ -147,12 +166,13 @@ impl ReadError {
     }
 }
 
-/// The key in the remote cache for the entries of the task with the local key
-/// `task_key`. Clients that encode entries differently share an endpoint, so it
-/// starts with the schema version, which the local cache has in its folder's
-/// name.
-fn remote_key(task_key: &[u8; 32]) -> Vec<u8> {
-    [CACHE_SCHEMA_VERSION.to_be_bytes().as_slice(), task_key].concat()
+/// The key in the remote cache for the entries that runs of `branch` stored for
+/// the task with the local key `task_key`. Clients that encode entries
+/// differently share an endpoint, so it starts with the schema version, which
+/// the local cache has in its folder's name. Only the branch, at the end, varies
+/// in length.
+fn remote_key(task_key: &[u8; 32], branch: &str) -> Vec<u8> {
+    [CACHE_SCHEMA_VERSION.to_be_bytes().as_slice(), task_key, branch.as_bytes()].concat()
 }
 
 /// Look for a hit in the fetched `entries`, and return it with the name of the
@@ -355,7 +375,8 @@ impl RemoteClients {
     }
 
     /// Fetch the entries of the task with the local key `task_key` from the
-    /// remote cache that `remote_config` configures, newest first. Stops when
+    /// remote cache that `remote_config` configures: those of each branch that
+    /// the run reads, in that order, and newest first within a branch. Stops when
     /// `cancel_token` is cancelled.
     pub(super) async fn fetch(
         &self,
@@ -364,7 +385,8 @@ impl RemoteClients {
         cancel_token: &CancellationToken,
     ) -> Result<Vec<Entry>, ReadError> {
         let endpoint = self.endpoint(remote_config).map_err(ReadError::Fetch)?;
-        let keys = [remote_key(task_key)];
+        let branches = remote_config.branches.iter();
+        let keys: Vec<_> = branches.map(|branch| remote_key(task_key, branch)).collect();
         let fetch = endpoint.reads.run("fetch", || async {
             endpoint.client.fetch(&keys).await.map_err(ReadError::Fetch)
         });
@@ -406,18 +428,20 @@ impl RemoteClients {
 
     /// Prepare to upload an entry that was just recorded locally to the remote
     /// cache that `remote_config` configures: `value`, its encoded bytes, with the
-    /// output archive at `archive`, for the task with the local key `task_key`.
-    /// Nothing is sent until the returned future is polled, so an invalid
-    /// endpoint or an entry that is too large fails here. The future owns
-    /// everything the upload needs, so it can run in a spawned task.
+    /// output archive at `archive`, for the task with the local key `task_key`,
+    /// under `branch`. Nothing is sent until the returned future is polled, so a
+    /// run without a branch, an invalid endpoint or an entry that is too large
+    /// fails here. The future owns everything the upload needs, so it can run in
+    /// a spawned task.
     pub(super) fn prepare_upload(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
+        branch: &Result<Str, NoUploadBranch>,
         task_key: &[u8; 32],
         value: Vec<u8>,
         archive: Option<AbsolutePathBuf>,
     ) -> Result<impl Future<Output = Result<(), UploadError>> + Send + use<>, UploadError> {
-        let key = remote_key(task_key);
+        let key = remote_key(task_key, branch.as_ref().map_err(|reason| *reason)?);
         let endpoint = self.endpoint(remote_config)?;
         if value.len() > MAX_VALUE_SIZE {
             return Err(UploadError::ValueTooLarge);
@@ -567,7 +591,7 @@ pub(in crate::session) mod tests {
     use vt_path::RelativePathBuf;
     use vt_plan::{
         cache_metadata::{EnvValueHash, SpawnFingerprint},
-        remote_cache::{GithubOidcAuth, RemoteCacheAccess, Secret},
+        remote_cache::{GithubOidcAuth, Secret},
     };
     use wincode::SchemaWrite;
 
@@ -760,18 +784,20 @@ pub(in crate::session) mod tests {
     }
 
     #[test]
-    fn remote_key_is_the_schema_version_and_the_local_key() {
-        let key = remote_key(&[7; 32]);
+    fn remote_key_is_the_schema_version_the_local_key_and_the_branch() {
+        let key = remote_key(&[7; 32], "feat/a");
         assert_eq!(key[..4], CACHE_SCHEMA_VERSION.to_be_bytes());
-        assert_eq!(key[4..], [7; 32]);
+        assert_eq!(key[4..36], [7; 32]);
+        assert_eq!(key[36..], *b"feat/a");
     }
 
     /// A `read-write` remote cache at `url` without credentials.
     fn anonymous(url: &str) -> ResolvedRemoteCacheConfig {
         ResolvedRemoteCacheConfig {
-            access: RemoteCacheAccess::ReadWrite,
             url: Arc::from(url),
             auth: RemoteCacheAuth::Anonymous,
+            branches: Arc::from([Str::from("feat"), Str::from("main")]),
+            upload: Some(Ok(Str::from("feat"))),
             headers: vt_plan::remote_cache::RemoteCacheHeaders::default(),
         }
     }
@@ -955,7 +981,13 @@ pub(in crate::session) mod tests {
         clients: &RemoteClients,
         remote_config: &ResolvedRemoteCacheConfig,
     ) -> Result<impl Future<Output = Result<(), UploadError>> + use<>, UploadError> {
-        clients.prepare_upload(remote_config, KEY, b"value".to_vec(), None)
+        clients.prepare_upload(
+            remote_config,
+            remote_config.upload.as_ref().unwrap(),
+            KEY,
+            b"value".to_vec(),
+            None,
+        )
     }
 
     fn upload_error(error: &OnceLock<UploadError>) -> Option<Str> {
@@ -1175,7 +1207,13 @@ pub(in crate::session) mod tests {
 
         let clients = clients();
         let result = clients
-            .prepare_upload(&remote_config, KEY, b"value".to_vec(), Some(archive))
+            .prepare_upload(
+                &remote_config,
+                &Ok(Str::from("feat")),
+                KEY,
+                b"value".to_vec(),
+                Some(archive),
+            )
             .unwrap()
             .await;
         let requests = server.join().unwrap();
@@ -1202,6 +1240,14 @@ pub(in crate::session) mod tests {
     }
 
     #[test]
+    fn run_without_a_branch_uploads_nothing() {
+        let mut remote_config = anonymous("http://127.0.0.1:0/projects/test");
+        remote_config.upload = Some(Err(NoUploadBranch::NotOnBranch));
+        let error = prepare_upload(&clients(), &remote_config).err().unwrap();
+        assert_eq!(error.to_string(), "the run isn't on a branch");
+    }
+
+    #[test]
     fn entries_past_the_server_limits_are_not_uploaded() {
         let dir = tempfile::tempdir().unwrap();
         let archive = AbsolutePathBuf::new(dir.path().join("output.tar.zst")).unwrap();
@@ -1210,7 +1256,15 @@ pub(in crate::session) mod tests {
         let prepare = |value_size| {
             let archive = Some(archive.clone());
             let remote_config = anonymous("http://127.0.0.1:0/projects/test");
-            clients.prepare_upload(&remote_config, KEY, vec![0; value_size], archive).err()
+            clients
+                .prepare_upload(
+                    &remote_config,
+                    &Ok(Str::from("feat")),
+                    KEY,
+                    vec![0; value_size],
+                    archive,
+                )
+                .err()
         };
 
         file.set_len(MAX_BLOB_SIZE).unwrap();

@@ -25,11 +25,14 @@
                               "Spawn": {
                                 "cache_metadata": {
                                   "remote_cache": {
-                                    "access": "read",
                                     "url": "https://cache.example/projects/test",
                                     "auth": {
                                       "kind": "anonymous"
                                     },
+                                    "branches": [
+                                      "main"
+                                    ],
+                                    "upload": null,
                                     "headers": {
                                       "cf-access-client-id": "<redacted>",
                                       "x-empty": "<redacted>",
@@ -66,11 +69,14 @@
                               "Spawn": {
                                 "cache_metadata": {
                                   "remote_cache": {
-                                    "access": "read",
                                     "url": "https://cache.example/projects/test",
                                     "auth": {
                                       "kind": "anonymous"
                                     },
+                                    "branches": [
+                                      "main"
+                                    ],
+                                    "upload": null,
                                     "headers": {
                                       "cf-access-client-id": "<redacted>",
                                       "x-empty": "<redacted>",

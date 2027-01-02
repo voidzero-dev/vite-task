@@ -20,6 +20,7 @@ pathdiff = { workspace = true }
 petgraph = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 shell-escape = { workspace = true }
 thiserror = { workspace = true }
@@ -40,7 +41,6 @@ copy_dir = { workspace = true }
 libtest-mimic = { workspace = true }
 monostate = { workspace = true }
 vt_snapshot_test = { workspace = true }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
 toml = { workspace = true }

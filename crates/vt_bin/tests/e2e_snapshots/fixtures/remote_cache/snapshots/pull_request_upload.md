@@ -5,7 +5,7 @@
 ```
 ```
 
-## `VP_REMOTE_CACHE=read-write ACTIONS_ID_TOKEN_REQUEST_TOKEN=pull-request VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run build`
+## `VP_REMOTE_CACHE=read-write GITHUB_HEAD_REF=feat GITHUB_BASE_REF=main ACTIONS_ID_TOKEN_REQUEST_TOKEN=pull-request VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run build`
 
 The job runs for a pull request, so its token doesn't satisfy the write policy and the backend rejects the upload. The task succeeds.
 

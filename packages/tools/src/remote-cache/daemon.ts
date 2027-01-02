@@ -19,6 +19,7 @@ import {
   type FaultRoute,
   type RunConfig,
   type ServerInfo,
+  type StartOptions,
 } from './state.ts';
 
 // The process that `remote-cache-server start` leaves running for one e2e case.
@@ -31,8 +32,7 @@ import {
 // GitHub Actions' token service.
 
 const directory = process.argv[2]!;
-/** The number of entries the namespace keeps per key, if not the Worker's default. */
-const entriesPerKey = process.argv[3] === undefined ? undefined : Number(process.argv[3]);
+const options = JSON.parse(process.argv[3]!) as StartOptions;
 /** Stop after this long without requests, e.g. when a case timed out before its stop step. */
 const idleTimeout = 10 * 60 * 1000;
 /** Headers about a single connection. Node sets them for each hop itself. */
@@ -467,7 +467,7 @@ const backend = await startBackend({
   basePath,
   directory,
   endpoint: info.url,
-  entriesPerKey,
+  options,
   key: signingKey,
   registered: repository,
 });

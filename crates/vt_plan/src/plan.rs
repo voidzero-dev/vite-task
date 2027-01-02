@@ -809,8 +809,11 @@ pub async fn plan_query_request(
     if let Some(mode) = plan_options.remote_cache_mode {
         context.add_envs(std::iter::once((remote_cache::MODE_ENV, mode.as_str())));
     }
-    let resolved_remote_cache =
-        remote_cache::resolve(&context.resolved_global_cache().remote, context.envs())?;
+    let resolved_remote_cache = remote_cache::resolve(
+        &context.resolved_global_cache().remote,
+        context.envs(),
+        context.workspace_path(),
+    )?;
     context.set_resolved_remote_cache(resolved_remote_cache);
 
     // Resolve `--bail` / `--no-bail` for this level the same way: write the

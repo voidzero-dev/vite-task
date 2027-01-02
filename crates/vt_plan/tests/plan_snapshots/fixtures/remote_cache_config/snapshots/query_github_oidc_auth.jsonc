@@ -22,14 +22,17 @@
                       }
                     },
                     "remote_cache": {
-                      "access": "read",
                       "url": "https://cache.example/projects/test/",
                       "auth": {
                         "kind": "github-oidc",
                         "request_url": "https://token.example/idtoken?api-version=2.0",
                         "request_token": "<redacted>",
                         "audience": "https://cache.example/projects/test"
-                      }
+                      },
+                      "branches": [
+                        "main"
+                      ],
+                      "upload": null
                     }
                   },
                   "spawn_command": {
