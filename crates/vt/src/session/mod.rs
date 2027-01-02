@@ -800,7 +800,6 @@ impl<'a> Session<'a> {
             &spawn_execution,
             cache,
             &self.workspace_path,
-            &self.cache_path,
             self.program_name.as_str(),
             RunKind::Real,
             FileCheck::First,

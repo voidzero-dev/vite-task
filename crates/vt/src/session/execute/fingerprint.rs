@@ -104,8 +104,8 @@ pub struct DirListing {
     /// after the run. They're left out of the current listing before
     /// comparing, along with built-in ignored paths and the entries the input
     /// negative globs exclude, which aren't recorded: the built-in rules are
-    /// fixed and the globs are part of the cache key, so validation has the
-    /// same ones.
+    /// fixed and only entries with the current config are validated, so
+    /// validation has the same ones.
     pub ignored_entries: BTreeSet<Str>,
 }
 
@@ -221,7 +221,7 @@ impl PostRunFingerprint {
     /// [`FileCheck::All`], every one, listing every entry added to or removed
     /// from a listed folder. The inputs are checked in parallel, so when
     /// several changed, which one is found first isn't defined. `input_negative_globs` are the
-    /// task's input negative globs, part of the cache key and so the same as
+    /// task's input negative globs, part of its config and so the same as
     /// when the fingerprint was created. `cache_root` is the workspace-relative
     /// task cache root, left out of listings alongside other built-in ignored
     /// paths.

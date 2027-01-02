@@ -1,6 +1,6 @@
 //! Execution cache for storing and retrieving cached command results.
 
-pub mod archive;
+mod archive;
 pub mod display;
 mod entries;
 mod local;
@@ -104,7 +104,7 @@ impl ExecutionConfig {
 /// Contains the post-run fingerprint (from fspy), captured outputs,
 /// execution duration, and explicit input file hashes.
 #[derive(Debug, SchemaWrite, SchemaRead)]
-pub struct CacheEntryValue {
+struct CacheEntryValue {
     pub post_run_fingerprint: PostRunFingerprint,
     pub std_outputs: Arc<[StdOutput]>,
     pub duration: Duration,
@@ -116,6 +116,22 @@ pub struct CacheEntryValue {
     /// Filename of the output archive (e.g. `{uuid}.tar.zst`) stored alongside
     /// `cache.db` in the cache directory. `None` if no output files were produced.
     pub output_archive: Option<Str>,
+}
+
+/// A finished run to cache. How it's stored is up to the cache.
+#[derive(Debug)]
+pub struct FinishedRun {
+    pub post_run_fingerprint: PostRunFingerprint,
+    /// The terminal output, which a hit replays.
+    pub std_outputs: Vec<StdOutput>,
+    pub duration: Duration,
+    /// Hashes of the files that the input globs matched before the run.
+    pub globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+    /// The output files, sorted, which a hit restores. Files that no longer
+    /// exist are skipped.
+    pub output_files: Vec<RelativePathBuf>,
+    /// The folders to restore without their contents, sorted.
+    pub output_folders: Vec<RelativePathBuf>,
 }
 
 #[derive(Debug)]
@@ -176,10 +192,27 @@ pub enum BaselinePath {
 /// A cache hit: the entry to replay, and the cache it came from.
 #[derive(Debug)]
 pub struct CacheHit {
-    pub value: CacheEntryValue,
+    value: CacheEntryValue,
     pub source: CacheHitSource,
     /// With `vp run -vv`, what the entry depends on and its outputs.
     pub baseline: Option<Arc<BaselineDetails>>,
+}
+
+impl CacheHit {
+    /// How long the cached run took.
+    pub const fn duration(&self) -> Duration {
+        self.value.duration
+    }
+
+    /// The cached run's terminal output, to replay.
+    pub fn std_outputs(&self) -> &[StdOutput] {
+        &self.value.std_outputs
+    }
+
+    /// Whether [`ExecutionCache::restore`] has outputs to restore.
+    pub const fn restores_outputs(&self) -> bool {
+        self.value.output_archive.is_some()
+    }
 }
 
 /// The cache a hit came from.
@@ -659,6 +692,11 @@ impl ExecutionCache {
         })
     }
 
+    /// The folder that holds the database and the output archives.
+    pub fn dir(&self) -> &AbsolutePath {
+        self.local.dir()
+    }
+
     /// Reads the fingerprints of every task's inputs, both to look entries up
     /// and to save them.
     pub const fn fingerprint_reader(&self) -> &Arc<FingerprintReader> {
@@ -676,7 +714,7 @@ impl ExecutionCache {
     /// on miss.
     ///
     /// After a local miss, the remote cache is queried if the task has one. A
-    /// remote hit has its output archive downloaded into `cache_dir`, is
+    /// remote hit has its output archive downloaded into [`Self::dir`], is
     /// recorded locally by [`Self::restore`], and is never uploaded. If the
     /// local cache has an entry for the task, its miss reason is kept.
     /// Otherwise the reason comes from the remote cache.
@@ -692,13 +730,11 @@ impl ExecutionCache {
     /// and a remote hit's archive isn't downloaded. `file_check` says how many
     /// changed files a miss lists.
     #[tracing::instrument(level = "debug", skip_all)]
-    #[expect(clippy::too_many_arguments, reason = "each argument is part of one lookup")]
     pub async fn try_hit(
         &self,
         cache_metadata: &CacheMetadata,
         globbed_inputs: &Arc<BTreeMap<RelativePathBuf, u64>>,
         workspace_root: &Arc<AbsolutePath>,
-        cache_dir: &AbsolutePath,
         run_kind: RunKind,
         file_check: FileCheck,
         cancel_token: &CancellationToken,
@@ -713,9 +749,9 @@ impl ExecutionCache {
                 PathGlobSet::new(&cache_metadata.input_config.negative_globs)?.into_owned(),
             ),
             workspace_root: Arc::clone(workspace_root),
-            cache_root: relative_cache_root(cache_dir, workspace_root),
+            cache_root: relative_cache_root(self.dir(), workspace_root),
             file_check,
-            dir: self.local.dir().to_absolute_path_buf(),
+            dir: self.dir().to_absolute_path_buf(),
         };
 
         let start = Instant::now();
@@ -758,7 +794,6 @@ impl ExecutionCache {
                 cache_metadata,
                 &execution_config,
                 &validation,
-                cache_dir,
                 run_kind,
                 cancel_token,
             )
@@ -838,14 +873,12 @@ impl ExecutionCache {
     /// error while validating counts as a failed read, so the remote entry
     /// never fails the task. The fetched entries are checked off the
     /// scheduler's thread.
-    #[expect(clippy::too_many_arguments, reason = "forwarded from `try_hit`")]
     async fn try_hit_remote(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
         cache_metadata: &CacheMetadata,
         execution_config: &ExecutionConfig,
         validation: &Validation,
-        cache_dir: &AbsolutePath,
         run_kind: RunKind,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Result<CacheHit, CacheMiss>> {
@@ -892,7 +925,7 @@ impl ExecutionCache {
             Some(blob_id) => {
                 match self
                     .remote_clients
-                    .download_archive(remote_config, &blob_id, cache_dir, cancel_token)
+                    .download_archive(remote_config, &blob_id, self.dir(), cancel_token)
                     .await
                 {
                     Ok(archive_name) => Some(archive_name),
@@ -905,7 +938,7 @@ impl ExecutionCache {
         // hit. If the run is cancelled meanwhile, it isn't reported.
         let baseline = match (hit.baseline, &output_archive) {
             (Some(details), Some(archive)) => {
-                let archive_path = cache_dir.join(archive.as_str());
+                let archive_path = self.dir().join(archive.as_str());
                 let outputs = self
                     .run_off_thread(cancel_token, move || list_outputs(&archive_path))
                     .await
@@ -921,14 +954,13 @@ impl ExecutionCache {
     /// Record an entry locally.
     ///
     /// If a previous entry exists for the same cache key with a different
-    /// `output_archive`, the stale archive file in `cache_dir` is removed
-    /// (best-effort) so it doesn't accumulate on disk.
+    /// `output_archive`, the stale archive file is removed (best-effort) so it
+    /// doesn't accumulate on disk.
     async fn record(
         &self,
         cache_key: &ExecutionConfig,
         execution_cache_key: &ExecutionCacheKey,
         cache_value: &CacheEntryValue,
-        cache_dir: &AbsolutePath,
     ) -> anyhow::Result<()> {
         // If a previous entry exists with a stale output archive, delete the
         // old file so the cache directory doesn't accumulate orphaned archives.
@@ -936,7 +968,7 @@ impl ExecutionCache {
             && let Some(old_archive) = old_value.output_archive
             && cache_value.output_archive.as_ref() != Some(&old_archive)
         {
-            let old_archive_path = cache_dir.join(old_archive.as_str());
+            let old_archive_path = self.dir().join(old_archive.as_str());
             // Best-effort cleanup: a missing file (e.g. after a crash or manual
             // cache clear) is fine, so we ignore the error.
             let _ = std::fs::remove_file(old_archive_path.as_path());
@@ -947,8 +979,35 @@ impl ExecutionCache {
         Ok(())
     }
 
-    /// Update cache after successful execution, recording the entry locally
-    /// as [`Self::record`] does.
+    /// Archive the output files and folders of a run, and return the archive's
+    /// file name, or `None` if the run has no outputs.
+    fn archive_outputs(
+        &self,
+        workspace_root: &AbsolutePath,
+        files: &[RelativePathBuf],
+        folders: &[RelativePathBuf],
+    ) -> anyhow::Result<Option<Str>> {
+        if files.is_empty() && folders.is_empty() {
+            return Ok(None);
+        }
+        let archive_name = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
+        let archive_path = self.dir().join(archive_name.as_str());
+
+        let start = Instant::now();
+        archive::create_output_archive(workspace_root, files, folders, &archive_path)?;
+        tracing::debug!(
+            files = files.len(),
+            folders = folders.len(),
+            bytes = archive::file_size(&archive_path),
+            elapsed = ?start.elapsed(),
+            "archived the outputs"
+        );
+        Ok(Some(archive_name))
+    }
+
+    /// Update cache after successful execution: archive the outputs of `run`
+    /// from `workspace_root`, and record the entry locally as
+    /// [`Self::record`] does.
     ///
     /// In `read-write` remote mode, the entry is then uploaded to the remote
     /// cache in the background, and the task doesn't wait for it. Returns
@@ -959,15 +1018,24 @@ impl ExecutionCache {
     pub async fn update(
         &self,
         cache_metadata: &CacheMetadata,
-        cache_value: CacheEntryValue,
-        cache_dir: &AbsolutePath,
+        run: FinishedRun,
+        workspace_root: &AbsolutePath,
     ) -> anyhow::Result<Arc<OnceLock<UploadError>>> {
+        let output_archive =
+            self.archive_outputs(workspace_root, &run.output_files, &run.output_folders)?;
+        let cache_value = CacheEntryValue {
+            post_run_fingerprint: run.post_run_fingerprint,
+            std_outputs: run.std_outputs.into(),
+            duration: run.duration,
+            globbed_inputs: run.globbed_inputs,
+            output_archive,
+        };
         let execution_cache_key = &cache_metadata.execution_cache_key;
 
         let execution_config = ExecutionConfig::from_metadata(cache_metadata);
 
         let start = Instant::now();
-        self.record(&execution_config, execution_cache_key, &cache_value, cache_dir).await?;
+        self.record(&execution_config, execution_cache_key, &cache_value).await?;
         tracing::debug!(elapsed = ?start.elapsed(), "recorded the cache entry locally");
 
         let upload_error = Arc::new(OnceLock::new());
@@ -987,7 +1055,7 @@ impl ExecutionCache {
             &execution_config,
             execution_cache_key,
             &cache_value,
-            cache_dir,
+            self.dir(),
         ) {
             Ok(upload) => self.uploads.spawn(upload, Arc::clone(&upload_error)),
             Err(err) => {
@@ -1022,11 +1090,10 @@ impl ExecutionCache {
         cache_metadata: &CacheMetadata,
         hit: &CacheHit,
         workspace_root: &AbsolutePath,
-        cache_dir: &AbsolutePath,
     ) -> anyhow::Result<()> {
         let start = Instant::now();
         if let Some(archive_name) = &hit.value.output_archive {
-            let archive_path = cache_dir.join(archive_name.as_str());
+            let archive_path = self.dir().join(archive_name.as_str());
             if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
                 if hit.source == CacheHitSource::Remote {
                     // Best-effort: the file may already be missing.
@@ -1044,12 +1111,7 @@ impl ExecutionCache {
         if hit.source == CacheHitSource::Remote {
             let execution_config = ExecutionConfig::from_metadata(cache_metadata);
             if let Err(err) = self
-                .record(
-                    &execution_config,
-                    &cache_metadata.execution_cache_key,
-                    &hit.value,
-                    cache_dir,
-                )
+                .record(&execution_config, &cache_metadata.execution_cache_key, &hit.value)
                 .await
             {
                 // The outputs are restored, so the task still succeeds. The

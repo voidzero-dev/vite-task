@@ -166,7 +166,7 @@ pub enum ExecutionCacheKey {
 The cached execution result:
 
 ```rust
-pub struct CacheEntryValue {
+struct CacheEntryValue {
     pub post_run_fingerprint: PostRunFingerprint,
     pub std_outputs: Arc<[StdOutput]>,
     pub duration: Duration,
