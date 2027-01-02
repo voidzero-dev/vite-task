@@ -72,13 +72,12 @@ impl ExecutionContext<'_> {
     /// `concurrency_limit` permits. Each recursive `Expanded` graph creates its own
     /// semaphore, so nested graphs have independent concurrency limits.
     ///
-    /// Fast-fail: when a node fails, this acts on it through `scope`, which
-    /// kills the in-flight child processes and stops the run, unless the
-    /// graph doesn't `bail` (`--no-bail`). Once `scope` has
-    /// stopped, by a failure or by Ctrl-C, this closes the semaphore, drains
-    /// the remaining futures, and returns. A failed node doesn't release its
-    /// dependents, so with `--no-bail` they never start, and every other
-    /// node still runs.
+    /// When a node fails in a graph that bails, `scope` kills the in-flight
+    /// child processes and stops the run, unless Ctrl-C stopped the run first.
+    /// Once `scope` has stopped, by a failure or by Ctrl-C, this closes the
+    /// semaphore, drains the remaining futures and returns. A failed node
+    /// never releases its dependents. With `--no-bail`, those dependents never
+    /// start, and every other node keeps running.
     ///
     /// `path` is where `graph` is: empty for the root graph, and the path of
     /// the item it expands for a nested one.
@@ -119,11 +118,10 @@ impl ExecutionContext<'_> {
         }
 
         // Process completions and schedule newly ready dependents.
-        // A failed node is acted on here, by the graph that owns it, not by
-        // the leaf that failed, even once the scope has stopped: a task that
-        // fails after Ctrl-C still kills the others. Once the scope has
-        // stopped, close the semaphore (so pending acquires fail
-        // immediately), schedule nothing more, and drain.
+        // Failures are reported here, to the graph that owns the node, through
+        // `scope.fail()`, which ignores them after Ctrl-C. Once the scope has
+        // stopped, close the semaphore so pending acquires fail at once,
+        // schedule nothing more, and drain.
         let mut any_failed = false;
         while let Some((completed_ix, failed)) = futures.next().await {
             if failed {
