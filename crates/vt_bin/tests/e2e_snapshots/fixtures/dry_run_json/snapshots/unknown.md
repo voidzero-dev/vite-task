@@ -30,11 +30,11 @@ $ vtt print-file a.txt b.txt
 a
 b
 
-$ vtt print checked ◉ cache hit, replaying
+$ vtt print checked
 checked
 
 ---
-vt run: 1/2 cache hit (50%), 2/2 successful. (Run `vt run --last-details` for full details)
+vt run: 0/2 cache hit (0%), 2/2 successful. (Run `vt run --last-details` for full details)
 ```
 
 ## `vtt pipe-stdout -- vt run --dry-run --json after-build`
@@ -72,11 +72,11 @@ The first step restores outputs, so the step after it is unknown.
 ```
 $ vtt write-file dist/out.txt built ◉ cache hit, replaying
 
-$ vtt print after ◉ cache hit, replaying
+$ vtt print after
 after
 
 ---
-vt run: 2/2 cache hit (100%), 2/2 successful. (Run `vt run --last-details` for full details)
+vt run: 1/2 cache hit (50%), 2/2 successful. (Run `vt run --last-details` for full details)
 ```
 
 ## `vtt pipe-stdout -- vt run --dry-run --json nested-then-print`

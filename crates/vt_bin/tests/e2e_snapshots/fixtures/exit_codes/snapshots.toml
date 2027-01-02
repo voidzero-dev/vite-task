@@ -277,7 +277,7 @@ steps = [
 [[e2e]]
 name = "no_bail_survives_output_forwarding_failure"
 comment = """
-With `--no-bail`, a task that fails because its output can't be forwarded doesn't cancel the run. `vtt broken-stdout` gives `vt` a stdout whose writes all fail, so `noisy-beside-independents` fails when it prints. The scheduling is the same as in `no_bail_keeps_running_independent_tasks`: `noisy-beside-independents` waits at the barrier for one `independent-*` task, then prints and fails, and only the slot it frees can start the other `independent-*` task. The first step's output can't be seen. The second step, with a working stdout, replays `independent-1` from the cache (the two `independent-*` tasks run the same command, so they share a cache entry). Had the failure cancelled the run, the `independent-*` task waiting at the barrier would have been killed and the other never started, leaving nothing to replay.
+With `--no-bail`, a task that fails because its output can't be forwarded doesn't cancel the run. `vtt broken-stdout` gives `vt` a stdout whose writes all fail, so `noisy-beside-independents` fails when it prints. The scheduling is the same as in `no_bail_keeps_running_independent_tasks`: `noisy-beside-independents` waits at the barrier for one `independent-*` task, then prints and fails, and only the slot it frees can start the other `independent-*` task. The first step's output can't be seen. The second step, with a working stdout, replays `independent-1` from the cache. Had the failure cancelled the run, the `independent-*` task waiting at the barrier would have been killed and the other never started, leaving nothing to replay.
 """
 cwd = "packages/pkg-c"
 steps = [

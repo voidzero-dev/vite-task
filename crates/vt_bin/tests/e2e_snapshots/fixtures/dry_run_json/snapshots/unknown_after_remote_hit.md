@@ -47,18 +47,19 @@ b
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run --github-actions vt run after-build`
 
-`after-build` runs the same command as `after-emit`, so that step hits the entry `after-emit`'s run stored, and nothing is fetched.
+`after-build` runs the same command as `after-emit`. Tasks share entries only in the remote cache, so that step fetches the entry that `after-emit`'s run uploaded.
 
 ```
 $ vtt print-file a.txt b.txt ◉ cache hit, replaying
 a
 b
 
-$ vtt print checked ◉ cache hit, replaying
+$ vtt print checked ◉ remote cache hit, replaying
 checked
 
 ---
-vt run: 2/2 cache hit (100%), 2/2 successful. (Run `vt run --last-details` for full details)
+vt run: 2/2 cache hit (100%, 1 remote), 2/2 successful. (Run `vt run --last-details` for full details)
+[remote-cache] POST /fetch 200 exact [-]
 ```
 
 ## `vt cache clean`

@@ -1,11 +1,28 @@
-//! Encoding cache entries: serializing and compressing them, within a size
-//! limit.
+//! The key of a task's cache entries, and encoding them: serializing and
+//! compressing them, within a size limit.
 
 use std::io::{self, Read as _};
 
-use wincode::{SchemaReadOwned, SchemaWrite, error::WriteError};
+use sha2::{Digest as _, Sha256};
+use vt_plan::cache_metadata::ExecutionCacheKey;
+use vt_str::Str;
+use wincode::{
+    SchemaReadOwned, SchemaWrite,
+    error::{WriteError, WriteResult},
+};
 
-use super::{TaskCacheConfig, deserialize_cache, serialize_cache};
+use super::{
+    TASK_CACHE_PREALLOCATION_SIZE_LIMIT, TaskCacheConfig, deserialize_cache, serialize_cache,
+};
+
+/// The key that a task's entries are stored under: a hash of the platform and
+/// the task's identity. How the task is configured is in the entries instead
+/// (see [`CacheEntry`](super::CacheEntry)).
+pub(super) fn task_key(task: &ExecutionCacheKey) -> WriteResult<[u8; 32]> {
+    let platform = (Str::from(std::env::consts::OS), Str::from(std::env::consts::ARCH));
+    let hasher = Sha256::new().chain_update(serialize_cache(&platform)?);
+    Ok(hasher.chain_update(serialize_cache(task)?).finalize().into())
+}
 
 /// Why a value can't be encoded.
 #[derive(Debug, thiserror::Error)]
@@ -37,10 +54,10 @@ pub enum DecodeValueError {
 const VALUE_COMPRESSION_LEVEL: i32 = zstd::DEFAULT_COMPRESSION_LEVEL;
 
 /// The most bytes a value may take before compression. Values are at most a
-/// few MB, so this only stops a corrupt or hostile one, such as a zstd bomb
-/// from a remote cache, from exhausting memory. Larger values aren't stored,
-/// since they couldn't be read back.
-const MAX_VALUE_SIZE: u64 = 32 << 20;
+/// few MB unless a task prints more, so this only stops a corrupt or hostile
+/// one, such as a zstd bomb from a remote cache, from exhausting memory. Larger
+/// values aren't stored, since they couldn't be read back.
+const MAX_VALUE_SIZE: u64 = TASK_CACHE_PREALLOCATION_SIZE_LIMIT as u64;
 
 /// Serialize a value and compress it.
 pub(super) fn encode_value<T>(value: &T) -> Result<Vec<u8>, EncodeValueError>
@@ -75,6 +92,7 @@ where
 pub(super) mod tests {
     use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+    use vt_path::RelativePathBuf;
     use vt_str::Str;
 
     use super::*;
@@ -95,7 +113,7 @@ pub(super) mod tests {
             }]),
             duration: Duration::from_millis(5),
             globbed_inputs: BTreeMap::new(),
-            output_archive: Some(Str::from("uploader.tar.zst")),
+            outputs: Some(vec![RelativePathBuf::new("output.txt").unwrap()]),
         }
     }
 
@@ -128,7 +146,7 @@ pub(super) mod tests {
         let content = vec![b'a'; usize::try_from(MAX_VALUE_SIZE).unwrap()];
         let value = CacheEntryValue {
             std_outputs: Arc::new([StdOutput { kind: OutputKind::StdOut, content }]),
-            output_archive: None,
+            outputs: None,
             ..cache_value()
         };
         assert!(matches!(encode_value(&value), Err(EncodeValueError::TooLarge)));
@@ -150,5 +168,12 @@ pub(super) mod tests {
             let error = decode_value::<CacheEntryValue>(&value).unwrap_err();
             assert!(matches!(error, DecodeValueError::Decode(_)), "{error:?}");
         }
+    }
+
+    #[test]
+    fn key_differs_per_task() {
+        let key = |name| task_key(&ExecutionCacheKey::ExecAPI(Arc::from([Str::from(name)])));
+        assert_eq!(key("a").unwrap(), key("a").unwrap());
+        assert_ne!(key("a").unwrap(), key("b").unwrap());
     }
 }

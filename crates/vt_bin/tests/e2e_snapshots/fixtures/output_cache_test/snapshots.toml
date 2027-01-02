@@ -104,35 +104,99 @@ steps = [
 ]
 
 [[e2e]]
-name = "output_globs___old_archive_removed_on_rewrite"
+name = "output_globs___last_8_results_are_kept"
 comment = """
-When a cached task re-runs (cache miss because an input changed), it writes a new archive and the previous archive file is cleaned up. After two cache-missing runs of the same task the cache directory still contains only one `.tar.zst` archive.
+A task keeps its 8 most recently used results. One more replaces the least recently used result and removes its archive.
 """
 steps = [
-  { argv = [
-    "vt",
-    "run",
-    "build",
-  ], comment = "first run — cache miss, writes archive A" },
-  { argv = [
-    "vtt",
-    "list-dir",
-    "node_modules/.vite/task-cache",
-    "--ext",
-    ".tar.zst",
-    "--recursive",
-  ], comment = "exactly one archive on disk" },
-  { argv = [
+  [
     "vtt",
     "write-file",
     "src/main.ts",
-    "changed",
-  ], comment = "modify an input so the next run is a cache miss" },
-  { argv = [
+    "1",
+  ],
+  [
     "vt",
     "run",
     "build",
-  ], comment = "second run — cache miss, writes archive B and removes A" },
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "2",
+  ],
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "3",
+  ],
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "4",
+  ],
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "5",
+  ],
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "6",
+  ],
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "7",
+  ],
+  [
+    "vt",
+    "run",
+    "build",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "8",
+  ],
+  [
+    "vt",
+    "run",
+    "build",
+  ],
   { argv = [
     "vtt",
     "list-dir",
@@ -140,7 +204,48 @@ steps = [
     "--ext",
     ".tar.zst",
     "--recursive",
-  ], comment = "still exactly one archive — A was cleaned up" },
+  ], comment = "one archive per result" },
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "9",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "cache miss: the ninth result replaces the first" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite/task-cache",
+    "--ext",
+    ".tar.zst",
+    "--recursive",
+  ], comment = "still eight archives" },
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "cache hit: the second result is kept" },
+  [
+    "vtt",
+    "write-file",
+    "src/main.ts",
+    "1",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "cache miss: the first result is gone" },
 ]
 
 [[e2e]]

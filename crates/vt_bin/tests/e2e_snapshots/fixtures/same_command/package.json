@@ -1,4 +1,6 @@
 {
+  "name": "same-command",
+  "private": true,
   "scripts": {
     "script1": "vtt print hello",
     "script2": "vtt print hello"

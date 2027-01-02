@@ -1,6 +1,8 @@
 # Task Inputs Configuration
 
-The `input` field under a task's `cache` controls which files are tracked for cache invalidation. When any tracked input file changes, the task's cache is invalidated and the task will re-run.
+The `input` field under a task's `cache` controls which files are tracked for cache invalidation. When any tracked input file changes, the task runs again, unless one of its last 8 results matches the files as they are now.
+
+Going back to an earlier state of the inputs can therefore replay a result instead of running the task. Set `cache: false` for a task whose effect isn't in its output files, such as a deploy.
 
 ## Default Behavior
 
@@ -159,7 +161,7 @@ Disable all file tracking (cache only on command/env changes):
 }
 ```
 
-The cache will only invalidate when the command itself or environment variables change.
+Only a change of the command itself or of its environment variables makes the task run again.
 
 ## Behavior Summary
 

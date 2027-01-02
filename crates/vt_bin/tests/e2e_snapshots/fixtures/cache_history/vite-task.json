@@ -1,0 +1,27 @@
+{
+  "tasks": {
+    "copy": {
+      "command": "vtt cp src/x.txt copy.txt",
+      "cache": {
+        "input": ["src/**"]
+      }
+    },
+    "print": {
+      "command": "vtt print-file src/x.txt",
+      "cache": true
+    },
+    "bundle": {
+      "command": "vtt fs rm dist copy-folder src dist",
+      "cache": {
+        "input": ["src/**"],
+        "output": ["dist/**"]
+      }
+    },
+    "incremental": {
+      "command": "vtt cp -u src dist",
+      "cache": {
+        "input": ["src/**"]
+      }
+    }
+  }
+}

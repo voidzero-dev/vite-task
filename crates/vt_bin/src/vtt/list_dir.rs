@@ -11,9 +11,8 @@
 /// cache database and archives live under, which changes whenever the cache
 /// schema version is bumped.
 ///
-/// Used by e2e tests to assert on cache directory contents (e.g. exactly one
-/// `.tar.zst` archive after a re-run that should have cleaned up the prior
-/// archive).
+/// Used by e2e tests to assert on cache directory contents (e.g. that a deleted
+/// cache entry's `.tar.zst` archive is gone).
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut dir: Option<&str> = None;
     let mut ext: Option<&str> = None;

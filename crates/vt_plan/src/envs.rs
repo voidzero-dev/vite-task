@@ -66,7 +66,7 @@ impl Serialize for EnvValueHash {
 
 /// Environment variable fingerprints for a task execution.
 ///
-/// Contents of this struct are only for fingerprinting and cache key computation.
+/// Contents of this struct are only for fingerprinting.
 /// The actual environment variables to be passed to the execution are in
 /// `SpawnCommand::spawn_envs`.
 #[derive(Debug, SchemaWrite, SchemaRead, Serialize, PartialEq, Eq, Clone)]
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn test_force_color_passthrough_when_user_opts_in_via_fingerprinted() {
         // If the user lists `FORCE_COLOR` in `env` (fingerprinted), the
-        // parent's value passes through and is recorded in the cache key.
+        // parent's value passes through and is recorded in the fingerprint.
         let mut envs = create_test_envs(vec![("FORCE_COLOR", "3")]);
         let env_config = create_env_config(&["FORCE_COLOR"], &[]);
 
@@ -279,7 +279,7 @@ mod tests {
     fn test_force_color_fallback_fingerprinted_when_opted_in_but_parent_absent() {
         // User opts in to `FORCE_COLOR` as fingerprinted, but parent has no
         // value. The fallback supplies `1`, and because the fingerprint scan
-        // runs after the fallback, `1` is recorded in the cache key — keeping
+        // runs after the fallback, `1` is recorded in the fingerprint — keeping
         // the fingerprint consistent with what the child actually sees.
         let mut envs = create_test_envs(vec![]);
         let env_config = create_env_config(&["FORCE_COLOR"], &[]);
