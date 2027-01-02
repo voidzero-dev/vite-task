@@ -13,6 +13,7 @@ The namespace keeps two entries per key.
 $ vtt cp src/a.txt output.txt
 
 [remote-cache] POST /fetch 404
+[remote-cache] PUT /blob/1 200
 [remote-cache] POST /store 200
 ```
 
@@ -26,7 +27,8 @@ $ vtt cp src/a.txt output.txt
 ```
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch 200 [1]
+[remote-cache] PUT /blob/2 200
 [remote-cache] POST /store 200
 ```
 
@@ -42,7 +44,8 @@ The third entry retires the oldest one.
 ```
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch 200 exact [2, 1]
+[remote-cache] POST /fetch 200 [2, 1]
+[remote-cache] PUT /blob/3 200
 [remote-cache] POST /store 200
 ```
 
@@ -63,7 +66,7 @@ The entry for 1 was retired, so the run misses.
 ```
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch 200 exact [3, 2]
+[remote-cache] POST /fetch 200 [3, 2]
 ```
 
 ## `vtt write-file src/a.txt 2`
@@ -80,7 +83,7 @@ $ vtt cp src/a.txt output.txt ◉ remote cache hit, replaying
 
 ---
 vt run: remote cache hit.
-[remote-cache] POST /fetch 200 exact [3, 2]
+[remote-cache] POST /fetch 200 [3, 2]
 [remote-cache] GET /blob/2 200
 ```
 

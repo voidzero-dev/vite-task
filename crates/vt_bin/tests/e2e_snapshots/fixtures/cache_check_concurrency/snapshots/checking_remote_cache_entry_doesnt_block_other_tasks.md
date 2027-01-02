@@ -38,7 +38,7 @@ $ vtt print done ⊘ cache disabled
 done
 ---
 vt run: 0/1 cache hit (0%), 6/6 successful. (Run `vt run --last-details` for full details)
-[remote-cache] POST /fetch 200 exact [-]
+[remote-cache] POST /fetch 200 [-]
 ```
 
 ## `remote-cache-server stop`

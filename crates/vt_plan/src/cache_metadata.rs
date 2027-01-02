@@ -11,8 +11,8 @@ use wincode::{SchemaRead, SchemaWrite};
 pub use crate::envs::EnvValueHash;
 use crate::{envs::EnvFingerprints, remote_cache::ResolvedRemoteCacheConfig};
 
-/// Key to identify an execution across sessions. The local cache stores an
-/// execution's results under it.
+/// Key to identify an execution across sessions. The local and the remote cache
+/// store an execution's results under a hash of it.
 #[derive(Debug, SchemaWrite, SchemaRead, Serialize)]
 pub enum ExecutionCacheKey {
     /// This execution is from a script of a user-defined task.

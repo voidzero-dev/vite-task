@@ -1,8 +1,8 @@
 //! Output archive creation and extraction using tar + zstd compression.
 
 use std::{
-    fs::File,
-    io::{self, Read},
+    fs::{File, Metadata},
+    io::{self, Read, Write},
 };
 
 use vt_path::{AbsolutePath, RelativePathBuf};
@@ -21,7 +21,8 @@ use vt_path::{AbsolutePath, RelativePathBuf};
 ///
 /// # Errors
 ///
-/// Returns an error if creating the archive file or adding entries fails.
+/// Returns an error if creating the archive file or adding entries fails, or if
+/// a file shrinks while it's stored.
 pub fn create_output_archive(
     workspace_root: &AbsolutePath,
     output_files: &[RelativePathBuf],
@@ -29,8 +30,17 @@ pub fn create_output_archive(
     archive_path: &AbsolutePath,
 ) -> anyhow::Result<Vec<RelativePathBuf>> {
     let file = File::create(archive_path.as_path())?;
-    let encoder = zstd::Encoder::new(file, 0)?.auto_finish();
-    let mut builder = tar::Builder::new(encoder);
+    write_output_archive(workspace_root, output_files, output_folders, file)
+}
+
+/// [`create_output_archive`], writing the archive to `writer`.
+fn write_output_archive(
+    workspace_root: &AbsolutePath,
+    output_files: &[RelativePathBuf],
+    output_folders: &[RelativePathBuf],
+    writer: impl Write,
+) -> anyhow::Result<Vec<RelativePathBuf>> {
+    let mut builder = tar::Builder::new(zstd::Encoder::new(writer, 0)?);
 
     for rel_path in output_folders {
         let metadata = match std::fs::symlink_metadata(workspace_root.join(rel_path).as_path()) {
@@ -57,11 +67,7 @@ pub fn create_output_archive(
             Err(err) => return Err(err.into()),
         };
         if metadata.is_file() {
-            let mut file = File::open(abs_path.as_path())?;
-            let mut header = tar::Header::new_gnu();
-            header.set_metadata(&metadata);
-            header.set_cksum();
-            builder.append_data(&mut header, rel_path.as_str(), &mut file)?;
+            append_file(&mut builder, rel_path, &metadata, File::open(abs_path.as_path())?)?;
         } else if metadata.file_type().is_symlink() {
             let target = std::fs::read_link(abs_path.as_path())?;
             let mut header = tar::Header::new_gnu();
@@ -75,8 +81,31 @@ pub fn create_output_archive(
         stored.push(rel_path.clone());
     }
 
-    builder.finish()?;
+    // Finishing writes the last bytes, which can fail too, as on a full disk.
+    builder.into_inner()?.finish()?.flush()?;
     Ok(stored)
+}
+
+/// Store the file `path`, whose `metadata` was read before. Another process may
+/// still write to it, such as a daemon to its log, but the archive must have
+/// exactly the size in the header, or everything after it can't be read. So a
+/// file that grew is stored up to its earlier size, and one that shrank is an
+/// error.
+fn append_file(
+    builder: &mut tar::Builder<impl Write>,
+    path: &RelativePathBuf,
+    metadata: &Metadata,
+    file: File,
+) -> anyhow::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(metadata);
+    header.set_cksum();
+    let mut contents = file.take(metadata.len());
+    builder.append_data(&mut header, path.as_str(), &mut contents)?;
+    if contents.limit() > 0 {
+        anyhow::bail!("'{path}' shrank while it was archived");
+    }
+    Ok(())
 }
 
 /// The size of the file at `path`, such as an archive, or `None` if it can't
@@ -140,23 +169,6 @@ fn unpack_with_directory_links(
     Ok(())
 }
 
-/// Read a tar.zst output archive from `reader` to the end without writing any
-/// files, which checks that it decodes.
-///
-/// # Errors
-///
-/// Returns an error if reading fails or the archive doesn't decode.
-pub fn read_output_archive(reader: impl Read) -> io::Result<()> {
-    let mut archive = tar::Archive::new(zstd::Decoder::new(reader)?);
-    for entry in archive.entries()? {
-        io::copy(&mut entry?, &mut io::sink())?;
-    }
-    // Decode the rest of the stream too, so a truncated zstd frame after the
-    // end of the tar data is caught.
-    io::copy(&mut archive.into_inner(), &mut io::sink())?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -184,20 +196,53 @@ mod tests {
         assert_eq!(stored, [rel("dist/a.js")]);
     }
 
+    /// A file's size is read before its contents. If it grows in between, the
+    /// files after it can still be read.
     #[test]
-    fn check_accepts_only_complete_archives() {
+    fn file_that_changes_while_it_is_archived() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
-        let output = RelativePathBuf::new("output.txt").unwrap();
-        std::fs::write(dir.join(&output).as_path(), "built\n".repeat(1000)).unwrap();
-        let archive_path = dir.join("output.tar.zst");
-        create_output_archive(&dir, &[output], &[], &archive_path).unwrap();
-        let archive = std::fs::read(archive_path.as_path()).unwrap();
-        read_output_archive(archive.as_slice()).unwrap();
+        let log = RelativePathBuf::new("log.txt").unwrap();
+        let log_path = dir.join(&log);
+        fs::write(log_path.as_path(), "line 1\n").unwrap();
+        let metadata = fs::symlink_metadata(log_path.as_path()).unwrap();
+        let open = || File::open(log_path.as_path()).unwrap();
 
-        for corrupt in [&archive[..archive.len() - 1], b"corrupt"] {
-            assert!(read_output_archive(corrupt).is_err());
+        fs::write(log_path.as_path(), "line 1\nline 2\n").unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_file(&mut builder, &log, &metadata, open()).unwrap();
+        append_file(&mut builder, &log, &metadata, open()).unwrap();
+        let archive = builder.into_inner().unwrap();
+        let mut archive = tar::Archive::new(archive.as_slice());
+        let contents: Vec<_> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| io::read_to_string(entry.unwrap()).unwrap())
+            .collect();
+        assert_eq!(contents, ["line 1\n", "line 1\n"]);
+
+        fs::write(log_path.as_path(), "").unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let error = append_file(&mut builder, &log, &metadata, open()).unwrap_err();
+        assert_eq!(error.to_string(), "'log.txt' shrank while it was archived");
+    }
+
+    /// The encoder buffers a small archive until it's finished, so on a full
+    /// disk, nothing fails before that.
+    #[test]
+    fn failing_to_write_the_end_of_an_archive_is_an_error() {
+        struct FullDisk;
+        impl Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
+        let root = vt_path::current_dir().unwrap();
+        assert!(write_output_archive(&root, &[], &[], FullDisk).is_err());
     }
 
     fn symlink(target: &str, link: &AbsolutePath, directory: bool) {

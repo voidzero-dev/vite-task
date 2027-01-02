@@ -14,8 +14,10 @@ pub use github_oidc::GithubOidc;
 pub enum Operation {
     /// `POST {endpoint}/fetch`.
     Fetch,
-    /// `GET {endpoint}/blob/{blob_id}`.
+    /// `GET {endpoint}/blob/{name}`.
     Download,
+    /// `PUT {endpoint}/blob/{name}`.
+    Upload,
     /// `POST {endpoint}/store`.
     Store,
 }

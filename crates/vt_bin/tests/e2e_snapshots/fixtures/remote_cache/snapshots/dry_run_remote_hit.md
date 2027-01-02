@@ -11,6 +11,7 @@
 $ vtt write-file dist/output.txt built
 
 [remote-cache] POST /fetch 404
+[remote-cache] PUT /blob/1 200
 [remote-cache] POST /store 200
 ```
 
@@ -28,7 +29,7 @@ $ vtt write-file dist/output.txt built ◉ remote cache hit
 
 ---
 vt run: remote cache hit, nothing was run.
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch 200 [1]
 ```
 
 ## `remote-cache-server stop`

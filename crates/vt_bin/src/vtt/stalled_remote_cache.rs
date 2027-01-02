@@ -9,7 +9,8 @@ use std::{
 /// Runs `<command>` with `VP_REMOTE_CACHE_URL` set to a loopback proxy for the
 /// endpoint in `VP_REMOTE_CACHE_URL`, which must be
 /// `http://<host>:<port>/<path>`, then exits with the command's exit code.
-/// Requests to a stalled route below the endpoint, such as `/store`, are never
+/// Requests to a stalled route below the endpoint, such as `/store`, or to any
+/// route below one that ends in a slash, such as `/blob/`, are never
 /// forwarded or answered: their connections are held until the client closes
 /// them. Other requests are forwarded, each on its own connection. Ctrl-C is
 /// left to the command.
@@ -93,10 +94,12 @@ impl Proxy {
         };
         let target = head.split(' ').nth(1).unwrap_or_default();
         let path = target.split_once('?').map_or(target, |(path, _)| path);
-        if path
-            .strip_prefix(self.base_path.as_str())
-            .is_some_and(|route| self.stalled_routes.iter().any(|stalled| stalled == route))
-        {
+        let is_stalled = |route: &str| {
+            self.stalled_routes.iter().any(|stalled| {
+                route == stalled || (stalled.ends_with('/') && route.starts_with(stalled.as_str()))
+            })
+        };
+        if path.strip_prefix(self.base_path.as_str()).is_some_and(is_stalled) {
             if self.milestone {
                 vt_pty_terminal_test_client::mark_milestone("stalled");
             }

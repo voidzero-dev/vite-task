@@ -1,4 +1,4 @@
-# fallback
+# changed_command
 
 ## `remote-cache-server start`
 
@@ -11,6 +11,7 @@
 $ vtt write-file dist/output.txt built
 
 [remote-cache] POST /fetch 404
+[remote-cache] PUT /blob/1 200
 [remote-cache] POST /store 200
 ```
 
@@ -26,12 +27,12 @@ $ vtt write-file dist/output.txt built
 
 ## `remote-cache-server run vt run build`
 
-The entry stored for this task has a different key. The miss reason compares it with the current key.
+The entry stored for this task ran another command, which explains the miss.
 
 ```
 $ vtt write-file dist/output.txt rebuilt ○ cache miss: args changed, executing
 
-[remote-cache] POST /fetch 200 fallback
+[remote-cache] POST /fetch 200 [1]
 ```
 
 ## `remote-cache-server stop`

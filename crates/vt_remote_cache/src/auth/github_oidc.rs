@@ -1,4 +1,4 @@
-//! Authenticates stores with GitHub Actions OIDC tokens.
+//! Authenticates uploads and stores with GitHub Actions OIDC tokens.
 
 use std::{
     fmt,
@@ -23,24 +23,24 @@ use super::{Auth, AuthError, AuthHeaders, Operation};
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A token that expires within this time isn't reused. A server can check the
-/// token only once the whole store has arrived, as Cloudflare Workers do, and
-/// check it again when it publishes the store, so the token has to outlast the
-/// upload and the server's work on it.
+/// token only once the whole request has arrived, and check it again when it
+/// publishes a store, so the token has to outlast the upload and the server's
+/// work on it.
 const REFRESH_MARGIN: Duration = Duration::from_secs(120);
 
-/// Authenticates stores with a GitHub Actions OIDC token, sent as
-/// `Authorization: Bearer <token>`. Fetches and downloads carry no
-/// credentials.
+/// Authenticates writes, which are blob uploads and stores, with a GitHub
+/// Actions OIDC token, sent as `Authorization: Bearer <token>`. Fetches and
+/// downloads carry no credentials.
 ///
-/// The token is requested when the first store needs it, and later stores
-/// reuse it until shortly before it expires. Concurrent stores wait for the
-/// same request. Once a request fails, every later store fails the same way,
+/// The token is requested when the first write needs it, and later writes
+/// reuse it until shortly before it expires. Concurrent writes wait for the
+/// same request. Once a request fails, every later write fails the same way,
 /// without another request.
 pub struct GithubOidc {
     state: Mutex<State>,
 }
 
-/// What the next store does.
+/// What the next write does.
 enum State {
     /// It reuses `token` if it's still fresh, and otherwise requests a new
     /// one with `request`.
@@ -50,12 +50,12 @@ enum State {
 }
 
 impl GithubOidc {
-    /// Authenticate stores with tokens for `audience`, requested from
+    /// Authenticate writes with tokens for `audience`, requested from
     /// `request_url` with `request_token`. In a GitHub Actions job, those are
     /// the values of `ACTIONS_ID_TOKEN_REQUEST_URL` and
     /// `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. Nothing is requested yet. If
     /// `request_url` isn't an HTTP or HTTPS URL, or `request_token` can't be
-    /// sent in a header, every store fails.
+    /// sent in a header, every write fails.
     #[must_use]
     pub fn new(request_url: &str, request_token: &str, audience: &str) -> Self {
         let state = match TokenRequest::new(request_url, request_token, audience) {
@@ -65,9 +65,9 @@ impl GithubOidc {
         Self { state: Mutex::new(state) }
     }
 
-    /// The `Authorization` header for a store.
+    /// The `Authorization` header for a write.
     async fn authorization(&self, http: &reqwest::Client) -> Result<HeaderValue, AuthError> {
-        // The lock is held during the request, so concurrent stores wait for
+        // The lock is held during the request, so concurrent writes wait for
         // its token instead of making their own requests.
         let mut state = self.state.lock().await;
         let (request, token) = match &mut *state {
@@ -101,7 +101,7 @@ impl Auth for GithubOidc {
     fn headers<'a>(&'a self, operation: Operation, http: &'a reqwest::Client) -> AuthHeaders<'a> {
         Box::pin(async move {
             let mut headers = HeaderMap::new();
-            if operation == Operation::Store {
+            if matches!(operation, Operation::Upload | Operation::Store) {
                 headers.insert(AUTHORIZATION, self.authorization(http).await?);
             }
             Ok(headers)
@@ -141,7 +141,7 @@ struct TokenRequest {
 struct Token {
     /// `Bearer <token>`.
     authorization: HeaderValue,
-    /// When stores stop reusing the token: shortly before it expires.
+    /// When writes stop reusing the token: shortly before it expires.
     refresh_at: SystemTime,
 }
 
@@ -283,7 +283,7 @@ mod tests {
         }
 
         async fn store(&self) -> Result<(), Error> {
-            self.client.store(b"k", b"s", b"v", None).await
+            self.client.store(b"k", b"v", None).await
         }
     }
 
@@ -339,7 +339,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(endpoints.client.fetch(b"k", b"s").await.unwrap(), None);
+        assert_eq!(endpoints.client.fetch(&[b"k"]).await.unwrap(), []);
         endpoints.client.download("7").await.unwrap_err();
 
         for request in server.join().unwrap() {
@@ -463,7 +463,7 @@ mod tests {
             Client::new(&endpoint, Arc::new(auth), HeaderMap::new(), &TlsConfig::default())
                 .unwrap();
 
-        let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
+        let error = client.store(b"k", b"v", None).await.unwrap_err();
         let messages = messages(&error);
         assert_eq!(
             messages[..2],
@@ -496,12 +496,12 @@ mod tests {
                 Client::new(&endpoint, Arc::new(auth), HeaderMap::new(), &TlsConfig::default())
                     .unwrap();
 
-            let error = client.store(b"k", b"s", b"v", None).await.unwrap_err();
+            let error = client.store(b"k", b"v", None).await.unwrap_err();
             assert_eq!(messages(&error)[..2], ["failed to authenticate", message]);
             assert!(no_request_waiting(&cache));
 
             let server = serve(&cache, vec![("HTTP/1.1 404 Not Found", Vec::new())]);
-            assert_eq!(client.fetch(b"k", b"s").await.unwrap(), None);
+            assert_eq!(client.fetch(&[b"k"]).await.unwrap(), []);
             server.join().unwrap();
         }
     }

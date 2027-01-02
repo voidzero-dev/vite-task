@@ -21,7 +21,7 @@ import {
 } from './state.ts';
 
 const usage =
-  'Usage: remote-cache-server start [--entries-per-key N] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | expire-entry [--before-download] NUMBER | stop';
+  'Usage: remote-cache-server start [--entries-per-key N] | run [--github-actions] [--fault ROUTE=KIND]... [--always-fail ROUTE=KIND]... [--require-header NAME=VALUE]... [--hold-stores N] [--release-after-fetches N] [--summary] COMMAND [ARGS...] | corrupt-blob NUMBER | stop';
 const directory = resolve(stateDirectory);
 
 function fail(message: string): never {
@@ -217,10 +217,10 @@ async function run(argv: string[]): Promise<void> {
   process.exitCode = code;
 }
 
-/** Change what the backend stores for blob `number`, numbered as in the request lines. */
-async function changeBlob(change: string, [number, ...rest]: string[]): Promise<void> {
+/** Overwrite the stored blob `number`, numbered as in the request lines. */
+async function corruptBlob([number, ...rest]: string[]): Promise<void> {
   if (number === undefined || !/^[1-9]\d*$/.test(number) || rest.length > 0) fail(usage);
-  await control(readInfo(), `/${change}/${number}`, `no blob ${number} has been stored.`);
+  await control(readInfo(), `/corrupt-blob/${number}`, `no blob ${number} has been stored.`);
 }
 
 async function stop(): Promise<void> {
@@ -236,9 +236,6 @@ async function stop(): Promise<void> {
 const [subcommand, ...args] = process.argv.slice(2);
 if (subcommand === 'start') await start(args);
 else if (subcommand === 'run') await run(args);
-else if (subcommand === 'expire-entry' && args[0] === '--before-download') {
-  await changeBlob('expire-before-download', args.slice(1));
-} else if (subcommand === 'corrupt-blob' || subcommand === 'expire-entry') {
-  await changeBlob(subcommand, args);
-} else if (subcommand === 'stop') await stop();
+else if (subcommand === 'corrupt-blob') await corruptBlob(args);
+else if (subcommand === 'stop') await stop();
 else fail(usage);

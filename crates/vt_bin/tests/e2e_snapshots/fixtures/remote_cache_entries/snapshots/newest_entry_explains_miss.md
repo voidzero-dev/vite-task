@@ -11,10 +11,16 @@
 $ vtt cp src/a.txt output.txt
 
 [remote-cache] POST /fetch 404
+[remote-cache] PUT /blob/1 200
 [remote-cache] POST /store 200
 ```
 
 ## `vtt write-file src/b.txt x`
+
+```
+```
+
+## `vtt write-file src/a.txt 2`
 
 ```
 ```
@@ -24,9 +30,10 @@ $ vtt cp src/a.txt output.txt
 The entry for `src/b.txt` with x is added.
 
 ```
-$ vtt cp src/a.txt output.txt ○ cache miss: 'b.txt' added in 'src', executing
+$ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch 200 [1]
+[remote-cache] PUT /blob/2 200
 [remote-cache] POST /store 200
 ```
 
@@ -47,7 +54,7 @@ No entry matches. The miss is explained against the newest entry, in which `src/
 ```
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/b.txt' modified, executing
 
-[remote-cache] POST /fetch 200 exact [2, 1]
+[remote-cache] POST /fetch 200 [2, 1]
 ```
 
 ## `remote-cache-server stop`

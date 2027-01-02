@@ -120,7 +120,7 @@ fn short_lived_params(common_name: &str) -> CertificateParams {
 
 fn response(status_line: &str, body: &[u8]) -> Vec<u8> {
     let headers = vt_str::format!(
-        "{status_line}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+        "{status_line}\r\nvp-remote-cache-protocol: 2\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
         body.len()
     );
     [headers.as_bytes(), body].concat()

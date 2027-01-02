@@ -8,6 +8,14 @@
         "output": ["output.txt"]
       }
     },
+    "show": {
+      "command": "vtt print one",
+      "cache": {
+        "env": ["MODE"],
+        "input": ["src/**"],
+        "output": []
+      }
+    },
     "bundle": {
       "command": "vtt fs rm dist copy-folder src dist",
       "cache": {

@@ -23,11 +23,12 @@ import {
 
 // The process that `remote-cache-server start` leaves running for one e2e case.
 // It serves the backend at the endpoint through a tap that forwards requests
-// and responses unchanged and records a line for each response. Blob IDs in
-// the lines become numbers in upload order, so they're the same on every run.
+// and responses unchanged and records a line for each response. Blob names in
+// the lines become numbers in the order of their first upload, so they're the
+// same on every run.
 // A control server hands the lines to `remote-cache-server run` and `stop`,
-// changes blobs and entries for `remote-cache-server corrupt-blob` and
-// `expire-entry`, and stands in for GitHub Actions' token service.
+// changes blobs for `remote-cache-server corrupt-blob`, and stands in for
+// GitHub Actions' token service.
 
 const directory = process.argv[2]!;
 /** The number of entries the namespace keeps per key, if not the Worker's default. */
@@ -48,10 +49,8 @@ const signingKey = createSigningKey();
 const requests: string[] = [];
 /** Problems on the backend's side, which make `stop` fail. */
 const anomalies: string[] = [];
-/** The ID of each stored blob, in upload order. Blob number `n` is at `n - 1`. */
+/** The name of each uploaded blob, in the order of first upload. Blob number `n` is at `n - 1`. */
 const blobs: string[] = [];
-/** The blobs whose entries expire when the blob is next requested. */
-const expireBeforeDownload = new Set<string>();
 /** Per-run FIFO fault queues configured by `POST /configure`. */
 const faults = new Map<FaultRoute, FaultKind[]>();
 /** Per-run permanent faults configured by `POST /configure`. */
@@ -74,14 +73,14 @@ let summaryMode = false;
 let lastUse = Date.now();
 let stopping = false;
 
-function matchFaultRoute(route: string): FaultRoute | undefined {
+function matchFaultRoute(method: string, route: string): FaultRoute | undefined {
   if (route === '/fetch' || route === '/store') return route;
-  if (route.startsWith('/blob/')) return '/blob';
+  if (method === 'GET' && route.startsWith('/blob/')) return '/blob';
   return undefined;
 }
 
-function nextFault(route: string): FaultKind | undefined {
-  const faultRoute = matchFaultRoute(route);
+function nextFault(method: string, route: string): FaultKind | undefined {
+  const faultRoute = matchFaultRoute(method, route);
   if (faultRoute === undefined) return undefined;
   return alwaysFail.get(faultRoute) ?? faults.get(faultRoute)?.shift();
 }
@@ -144,28 +143,39 @@ function cborFields(body: Buffer): Record<string, unknown> {
   return {};
 }
 
-/**
- * The blob numbers of an exact fetch's entries, newest first, e.g. `[3, 1]`.
- * An entry without a blob shows `-`.
- */
-function entryBlobs(entries: unknown): string | undefined {
-  if (!Array.isArray(entries)) return undefined;
-  const numbers = entries.map((entry: unknown) => {
-    const id =
-      typeof entry === 'object' && entry !== null
-        ? (entry as Record<string, unknown>)['blob_id']
-        : undefined;
-    if (id === null) return '-';
-    const index = typeof id === 'string' ? blobs.indexOf(id) : -1;
-    return index === -1 ? '?' : String(index + 1);
-  });
-  return `[${numbers.join(', ')}]`;
+interface FetchResult {
+  key: Uint8Array;
+  entries: { blob: string | null }[];
 }
 
-/** `route` with a stored blob's ID replaced by its number. */
+/**
+ * What a fetch found: for each key of the request, in its order, the blob
+ * numbers of the key's entries, newest first, e.g. `[3, 1] [] [2]`. An entry
+ * without a blob shows `-`, and a key without a result `[]`.
+ */
+function fetchedBlobs(request: Buffer, response: Buffer): string {
+  const keys = (cborFields(request)['keys'] ?? []) as Uint8Array[];
+  const results = (cborFields(response)['results'] ?? []) as FetchResult[];
+  return keys
+    .map((key) => {
+      const entries = results.find((result) => Buffer.compare(result.key, key) === 0)?.entries;
+      const numbers = (entries ?? []).map(({ blob }) =>
+        blob === null ? '-' : String(blobs.indexOf(blob) + 1),
+      );
+      return `[${numbers.join(', ')}]`;
+    })
+    .join(' ');
+}
+
+/** The name of the blob that `route` uploads or downloads. */
+function blobName(route: string): string | undefined {
+  return /^\/blob\/(.+)$/.exec(route)?.[1];
+}
+
+/** `route` with an uploaded blob's name replaced by its number. */
 function numbered(route: string): string {
-  const id = /^\/blob\/(.+)$/.exec(route)?.[1];
-  const index = id === undefined ? -1 : blobs.indexOf(id);
+  const name = blobName(route);
+  const index = name === undefined ? -1 : blobs.indexOf(name);
   return index === -1 ? route : `/blob/${index + 1}`;
 }
 
@@ -173,6 +183,9 @@ const tap = createServer((request, response) => {
   lastUse = Date.now();
   const path = new URL(request.url ?? '/', 'http://localhost').pathname;
   const route = path.startsWith(basePath) ? path.slice(basePath.length) : path;
+  const name = blobName(route);
+  // Number a blob when its upload arrives, so the upload's own line has the number.
+  if (request.method === 'PUT' && name !== undefined && !blobs.includes(name)) blobs.push(name);
   const label = `${request.method} ${numbered(route)}`;
   if (requiredHeaders.size > 0 && !hasAllRequiredHeaders(request.headers)) {
     // Drain the full request body before replying so the client never sees a
@@ -190,7 +203,7 @@ const tap = createServer((request, response) => {
     });
     return;
   }
-  const fault = nextFault(route);
+  const fault = nextFault(request.method!, route);
   if (fault !== undefined && fault !== 'truncate') {
     // Drain the full request body before replying or closing so the client
     // never sees a write-side reset before reading the injected status.
@@ -199,7 +212,6 @@ const tap = createServer((request, response) => {
       if (fault === '503') {
         requests.push(`${label} 503`);
         response.writeHead(503, {
-          'retry-after': '60',
           connection: 'close',
           'content-length': '4',
         });
@@ -207,7 +219,6 @@ const tap = createServer((request, response) => {
       } else if (fault === '429') {
         requests.push(`${label} 429`);
         response.writeHead(429, {
-          'retry-after': '5',
           connection: 'close',
           'content-length': '12',
         });
@@ -223,20 +234,7 @@ const tap = createServer((request, response) => {
     storeGate.fetches += 1;
     releaseStoreGateIfReady();
   }
-  const id = /^\/blob\/(.+)$/.exec(route)?.[1];
-  if (id !== undefined && expireBeforeDownload.delete(id)) {
-    // The client sent this request after the fetch's response, so the entry
-    // expires between the two.
-    backend.expireEntry(id).then(
-      () => pass(request, response, route, label, fault === 'truncate'),
-      (error: unknown) => {
-        anomalies.push(`${label} failed to expire its entry: ${String(error)}`);
-        response.writeHead(502).end();
-      },
-    );
-  } else {
-    pass(request, response, route, label, fault === 'truncate');
-  }
+  pass(request, response, route, label, fault === 'truncate');
 });
 
 /** Forward a request to the backend and its response back, recording the response's line. */
@@ -322,22 +320,15 @@ function pass(
         // client cannot release its upload slot and overlap the next store.
         releaseInFlight();
         response.writeHead(status, endToEnd(reply.headers));
-        // Fetch and store responses are CBOR maps with the kind and entries, or
-        // the blob ID.
         const chunks: Buffer[] = [];
-        if ((route === '/fetch' || route === '/store') && status === 200) {
+        const fetched = route === '/fetch' && status === 200;
+        if (fetched) {
           reply.on('data', (chunk: Buffer) => chunks.push(chunk));
         }
         reply.pipe(response);
         response.on('finish', () => {
-          const fields = chunks.length > 0 ? cborFields(Buffer.concat(chunks)) : {};
-          const blobId = fields['blob_id'];
-          if (route === '/store' && typeof blobId === 'string') blobs.push(blobId);
-          const kind = route === '/fetch' ? fields['kind'] : undefined;
-          const entries = route === '/fetch' ? entryBlobs(fields['entries']) : undefined;
-          requests.push(
-            [label, status, kind, entries].filter((part) => part !== undefined).join(' '),
-          );
+          const found = fetched ? ` ${fetchedBlobs(payload, Buffer.concat(chunks))}` : '';
+          requests.push(`${label} ${status}${found}`);
         });
       },
     );
@@ -416,29 +407,19 @@ const control = createServer((request, response) => {
     else reply({ count: 1, value });
     return;
   }
-  const [, change, number] =
-    /^\/(corrupt-blob|expire-entry|expire-before-download)\/(\d+)$/.exec(request.url ?? '') ?? [];
+  const number = /^\/corrupt-blob\/(\d+)$/.exec(request.url ?? '')?.[1];
   if (request.method === 'POST' && request.url === '/take') {
     const taken = requests.splice(0);
     const lines = summaryMode ? summarizeRequests(taken, storeGate?.maxInFlight) : taken;
     resetRunConfig();
     reply(lines);
   } else if (request.method === 'POST' && number !== undefined) {
-    const id = blobs[Number(number) - 1];
-    if (id === undefined) {
+    const name = blobs[Number(number) - 1];
+    if (name === undefined) {
       response.writeHead(404).end();
       return;
     }
-    if (change === 'expire-before-download') {
-      expireBeforeDownload.add(id);
-      reply(null);
-      return;
-    }
-    const changed =
-      change === 'corrupt-blob'
-        ? backend.writeBlob(id, Buffer.from('corrupt'))
-        : backend.expireEntry(id);
-    changed.then(
+    backend.writeBlob(name, Buffer.from('corrupt')).then(
       () => reply(null),
       (error: unknown) => {
         console.error(error);

@@ -20,7 +20,6 @@ workspace = true
 anstream = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-bytes = { workspace = true }
 cow-utils = { workspace = true }
 wincode = { workspace = true, features = ["derive"] }
 clap = { workspace = true, features = ["derive"] }
@@ -83,6 +82,7 @@ fspy_ipc_str = { workspace = true, features = ["std"] }
 # `preserve_order` keeps the schema's properties in declaration order, as the document prints them.
 schemars = { workspace = true, features = ["preserve_order"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 vt_snapshot_test = { workspace = true }
 vt_str = { workspace = true, features = ["schemars"] }
 
