@@ -1,6 +1,6 @@
 # very_verbose_remote_hit
 
-With `-vv`, a remote hit's outputs are listed once its archive is downloaded. A dry run doesn't download it, so it says they aren't, and a real run lists them. A remote hit without outputs has none to list either way.
+With `-vv`, a remote hit's outputs are listed, also in a dry run, which doesn't download the archive. A remote hit without outputs has none to list.
 
 ## `remote-cache-server start`
 

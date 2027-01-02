@@ -223,9 +223,9 @@ impl CacheHit {
     /// one, so that it can be restored even if another `vp run` deletes the
     /// archive meanwhile. If it can't be opened, the lookup is a miss.
     ///
-    /// Lookups call this last, and then the hit is restored without waiting
-    /// for anything. Otherwise, a run whose tasks hit together could reach the
-    /// limit of open files.
+    /// Lookups call this last, except for [`Local::touch`], which doesn't wait
+    /// for other tasks, and then the hit is restored right away. Otherwise, a
+    /// run whose tasks hit together could reach the limit of open files.
     fn open_archive(self, dir: &AbsolutePath, name: Option<Str>) -> Result<Self, CacheMiss> {
         let Some(name) = name else {
             return Ok(self);
@@ -771,7 +771,7 @@ impl ExecutionCache {
 
         let start = Instant::now();
         let Some(local_lookup) =
-            self.try_hit_local(cache_metadata, &validation, run_kind, cancel_token).await?
+            self.try_hit_local(cache_metadata, &validation, cancel_token).await?
         else {
             return Ok(None);
         };
@@ -786,8 +786,16 @@ impl ExecutionCache {
             "looked up the local cache"
         );
         let local_miss = match local_lookup {
-            Lookup::Hit { hit, archive, .. } => match hit.open_archive(self.dir(), archive) {
-                Ok(hit) => return Ok(Some(Ok(hit))),
+            Lookup::Hit { id, hit, archive } => match hit.open_archive(self.dir(), archive) {
+                Ok(hit) => {
+                    if run_kind == RunKind::Real
+                        && let Err(err) = self.local.touch(id).await
+                    {
+                        // The hit is valid all the same, for example on a full disk.
+                        tracing::warn!(?err, "failed to record the use of a cache entry");
+                    }
+                    return Ok(Some(Ok(hit)));
+                }
                 Err(miss) => miss,
             },
             Lookup::Leftovers(miss) => return Ok(Some(Err(miss))),
@@ -831,26 +839,18 @@ impl ExecutionCache {
     }
 
     /// Look for a hit in the task's local entries, as [`local::resolve`]
-    /// describes. In a real run, a hit becomes the newest entry. Returns `None`
-    /// if `cancel_token` is cancelled while the entries are checked.
+    /// describes. Returns `None` if `cancel_token` is cancelled while the
+    /// entries are checked.
     async fn try_hit_local(
         &self,
         cache_metadata: &CacheMetadata,
         validation: &Validation,
-        run_kind: RunKind,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Lookup>> {
         let key = task_key(&cache_metadata.execution_cache_key)?;
         let records = self.local.records(&key).await?;
         let validation = validation.clone();
-        let lookup =
-            self.run_off_thread(cancel_token, move || local::resolve(records, &validation)).await;
-        if run_kind == RunKind::Real
-            && let Some(Lookup::Hit { id, .. }) = &lookup
-        {
-            self.local.touch(*id).await?;
-        }
-        Ok(lookup)
+        Ok(self.run_off_thread(cancel_token, move || local::resolve(records, &validation)).await)
     }
 
     /// Fetch the entry from the remote cache that `remote_config` configures.
@@ -1178,10 +1178,17 @@ mod tests {
         let mut hit = look_up(RunKind::Real).await.unwrap();
         let archive = &hit.archive.as_ref().unwrap().name;
         std::fs::remove_file(cache.dir().join(archive.as_str())).unwrap();
+        let last_used = async || {
+            let conn = cache.local.conn().unwrap().lock().await;
+            conn.query_one("SELECT last_used_ms FROM records", (), |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let before = last_used().await;
         for run_kind in [RunKind::Dry, RunKind::Real] {
             let miss = look_up(run_kind).await.unwrap_err();
             assert!(matches!(miss, CacheMiss::NotFound), "{miss:?}");
         }
+        // Not used, so it doesn't count as newer than the entries that were.
+        assert_eq!(last_used().await, before);
         execute("DELETE FROM records").await;
         std::fs::remove_file(root.join(&output)).unwrap();
         cache.restore(&metadata, &mut hit, &root).await.unwrap();
@@ -1193,6 +1200,11 @@ mod tests {
         let miss = look_up(RunKind::Real).await.unwrap_err();
         assert!(matches!(miss, CacheMiss::NotFound), "{miss:?}");
         store().await;
+        assert!(look_up(RunKind::Real).await.is_ok());
+
+        // As on a full disk, a hit whose use can't be recorded is still one.
+        execute("PRAGMA query_only = ON").await;
+        assert!(cache.local.touch(1).await.is_err());
         assert!(look_up(RunKind::Real).await.is_ok());
     }
 
