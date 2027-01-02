@@ -437,6 +437,9 @@ fn baseline(duration: Duration, details: Option<&BaselineDetails>) -> Baseline {
                     may_be_missing: *may_be_missing,
                 },
                 BaselinePath::Missing => PathFingerprint::Missing,
+                BaselinePath::Unopenable { may_be_missing } => {
+                    PathFingerprint::Unopenable { may_be_missing: *may_be_missing }
+                }
             };
             (relative_key(path), recorded)
         })

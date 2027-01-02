@@ -201,12 +201,14 @@ Vite Task uses `fspy` to monitor file system access during task execution:
 │      holds only files the task wrote and such folders; a     │
 │      listing leaves out such files and folders)              │
 │    • If missing: Mark as NotFound                            │
+│    • If it can't be opened: Mark as Unopenable               │
 │         │                                                    │
 │         ▼                                                    │
 │  Path Fingerprint Types:                                     │
 │  ──────────────────────                                      │
 │    enum PathFingerprint {                                    │
 │        NotFound,                   // File doesn't exist     │
+│        Unopenable,                 // Socket, no access, …   │
 │        FileContentHash(u64),       // xxHash3 of content     │
 │        Folder(Option<DirListing>), // entries, ignored names │
 │    }             ▲                                           │
@@ -248,7 +250,9 @@ See [inputs.md](../../../docs/inputs.md) for full details.
 
 ### 8. Fingerprint Validation
 
-When a cache entry exists, the fingerprint is validated to detect changes. A miss lists every change it found, sorted by kind and then by name or path. The file check stops at the first changed file:
+When a cache entry exists, the fingerprint is validated to detect changes. A miss lists every change it found, sorted by kind and then by name or path. The file check stops at the first changed file. Checking an entry can't fail: an automatically tracked input that can't be opened or read counts as changed, unless it couldn't be opened after the run either. A file that an `input` glob matches is hashed before any entry is checked, so the lookup still fails if it can't be read.
+
+An entry is a hit only if it can be used. The last step of the lookup opens its output archive, and the hit is restored from that open file right away, so another `vp run` can delete the entry meanwhile. An entry that doesn't decode, or whose archive can't be opened, counts as not there: the lookup goes on with the remote cache, and otherwise the task runs and stores a new entry. If restoring the outputs fails partway, the task fails instead of running over them.
 
 ```rust
 pub enum Change {
@@ -334,6 +338,7 @@ Cache entries are serialized using `bincode` for efficient storage.
 │  ─────────────────────────────────                           │
 │    • Check input file hashes                                │
 │    • Detect file content changes, additions, removals       │
+│    • Open the output archive                                 │
 │         │                                                    │
 │         ▼                                                    │
 │  4. Replay Outputs                                          │

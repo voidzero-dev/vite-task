@@ -185,7 +185,8 @@ pub enum SavedCacheMissReason {
     Changed {
         /// Each change, in the order they're listed.
         changes: Vec<Change>,
-        /// Some files or envs couldn't be checked, so `changes` may miss some.
+        /// Some files weren't checked, as in `Comparison::changes_partial`, so
+        /// `changes` may miss some.
         #[serde(default, skip_serializing_if = "is_false")]
         changes_partial: bool,
         /// With `vp run -vv`, what the cached run depends on and its outputs.
@@ -650,8 +651,8 @@ impl TaskResult {
     }
 
     /// With `vp run -vv`, the cached run the task was compared with, and the
-    /// changes found, or `None` for them when some files or envs couldn't be
-    /// checked, so what's unchanged isn't known.
+    /// changes found, or `None` for them when some files weren't checked, so
+    /// what's unchanged isn't known.
     fn baseline(&self) -> Option<(&BaselineDetails, Option<&[Change]>)> {
         match self {
             Self::CacheHit { baseline: Some(baseline), .. } => Some((baseline, Some(&[]))),
@@ -1037,6 +1038,7 @@ fn unchanged_lines(baseline: &BaselineDetails, changes: &[Change]) -> Vec<Str> {
                 BaselinePath::Dir { entries: Some(_), .. } => vt_str::format!("{path} (listing)"),
                 BaselinePath::Dir { entries: None, .. } => vt_str::format!("{path} (folder)"),
                 BaselinePath::Missing => vt_str::format!("{path} (missing)"),
+                BaselinePath::Unopenable { .. } => vt_str::format!("{path} (can't be opened)"),
             }
         })
         .collect();
@@ -1446,8 +1448,8 @@ mod tests {
         assert_eq!(text.as_str().contains("env 'NODE_ENV'"), !cfg!(windows), "{text}");
     }
 
-    /// When some files or envs couldn't be checked, what's unchanged isn't
-    /// known, so only the outputs are listed.
+    /// When some files weren't checked, what's unchanged isn't known, so only
+    /// the outputs are listed.
     #[test]
     fn partial_changes_list_only_the_outputs() {
         assert_eq!(baseline_text(None).as_str(), "        Outputs:   'dist/out.txt'\n");

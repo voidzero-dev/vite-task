@@ -243,7 +243,7 @@ pub struct Fingerprint {
     pub env: Vec<Str>,
 
     /// The cached run's inputs, by path, with what is checked: the files it matched or read,
-    /// the directories it opened, and the paths it found missing. Absent when there are none.
+    /// the directories it opened, and the paths it found missing or couldn't open. Absent when there are none.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<Str, PathFingerprint>,
 }
@@ -286,6 +286,16 @@ pub enum PathFingerprint {
 
     /// A path the task looked for and didn't find. Creating it is a change.
     Missing,
+
+    /// Something the task looked at that can't be opened, such as a socket, or a file whose
+    /// access is denied. Making it possible to open is a change.
+    #[serde(rename_all = "camelCase")]
+    Unopenable {
+        /// The task creates this path, so it may be missing, as on a fresh checkout.
+        #[serde(skip_serializing_if = "is_false")]
+        #[cfg_attr(test, schemars(with = "AlwaysTrue"))]
+        may_be_missing: bool,
+    },
 }
 
 /// One difference between a step and its cached run.

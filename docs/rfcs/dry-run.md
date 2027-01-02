@@ -111,7 +111,7 @@ Task Details:
                    'packages/ui/dist/index.js'
 ```
 
-Both lists are in path order. A folder the task listed reads `(listing)`, one it only opened `(folder)`, and a path it looked for and didn't find `(missing)`; the env names it depends on follow, as `env 'NODE_ENV'`. A dry run doesn't download the archive of a cached run from the remote cache, so its outputs read `(not downloaded)`; a real run downloads it and lists them. A miss after a command, config or env change lists neither, since only the key of the step's most recent cached run is compared, not the run itself.
+Both lists are in path order. A folder the task listed reads `(listing)`, one it only opened `(folder)`, a path it looked for and didn't find `(missing)`, and something that can't be opened, such as a socket, `(can't be opened)`; the env names it depends on follow, as `env 'NODE_ENV'`. A dry run doesn't download the archive of a cached run from the remote cache, so its outputs read `(not downloaded)`; a real run downloads it and lists them. A miss after a command, config or env change lists neither, since only the key of the step's most recent cached run is compared, not the run itself.
 
 ### `--json`
 
@@ -360,7 +360,7 @@ type RunPlan = {
 
                       /**
                        * The cached run's inputs, by path, with what is checked: the files it matched or
-                       * read, the directories it opened, and the paths it found missing.
+                       * read, the directories it opened, and the paths it found missing or couldn't open.
                        */
                       inputs?: {
                         [path: string]:
@@ -401,6 +401,16 @@ type RunPlan = {
                           | {
                               /** A path the task looked for and didn't find. Creating it is a change. */
                               type: 'missing';
+                            }
+                          | {
+                              /**
+                               * Something the task looked at that can't be opened, such as a socket, or a file
+                               * whose access is denied. Making it possible to open is a change.
+                               */
+                              type: 'unopenable';
+
+                              /** The task creates this path, so it may be missing, as on a fresh checkout. */
+                              mayBeMissing?: true;
                             };
                       };
                     };

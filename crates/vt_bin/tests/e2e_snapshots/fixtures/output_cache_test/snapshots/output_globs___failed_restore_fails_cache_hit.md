@@ -1,6 +1,6 @@
-# output_globs___missing_archive_fails_cache_hit
+# output_globs___failed_restore_fails_cache_hit
 
-When the archive of a cache hit is missing, its output files can't be restored. The run fails and suggests clearing the cache, after which the task executes again.
+When the output files of a cache hit can't be written, the run fails and suggests clearing the cache, instead of running the task over outputs that may be half restored.
 
 ## `vt run build`
 
@@ -10,9 +10,14 @@ first run — cache miss, writes the archive
 $ vtt write-file dist/output.txt built
 ```
 
-## `vtt rm --ext .tar.zst node_modules/.vite/task-cache`
+## `vtt rm -rf dist`
 
-delete the archive
+```
+```
+
+## `vtt write-file dist file`
+
+put a file where the output directory goes
 
 ```
 ```
@@ -25,7 +30,7 @@ second run — cache hit, but restoring fails, so the run fails
 
 ```
 $ vtt write-file dist/output.txt built ◉ cache hit, replaying
-✗ Cache restore failed. Run `vt cache clean` to clear the cache: failed to extract the output archive: <os error>
+✗ Cache restore failed. Run `vt cache clean` to clear the cache: failed to extract the output archive: failed to unpack `<workspace>/dist/output.txt`: failed to unpack `dist/output.txt` into `<workspace>/dist/output.txt`: <os error>
 ```
 
 ## `vt run --last-details`
@@ -49,21 +54,8 @@ Task Details:
       → Cache hit, but the outputs couldn't be restored
       ✗ Error: Cache restore failed. Run `vt cache clean` to clear the cache
         ↳ failed to extract the output archive
+        ↳ failed to unpack `<workspace>/dist/output.txt`
+        ↳ failed to unpack `dist/output.txt` into `<workspace>/dist/output.txt`
         ↳ <os error>
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-```
-
-## `vt cache clean`
-
-clear the cache, as the error suggests
-
-```
-```
-
-## `vt run build`
-
-third run — cache miss, so the task executes
-
-```
-$ vtt write-file dist/output.txt built
 ```

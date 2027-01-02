@@ -54,8 +54,8 @@ struct LastRead {
 /// Why a path couldn't be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
-    /// It couldn't be opened, for example because nothing is there, or it's
-    /// neither a file nor a folder.
+    /// It couldn't be opened, for example because nothing is there, access is
+    /// denied, or it's neither a file nor a folder.
     #[error(transparent)]
     Open(io::Error),
     #[error(transparent)]
@@ -69,9 +69,10 @@ impl Default for FingerprintReader {
 }
 
 impl FingerprintReader {
-    /// The fingerprint of the file or folder at `path`. One that can't be
-    /// opened counts as missing, as do pipes, sockets and devices, except that on Windows, where opening a folder
-    /// as a file fails, one that fails that way is read as a folder.
+    /// The fingerprint of the file or folder at `path`. What is there but can't
+    /// be opened, as with pipes, sockets, devices or denied access, is
+    /// [`PathFingerprint::Unopenable`]. A link to nothing and a path below a
+    /// file are [`PathFingerprint::NotFound`], like a path with nothing there.
     ///
     /// # Errors
     ///
@@ -81,22 +82,29 @@ impl FingerprintReader {
         path: &Arc<AbsolutePath>,
         path_read: PathRead,
     ) -> anyhow::Result<PathFingerprint> {
-        match self.read(path, path_read) {
+        let read = self.read(path, path_read);
+        #[cfg(windows)]
+        let read = match read {
+            Err(ReadError::Open(err)) if is_folder(path, &err) => {
+                process_directory(path.as_path(), path_read)
+            }
+            read => read,
+        };
+        match read {
             Ok(fingerprint) => Ok(fingerprint),
             Err(ReadError::Read(err)) => Err(err),
-            Err(ReadError::Open(err)) => {
-                #[cfg(windows)]
-                if may_be_folder(path, &err) {
-                    return process_directory(path.as_path(), path_read);
-                }
-                if err.kind() != io::ErrorKind::NotFound {
-                    tracing::trace!(
-                        "Uncommon error when opening {} for fingerprinting: {}",
-                        path.as_path().display(),
-                        err
-                    );
-                }
+            Err(ReadError::Open(err))
+                if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) =>
+            {
                 Ok(PathFingerprint::NotFound)
+            }
+            Err(ReadError::Open(err)) => {
+                tracing::trace!(
+                    "Uncommon error when opening {} for fingerprinting: {}",
+                    path.as_path().display(),
+                    err
+                );
+                Ok(PathFingerprint::Unopenable)
             }
         }
     }
@@ -110,7 +118,9 @@ impl FingerprintReader {
     pub fn hash_file(&self, path: &Arc<AbsolutePath>) -> Result<u64, ReadError> {
         match self.read(path, PathRead { read_dir_entries: false })? {
             PathFingerprint::FileContentHash(hash) => Ok(hash),
-            PathFingerprint::Folder(_) | PathFingerprint::NotFound => {
+            PathFingerprint::Folder(_)
+            | PathFingerprint::NotFound
+            | PathFingerprint::Unopenable => {
                 Err(ReadError::Read(io::Error::from(io::ErrorKind::IsADirectory).into()))
             }
         }
@@ -204,22 +214,23 @@ fn read_opened(
         }
         #[cfg(windows)]
         {
-            return process_directory(path.as_path(), path_read);
+            return Ok(process_directory(path.as_path(), path_read)?);
         }
     }
     Ok(PathFingerprint::FileContentHash(hash_file_content(path, reader)?))
 }
 
-/// Whether `path`, which `File::open` failed to open with `err`, may be a
-/// folder.
+/// Whether `path`, which `File::open` failed to open with `err`, is a folder.
 #[cfg(windows)]
-fn may_be_folder(path: &AbsolutePath, err: &io::Error) -> bool {
-    // On Windows, File::open fails specifically for directories with PermissionDenied
-    err.kind() == io::ErrorKind::PermissionDenied
+fn is_folder(path: &AbsolutePath, err: &io::Error) -> bool {
+    // On Windows, File::open fails for directories with PermissionDenied, as it
+    // does for a file whose access is denied
+    let may_be_folder = err.kind() == io::ErrorKind::PermissionDenied
         // On Windows, paths with trailing backslash (from joining empty path)
         // fail with NotFound (error code 3). Try as directory in this case.
         || (err.raw_os_error() == Some(3)
-            && path.as_path().to_string_lossy().ends_with('\\'))
+            && path.as_path().to_string_lossy().ends_with('\\'));
+    may_be_folder && std::fs::metadata(path.as_path()).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Check if a directory entry should be ignored in fingerprinting
@@ -233,14 +244,14 @@ const fn should_ignore_entry(name: &[u8]) -> bool {
 fn process_directory(
     path: &std::path::Path,
     path_read: PathRead,
-) -> anyhow::Result<PathFingerprint> {
+) -> Result<PathFingerprint, ReadError> {
     if !path_read.read_dir_entries {
         return Ok(PathFingerprint::Folder(None));
     }
 
     let mut entries = BTreeMap::new();
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
+    for entry in std::fs::read_dir(path).map_err(ReadError::Open)? {
+        let entry = entry.map_err(|err| ReadError::Read(err.into()))?;
         let name = entry.file_name();
         let name_bytes = name.as_encoded_bytes();
 
@@ -248,7 +259,7 @@ fn process_directory(
             continue;
         }
 
-        let file_type = entry.file_type()?;
+        let file_type = entry.file_type().map_err(|err| ReadError::Read(err.into()))?;
         let kind = if file_type.is_file() {
             DirEntryKind::File
         } else if file_type.is_dir() {
@@ -321,7 +332,7 @@ fn process_directory_unix(file: &File, path_read: PathRead) -> anyhow::Result<Pa
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs::{self, FileTimes};
 
     use tempfile::TempDir;
@@ -336,6 +347,24 @@ mod tests {
 
     fn path_in(dir: &TempDir, name: &str) -> Arc<AbsolutePath> {
         AbsolutePath::new(dir.path()).unwrap().join(name).into()
+    }
+
+    /// Put something at `path` that is there but can't be opened.
+    pub fn create_unopenable(path: &AbsolutePath) {
+        // Root can open any file, but the reader doesn't open pipes.
+        #[cfg(unix)]
+        nix::unistd::mkfifo(path.as_path(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        #[cfg(windows)]
+        {
+            fs::write(path, "").unwrap();
+            // Deny everyone to read the file's data.
+            let icacls = std::process::Command::new("icacls")
+                .arg(path.as_path())
+                .args(["/deny", "*S-1-1-0:(RD)"])
+                .output()
+                .unwrap();
+            assert!(icacls.status.success(), "{icacls:?}");
+        }
     }
 
     /// Read `path`, and make later calls that reuse the read return [`REUSED`].
@@ -420,19 +449,27 @@ mod tests {
         assert_eq!(entries(), added);
     }
 
-    /// A path that can't be opened is missing to a task that looked for it, but
-    /// an explicit input that can't be opened fails the lookup.
+    /// Of an inferred input, it matters whether nothing is there or it can't be
+    /// opened. An explicit input that can't be opened fails the lookup.
     #[test]
-    fn only_hash_file_fails_on_a_path_that_cannot_be_opened() {
+    fn missing_differs_from_unopenable() {
         let dir = TempDir::new().unwrap();
-        let dir = Arc::<AbsolutePath>::from(AbsolutePath::new(dir.path()).unwrap());
+        let (file, denied) = (path_in(&dir, "a.txt"), path_in(&dir, "denied"));
+        fs::write(&*file, "").unwrap();
+        create_unopenable(&denied);
         let reader = FingerprintReader::default();
 
-        // Longer than any file system allows.
-        let path = Arc::<AbsolutePath>::from(dir.join("a".repeat(300)));
-        assert!(matches!(reader.hash_file(&path), Err(ReadError::Open(_))));
-        assert_eq!(reader.fingerprint_path(&path, CONTENT).unwrap(), PathFingerprint::NotFound);
+        for path_read in [CONTENT, ENTRIES] {
+            for missing in [path_in(&dir, "missing"), file.join("below").into()] {
+                let fingerprint = reader.fingerprint_path(&missing, path_read).unwrap();
+                assert_eq!(fingerprint, PathFingerprint::NotFound);
+            }
+            let fingerprint = reader.fingerprint_path(&denied, path_read).unwrap();
+            assert_eq!(fingerprint, PathFingerprint::Unopenable);
+        }
+        assert!(matches!(reader.hash_file(&denied), Err(ReadError::Open(_))));
 
+        let dir = path_in(&dir, "");
         assert!(reader.hash_file(&dir).is_err());
         assert_eq!(reader.fingerprint_path(&dir, CONTENT).unwrap(), PathFingerprint::Folder(None));
     }
@@ -451,7 +488,7 @@ mod tests {
         for path in [pipe, device] {
             for path_read in [CONTENT, ENTRIES] {
                 let fingerprint = reader.fingerprint_path(&path, path_read).unwrap();
-                assert_eq!(fingerprint, PathFingerprint::NotFound);
+                assert_eq!(fingerprint, PathFingerprint::Unopenable);
             }
             assert!(matches!(reader.hash_file(&path), Err(ReadError::Open(_))));
         }

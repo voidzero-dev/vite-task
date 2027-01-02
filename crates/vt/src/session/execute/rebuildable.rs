@@ -138,8 +138,8 @@ impl Rebuildable {
     /// `fingerprint`, missing: the task wrote it, or it is gone after the run
     /// and the task wrote in it. A write record on a folder, from opening it
     /// with write access, is ignored. Only a written path that the read found
-    /// as a folder is stat'd under `workspace_root`, to tell a folder from a
-    /// link the task made to one.
+    /// as a folder or couldn't open is stat'd under `workspace_root`, to tell a
+    /// folder from a link the task made to one, or from a file.
     pub fn may_be_missing(
         &self,
         path: &RelativePath,
@@ -151,7 +151,7 @@ impl Rebuildable {
                 self.written.contains(path) || self.written_in.contains(path)
             }
             PathFingerprint::FileContentHash(_) => self.written.contains(path),
-            PathFingerprint::Folder(_) => {
+            PathFingerprint::Folder(_) | PathFingerprint::Unopenable => {
                 self.written.contains(path)
                     && !fs::symlink_metadata(workspace_root.join(path))
                         .is_ok_and(|meta| meta.is_dir())
