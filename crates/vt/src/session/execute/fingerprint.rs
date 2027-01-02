@@ -61,10 +61,7 @@ pub struct PostRunFingerprint {
     ///
     /// Non-UTF-8 env names are never matched, saved, or treated as errors:
     /// they are not returned to the client, so their existence cannot affect
-    /// task behavior. Values are stricter. A matched env must have a UTF-8
-    /// value; the JS client errors when querying a matched non-UTF-8 value,
-    /// and cache-hit validation treats a currently matched non-UTF-8 value as
-    /// a changed mismatch so stale cached output is not replayed.
+    /// task behavior.
     pub tracked_env_queries: BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>,
 }
 
@@ -215,12 +212,12 @@ impl PostRunFingerprint {
         Ok(Self { inferred_inputs, tracked_envs, tracked_env_queries })
     }
 
-    /// What checking the inferred inputs against the filesystem found, one
-    /// result per change, or per input or folder entry that can't be checked:
-    /// with [`FileCheck::First`], the first one found, and with
+    /// The inferred inputs that changed in the filesystem: with
+    /// [`FileCheck::First`], the first change found, and with
     /// [`FileCheck::All`], every one, listing every entry added to or removed
-    /// from a listed folder. The inputs are checked in parallel, so when
-    /// several changed, which one is found first isn't defined. `input_negative_globs` are the
+    /// from a listed folder. An input that can't be read counts as changed.
+    /// The inputs are checked in parallel, so when several changed, which one
+    /// is found first isn't defined. `input_negative_globs` are the
     /// task's input negative globs, part of its config and so the same as
     /// when the fingerprint was created. `cache_root` is the workspace-relative
     /// task cache root, left out of listings alongside other built-in ignored
@@ -233,24 +230,32 @@ impl PostRunFingerprint {
         input_negative_globs: &PathGlobSet<'_>,
         cache_root: Option<&RelativePath>,
         file_check: FileCheck,
-    ) -> Vec<anyhow::Result<Change>> {
+    ) -> Vec<Change> {
         let start = Instant::now();
         // As in `create`, the per-input events name this span as their parent.
         let span = tracing::Span::current();
         // At most `limit` changes of one input.
         let check_input = |(input_relative_path, input): (&RelativePathBuf, &InferredInput),
                            limit: usize|
-         -> Vec<anyhow::Result<Change>> {
+         -> Vec<Change> {
             let InferredInput { fingerprint: path_fingerprint, may_be_missing } = input;
             let input_full_path = Arc::<AbsolutePath>::from(base_dir.join(input_relative_path));
             let path_read = PathRead {
                 read_dir_entries: matches!(path_fingerprint, PathFingerprint::Folder(Some(_))),
             };
-            let mut current_path_fingerprint =
-                match reader.fingerprint_path(&input_full_path, path_read) {
-                    Ok(ok) => ok,
-                    Err(err) => return vec![Err(err)],
-                };
+            // The reader says `NotFound` for anything it can't open. It's only
+            // missing if nothing is there. An input that was already
+            // `NotFound` after the run may have been there too, so that's no
+            // change.
+            let current = reader.fingerprint_path(&input_full_path, path_read).ok().filter(|now| {
+                *now != PathFingerprint::NotFound
+                    || *path_fingerprint == PathFingerprint::NotFound
+                    || input_full_path.as_path().try_exists().is_ok_and(|exists| !exists)
+            });
+            let Some(mut current_path_fingerprint) = current else {
+                let path = input_relative_path.clone();
+                return vec![Change::File { kind: InputChangeKind::ContentModified, path }];
+            };
             // The ignored entries may be missing or present, so the current
             // listing records and leaves out the same names, built-in ignored
             // paths, and the entries the input negative globs exclude.
@@ -280,15 +285,16 @@ impl PostRunFingerprint {
                 .into_iter()
                 .take(limit)
                 .map(|(kind, entry_name)| {
-                    let path = if let Some(name) = entry_name {
-                        // For folder changes, build `dir/entry` path
-                        input_relative_path
-                            .as_relative_path()
-                            .join(RelativePathBuf::new(name.as_str())?)
-                    } else {
-                        input_relative_path.clone()
-                    };
-                    Ok(Change::File { kind, path })
+                    let input_path = input_relative_path.clone();
+                    let (kind, path) =
+                        match entry_name.map(|name| RelativePathBuf::new(name.as_str())) {
+                            None => (kind, input_path),
+                            // For folder changes, build `dir/entry` path
+                            Some(Ok(name)) => (kind, input_path.join(name)),
+                            // No path can name the entry, so report the folder.
+                            Some(Err(_)) => (InputChangeKind::ContentModified, input_path),
+                        };
+                    Change::File { kind, path }
                 })
                 .collect()
         };
@@ -315,66 +321,52 @@ impl PostRunFingerprint {
     }
 
     /// Every tracked env var and tracked query match that differs from the
-    /// unfiltered env context used by runner-aware IPC, one result per change,
-    /// or per env or query that can't be compared, so one that can't doesn't
-    /// hide the others' changes. `unfiltered_envs` must be the same plan env
-    /// context that served the original `getEnv` request, not the filtered
-    /// env passed to the spawned process.
-    ///
-    /// A tracked env that's currently present but can't be represented as
-    /// UTF-8 is an error; treating that value as unset would make cache
-    /// validation unsound.
+    /// unfiltered env context used by runner-aware IPC. `unfiltered_envs` must
+    /// be the same plan env context that served the original `getEnv` request,
+    /// not the filtered env passed to the spawned process.
     pub fn env_changes(
         &self,
         unfiltered_envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
-    ) -> Vec<anyhow::Result<Change>> {
-        let mut checked = Vec::new();
+    ) -> Vec<Change> {
+        let mut mismatches = Vec::new();
         for (name, stored_value) in &self.tracked_envs {
             let current_value = unfiltered_envs
                 .get(EnvName::from_ref(OsStr::new(name.as_str())))
-                .map(|value| {
-                    let value_str = value.to_str().ok_or_else(|| {
-                        anyhow::anyhow!("tracked env value for {name} is not valid UTF-8")
-                    })?;
-                    Ok::<_, anyhow::Error>(EnvValueHash::new(value_str))
-                })
-                .transpose();
-            match current_value {
-                Ok(current_value) => checked.extend(
-                    EnvMismatch::compare(name, stored_value.as_ref(), current_value.as_ref())
-                        .map(Ok),
-                ),
-                Err(err) => checked.push(Err(err)),
-            }
+                .map(EnvValueHash::new);
+            mismatches.extend(EnvMismatch::compare(
+                name,
+                stored_value.as_ref(),
+                current_value.as_ref(),
+            ));
         }
 
         for (query, stored_matches) in &self.tracked_env_queries {
             match match_env_query(query, unfiltered_envs) {
-                Ok(current_matches) => checked.extend(
-                    env_query_mismatches(stored_matches, &current_matches).into_iter().map(Ok),
-                ),
-                Err(err) => checked.push(Err(err)),
+                Ok(current_matches) => {
+                    mismatches.extend(EnvMismatch::diff(stored_matches, &current_matches));
+                }
+                // The run's query was a valid glob, so the entry is corrupt.
+                Err(pattern) => mismatches.push(EnvMismatch::Changed { name: pattern.clone() }),
             }
         }
 
-        checked
+        mismatches
             .into_iter()
-            .map(|mismatch| {
-                mismatch.map(|mismatch| Change::Env { mismatch, source: EnvSource::Tracked })
-            })
+            .map(|mismatch| Change::Env { mismatch, source: EnvSource::Tracked })
             .collect()
     }
 }
 
 /// Build the current match-set for `query` by enumerating the given env
-/// snapshot and keeping matching UTF-8 names.
-fn match_env_query(
-    query: &TrackedEnvQuery,
+/// snapshot and keeping matching UTF-8 names. Fails with the query's pattern if
+/// it isn't a valid glob.
+fn match_env_query<'a>(
+    query: &'a TrackedEnvQuery,
     envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
-) -> anyhow::Result<EnvQueryMatches> {
+) -> Result<BTreeMap<Str, EnvValueHash>, &'a Str> {
     Ok(match query {
         TrackedEnvQuery::Glob(pattern) => {
-            let glob = vt_glob::env::EnvGlob::new(pattern.as_str())?;
+            let glob = vt_glob::env::EnvGlob::new(pattern.as_str()).map_err(|_| pattern)?;
             collect_matching_envs(envs, |name| glob.is_match(name))
         }
         TrackedEnvQuery::Prefix(prefix) => {
@@ -386,52 +378,13 @@ fn match_env_query(
 fn collect_matching_envs(
     envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
     is_match: impl Fn(&str) -> bool,
-) -> EnvQueryMatches {
-    let mut matches = EnvQueryMatches::default();
-    for (name, value) in envs {
-        let Some(name_str) = name.inner().to_str() else {
-            continue;
-        };
-        if !is_match(name_str) {
-            continue;
-        }
-        if let Some(value_str) = value.to_str() {
-            matches.values.insert(Str::from(name_str), EnvValueHash::new(value_str));
-        } else {
-            matches.non_utf8_values.insert(Str::from(name_str));
-        }
-    }
-    matches
-}
-
-/// The envs a tracked query matches now.
-#[derive(Default)]
-struct EnvQueryMatches {
-    /// The matched envs with UTF-8 values.
-    values: BTreeMap<Str, EnvValueHash>,
-    /// The matched envs whose values aren't UTF-8. The JS client errors when
-    /// it queries such a value, so each one is a change, which keeps a stale
-    /// cache entry from being replayed.
-    non_utf8_values: BTreeSet<Str>,
-}
-
-/// Every difference between the stored match-set of a tracked env query and
-/// the current one, in env-name order, after the envs whose values aren't
-/// UTF-8.
-fn env_query_mismatches(
-    stored: &BTreeMap<Str, EnvValueHash>,
-    current: &EnvQueryMatches,
-) -> Vec<EnvMismatch> {
-    let mut mismatches: Vec<EnvMismatch> = current
-        .non_utf8_values
-        .iter()
-        .map(|name| EnvMismatch::Changed { name: name.clone() })
-        .collect();
-    mismatches.extend(
-        EnvMismatch::diff(stored, &current.values)
-            .filter(|mismatch| !current.non_utf8_values.contains(mismatch.name())),
-    );
-    mismatches
+) -> BTreeMap<Str, EnvValueHash> {
+    envs.iter()
+        .filter_map(|(name, value)| {
+            let name = name.inner().to_str().filter(|name| is_match(name))?;
+            Some((Str::from(name), EnvValueHash::new(value)))
+        })
+        .collect()
 }
 
 /// Determine the kinds of change between two differing path fingerprints.
@@ -566,13 +519,6 @@ mod tests {
 
     use super::*;
 
-    /// The tracked envs' changes, or the first env that can't be compared.
-    fn env_changes(
-        fingerprint: &PostRunFingerprint,
-        unfiltered_envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
-    ) -> anyhow::Result<Vec<Change>> {
-        fingerprint.env_changes(unfiltered_envs).into_iter().collect()
-    }
     #[cfg(unix)]
     fn non_utf8_os_string() -> OsString {
         use std::os::unix::ffi::OsStringExt;
@@ -610,45 +556,60 @@ mod tests {
         );
     }
 
+    /// A tool can handle the client's error for a value that isn't UTF-8, so
+    /// such a run is stored, and hits only while the value is the same.
     #[test]
-    fn validate_errors_on_current_non_utf8_tracked_env_value() {
-        let mut tracked_envs = BTreeMap::new();
-        tracked_envs.insert(Str::from("PROBE_ENV"), None);
-        let fingerprint = PostRunFingerprint { tracked_envs, ..PostRunFingerprint::default() };
-
-        let mut unfiltered_envs = FxHashMap::default();
-        unfiltered_envs.insert(
-            EnvName::new(Arc::<OsStr>::from(OsStr::new("PROBE_ENV"))),
-            Arc::<OsStr>::from(non_utf8_os_string()),
-        );
-
-        let err = env_changes(&fingerprint, &unfiltered_envs)
-            .expect_err("non-UTF-8 tracked env values must error");
-
-        assert!(err.to_string().contains("tracked env value for PROBE_ENV is not valid UTF-8"));
+    fn non_utf8_tracked_env_values_are_compared() {
+        let envs = |value: OsString| {
+            let name = EnvName::new(Arc::<OsStr>::from(OsStr::new("PROBE_ENV")));
+            FxHashMap::from_iter([(name, Arc::<OsStr>::from(value))])
+        };
+        let value = non_utf8_os_string();
+        let hash = EnvValueHash::new(&value);
+        let name = Str::from("PROBE_ENV");
+        let by_name = PostRunFingerprint {
+            tracked_envs: BTreeMap::from([(name.clone(), Some(hash))]),
+            ..PostRunFingerprint::default()
+        };
+        let by_query = PostRunFingerprint {
+            tracked_env_queries: BTreeMap::from([(
+                TrackedEnvQuery::Glob(Str::from("PROBE_*")),
+                BTreeMap::from([(name.clone(), hash)]),
+            )]),
+            ..PostRunFingerprint::default()
+        };
+        // What the value looks like as lossy text.
+        let lossy = OsString::from(value.to_string_lossy().into_owned());
+        for fingerprint in [by_name, by_query] {
+            assert_eq!(fingerprint.env_changes(&envs(value.clone())), []);
+            assert_eq!(
+                fingerprint.env_changes(&envs(lossy.clone())),
+                [Change::Env {
+                    mismatch: EnvMismatch::Changed { name: name.clone() },
+                    source: EnvSource::Tracked,
+                }]
+            );
+        }
     }
 
+    /// Only a corrupt entry has a query that isn't a valid glob.
     #[test]
-    fn validate_reports_current_non_utf8_tracked_env_glob_value_as_changed() {
-        let mut tracked_env_queries = BTreeMap::new();
-        tracked_env_queries.insert(TrackedEnvQuery::Glob(Str::from("PROBE_*")), BTreeMap::new());
-        let fingerprint =
-            PostRunFingerprint { tracked_env_queries, ..PostRunFingerprint::default() };
-
-        let mut unfiltered_envs = FxHashMap::default();
-        unfiltered_envs.insert(
-            EnvName::new(Arc::<OsStr>::from(OsStr::new("PROBE_BAD"))),
-            Arc::<OsStr>::from(non_utf8_os_string()),
+    fn invalid_tracked_env_query_is_a_change() {
+        let pattern = Str::from("PROBE_[");
+        let fingerprint = PostRunFingerprint {
+            tracked_env_queries: BTreeMap::from([(
+                TrackedEnvQuery::Glob(pattern.clone()),
+                BTreeMap::new(),
+            )]),
+            ..PostRunFingerprint::default()
+        };
+        assert_eq!(
+            fingerprint.env_changes(&FxHashMap::default()),
+            [Change::Env {
+                mismatch: EnvMismatch::Changed { name: pattern },
+                source: EnvSource::Tracked,
+            }]
         );
-
-        let changes = env_changes(&fingerprint, &unfiltered_envs).expect("validation succeeds");
-
-        match changes.as_slice() {
-            [
-                Change::Env { mismatch: EnvMismatch::Changed { name }, source: EnvSource::Tracked },
-            ] => assert_eq!(name.as_str(), "PROBE_BAD"),
-            other => panic!("expected changed tracked env query mismatch, got {other:?}"),
-        }
     }
 
     #[test]
@@ -670,7 +631,7 @@ mod tests {
             Arc::<OsStr>::from(OsStr::new("wildcard if interpreted as glob")),
         );
 
-        let changes = env_changes(&fingerprint, &unfiltered_envs).expect("validation succeeds");
+        let changes = fingerprint.env_changes(&unfiltered_envs);
 
         assert!(changes.is_empty(), "{changes:?}");
     }
@@ -688,7 +649,7 @@ mod tests {
             Arc::<OsStr>::from(OsStr::new("value")),
         );
 
-        let changes = env_changes(&fingerprint, &unfiltered_envs).expect("validation succeeds");
+        let changes = fingerprint.env_changes(&unfiltered_envs);
 
         assert!(changes.is_empty(), "{changes:?}");
     }
@@ -705,7 +666,7 @@ mod tests {
             Arc::<OsStr>::from(OsStr::new("value")),
         );
 
-        let changes = env_changes(&fingerprint, &unfiltered_envs).expect("validation succeeds");
+        let changes = fingerprint.env_changes(&unfiltered_envs);
 
         assert_eq!(changes.is_empty(), cfg!(windows));
     }
@@ -725,7 +686,7 @@ mod tests {
             Arc::<OsStr>::from(OsStr::new("value")),
         );
 
-        let changes = env_changes(&fingerprint, &unfiltered_envs).expect("validation succeeds");
+        let changes = fingerprint.env_changes(&unfiltered_envs);
 
         assert_eq!(changes.is_empty(), cfg!(windows));
     }
@@ -766,7 +727,6 @@ mod tests {
                     FileCheck::First,
                 )
                 .pop()
-                .map(Result::unwrap)
         };
 
         std::fs::remove_file(full_path.as_path()).unwrap();
@@ -781,6 +741,43 @@ mod tests {
             validate(&written),
             Some(Change::File { kind: InputChangeKind::ContentModified, .. })
         ));
+    }
+
+    /// A written input may be missing, but one that is there and can't be
+    /// opened isn't missing: what it holds is unknown.
+    #[test]
+    fn written_input_that_cannot_be_opened_is_changed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let path = RelativePathBuf::new("state.txt").unwrap();
+        let full_path = workspace_root.join(&path);
+        // Root can open any file, so on Unix this is a pipe, which the reader
+        // refuses to open. On Windows, another handle denies sharing the file.
+        #[cfg(unix)]
+        nix::unistd::mkfifo(full_path.as_path(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        #[cfg(windows)]
+        let _unshared = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let mut options = std::fs::File::options();
+            options.write(true).create_new(true).share_mode(0).open(full_path.as_path()).unwrap()
+        };
+        let input = InferredInput {
+            fingerprint: PathFingerprint::FileContentHash(1),
+            may_be_missing: true,
+        };
+        let fingerprint = PostRunFingerprint {
+            inferred_inputs: HashMap::from([(path.clone(), input)]),
+            ..PostRunFingerprint::default()
+        };
+
+        let changes = fingerprint.input_changes(
+            &FingerprintReader::default(),
+            &workspace_root,
+            &PathGlobSet::default(),
+            None,
+            FileCheck::All,
+        );
+        assert_eq!(changes, [Change::File { kind: InputChangeKind::ContentModified, path }]);
     }
 
     #[test]
@@ -1026,7 +1023,6 @@ mod tests {
                     FileCheck::First,
                 )
                 .pop()
-                .map(Result::unwrap)
         };
         assert!(validate().is_none());
         std::fs::remove_dir_all(workspace_root.join("pkg/gen").as_path()).unwrap();
@@ -1093,7 +1089,6 @@ mod tests {
                     FileCheck::First,
                 )
                 .pop()
-                .map(Result::unwrap)
         };
         std::fs::create_dir(workspace_root.join("pkg/out").as_path()).unwrap();
         std::fs::create_dir(workspace_root.join("pkg/.cache").as_path()).unwrap();
@@ -1171,7 +1166,6 @@ mod tests {
                     FileCheck::First,
                 )
                 .pop()
-                .map(Result::unwrap)
         };
 
         // Removing existing ignored entries and adding new ones still hits.

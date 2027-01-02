@@ -11,7 +11,7 @@ use vt_str::Str;
 
 use super::{
     BaselineDetails, BaselineOutputs, BaselinePath, CacheEntryValue, CacheHit, CacheHitSource,
-    CacheMiss, Change, Checked, Comparison, EnvMismatch, EnvSource, ExecutionConfig, FileCheck,
+    CacheMiss, Change, Comparison, EnvMismatch, EnvSource, ExecutionConfig, FileCheck,
     InputChangeKind, list_outputs,
 };
 use crate::session::execute::{
@@ -40,57 +40,47 @@ pub(super) struct Validation {
 
 impl Validation {
     /// Check the entry `value`, run with `config`, in the cache `source`: a
-    /// hit if it's valid, or a miss with what changed. Fails if the entry
-    /// can't be validated (see [`Self::validate`]). It reads the entry's inputs
-    /// and archive, so lookups call it off the scheduler's thread.
+    /// hit if it's valid, whose archive the lookup still has to open, or a miss
+    /// with what changed. It reads the entry's inputs, so lookups call it off
+    /// the scheduler's thread.
     pub(super) fn check(
         &self,
         config: &ExecutionConfig,
         value: CacheEntryValue,
         source: CacheHitSource,
-    ) -> anyhow::Result<Result<CacheHit, CacheMiss>> {
-        let checked = self.validate(&value)?;
+    ) -> Result<CacheHit, CacheMiss> {
+        let changes = self.validate(&value);
         let baseline = self.describe(config, &value, source);
-        Ok(if checked.changes.is_empty() {
-            Ok(CacheHit { value, source, baseline })
-        } else {
-            Err(CacheMiss::Changed(Comparison::of_value(&value, checked).with_baseline(baseline)))
-        })
+        if changes.is_empty() {
+            return Ok(CacheHit { value, archive: None, source, baseline });
+        }
+        // Without `-v`, the file check stops at the first changed file.
+        let partial = self.file_check == FileCheck::First
+            && changes.iter().any(|change| matches!(change, Change::File { .. }));
+        let comparison = Comparison::new(changes, Some(value.duration), partial);
+        Err(CacheMiss::Changed(comparison.with_baseline(baseline)))
     }
 
     /// Compare the entry `value` with the current execution: explicit inputs,
     /// then inferred inputs, and tracked env values. Returns every env change
     /// and, with [`FileCheck::First`], the first changed file found, or
-    /// otherwise every changed file. Nothing when the entry is valid.
-    /// The changes are partial when the file check stopped early or couldn't
-    /// check some files.
-    ///
-    /// # Errors
-    ///
-    /// Propagates errors from post-run fingerprint validation. Once a file
-    /// changed, the entry misses whatever else changed, so an error checking
-    /// the other files or the envs only leaves their changes out.
-    fn validate(&self, value: &CacheEntryValue) -> anyhow::Result<Checked> {
+    /// otherwise every changed file. Nothing when the entry is valid. What
+    /// can't be read isn't what was recorded, so it's a change, not an error.
+    fn validate(&self, value: &CacheEntryValue) -> Vec<Change> {
         // Without `-v`, the first changed file is enough to know it's a miss.
         let limit = if self.file_check == FileCheck::First { 1 } else { usize::MAX };
         let mut changes = globbed_input_changes(&value.globbed_inputs, &self.globbed_inputs, limit);
-        let mut partial = false;
         if changes.is_empty() || self.file_check != FileCheck::First {
-            let input_changes = value.post_run_fingerprint.input_changes(
+            changes.extend(value.post_run_fingerprint.input_changes(
                 &self.reader,
                 &self.workspace_root,
                 &self.input_negative_globs,
                 self.cache_root.as_deref(),
                 self.file_check,
-            );
-            partial |= add_checked(&mut changes, input_changes, "inferred inputs")?;
+            ));
         }
-        let env_changes = value.post_run_fingerprint.env_changes(&self.unfiltered_envs);
-        partial |= add_checked(&mut changes, env_changes, "tracked envs")?;
-        // Without `-v`, the file check stops at the first changed file.
-        partial |= self.file_check == FileCheck::First
-            && changes.iter().any(|change| matches!(change, Change::File { .. }));
-        Ok(Checked { changes, partial })
+        changes.extend(value.post_run_fingerprint.env_changes(&self.unfiltered_envs));
+        changes
     }
 
     /// With [`FileCheck::AllAndBaseline`], what `vp run -vv` shows of the
@@ -170,32 +160,6 @@ pub(super) fn first_valid<T>(
         }
     }
     Err(newest_miss.unwrap_or(CacheMiss::NotFound))
-}
-
-/// Add to `changes` what a later check of `what` found, one result per change
-/// or per thing it couldn't check, or fail with its first error. Once a
-/// change is known, the entry misses whatever else changed, so an error then
-/// only leaves out what that check would have found, and the returned `true`
-/// says the list is partial.
-fn add_checked(
-    changes: &mut Vec<Change>,
-    mut checked: Vec<anyhow::Result<Change>>,
-    what: &str,
-) -> anyhow::Result<bool> {
-    // Changes first, so they're known before any error.
-    checked.sort_by_key(Result::is_err);
-    let mut partial = false;
-    for checked in checked {
-        match checked {
-            Ok(change) => changes.push(change),
-            Err(err) if !changes.is_empty() => {
-                tracing::debug!(?err, "failed to check the {what} of a changed entry");
-                partial = true;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(partial)
 }
 
 impl ExecutionConfig {
@@ -299,10 +263,12 @@ fn globbed_input_changes(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{ffi::OsString, time::Duration};
+    use vt_graph::config::ResolvedGlobConfig;
 
-    use super::*;
-    use crate::session::execute::fingerprint::PostRunFingerprint;
+    use super::{
+        super::{entries::tests::cache_value, remote::tests::execution_config},
+        *,
+    };
 
     /// A validation with no envs and `globbed_inputs` as the current inputs.
     pub fn validation(globbed_inputs: BTreeMap<RelativePathBuf, u64>) -> Validation {
@@ -326,115 +292,30 @@ pub(super) mod tests {
         assert_eq!(checks.len(), 1);
     }
 
-    #[cfg(unix)]
-    fn non_utf8_os_string() -> OsString {
-        use std::os::unix::ffi::OsStringExt;
-
-        OsString::from_vec(vec![0xFF])
-    }
-
-    #[cfg(windows)]
-    fn non_utf8_os_string() -> OsString {
-        use std::os::windows::ffi::OsStringExt;
-
-        OsString::from_wide(&[0xD800])
-    }
-
-    /// A tracked env that can't be compared fails the lookup only when the
-    /// entry would otherwise be valid. After a changed file, it's a miss.
-    #[test]
-    fn env_that_cannot_be_compared_fails_only_a_valid_entry() {
-        let path = RelativePathBuf::new("a.txt").unwrap();
-        let value = CacheEntryValue {
-            post_run_fingerprint: PostRunFingerprint {
-                tracked_envs: BTreeMap::from([(Str::from("PROBE_ENV"), None)]),
-                ..PostRunFingerprint::default()
-            },
-            std_outputs: Arc::new([]),
-            duration: Duration::ZERO,
-            globbed_inputs: BTreeMap::from([(path.clone(), 1)]),
-            output_archive: None,
-        };
-        let unfiltered_envs = FxHashMap::from_iter([(
-            EnvName::new(Arc::<OsStr>::from(OsStr::new("PROBE_ENV"))),
-            Arc::<OsStr>::from(non_utf8_os_string()),
-        )]);
-        let unfiltered_envs = Arc::new(unfiltered_envs);
-        let validate = |inputs| {
-            let unfiltered_envs = Arc::clone(&unfiltered_envs);
-            Validation { unfiltered_envs, ..validation(inputs) }.validate(&value)
-        };
-
-        assert!(validate(BTreeMap::from([(path.clone(), 1)])).is_err());
-        let checked = validate(BTreeMap::from([(path.clone(), 2)])).unwrap();
-        assert_eq!(
-            checked.changes,
-            [Change::File { kind: InputChangeKind::ContentModified, path }]
-        );
-        assert!(checked.partial);
-    }
-
-    /// A tracked env that can't be compared after another one changed keeps
-    /// that change: it's a miss, not a failed lookup.
-    #[test]
-    fn env_that_cannot_be_compared_keeps_another_envs_change() {
-        let value = CacheEntryValue {
-            post_run_fingerprint: PostRunFingerprint {
-                tracked_envs: BTreeMap::from([
-                    (Str::from("CHANGED_ENV"), None),
-                    (Str::from("PROBE_ENV"), None),
-                ]),
-                ..PostRunFingerprint::default()
-            },
-            std_outputs: Arc::new([]),
-            duration: Duration::ZERO,
-            globbed_inputs: BTreeMap::new(),
-            output_archive: None,
-        };
-        let env = |name: &str, value: OsString| {
-            (EnvName::new(Arc::<OsStr>::from(OsStr::new(name))), Arc::<OsStr>::from(value))
-        };
-        let unfiltered_envs = FxHashMap::from_iter([
-            env("CHANGED_ENV", OsString::from("set")),
-            env("PROBE_ENV", non_utf8_os_string()),
-        ]);
-        let validation = Validation {
-            unfiltered_envs: Arc::new(unfiltered_envs),
-            ..validation(BTreeMap::new())
-        };
-        let changes = validation.validate(&value).unwrap();
-        assert_eq!(
-            changes.changes,
-            [Change::Env {
-                mismatch: EnvMismatch::Added { name: Str::from("CHANGED_ENV") },
-                source: EnvSource::Tracked,
-            }]
-        );
-        assert!(changes.partial);
-    }
-
     /// Without `-v`, the file check stops at the first changed explicit
     /// input; with it, every one is listed in path order.
     #[test]
     fn every_changed_explicit_input_is_listed_when_checking_all() {
         let rel = |path| RelativePathBuf::new(path).unwrap();
-        let value = CacheEntryValue {
-            post_run_fingerprint: PostRunFingerprint::default(),
-            std_outputs: Arc::new([]),
-            duration: Duration::ZERO,
-            globbed_inputs: BTreeMap::from([(rel("a.txt"), 1), (rel("b.txt"), 1)]),
-            output_archive: None,
-        };
+        let config = execution_config(ResolvedGlobConfig::default_auto());
         let current = BTreeMap::from([(rel("a.txt"), 2), (rel("c.txt"), 1)]);
-        let validate = |file_check| {
-            Validation { file_check, ..validation(current.clone()) }.validate(&value).unwrap()
+        let check = |file_check| {
+            let value = CacheEntryValue {
+                globbed_inputs: BTreeMap::from([(rel("a.txt"), 1), (rel("b.txt"), 1)]),
+                ..cache_value()
+            };
+            let validation = Validation { file_check, ..validation(current.clone()) };
+            match validation.check(&config, value, CacheHitSource::Remote) {
+                Err(CacheMiss::Changed(comparison)) => comparison,
+                checked => panic!("expected changes, got {checked:?}"),
+            }
         };
         let file = |kind, path| Change::File { kind, path: rel(path) };
 
-        let first = validate(FileCheck::First);
+        let first = check(FileCheck::First);
         assert_eq!(first.changes, [file(InputChangeKind::ContentModified, "a.txt")]);
-        assert!(first.partial);
-        let all = validate(FileCheck::All);
+        assert!(first.changes_partial);
+        let all = check(FileCheck::All);
         assert_eq!(
             all.changes,
             [
@@ -443,16 +324,18 @@ pub(super) mod tests {
                 file(InputChangeKind::Added, "c.txt"),
             ]
         );
-        assert!(!all.partial);
+        assert!(!all.changes_partial);
     }
 
-    /// With `-v`, a listed folder that gains a valid entry and one whose name
-    /// isn't a valid path keeps the valid one: it's a miss, not a failed
-    /// lookup. Only Unix allows a `\` in a file name, so only Unix can test it.
+    /// A listed folder that gains an entry whose name isn't a valid path is
+    /// itself reported as changed. Only Unix allows a `\` in a file name, so
+    /// only Unix can test it.
     #[cfg(unix)]
     #[test]
-    fn folder_entry_that_cannot_be_named_keeps_the_others() {
-        use crate::session::execute::fingerprint::{DirListing, InferredInput, PathFingerprint};
+    fn folder_entry_that_cannot_be_named_is_a_change_of_the_folder() {
+        use crate::session::execute::fingerprint::{
+            DirListing, InferredInput, PathFingerprint, PostRunFingerprint,
+        };
 
         let tmp = tempfile::TempDir::new().unwrap();
         let workspace_root = vt_path::AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
@@ -475,10 +358,7 @@ pub(super) mod tests {
                 )]),
                 ..PostRunFingerprint::default()
             },
-            std_outputs: Arc::new([]),
-            duration: Duration::ZERO,
-            globbed_inputs: BTreeMap::new(),
-            output_archive: None,
+            ..cache_value()
         };
         let validation = Validation {
             workspace_root: Arc::from(workspace_root),
@@ -486,11 +366,14 @@ pub(super) mod tests {
             ..validation(BTreeMap::new())
         };
 
-        let checked = validation.validate(&value).unwrap();
+        let mut changes = validation.validate(&value);
+        changes.sort_by(|a, b| a.order_key().cmp(&b.order_key()));
         assert_eq!(
-            checked.changes,
-            [Change::File { kind: InputChangeKind::Added, path: rel("dir/a.txt") }]
+            changes,
+            [
+                Change::File { kind: InputChangeKind::ContentModified, path: rel("dir") },
+                Change::File { kind: InputChangeKind::Added, path: rel("dir/a.txt") },
+            ]
         );
-        assert!(checked.partial);
     }
 }

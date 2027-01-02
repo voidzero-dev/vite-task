@@ -80,20 +80,19 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
     std::fs::metadata(path.as_path()).ok().map(|metadata| metadata.len())
 }
 
-/// Extract a tar.zst archive, restoring files, folders and symbolic links
-/// relative to workspace root.
+/// Extract the tar.zst archive that `reader` reads, restoring files, folders
+/// and symbolic links relative to workspace root.
 ///
 /// Parent directories are created automatically. Existing files are overwritten.
 ///
 /// # Errors
 ///
-/// Returns an error if opening the archive or extracting entries fails.
+/// Returns an error if reading the archive or extracting entries fails.
 pub fn extract_output_archive(
     workspace_root: &AbsolutePath,
-    archive_path: &AbsolutePath,
+    reader: impl Read,
 ) -> anyhow::Result<()> {
-    let file = File::open(archive_path.as_path())?;
-    let decoder = zstd::Decoder::new(file)?;
+    let decoder = zstd::Decoder::new(reader)?;
     let mut archive = tar::Archive::new(decoder);
 
     #[cfg(not(windows))]
@@ -254,7 +253,7 @@ mod tests {
         create_output_archive(&dir, &files, &[], &archive_path).unwrap();
 
         fs::remove_dir_all(dir.join("dist")).unwrap();
-        extract_output_archive(&dir, &archive_path).unwrap();
+        extract_output_archive(&dir, File::open(&archive_path).unwrap()).unwrap();
         for (name, target, _) in links {
             let restored = fs::read_link(dir.join("dist").join(name)).unwrap();
             assert_eq!(
@@ -285,7 +284,7 @@ mod tests {
 
         let restored = dir.join("restored");
         fs::create_dir_all(&restored).unwrap();
-        assert!(extract_output_archive(&restored, &archive_path).is_err());
+        assert!(extract_output_archive(&restored, File::open(&archive_path).unwrap()).is_err());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "must remain unchanged");
     }
 
@@ -302,7 +301,7 @@ mod tests {
 
         let target = AbsolutePathBuf::new(tmp.path().join("target")).unwrap();
         std::fs::create_dir_all(target.as_path()).unwrap();
-        extract_output_archive(&target, &archive_path).unwrap();
+        extract_output_archive(&target, File::open(&archive_path).unwrap()).unwrap();
         assert!(target.join("out/empty").as_path().is_dir());
         assert_eq!(std::fs::read_to_string(target.join("out/a.txt").as_path()).unwrap(), "a");
     }

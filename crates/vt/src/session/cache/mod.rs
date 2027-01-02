@@ -10,6 +10,7 @@ mod validation;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
+    fs::File,
     future, mem,
     panic::{self, AssertUnwindSafe},
     sync::{Arc, OnceLock},
@@ -70,6 +71,17 @@ where
     T: SchemaReadOwned<TaskCacheConfig, Dst = T>,
 {
     wincode::config::deserialize_exact(bytes, TASK_CACHE_CONFIG)
+}
+
+/// Decode a value from the local database. One that doesn't decode counts as
+/// not there.
+fn decode_stored<T>(bytes: &[u8]) -> Option<T>
+where
+    T: SchemaReadOwned<TaskCacheConfig, Dst = T>,
+{
+    deserialize_cache(bytes)
+        .inspect_err(|err| tracing::debug!(?err, "skipped a local cache entry that doesn't decode"))
+        .ok()
 }
 
 /// How an execution is configured: the command it spawns, and its input and
@@ -193,6 +205,11 @@ pub enum BaselinePath {
 #[derive(Debug)]
 pub struct CacheHit {
     value: CacheEntryValue,
+    /// The entry's output archive, opened by the lookup, so that the hit can
+    /// be restored even if another `vp run` deletes the archive meanwhile.
+    /// `None` without outputs, and for a remote hit in a dry run, which
+    /// doesn't download them.
+    archive: Option<File>,
     pub source: CacheHitSource,
     /// With `vp run -vv`, what the entry depends on and its outputs.
     pub baseline: Option<Arc<BaselineDetails>>,
@@ -250,8 +267,7 @@ pub struct Comparison {
     /// cached run is compared, not the run itself.
     pub baseline_duration: Option<Duration>,
     /// Other files may have changed too: the file check stopped at the first
-    /// changed file or couldn't check some of them, or, after a command,
-    /// config or env change, didn't run.
+    /// changed file, or, after a command, config or env change, didn't run.
     pub changes_partial: bool,
     /// With `vp run -vv`, what the cached run depends on and its outputs.
     /// `None` after a command, config or env change, when only the previous
@@ -272,12 +288,6 @@ impl Comparison {
         Self { changes, baseline_duration, changes_partial, baseline: None }
     }
 
-    /// The miss for a cached run, `value`, that differs from the execution
-    /// as `checked` found.
-    fn of_value(value: &CacheEntryValue, checked: Checked) -> Self {
-        Self::new(checked.changes, Some(value.duration), checked.partial)
-    }
-
     /// The miss for a task whose previous cached run was configured as
     /// `old_config`: only the configs are compared, so the files and tracked
     /// envs aren't checked.
@@ -289,15 +299,6 @@ impl Comparison {
     fn with_baseline(self, baseline: Option<Arc<BaselineDetails>>) -> Self {
         Self { baseline, ..self }
     }
-}
-
-/// What comparing a cached run with the execution found.
-#[derive(Debug)]
-pub struct Checked {
-    /// Every difference found. Empty when the cached run matches.
-    pub changes: Vec<Change>,
-    /// Some files weren't checked, as in [`Comparison::changes_partial`].
-    pub partial: bool,
 }
 
 /// One difference between the current execution and the cached run it's
@@ -711,7 +712,8 @@ impl ExecutionCache {
 
     /// Try to hit cache by looking up the cache entry key and validating inputs.
     /// Returns `Ok(Some(Ok(cache_hit)))` on cache hit, `Ok(Some(Err(cache_miss)))`
-    /// on miss.
+    /// on miss. An entry that doesn't decode, or whose output archive can't be
+    /// opened, counts as not there.
     ///
     /// After a local miss, the remote cache is queried if the task has one. A
     /// remote hit has its output archive downloaded into [`Self::dir`], is
@@ -819,8 +821,8 @@ impl ExecutionCache {
     }
 
     /// Look up the local entry under `execution_config` and validate it with
-    /// `validation`. Returns `None` if `cancel_token` is cancelled while the
-    /// entry is checked.
+    /// `validation`, and open its output archive. Returns `None` if
+    /// `cancel_token` is cancelled while the entry is checked.
     async fn try_hit_local(
         &self,
         cache_metadata: &CacheMetadata,
@@ -836,27 +838,39 @@ impl ExecutionCache {
             let (validation, config) = (validation.clone(), execution_config.clone());
             let Some(checked) = self
                 .run_off_thread(cancel_token, move || {
-                    let value = deserialize_cache(&value_blob)?;
-                    validation.check(&config, value, CacheHitSource::Local)
+                    let value = decode_stored(&value_blob).ok_or(CacheMiss::NotFound)?;
+                    let hit = validation.check(&config, value, CacheHitSource::Local)?;
+                    let archive = match &hit.value.output_archive {
+                        Some(name) => {
+                            let opened = File::open(validation.dir.join(name.as_str()));
+                            Some(opened.map_err(|err| {
+                                tracing::debug!(?err, "skipped a local entry without its archive");
+                                CacheMiss::NotFound
+                            })?)
+                        }
+                        None => None,
+                    };
+                    Ok(CacheHit { archive, ..hit })
                 })
                 .await
             else {
                 return Ok(None);
             };
-            let checked = checked?;
             // Associate the execution key to the cache entry key if not already,
             // so that next time we can find it and report what changed
             if checked.is_ok() && run_kind == RunKind::Real {
                 self.upsert_task_fingerprint(execution_cache_key, execution_config).await?;
             }
-            return Ok(Some(checked));
+            if !matches!(checked, Err(CacheMiss::NotFound)) {
+                return Ok(Some(checked));
+            }
         }
 
-        // No cache found with the current cache entry key,
+        // No usable entry with the current cache entry key,
         // check if execution key maps to a different cache entry key
-        if let Some(old_config) = self.get_cache_key_by_execution_key(execution_cache_key).await? {
-            // `get_cache_entry_blob` above returned None for the *current*
-            // cache key, so the associated key must differ.
+        if let Some(old_config) = self.get_cache_key_by_execution_key(execution_cache_key).await?
+            && old_config != *execution_config
+        {
             return Ok(Some(Err(CacheMiss::Changed(Comparison::of_config(
                 &old_config,
                 execution_config,
@@ -869,10 +883,8 @@ impl ExecutionCache {
     /// Fetch the entry from the remote cache that `remote_config` configures.
     /// An exact entry that passes validation is a hit once its output archive
     /// is downloaded, or right away in a dry run.
-    /// A fallback entry, a failed validation, or a failed read is a miss. An
-    /// error while validating counts as a failed read, so the remote entry
-    /// never fails the task. The fetched entries are checked off the
-    /// scheduler's thread.
+    /// A fallback entry, a failed validation, or a failed read is a miss. The
+    /// fetched entries are checked off the scheduler's thread.
     async fn try_hit_remote(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
@@ -921,18 +933,18 @@ impl ExecutionCache {
             return Ok(Ok(hit));
         }
 
-        let output_archive = match blob_id {
+        let (output_archive, archive) = match blob_id {
             Some(blob_id) => {
                 match self
                     .remote_clients
                     .download_archive(remote_config, &blob_id, self.dir(), cancel_token)
                     .await
                 {
-                    Ok(archive_name) => Some(archive_name),
+                    Ok((name, archive)) => (Some(name), Some(archive)),
                     Err(err) => return Ok(Err(err.into_miss())),
                 }
             }
-            None => None,
+            None => (None, None),
         };
         // Now that the archive is here, `-vv` lists its files, as for a local
         // hit. If the run is cancelled meanwhile, it isn't reported.
@@ -948,7 +960,7 @@ impl ExecutionCache {
             (baseline, _) => baseline,
         };
         let value = CacheEntryValue { output_archive, ..hit.value };
-        Ok(Ok(CacheHit { value, baseline, ..hit }))
+        Ok(Ok(CacheHit { value, archive, baseline, ..hit }))
     }
 
     /// Record an entry locally.
@@ -1092,17 +1104,16 @@ impl ExecutionCache {
         workspace_root: &AbsolutePath,
     ) -> anyhow::Result<()> {
         let start = Instant::now();
-        if let Some(archive_name) = &hit.value.output_archive {
-            let archive_path = self.dir().join(archive_name.as_str());
-            if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
+        if let (Some(archive), Some(name)) = (&hit.archive, &hit.value.output_archive) {
+            if let Err(err) = archive::extract_output_archive(workspace_root, archive) {
                 if hit.source == CacheHitSource::Remote {
                     // Best-effort: the file may already be missing.
-                    let _ = std::fs::remove_file(archive_path.as_path());
+                    let _ = std::fs::remove_file(self.dir().join(name.as_str()));
                 }
                 return Err(err.context("failed to extract the output archive"));
             }
             tracing::debug!(
-                bytes = archive::file_size(&archive_path),
+                bytes = archive.metadata().ok().map(|metadata| metadata.len()),
                 elapsed = ?start.elapsed(),
                 "extracted the output archive"
             );
@@ -1137,8 +1148,7 @@ impl ExecutionCache {
         let Some(value_blob) = self.get_value_blob(table, key).await? else {
             return Ok(None);
         };
-        let value: V = deserialize_cache(&value_blob)?;
-        Ok(Some(value))
+        Ok(decode_stored(&value_blob))
     }
 
     /// The encoded value stored under `key` in `table`.
@@ -1237,7 +1247,7 @@ mod tests {
     use tempfile::TempDir;
     use vt_path::AbsolutePathBuf;
 
-    use super::*;
+    use super::{remote::tests::execution_config, *};
 
     /// Results of off-thread work are taken in the order the work finished,
     /// even when the scheduler polls the later task first, as it does when
@@ -1285,6 +1295,69 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
         cache.local.conn().unwrap();
         assert!(dir.join("cache.db").as_path().exists());
+    }
+
+    /// A hit restores its outputs even if its entry and archive are deleted
+    /// after the lookup. Once the archive is gone, or the entry doesn't decode,
+    /// the entry counts as not there, also when a new one is stored.
+    #[tokio::test]
+    async fn only_usable_entries_are_hits() {
+        let tmp = TempDir::new().unwrap();
+        let root = Arc::<AbsolutePath>::from(AbsolutePath::new(tmp.path()).unwrap());
+        let cache = ExecutionCache::load_from_path(&root.join("cache")).unwrap();
+        let config = execution_config(ResolvedGlobConfig::default_auto());
+        let metadata = CacheMetadata {
+            spawn_fingerprint: config.spawn_fingerprint,
+            execution_cache_key: ExecutionCacheKey::ExecAPI(Arc::from([])),
+            input_config: config.input_config,
+            output_config: config.output_config,
+            remote_cache: None,
+            unfiltered_envs: Arc::default(),
+        };
+        let output = RelativePathBuf::new("output.txt").unwrap();
+        let store = async || {
+            std::fs::write(root.join(&output), "built").unwrap();
+            let run = FinishedRun {
+                post_run_fingerprint: PostRunFingerprint::default(),
+                std_outputs: Vec::new(),
+                duration: Duration::ZERO,
+                globbed_inputs: BTreeMap::new(),
+                output_files: vec![output.clone()],
+                output_folders: Vec::new(),
+            };
+            cache.update(&metadata, run, &root).await.unwrap();
+        };
+        let look_up = async |run_kind| {
+            let (inputs, token) = (Arc::default(), CancellationToken::new());
+            cache
+                .try_hit(&metadata, &inputs, &root, run_kind, FileCheck::First, &token)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let execute =
+            async |sql| cache.local.conn().unwrap().lock().await.execute(sql, ()).unwrap();
+
+        store().await;
+        let hit = look_up(RunKind::Real).await.unwrap();
+        let archive = hit.value.output_archive.as_ref().unwrap();
+        std::fs::remove_file(cache.dir().join(archive.as_str())).unwrap();
+        for run_kind in [RunKind::Dry, RunKind::Real] {
+            let miss = look_up(run_kind).await.unwrap_err();
+            assert!(matches!(miss, CacheMiss::NotFound), "{miss:?}");
+        }
+        execute("DELETE FROM cache_entries").await;
+        std::fs::remove_file(root.join(&output)).unwrap();
+        cache.restore(&metadata, &hit, &root).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(&output)).unwrap(), "built");
+
+        store().await;
+        execute("UPDATE cache_entries SET value = X'FF'").await;
+        execute("UPDATE task_fingerprints SET value = X'FF'").await;
+        let miss = look_up(RunKind::Real).await.unwrap_err();
+        assert!(matches!(miss, CacheMiss::NotFound), "{miss:?}");
+        store().await;
+        assert!(look_up(RunKind::Real).await.is_ok());
     }
 
     fn tracked_env_changed(name: &str) -> Change {

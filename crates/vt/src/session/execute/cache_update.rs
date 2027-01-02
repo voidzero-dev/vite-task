@@ -345,16 +345,7 @@ fn collect_tracked_envs(
         if fingerprinted.contains_key(name_str) {
             continue;
         }
-        let value = value
-            .as_ref()
-            .map(|value| {
-                let value_str = value.to_str().ok_or_else(|| {
-                    anyhow::anyhow!("tracked env value for {name_str} is not valid UTF-8")
-                })?;
-                Ok::<_, anyhow::Error>(EnvValueHash::new(value_str))
-            })
-            .transpose()?;
-        tracked_envs.insert(Str::from(name_str), value);
+        tracked_envs.insert(Str::from(name_str), value.as_ref().map(EnvValueHash::new));
     }
 
     Ok(tracked_envs)
@@ -372,10 +363,7 @@ fn collect_tracked_env_queries(reports: &Reports) -> anyhow::Result<TrackedEnvQu
                 .inner()
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("tracked env match name is not valid UTF-8"))?;
-            let value_str = value.to_str().ok_or_else(|| {
-                anyhow::anyhow!("tracked env match value for {name_str} is not valid UTF-8")
-            })?;
-            matches.insert(Str::from(name_str), EnvValueHash::new(value_str));
+            matches.insert(Str::from(name_str), EnvValueHash::new(value));
         }
         let query = match query {
             vt_server::EnvQuery::Glob(pattern) => {

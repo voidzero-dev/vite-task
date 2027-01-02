@@ -124,8 +124,6 @@ pub enum ReadError {
     CorruptArchive(#[source] io::Error),
     #[error("failed to write the downloaded archive")]
     WriteArchive(#[source] io::Error),
-    #[error("remote cache entry couldn't be validated")]
-    Validate(#[source] anyhow::Error),
     #[error("failed to encode the cache key")]
     Encode(#[from] WriteError),
     /// The run was cancelled, by Ctrl-C or fast-fail, before the read
@@ -150,8 +148,7 @@ impl RetryableError for ReadError {
             | Self::CorruptValue(_)
             | Self::CorruptKey(_)
             | Self::MismatchedBlob
-            | Self::CorruptArchive(_)
-            | Self::Validate(_) => RetryAction::Failed(RetryHint::Permanent),
+            | Self::CorruptArchive(_) => RetryAction::Failed(RetryHint::Permanent),
         }
     }
 
@@ -172,8 +169,8 @@ impl ReadError {
 
 /// Turn the result of a fetch into a hit, with the blob to download, or a
 /// miss. An exact match's entries are checked with `validation`, newest first,
-/// as [`first_valid`] does. An entry that doesn't decode, whose blob doesn't
-/// match its value, or that can't be validated is a read failure. A fallback's
+/// as [`first_valid`] does. An entry that doesn't decode, or whose blob doesn't
+/// match its value, is a read failure. A fallback's
 /// miss reason compares the config in its key with `execution_config`, and no
 /// match is a miss without an entry. A failed fetch is a read failure.
 pub(super) fn resolve(
@@ -215,9 +212,7 @@ fn check_entry(
     if value.output_archive.is_some() != blob_id.is_some() {
         return Err(ReadError::MismatchedBlob.into_miss());
     }
-    let hit = validation
-        .check(execution_config, value, CacheHitSource::Remote)
-        .map_err(|err| ReadError::Validate(err).into_miss())??;
+    let hit = validation.check(execution_config, value, CacheHitSource::Remote)?;
     Ok((hit, blob_id))
 }
 
@@ -421,14 +416,15 @@ impl RemoteClients {
     /// configures into `cache_dir`, checking that it decodes as an output
     /// archive as it arrives. It's downloaded to a `.tmp` file, which is
     /// renamed once the check passes and removed otherwise, such as when
-    /// `cancel_token` is cancelled. Returns the archive's file name.
+    /// `cancel_token` is cancelled. Returns the archive's file name, and the
+    /// archive opened for reading.
     pub(super) async fn download_archive(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
         blob_id: &str,
         cache_dir: &AbsolutePath,
         cancel_token: &CancellationToken,
-    ) -> Result<Str, ReadError> {
+    ) -> Result<(Str, File), ReadError> {
         let start = Instant::now();
         let endpoint = self.endpoint(remote_config).map_err(ReadError::Download)?;
         let archive_name = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
@@ -436,8 +432,10 @@ impl RemoteClients {
         let temp_path = cache_dir.join(vt_str::format!("{archive_name}.tmp").as_str());
         let result =
             endpoint.download_checked(blob_id, &temp_path, cancel_token).await.and_then(|()| {
+                let archive = File::open(temp_path.as_path()).map_err(ReadError::WriteArchive)?;
                 std::fs::rename(temp_path.as_path(), archive_path.as_path())
-                    .map_err(ReadError::WriteArchive)
+                    .map_err(ReadError::WriteArchive)?;
+                Ok(archive)
             });
         if result.is_err() {
             // Best-effort cleanup: the file may not have been created.
@@ -445,11 +443,11 @@ impl RemoteClients {
         }
         tracing::debug!(
             ok = result.is_ok(),
-            bytes = result.as_ref().ok().and_then(|&()| archive::file_size(&archive_path)),
+            bytes = result.as_ref().ok().and_then(|_| archive::file_size(&archive_path)),
             elapsed = ?start.elapsed(),
             "downloaded an output archive"
         );
-        result.map(|()| archive_name)
+        result.map(|archive| (archive_name, archive))
     }
 
     /// Prepare to upload an entry that was just recorded locally, along with
@@ -721,7 +719,7 @@ fn decode_key(bytes: &[u8]) -> Result<ExecutionConfig, ReadError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         collections::BTreeMap,
         io::Read as _,
@@ -739,11 +737,8 @@ mod tests {
     };
 
     use super::{retry::RetryPolicy, *};
-    use crate::session::{
-        cache::{
-            Change, InputChangeKind, entries::tests::cache_value, validation::tests::validation,
-        },
-        execute::fingerprint::TrackedEnvQuery,
+    use crate::session::cache::{
+        Change, InputChangeKind, entries::tests::cache_value, validation::tests::validation,
     };
 
     /// Zero-delay retry config with production attempt counts so tests
@@ -760,7 +755,7 @@ mod tests {
     /// A config whose spawn fingerprint runs `vtt build`. `SpawnFingerprint`'s
     /// fields are private to `vt_plan`, so it's decoded from types with the
     /// same encoding. Update them if `SpawnFingerprint` changes.
-    fn execution_config(input_config: ResolvedGlobConfig) -> ExecutionConfig {
+    pub fn execution_config(input_config: ResolvedGlobConfig) -> ExecutionConfig {
         #[derive(SchemaWrite)]
         enum ProgramFingerprintLayout {
             OutsideWorkspace { program_name: Str },
@@ -908,23 +903,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(read_failure(miss), "remote cache value is corrupt");
-    }
-
-    #[test]
-    fn exact_entry_that_cannot_be_validated_is_a_read_failure() {
-        // The stored env query isn't a valid glob, so validating it errors.
-        let mut value = cache_value();
-        value
-            .post_run_fingerprint
-            .tracked_env_queries
-            .insert(TrackedEnvQuery::Glob(Str::from("PROBE_[")), BTreeMap::new());
-        let miss = resolve(
-            Ok(Some(exact(&value))),
-            &execution_config(ResolvedGlobConfig::default_auto()),
-            &validation(BTreeMap::new()),
-        )
-        .unwrap_err();
-        assert_eq!(read_failure(miss), "remote cache entry couldn't be validated");
     }
 
     #[test]
@@ -1295,7 +1273,7 @@ mod tests {
             );
         });
 
-        let archive_name = RemoteClients::with_retry(FAST_RETRY)
+        let (archive_name, _) = RemoteClients::with_retry(FAST_RETRY)
             .download_archive(&remote_config, "1", &cache_dir, &CancellationToken::new())
             .await
             .unwrap();

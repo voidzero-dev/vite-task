@@ -707,9 +707,9 @@ async fn replay_cache_hit(
         let _ = writer.flush();
     }
 
-    // Failure here means the archive is missing or unreadable, or its files
-    // can't be written. The task fails because the cache promised the
-    // outputs would be restored.
+    // Failure here means the archive is corrupt, or its files can't be written.
+    // The task fails instead of running, since it would run over outputs that
+    // may be half restored.
     if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root).await {
         let error = match hit.source {
             CacheHitSource::Local => {

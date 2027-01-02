@@ -18,14 +18,15 @@ const SHA256_PREFIX: &str = "sha256:";
 /// been invoked directly.
 pub const MARKER_ENV_NAME: &str = "VP_RUN";
 
-/// SHA-256 digest of a fingerprinted environment variable value.
+/// SHA-256 digest of a fingerprinted environment variable value, which needn't
+/// be UTF-8.
 #[derive(SchemaWrite, SchemaRead, PartialEq, Eq, Clone, Copy)]
 pub struct EnvValueHash([u8; SHA256_DIGEST_LEN]);
 
 impl EnvValueHash {
     #[must_use]
-    pub fn new(value: &str) -> Self {
-        let digest = Sha256::digest(value.as_bytes());
+    pub fn new(value: impl AsRef<OsStr>) -> Self {
+        let digest = Sha256::digest(value.as_ref().as_encoded_bytes());
         let mut bytes = [0; SHA256_DIGEST_LEN];
         bytes.copy_from_slice(&digest);
         Self(bytes)
@@ -89,9 +90,6 @@ pub enum ResolveEnvError {
         #[from]
         glob_error: vt_glob::env::EnvGlobError,
     },
-
-    #[error("Env value is not valid unicode: {key} = {value:?}")]
-    EnvValueIsNotValidUnicode { key: Str, value: Arc<OsStr> },
 }
 impl EnvFingerprints {
     /// Resolves from all available envs and env config.
@@ -137,12 +135,6 @@ impl EnvFingerprints {
                 if !fingerprinted_env_patterns.is_match(name) {
                     continue;
                 }
-                let Some(value) = value.to_str() else {
-                    return Err(ResolveEnvError::EnvValueIsNotValidUnicode {
-                        key: name.into(),
-                        value: Arc::clone(value),
-                    });
-                };
                 fingerprinted_envs.insert(name.into(), EnvValueHash::new(value));
             }
         }
@@ -514,32 +506,27 @@ mod tests {
         assert!(!envs.contains_key(EnvName::from_ref(OsStr::new("ANOTHER_FILTERED"))));
     }
 
+    /// Values that aren't UTF-8 and would look the same as lossy text differ.
     #[test]
-    #[cfg(unix)]
-    fn test_error_env_value_not_valid_unicode() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let env_config = create_env_config(&["INVALID_UTF8"], &[]);
-
-        // Create invalid UTF-8 sequence
-        let invalid_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
-        let mut envs: FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>> = std::iter::once((
-            EnvName::new(Arc::from(OsStr::new("INVALID_UTF8"))),
-            Arc::from(invalid_utf8),
-        ))
-        .collect();
-
-        let result = EnvFingerprints::resolve(&mut envs, &env_config);
-
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            ResolveEnvError::EnvValueIsNotValidUnicode { key, .. } => {
-                assert_eq!(key.as_str(), "INVALID_UTF8");
-            }
-            other @ ResolveEnvError::GlobError { .. } => {
-                panic!("Expected EnvValueIsNotValidUnicode, got {other:?}")
-            }
-        }
+    fn values_that_are_not_utf8_are_fingerprinted() {
+        #[cfg(unix)]
+        let values = {
+            use std::os::unix::ffi::OsStringExt as _;
+            [0xFE, 0xFF].map(|byte| std::ffi::OsString::from_vec(vec![byte]))
+        };
+        #[cfg(windows)]
+        let values = {
+            use std::os::windows::ffi::OsStringExt as _;
+            [0xD800, 0xD801].map(|unit| std::ffi::OsString::from_wide(&[unit]))
+        };
+        let env_config = create_env_config(&["PROBE_ENV"], &[]);
+        let [first, second] = values.map(|value| {
+            let name = EnvName::new(Arc::from(OsStr::new("PROBE_ENV")));
+            let mut envs = FxHashMap::from_iter([(name, Arc::from(value))]);
+            EnvFingerprints::resolve(&mut envs, &env_config).unwrap()
+        });
+        assert!(first.fingerprinted_envs.contains_key("PROBE_ENV"));
+        assert_ne!(first, second);
     }
 
     #[test]
