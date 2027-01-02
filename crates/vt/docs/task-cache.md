@@ -7,40 +7,20 @@ Vite Task implements a caching system to avoid re-running tasks when their input
 The task cache system enables:
 
 - **Incremental builds**: Only run tasks when inputs have changed
-- **Shared caching**: Multiple tasks with identical commands can share cache entries
-- **Content-based hashing**: Cache keys based on actual content, not timestamps
+- **Cache history**: Each task keeps its last 8 results, so reverting an edit or switching back to a branch hits again
+- **Content-based hashing**: Inputs are compared by content, not timestamps
 - **Output replay**: Cached stdout/stderr are replayed exactly as originally produced
-- **Two-tier caching**: Cache entries shared across tasks, with task-run associations
 - **Configurable input**: Control which files are tracked for cache invalidation
 
-### Shared caching
+### Cache history
 
-For tasks defined as below:
+The results of a task are stored under its identity, not under its command or inputs. For a task whose command is `echo $foo && echo $bar`, with `foo` in its `env`:
 
-```jsonc
-// package.json
-{
-  "scripts": {
-    "build": "echo $foo",
-    "test": "echo $foo && echo $bar",
-  },
-}
-```
+1. The user runs it with `foo=1`: both commands miss, run, and are cached. Each command of the `&&` chain has its own results.
+2. The user runs it with `foo=2`: `echo $foo` compares its result with the current config, reports `env 'foo' changed`, runs, and stores a second result. `echo $bar` hits.
+3. The user runs it with `foo=1` again: `echo $foo` hits the result of step 1.
 
-the task cache system is able to hit the same cache for the `test` task and for the first subcommand in the `build` task:
-
-1. user runs `vp run build` -> no cache hit. run `echo $foo` and create cache
-2. user runs `vp run test`
-   1. `echo $foo` -> **hit cache created in step 1 and replay**
-   2. `echo $bar` -> no cache hit. run `echo $bar` and create cache
-3. user changes env `$foo`
-4. user runs `vp run test`
-   1. `echo $foo`
-      1. the cache system should be able to **locate the cache that was created in step 1 and hit in step 2.1**
-      2. compare the spawn fingerprint and report cache miss because `$foo` is changed.
-      3. re-run and replace the cache with a new one.
-   2. `echo $bar` -> hit cache created in step 2.2 and replay
-5. user runs `vp run build`: **hit the cache created in step 4.1.3 and replay**.
+Another task with the same command has its own results and hits none of these.
 
 ## Architecture
 
@@ -56,8 +36,8 @@ the task cache system is able to hit the same cache for the `test` task and for 
 │         ▼                                                                            │
 │  2. Cache Key Generation                                                             │
 │  ──────────────────────                                                              │
-│    • Spawn fingerprint (cwd, program, args, env)                                    │
-│    • Input configuration                                                             │
+│    • Task identity (package, task name, position in the command, extra args)         │
+│    • OS and CPU architecture                                                         │
 │         │                                                                            │
 │         ▼                                                                            │
 │  3. Cache Lookup (SQLite)                                                            │
@@ -83,18 +63,41 @@ the task cache system is able to hit the same cache for the `test` task and for 
 └──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Cache Key Components
+## Cache Entries
 
-### 1. Cache Entry Key
+### 1. Cache Key
 
-The cache entry key is an `ExecutionConfig`, which uniquely identifies a command execution context:
+The key of a task's entries is the SHA-256 of the OS, the CPU architecture and the task's identity, an `ExecutionCacheKey`:
 
 ```rust
-pub struct ExecutionConfig {
-    pub spawn_fingerprint: SpawnFingerprint,
-    pub input_config: ResolvedInputConfig,
+pub enum ExecutionCacheKey {
+    UserTask {
+        task_name: Str,
+        command_item_index: usize,
+        and_item_index: usize,
+        extra_args: Arc<[Str]>,
+        package_path: RelativePathBuf,
+    },
+    ExecAPI(Arc<[Str]>),
 }
 ```
+
+Everything else that a result depends on is in the entry, so a miss can say what changed:
+
+```rust
+struct CacheEntry {
+    config: ExecutionConfig,
+    value: CacheEntryValue,
+}
+
+pub struct ExecutionConfig {
+    pub spawn_fingerprint: SpawnFingerprint,
+    pub input_config: ResolvedGlobConfig,
+    pub output_config: ResolvedGlobConfig,
+}
+```
+
+An entry can only be a hit if its `config` equals the current one.
 
 ### 2. Spawn Fingerprint
 
@@ -134,34 +137,18 @@ The `fingerprinted_envs` field in `EnvFingerprints` is crucial for cache correct
 
 - Only includes env vars explicitly declared in the task's `env` array
 - Does NOT include untracked envs (PATH, CI, etc.)
-- These env var names and SHA-256 value hashes become part of the cache key
+- These env var names and SHA-256 value hashes are part of each entry's `config`
 
 When a task runs:
 
 1. All env vars (including untracked) are available to the process
-2. Only declared env vars affect the cache key
-3. If a declared env var changes value, cache will miss
+2. Only declared env vars affect whether the cache hits
+3. If a declared env var changes to a value without a cached run, cache will miss
 4. If an untracked env changes, cache will still hit
 
 The `untracked_env_config` field stores env names (not values) — if the set of untracked env names changes, the cache invalidates, but value changes don't.
 
-### 4. Execution Cache Key
-
-The execution cache key associates a task identity with its cache entry:
-
-```rust
-pub enum ExecutionCacheKey {
-    UserTask {
-        task_name: Str,
-        and_item_index: usize,
-        extra_args: Arc<[Str]>,
-        package_path: RelativePathBuf,
-    },
-    ExecAPI(Arc<[Str]>),
-}
-```
-
-### 5. Cache Entry Value
+### 4. Cache Entry Value
 
 The cached execution result:
 
@@ -171,10 +158,13 @@ struct CacheEntryValue {
     pub std_outputs: Arc<[StdOutput]>,
     pub duration: Duration,
     pub globbed_inputs: BTreeMap<RelativePathBuf, u64>,
+    pub outputs: Option<Vec<RelativePathBuf>>,
 }
 ```
 
-### 6. Input File Tracking
+`outputs` lists the files in the output archive, and is `None` if the run has no archive.
+
+### 5. Input File Tracking
 
 Vite Task uses `fspy` to monitor file system access during task execution:
 
@@ -224,7 +214,7 @@ Vite Task uses `fspy` to monitor file system access during task execution:
 └──────────────────────────────────────────────────────────────┘
 ```
 
-### 7. Inputs Configuration
+### 6. Inputs Configuration
 
 The `input` field under a task's `cache` controls which files are tracked for cache fingerprinting:
 
@@ -248,17 +238,19 @@ The `input` field under a task's `cache` controls which files are tracked for ca
 
 See [inputs.md](../../../docs/inputs.md) for full details.
 
-### 8. Fingerprint Validation
+### 7. Fingerprint Validation
 
-When a cache entry exists, the fingerprint is validated to detect changes. A miss lists every change it found, sorted by kind and then by name or path. The file check stops at the first changed file. Checking an entry can't fail: an automatically tracked input that can't be opened or read counts as changed, unless it couldn't be opened after the run either. A file that an `input` glob matches is hashed before any entry is checked, so the lookup still fails if it can't be read.
+A task's entries are checked newest first, each entry's config before the rest, and the first valid one is the hit. If none is valid, the newest entry with the current config says which file or env changed, or, if all have other configs, the newest entry says how the config changed. Checking an entry can't fail: an automatically tracked input that can't be opened or read counts as changed, unless it couldn't be opened after the run either. A file that an `input` glob matches is hashed before any entry is checked, so the lookup still fails if it can't be read.
 
-An entry is a hit only if it can be used. The last step of the lookup opens its output archive, and the hit is restored from that open file right away, so another `vp run` can delete the entry meanwhile. An entry that doesn't decode, or whose archive can't be opened, counts as not there: the lookup goes on with the remote cache, and otherwise the task runs and stores a new entry. If restoring the outputs fails partway, the task fails instead of running over them.
+An entry is a hit only if it can be used. The last step of the lookup opens its output archive, and the hit is restored from that open file right away, so another `vp run` can delete the entry meanwhile. If the archive can't be opened, or the lookup reaches an entry that doesn't decode, it's a miss: the lookup goes on with the remote cache, and otherwise the task runs and stores a new entry. Older entries aren't tried after one that doesn't decode, since replaying them could leave its output files behind. If restoring the outputs fails partway, the task fails instead of running over them.
+
+A miss lists every change it found, sorted by kind and then by name or path. The file check stops at the first changed file:
 
 ```rust
 pub enum Change {
-    Program,
-    Args,
-    Cwd,
+    Program { from: Str, to: Str },
+    Args { from: Arc<[Str]>, to: Arc<[Str]> },
+    Cwd { from: RelativePathBuf, to: RelativePathBuf },
     InputConfig,
     OutputConfig,
     UntrackedEnvAdded { name: Str },
@@ -273,6 +265,8 @@ pub enum InputChangeKind {
     Removed,
 }
 ```
+
+A hit unpacks the entry's output archive over the worktree and removes nothing. So in the local cache, a valid entry is a hit only if its `outputs` include those of every newer entry of the task with the same config. Otherwise, going back would leave files of the newer runs next to the restored ones, such as `dist/index-<hash>.js`. The task runs instead, without asking the remote cache, and stores another entry. If a newer run deleted an output that the entry's run left alone, the output stays missing. Files that another task wrote to the same folder can also stay behind, even if it runs the same command.
 
 ## Cache Storage
 
@@ -290,22 +284,21 @@ conn.pragma_update(None, "synchronous", "NORMAL")?; // Balance speed/safety
 ### Database Schema
 
 ```sql
--- Cache entries keyed by spawn fingerprint + input config
-CREATE TABLE cache_entries (
-    key BLOB PRIMARY KEY,    -- Serialized ExecutionConfig
-    value BLOB               -- Serialized CacheEntryValue
+CREATE TABLE records (
+    id INTEGER PRIMARY KEY,
+    key BLOB NOT NULL,            -- SHA-256 of the platform and the task identity
+    archive TEXT,                 -- File name of the output archive, if it has one
+    last_used_ms INTEGER NOT NULL, -- Orders the records of a key
+    value BLOB NOT NULL           -- Encoded CacheEntry; last, as it can be large
 );
-
--- Maps task identity to its cache entry key
-CREATE TABLE task_fingerprints (
-    key BLOB PRIMARY KEY,    -- Serialized ExecutionCacheKey
-    value BLOB               -- Serialized ExecutionConfig
-);
+CREATE INDEX records_by_key ON records (key, last_used_ms);
 ```
+
+A key keeps 8 records. Storing a record or hitting it sets its last-used time, always to more than that of the key's other records, and storing a ninth one deletes the least recently used record and its archive. The archives are in the same folder as the database.
 
 ### Serialization
 
-Cache entries are serialized using `bincode` for efficient storage.
+Cache entries are serialized with `wincode` and compressed with zstd.
 
 ## Cache Operations
 
@@ -316,28 +309,27 @@ Cache entries are serialized using `bincode` for efficient storage.
 │                      Cache Hit Process                       │
 ├──────────────────────────────────────────────────────────────┤
 │                                                              │
-│  1. Generate Cache Keys                                      │
-│  ──────────────────────                                      │
-│    ExecutionConfig {                                         │
-│        spawn_fingerprint: SpawnFingerprint { ... },          │
-│        input_config: ResolvedInputConfig { ... },            │
-│    }                                                         │
-│    ExecutionCacheKey::UserTask {                              │
+│  1. Generate Cache Key                                       │
+│  ─────────────────────                                       │
+│    SHA-256(OS, architecture, ExecutionCacheKey::UserTask {   │
 │        task_name: "build",                                   │
 │        package_path: "packages/app",                         │
 │        ...                                                   │
-│    }                                                         │
+│    })                                                        │
 │         │                                                    │
 │         ▼                                                    │
 │  2. Query Cache                                              │
 │  ──────────────                                              │
-│    SELECT value FROM cache_entries WHERE key = ?             │
+│    SELECT id, value, archive FROM records WHERE key = ?1     │
+│    ORDER BY last_used_ms DESC                                │
 │         │                                                    │
 │         ▼                                                    │
-│  3. Validate Post-Run Fingerprint                           │
+│  3. Validate Entries, Newest First                           │
 │  ─────────────────────────────────                           │
-│    • Check input file hashes                                │
-│    • Detect file content changes, additions, removals       │
+│    • Compare the config                                      │
+│    • Check input file hashes                                 │
+│    • Detect file content changes, additions, removals        │
+│    • Check that no newer run's outputs would be left behind  │
 │    • Open the output archive                                 │
 │         │                                                    │
 │         ▼                                                    │
@@ -370,19 +362,24 @@ Cache entries are serialized using `bincode` for efficient storage.
 │    • Record file system access patterns                     │
 │         │                                                    │
 │         ▼                                                    │
-│  3. Create CacheEntryValue                                   │
+│  3. Create CacheEntry                                        │
 │  ────────────────────────────                                │
-│    CacheEntryValue {                                         │
-│        post_run_fingerprint,                                 │
-│        std_outputs,                                          │
-│        duration,                                             │
-│        globbed_inputs,                                       │
+│    CacheEntry {                                              │
+│        config,                                               │
+│        value: CacheEntryValue {                              │
+│            post_run_fingerprint,                             │
+│            std_outputs,                                      │
+│            duration,                                         │
+│            globbed_inputs,                                   │
+│            outputs,                                          │
+│        },                                                    │
 │    }                                                         │
 │         │                                                    │
 │         ▼                                                    │
 │  4. Store in Database                                        │
 │  ────────────────────                                        │
-│    INSERT/UPDATE cache_entries + task_fingerprints            │
+│    INSERT INTO records                                       │
+│    DELETE the least recently used one of more than 8         │
 │                                                              │
 └──────────────────────────────────────────────────────────────┘
 ```
@@ -391,7 +388,7 @@ Cache entries are serialized using `bincode` for efficient storage.
 
 ### Automatic Invalidation
 
-Cache entries are automatically invalidated when:
+A cache entry doesn't match when:
 
 1. **Command changes**: Different command, arguments, or working directory
 2. **Package location changes**: Working directory (`cwd`) in spawn fingerprint changes
@@ -533,7 +530,7 @@ Vite Task Approach:
 
 ### Binary Serialization
 
-Using `bincode` for compact, fast serialization with direct storage without text conversion.
+Using `wincode` for compact, fast serialization with direct storage without text conversion.
 
 ## Best Practices
 
@@ -553,6 +550,8 @@ Ensure commands produce identical outputs for identical inputs:
 ```
 
 ### 2. Disable Cache for Side Effects
+
+A hit restores a task's output files and replays its output, and nothing else. A task that deploys, or writes outside the workspace, doesn't do so again when its inputs go back to an earlier state:
 
 ```json
 {
@@ -598,7 +597,12 @@ Each `&&` separated command is cached independently. If only terser config chang
 ```
 crates/vt/src/session/
 ├── cache/
-│   ├── mod.rs            # ExecutionCache, ExecutionConfig, CacheEntryValue, Change
+│   ├── mod.rs            # ExecutionCache, CacheEntry, ExecutionConfig, CacheEntryValue, Change
+│   ├── entries.rs        # Cache key, encoding entries
+│   ├── validation.rs     # Checking entries, miss reasons
+│   ├── local.rs          # The local database and lookup
+│   ├── archive.rs        # Creating and unpacking output archives
+│   ├── remote.rs         # The remote cache
 │   └── display.rs        # Cache status display formatting
 ├── execute/
 │   ├── mod.rs            # execute_spawn, SpawnOutcome

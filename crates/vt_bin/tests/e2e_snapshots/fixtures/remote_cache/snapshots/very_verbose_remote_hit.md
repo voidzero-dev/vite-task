@@ -1,6 +1,6 @@
 # very_verbose_remote_hit
 
-With `-vv`, a remote hit's outputs are listed once its archive is downloaded. A dry run doesn't download it, so it says they aren't, and a real run lists them. A remote hit without outputs has none to list either way.
+With `-vv`, a remote hit's outputs are listed, also in a dry run, which doesn't download the archive. A remote hit without outputs has none to list.
 
 ## `remote-cache-server start`
 
@@ -33,7 +33,7 @@ checked
 
 ## `remote-cache-server run vt run --dry-run -vv build`
 
-A dry run doesn't download the archive, so the outputs aren't listed.
+A dry run doesn't download the archive, but the entry lists the outputs.
 
 ```
 $ vtt write-file dist/output.txt built ◉ remote cache hit
@@ -50,18 +50,18 @@ Task Details:
   [1] remote-cache#build: $ vtt write-file dist/output.txt built
       → Remote cache hit
         Unchanged: 'src/a.txt'
-        Outputs:   (not downloaded)
+        Outputs:   'dist/output.txt'
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 [remote-cache] POST /fetch 200 exact [1]
 ```
 
 ## `remote-cache-server run vtt pipe-stdout -- vt run --dry-run --json -vv build`
 
-In the JSON, they're `notDownloaded`. Hashes depend on file contents, so they're redacted.
+The JSON lists them too. Hashes depend on file contents, so they're redacted.
 
 ```
 --- stdout ---
-{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"build":{"package":".","name":"build","steps":[{"program":"<vtt>","args":["write-file","dist/output.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>,"fingerprint":{"inputs":{"src/a.txt":{"type":"file","hash":"<hash>"}}},"outputs":"notDownloaded"}}}]}}}
+{"$schema":"<schema>","version":1,"workspaceRoot":"<workspace>","plan":{"build":{"package":".","name":"build","steps":[{"program":"<vtt>","args":["write-file","dist/output.txt","built"],"cache":{"status":"hit","baseline":{"durationMs":<ms>,"fingerprint":{"inputs":{"src/a.txt":{"type":"file","hash":"<hash>"}}},"outputs":["dist/output.txt"]}}}]}}}
 [remote-cache] POST /fetch 200 exact [1]
 ```
 

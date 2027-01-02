@@ -29,8 +29,11 @@ export const main = 'modified';
 ## `vt run folder-slash-input`
 
 ```
-$ vtt print-file src/main.ts ○ cache miss: 'src/main.ts' modified, executing
+$ vtt print-file src/main.ts ◉ cache hit, replaying
 export const main = 'initial';
+
+---
+vt run: cache hit.
 ```
 
 ## `vtt replace-file-content src/sub/nested.ts initial modified`

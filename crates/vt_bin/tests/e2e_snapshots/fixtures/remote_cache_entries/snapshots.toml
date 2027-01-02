@@ -83,13 +83,18 @@ steps = [
     "src/a.txt",
     "1",
   ],
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
   { argv = [
     "remote-cache-server",
     "run",
     "vt",
     "run",
     "build",
-  ], comment = "The local entry is for 3. Of the remote entries, only the oldest matches, so its blob is downloaded." },
+  ], comment = "Of the remote entries, only the oldest matches, so its blob is downloaded." },
   { argv = [
     "vtt",
     "print-file",
@@ -596,6 +601,11 @@ steps = [
     "src/a.txt",
     "1",
   ],
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
   { argv = [
     "remote-cache-server",
     "run",
@@ -603,6 +613,82 @@ steps = [
     "run",
     "build",
   ], comment = "The entry for 1 is still kept." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "newer_local_outputs_are_not_left_behind"
+comment = "A valid local entry whose outputs don't include those of a newer one isn't a hit. The remote cache could return the same result, so it isn't asked."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "bundle",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ] },
+  [
+    "vtt",
+    "fs",
+    "rename",
+    "src/a.txt",
+    "src/b.txt",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "bundle",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ] },
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/b.txt",
+    "src/a.txt",
+  ], comment = "go back to the first state" },
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "bundle",
+  ], comment = "The task runs without a fetch." },
+  [
+    "vtt",
+    "list-dir",
+    "dist",
+  ],
   [
     "remote-cache-server",
     "stop",

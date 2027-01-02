@@ -10,7 +10,7 @@ use std::{cell::RefCell, collections::BTreeMap, io::Write, rc::Rc, sync::Arc, ti
 
 use document::{
     Baseline, Cache, Change, Changed, CommandStep, Fingerprint, Hit, HowChanged, NestedStep,
-    Outputs, PathFingerprint, PlanTask, RunPlan, Setting, Step, Unlisted,
+    PathFingerprint, PlanTask, RunPlan, Setting, Step,
 };
 use fspy_artifact::{Artifact, artifact};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -26,10 +26,7 @@ use super::{
     LeafPath, PipeWriters, StdioConfig, StdioSuggestion,
 };
 use crate::session::{
-    cache::{
-        self, BaselineDetails, BaselineOutputs, BaselinePath, CacheMiss, Comparison,
-        InputChangeKind,
-    },
+    cache::{self, BaselineDetails, BaselinePath, CacheMiss, Comparison, InputChangeKind},
     event::{CacheDisabledReason, CacheStatus, LeafOutcome},
     json::{self, Version, path_key, task_id},
 };
@@ -421,7 +418,7 @@ fn changed(comparison: &Comparison) -> Cache {
 fn baseline(duration: Duration, details: Option<&BaselineDetails>) -> Baseline {
     let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
     let Some(details) = details else {
-        return Baseline { duration_ms, fingerprint: None, outputs: None };
+        return Baseline { duration_ms, fingerprint: None, outputs: Vec::new() };
     };
     let inputs = details
         .inputs
@@ -449,15 +446,7 @@ fn baseline(duration: Duration, details: Option<&BaselineDetails>) -> Baseline {
     Baseline {
         duration_ms,
         fingerprint: has_fingerprint.then_some(fingerprint),
-        outputs: match &details.outputs {
-            Some(BaselineOutputs::Listed(files)) if !files.is_empty() => {
-                Some(Outputs::Files(files.clone()))
-            }
-            Some(BaselineOutputs::NotDownloaded) => {
-                Some(Outputs::Unlisted(Unlisted::NotDownloaded))
-            }
-            Some(BaselineOutputs::Listed(_)) | None => None,
-        },
+        outputs: details.outputs.iter().map(relative_key).collect(),
     }
 }
 
@@ -663,30 +652,11 @@ mod tests {
     /// in its baseline: the document leaves out empty values.
     #[test]
     fn empty_fingerprint_and_outputs_are_left_out() {
-        let details = BaselineDetails {
-            envs: Vec::new(),
-            inputs: BTreeMap::new(),
-            outputs: Some(BaselineOutputs::Listed(Vec::new())),
-        };
+        let details =
+            BaselineDetails { envs: Vec::new(), inputs: BTreeMap::new(), outputs: Vec::new() };
         assert_eq!(
             serde_json::to_value(baseline(Duration::ZERO, Some(&details))).unwrap(),
             serde_json::json!({ "durationMs": 0 })
-        );
-    }
-
-    /// A remote cached run's outputs, whose archive a dry run doesn't
-    /// download, are named as such rather than left out, which would read as
-    /// none.
-    #[test]
-    fn outputs_not_downloaded_are_named() {
-        let details = BaselineDetails {
-            envs: Vec::new(),
-            inputs: BTreeMap::new(),
-            outputs: Some(BaselineOutputs::NotDownloaded),
-        };
-        assert_eq!(
-            serde_json::to_value(baseline(Duration::ZERO, Some(&details))).unwrap(),
-            serde_json::json!({ "durationMs": 0, "outputs": "notDownloaded" })
         );
     }
 
@@ -700,7 +670,7 @@ mod tests {
                 vt_path::RelativePathBuf::default(),
                 BaselinePath::Dir { entries: Some(Vec::new()), may_be_missing: true },
             )]),
-            outputs: None,
+            outputs: Vec::new(),
         };
         let json = serde_json::to_value(baseline(Duration::ZERO, Some(&details))).unwrap();
         assert_eq!(

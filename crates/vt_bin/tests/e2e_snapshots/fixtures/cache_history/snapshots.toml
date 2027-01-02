@@ -1,0 +1,450 @@
+[[e2e]]
+name = "reverted_input_hits"
+comment = """
+A task keeps the results of its last runs, so going back to an earlier state of its inputs replays that run.
+"""
+steps = [
+  [
+    "vt",
+    "run",
+    "copy",
+  ],
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "copy",
+  ], comment = "cache miss, input changed" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "2",
+    "1",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "copy",
+  ], comment = "cache hit from the first run" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "copy.txt",
+  ], comment = "the first run's output is restored" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "copy",
+  ], comment = "cache hit from the second run" },
+]
+
+[[e2e]]
+name = "reverted_inferred_input_hits"
+steps = [
+  [
+    "vt",
+    "run",
+    "print",
+  ],
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "print",
+  ], comment = "cache miss, input changed" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "2",
+    "1",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "print",
+  ], comment = "cache hit from the first run" },
+]
+
+[[e2e]]
+name = "dry_run_hit_is_not_a_use"
+comment = """
+A miss is explained against the run used last. A hit in a dry run is no use of it.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "copy",
+  ], comment = "x is 1 and y is 1" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "copy",
+  ], comment = "x is 2 and y is 1" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "2",
+    "1",
+  ], comment = "go back to the first state" },
+  { argv = [
+    "vt",
+    "run",
+    "--dry-run",
+    "copy",
+  ], comment = "cache hit from the first run" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "--dry-run",
+    "copy",
+  ], comment = "compared with the second run: x changed" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "2",
+    "1",
+  ], comment = "go back to the first state" },
+  { argv = [
+    "vt",
+    "run",
+    "copy",
+  ], comment = "cache hit from the first run" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "--dry-run",
+    "copy",
+  ], comment = "compared with the first run: y changed" },
+]
+
+[[e2e]]
+name = "newer_outputs_are_not_left_behind"
+comment = """
+The task empties `dist` and copies `src` to it. A hit only adds files, so a run can't be replayed if its outputs don't include those of the newer runs: here, `dist/z.txt` would stay.
+"""
+steps = [
+  [
+    "vt",
+    "run",
+    "bundle",
+  ],
+  [
+    "vtt",
+    "fs",
+    "rename",
+    "src/x.txt",
+    "src/z.txt",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "bundle",
+  ], comment = "writes dist/z.txt instead of dist/x.txt" },
+  { argv = [
+    "vtt",
+    "fs",
+    "rename",
+    "src/z.txt",
+    "src/x.txt",
+  ], comment = "go back to the first state" },
+  { argv = [
+    "vt",
+    "run",
+    "--dry-run",
+    "bundle",
+  ], comment = "cache miss, compared with the newest run" },
+  { argv = [
+    "vt",
+    "run",
+    "bundle",
+  ], comment = "the task runs again" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "dist",
+  ], comment = "dist/z.txt is gone" },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite/task-cache",
+    "--ext",
+    ".tar.zst",
+    "--recursive",
+  ], comment = "the first run's result is kept, so there are three" },
+  { argv = [
+    "vt",
+    "run",
+    "bundle",
+  ], comment = "cache hit" },
+]
+
+[[e2e]]
+name = "incremental_outputs_are_not_half_restored"
+comment = """
+The task writes only the outputs that are out of date, so only those are the outputs of a run.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes both files" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes only dist/x.txt" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes only dist/y.txt" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "2",
+    "1",
+  ], comment = "go back to the second state" },
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "the second run's outputs don't include dist/y.txt, so the task runs again" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "dist/x.txt",
+    "dist/y.txt",
+  ], comment = "dist/x.txt has 2 and dist/y.txt has 1" },
+]
+
+[[e2e]]
+name = "incremental_outputs_of_every_newer_run_count"
+comment = """
+The newest run wrote the same file as the run to go back to, but a run between them wrote another one.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes both files" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes only dist/x.txt" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes only dist/y.txt" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "2",
+    "3",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes only dist/x.txt" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "3",
+    "2",
+  ],
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "2",
+    "1",
+  ], comment = "go back to the second state" },
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "the second run's outputs don't include dist/y.txt, so the task runs again" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "dist/x.txt",
+    "dist/y.txt",
+  ], comment = "dist/x.txt has 2 and dist/y.txt has 1" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "2",
+    "1",
+  ], comment = "go back to the first state" },
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "cache hit: the first run's outputs include both files" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "dist/x.txt",
+    "dist/y.txt",
+  ], comment = "both files have 1" },
+]
+
+[[e2e]]
+name = "incremental_outputs_of_a_run_that_was_not_replayed_count"
+comment = """
+A run that can't be replayed still counts as a newer one for the runs before it.
+"""
+steps = [
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes both files" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes only dist/y.txt" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "1",
+    "2",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes only dist/x.txt" },
+  [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "2",
+    "3",
+  ],
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "writes only dist/y.txt" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/y.txt",
+    "3",
+    "2",
+  ], comment = "go back to the third state" },
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "the third run's outputs don't include dist/y.txt, so the task runs again, and writes only that" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/x.txt",
+    "2",
+    "1",
+  ], comment = "go back to the second state" },
+  { argv = [
+    "vt",
+    "run",
+    "incremental",
+  ], comment = "the second run's outputs don't include dist/x.txt, which the third run wrote, so the task runs again" },
+  { argv = [
+    "vtt",
+    "print-file",
+    "dist/x.txt",
+    "dist/y.txt",
+  ], comment = "dist/x.txt has 1 and dist/y.txt has 2" },
+]

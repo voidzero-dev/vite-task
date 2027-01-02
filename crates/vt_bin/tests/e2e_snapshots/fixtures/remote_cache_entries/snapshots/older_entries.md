@@ -55,9 +55,14 @@ $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 ```
 ```
 
+## `vt cache clean`
+
+```
+```
+
 ## `remote-cache-server run vt run build`
 
-The local entry is for 3. Of the remote entries, only the oldest matches, so its blob is downloaded.
+Of the remote entries, only the oldest matches, so its blob is downloaded.
 
 ```
 $ vtt cp src/a.txt output.txt ◉ remote cache hit, replaying

@@ -5,61 +5,67 @@ use std::{collections::BTreeMap, ffi::OsStr, sync::Arc};
 use rustc_hash::{FxHashMap, FxHashSet};
 use vt_casefold::EnvName;
 use vt_glob::path::PathGlobSet;
-use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
+use vt_path::{AbsolutePath, RelativePathBuf};
 use vt_plan::cache_metadata::SpawnFingerprint;
 use vt_str::Str;
 
 use super::{
-    BaselineDetails, BaselineOutputs, BaselinePath, CacheEntryValue, CacheHit, CacheHitSource,
-    CacheMiss, Change, Comparison, EnvMismatch, EnvSource, ExecutionConfig, FileCheck,
-    InputChangeKind, list_outputs,
+    BaselineDetails, BaselinePath, CacheEntry, CacheEntryValue, CacheMiss, Change, Comparison,
+    EnvMismatch, EnvSource, ExecutionConfig, FileCheck, InputChangeKind,
 };
 use crate::session::execute::{
     fingerprint::PathFingerprint, fingerprint_reader::FingerprintReader,
 };
 
-/// What a lookup validates entries against: the execution's current envs and
-/// explicit inputs, and the files under the workspace root. It owns all of
-/// them, so that entries can be checked off the scheduler's thread.
+/// What a lookup validates entries against: the execution's current config,
+/// envs and explicit inputs, and the files under the workspace root. It owns
+/// all of them, so that entries can be checked off the scheduler's thread.
 #[derive(Clone)]
 pub(super) struct Validation {
+    pub config: Arc<ExecutionConfig>,
     pub reader: Arc<FingerprintReader>,
     /// The execution's `CacheMetadata::unfiltered_envs`.
     pub unfiltered_envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
     pub globbed_inputs: Arc<BTreeMap<RelativePathBuf, u64>>,
-    /// Leave paths out of listings, as the input config says.
+    /// Leave paths out of listings, as `config`'s input config says.
     pub input_negative_globs: Arc<PathGlobSet<'static>>,
     pub workspace_root: Arc<AbsolutePath>,
     /// Workspace-relative task cache root, left out of directory listings.
     pub cache_root: Option<RelativePathBuf>,
-    /// How many changed files to look for.
+    /// How many changed files the miss lists.
     pub file_check: FileCheck,
-    /// The local cache's folder, which holds its output archives.
-    pub dir: AbsolutePathBuf,
+}
+
+/// Why an entry isn't a hit.
+#[derive(Debug)]
+pub(super) enum EntryMiss {
+    /// The entry has another config, so nothing else of it was checked.
+    OtherConfig(Comparison),
+    /// The entry has the current config, but something else changed, or it
+    /// can't be read.
+    Invalid(CacheMiss),
 }
 
 impl Validation {
-    /// Check the entry `value`, run with `config`, in the cache `source`: a
-    /// hit if it's valid, whose archive [`CacheHit::open_archive`] still has to
-    /// open, or a miss
-    /// with what changed. It reads the entry's inputs, so lookups call it off
-    /// the scheduler's thread.
-    pub(super) fn check(
-        &self,
-        config: &ExecutionConfig,
-        value: CacheEntryValue,
-        source: CacheHitSource,
-    ) -> Result<CacheHit, CacheMiss> {
-        let changes = self.validate(&value);
-        let baseline = self.describe(config, &value, source);
+    /// Check whether `entry` is valid: its config first, then the rest of what
+    /// it depends on, looking for as many changed files as `file_check` says.
+    /// It reads the entry's inputs, so lookups call it off the scheduler's
+    /// thread.
+    pub(super) fn check(&self, entry: &CacheEntry, file_check: FileCheck) -> Result<(), EntryMiss> {
+        let CacheEntry { config, value } = entry;
+        if *config != *self.config {
+            return Err(EntryMiss::OtherConfig(Comparison::of_config(config, &self.config)));
+        }
+        let changes = self.validate(value, file_check);
         if changes.is_empty() {
-            return Ok(CacheHit { value, archive: None, source, baseline });
+            return Ok(());
         }
         // Without `-v`, the file check stops at the first changed file.
-        let partial = self.file_check == FileCheck::First
+        let partial = file_check == FileCheck::First
             && changes.iter().any(|change| matches!(change, Change::File { .. }));
-        let comparison = Comparison::new(changes, Some(value.duration), partial);
-        Err(CacheMiss::Changed(comparison.with_baseline(baseline)))
+        let comparison = Comparison::new(changes, Some(value.duration), partial)
+            .with_baseline(Self::describe(entry, file_check));
+        Err(EntryMiss::Invalid(CacheMiss::Changed(comparison)))
     }
 
     /// Compare the entry `value` with the current execution: explicit inputs,
@@ -67,17 +73,17 @@ impl Validation {
     /// and, with [`FileCheck::First`], the first changed file found, or
     /// otherwise every changed file. Nothing when the entry is valid. What
     /// can't be read isn't what was recorded, so it's a change, not an error.
-    fn validate(&self, value: &CacheEntryValue) -> Vec<Change> {
+    fn validate(&self, value: &CacheEntryValue, file_check: FileCheck) -> Vec<Change> {
         // Without `-v`, the first changed file is enough to know it's a miss.
-        let limit = if self.file_check == FileCheck::First { 1 } else { usize::MAX };
+        let limit = if file_check == FileCheck::First { 1 } else { usize::MAX };
         let mut changes = globbed_input_changes(&value.globbed_inputs, &self.globbed_inputs, limit);
-        if changes.is_empty() || self.file_check != FileCheck::First {
+        if changes.is_empty() || file_check != FileCheck::First {
             changes.extend(value.post_run_fingerprint.input_changes(
                 &self.reader,
                 &self.workspace_root,
                 &self.input_negative_globs,
                 self.cache_root.as_deref(),
-                self.file_check,
+                file_check,
             ));
         }
         changes.extend(value.post_run_fingerprint.env_changes(&self.unfiltered_envs));
@@ -85,19 +91,15 @@ impl Validation {
     }
 
     /// With [`FileCheck::AllAndBaseline`], what `vp run -vv` shows of the
-    /// cached run `value`, run with `config`, in the cache `source`. A local
-    /// run's outputs are listed from its archive in [`Self::dir`]. A remote
-    /// run's archive isn't downloaded yet, so its outputs are
-    /// [`BaselineOutputs::NotDownloaded`] until a real run downloads it.
-    fn describe(
-        &self,
-        config: &ExecutionConfig,
-        value: &CacheEntryValue,
-        source: CacheHitSource,
+    /// cached run `entry`.
+    pub(super) fn describe(
+        entry: &CacheEntry,
+        file_check: FileCheck,
     ) -> Option<Arc<BaselineDetails>> {
-        if self.file_check != FileCheck::AllAndBaseline {
+        if file_check != FileCheck::AllAndBaseline {
             return None;
         }
+        let CacheEntry { config, value } = entry;
         let fingerprint = &value.post_run_fingerprint;
         // Env names compare by the platform's rules, so on Windows `FOO` in
         // `cache.env` and a tool's `getEnv('foo')` are one name.
@@ -137,33 +139,45 @@ impl Validation {
             };
             inputs.insert(path.clone(), recorded);
         }
-        let outputs = match (source, &value.output_archive) {
-            (_, None) => Some(BaselineOutputs::Listed(Vec::new())),
-            (CacheHitSource::Remote, Some(_)) => Some(BaselineOutputs::NotDownloaded),
-            (CacheHitSource::Local, Some(archive)) => {
-                list_outputs(&self.dir.join(archive.as_str()))
-            }
-        };
+        let outputs = value.outputs.clone().unwrap_or_default();
         Some(Arc::new(BaselineDetails { envs, inputs, outputs }))
     }
 }
 
-/// The first valid entry of `checks`, the results of checking a task's
-/// entries, newest first. The entries after it aren't checked. If none is
-/// valid, the miss is the newest entry's.
-pub(super) fn first_valid<T>(
-    checks: impl IntoIterator<Item = Result<T, CacheMiss>>,
-) -> Result<T, CacheMiss> {
-    let mut newest_miss = None;
-    for checked in checks {
-        match checked {
-            Ok(valid) => return Ok(valid),
-            Err(miss) => {
-                newest_miss.get_or_insert(miss);
+/// Why a lookup misses, picked from why each entry checked, newest first, isn't
+/// a hit. It's the newest entry's with the current config, which says which
+/// file or env changed. If all have other configs, the newest one says how the
+/// config changed.
+#[derive(Default)]
+pub(super) struct MissReason {
+    invalid: Option<CacheMiss>,
+    other_config: Option<Comparison>,
+}
+
+impl MissReason {
+    /// How far to check the next entry. Once the reason is known, its changes
+    /// aren't reported, so the first one is enough.
+    pub(super) const fn file_check(&self, validation: &Validation) -> FileCheck {
+        if self.invalid.is_some() { FileCheck::First } else { validation.file_check }
+    }
+
+    /// Add why the next entry isn't a hit.
+    pub(super) fn add(&mut self, miss: EntryMiss) {
+        match miss {
+            EntryMiss::Invalid(miss) => {
+                self.invalid.get_or_insert(miss);
+            }
+            EntryMiss::OtherConfig(comparison) => {
+                self.other_config.get_or_insert(comparison);
             }
         }
     }
-    Err(newest_miss.unwrap_or(CacheMiss::NotFound))
+
+    pub(super) fn into_miss(self) -> CacheMiss {
+        self.invalid
+            .or_else(|| self.other_config.map(CacheMiss::Changed))
+            .unwrap_or(CacheMiss::NotFound)
+    }
 }
 
 impl ExecutionConfig {
@@ -274,26 +288,49 @@ pub(super) mod tests {
         *,
     };
 
-    /// A validation with no envs and `globbed_inputs` as the current inputs.
+    /// A validation with no envs, the default config and `globbed_inputs` as the
+    /// current inputs.
     pub fn validation(globbed_inputs: BTreeMap<RelativePathBuf, u64>) -> Validation {
-        let dir = vt_path::current_dir().unwrap();
         Validation {
+            config: Arc::new(execution_config(ResolvedGlobConfig::default_auto())),
             reader: Arc::default(),
             unfiltered_envs: Arc::default(),
             globbed_inputs: Arc::new(globbed_inputs),
             input_negative_globs: Arc::default(),
-            workspace_root: Arc::from(dir.clone()),
+            workspace_root: Arc::from(vt_path::current_dir().unwrap()),
             cache_root: None,
             file_check: FileCheck::First,
-            dir,
         }
     }
 
     #[test]
-    fn entries_after_the_first_valid_one_are_not_checked() {
-        let mut checks = [Err(CacheMiss::NotFound), Ok(2), Ok(1)].into_iter();
-        assert_eq!(first_valid(checks.by_ref()).unwrap(), 2);
-        assert_eq!(checks.len(), 1);
+    fn newest_entry_with_the_current_config_explains_the_miss() {
+        let changed = |change| Comparison::new(vec![change], None, false);
+        let other_config = |change| EntryMiss::OtherConfig(changed(change));
+        let invalid = |change| EntryMiss::Invalid(CacheMiss::Changed(changed(change)));
+        let file = |path| Change::File {
+            kind: InputChangeKind::ContentModified,
+            path: RelativePathBuf::new(path).unwrap(),
+        };
+        let miss = |entries: Vec<_>| {
+            let mut reason = MissReason::default();
+            for entry in entries {
+                reason.add(entry);
+            }
+            reason.into_miss()
+        };
+        let reason = |entries| match miss(entries) {
+            CacheMiss::Changed(comparison) => comparison.changes,
+            miss => panic!("expected a changed entry, got {miss:?}"),
+        };
+
+        let configs =
+            || vec![other_config(Change::InputConfig), other_config(Change::OutputConfig)];
+        assert_eq!(reason(configs()), [Change::InputConfig]);
+        let mut checks = configs();
+        checks.extend([invalid(file("new.txt")), invalid(file("old.txt"))]);
+        assert_eq!(reason(checks), [file("new.txt")]);
+        assert!(matches!(miss(Vec::new()), CacheMiss::NotFound));
     }
 
     /// Without `-v`, the file check stops at the first changed explicit
@@ -301,16 +338,16 @@ pub(super) mod tests {
     #[test]
     fn every_changed_explicit_input_is_listed_when_checking_all() {
         let rel = |path| RelativePathBuf::new(path).unwrap();
-        let config = execution_config(ResolvedGlobConfig::default_auto());
         let current = BTreeMap::from([(rel("a.txt"), 2), (rel("c.txt"), 1)]);
         let check = |file_check| {
             let value = CacheEntryValue {
                 globbed_inputs: BTreeMap::from([(rel("a.txt"), 1), (rel("b.txt"), 1)]),
                 ..cache_value()
             };
-            let validation = Validation { file_check, ..validation(current.clone()) };
-            match validation.check(&config, value, CacheHitSource::Remote) {
-                Err(CacheMiss::Changed(comparison)) => comparison,
+            let validation = validation(current.clone());
+            let entry = CacheEntry { config: ExecutionConfig::clone(&validation.config), value };
+            match validation.check(&entry, file_check) {
+                Err(EntryMiss::Invalid(CacheMiss::Changed(comparison))) => comparison,
                 checked => panic!("expected changes, got {checked:?}"),
             }
         };
@@ -370,7 +407,7 @@ pub(super) mod tests {
             ..validation(BTreeMap::new())
         };
 
-        let mut changes = validation.validate(&value);
+        let mut changes = validation.validate(&value, FileCheck::All);
         changes.sort_by(|a, b| a.order_key().cmp(&b.order_key()));
         assert_eq!(
             changes,

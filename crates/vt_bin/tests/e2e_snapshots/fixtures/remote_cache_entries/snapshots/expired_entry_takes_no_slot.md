@@ -56,6 +56,11 @@ $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 ```
 ```
 
+## `vt cache clean`
+
+```
+```
+
 ## `remote-cache-server run vt run build`
 
 The entry for 1 is still kept.

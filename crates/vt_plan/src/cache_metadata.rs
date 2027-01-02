@@ -11,7 +11,8 @@ use wincode::{SchemaRead, SchemaWrite};
 pub use crate::envs::EnvValueHash;
 use crate::{envs::EnvFingerprints, remote_cache::ResolvedRemoteCacheConfig};
 
-/// Key to identify an execution across sessions.
+/// Key to identify an execution across sessions. The local cache stores an
+/// execution's results under it.
 #[derive(Debug, SchemaWrite, SchemaRead, Serialize)]
 pub enum ExecutionCacheKey {
     /// This execution is from a script of a user-defined task.
@@ -77,12 +78,12 @@ pub struct CacheMetadata {
 /// The `envs_without_untracked` field is crucial for cache correctness:
 /// - Only includes env vars explicitly declared in the task's `env` array
 /// - Does NOT include untracked envs (PATH, CI, etc.)
-/// - These env vars become part of the cache key
+/// - These env vars are part of the config that each cache entry records
 ///
 /// When a task runs:
 /// 1. All envs (including untracked) are available to the process
-/// 2. Only declared envs affect the cache key
-/// 3. If a declared env changes value, cache will miss
+/// 2. Only declared envs affect whether the cache hits
+/// 3. If a declared env changes to a value without a cached run, cache will miss
 /// 4. If an untracked env changes, cache will still hit
 ///
 /// For built-in tasks (lint, build, etc):

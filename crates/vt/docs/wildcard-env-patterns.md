@@ -106,7 +106,7 @@ The implementation must ensure:
 
 1. Environment variables are sorted alphabetically before inclusion in fingerprint
 2. The same wildcard pattern always produces the same set of variables (for the same environment)
-3. Cache keys remain stable across runs
+3. Fingerprints remain stable across runs
 4. **Fingerprint values are hashed, never stored in plaintext**
 
 **Security-First Fingerprint Implementation:**
@@ -144,7 +144,7 @@ pub struct CommandFingerprint {
 
 - Fingerprinted environment values are ALWAYS hashed before storage
 - Use cryptographic hash (SHA-256) for one-way transformation
-- Persist fixed-size digests in the cache key; use a `sha256:` prefix only in human-readable output
+- Persist fixed-size digests in cache entries; use a `sha256:` prefix only in human-readable output
 - Cache entries never contain plaintext secrets
 - Fingerprint comparison still works (same value = same hash)
 
@@ -326,7 +326,7 @@ fn display_env_value(name: &str, value: &str) -> String {
 2. **Cache Poisoning**:
    - Malicious environment variables matching wildcards could affect cache
    - Mitigation: Validate environment variable names and values
-   - Use hashed values in cache keys to prevent manipulation
+   - Use hashed values in fingerprints to prevent manipulation
 
 3. **Audit Logging**:
    - Log when sensitive patterns are detected (without values)
