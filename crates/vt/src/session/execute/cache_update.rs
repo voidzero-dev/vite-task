@@ -429,12 +429,53 @@ fn collect_outputs(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{ffi::OsStr, sync::Arc};
 
-    use rustc_hash::FxHashSet;
+    use rustc_hash::{FxHashMap, FxHashSet};
+    use vt_casefold::EnvName;
+    use vt_graph::config::ResolvedGlobConfig;
     use vt_path::{AbsolutePath, RelativePathBuf};
+    use vt_plan::cache_metadata::{EnvValueHash, ExecutionCacheKey};
+    use vt_server::{EnvQuery, EnvQueryRecord, Reports};
+    use vt_str::Str;
 
-    use super::normalize_ignored_paths;
+    use super::{
+        super::fingerprint::{TrackedEnvQuery, tests::non_utf8_os_string},
+        CacheMetadata, collect_tracked_reports, normalize_ignored_paths,
+    };
+    use crate::session::cache::remote::tests::execution_config;
+
+    /// A tool can handle the client's error for such a value, so the run is
+    /// stored with the value's hash.
+    #[test]
+    fn env_values_that_are_not_utf8_are_recorded() {
+        let config = execution_config(ResolvedGlobConfig::default_auto());
+        let metadata = CacheMetadata {
+            spawn_fingerprint: config.spawn_fingerprint,
+            execution_cache_key: ExecutionCacheKey::ExecAPI(Arc::from([])),
+            input_config: config.input_config,
+            output_config: config.output_config,
+            remote_cache: None,
+            unfiltered_envs: Arc::default(),
+        };
+        let name = EnvName::new(Arc::<OsStr>::from(OsStr::new("PROBE_ENV")));
+        let value = Arc::<OsStr>::from(non_utf8_os_string());
+        let matches = FxHashMap::from_iter([(name.clone(), Arc::clone(&value))]);
+        let reports = Reports {
+            tracked_get_env: FxHashMap::from_iter([(name, Some(Arc::clone(&value)))]),
+            tracked_get_envs: FxHashMap::from_iter([(
+                EnvQuery::Prefix(Arc::from("PROBE_")),
+                EnvQueryRecord { matches },
+            )]),
+            ..Reports::default()
+        };
+
+        let (envs, queries) = collect_tracked_reports(Some(&reports), &metadata).unwrap();
+        let hash = EnvValueHash::new(&value);
+        assert_eq!(envs[&Str::from("PROBE_ENV")], Some(hash));
+        let query = TrackedEnvQuery::Prefix(Str::from("PROBE_"));
+        assert_eq!(queries[&query][&Str::from("PROBE_ENV")], hash);
+    }
 
     #[test]
     fn normalize_ignored_paths_cleans_relative_components() {

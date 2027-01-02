@@ -79,6 +79,9 @@ pub struct InferredInput {
 pub enum PathFingerprint {
     /// Path was not found when fingerprinting
     NotFound,
+    /// Something is there that can't be opened, such as a pipe, a socket, or a
+    /// file or folder whose access is denied
+    Unopenable,
     /// File content hash using `xxHash3_64`
     FileContentHash(u64),
     /// Directory with optional entry listing.
@@ -243,19 +246,15 @@ impl PostRunFingerprint {
             let path_read = PathRead {
                 read_dir_entries: matches!(path_fingerprint, PathFingerprint::Folder(Some(_))),
             };
-            // The reader says `NotFound` for anything it can't open. It's only
-            // missing if nothing is there. An input that was already
-            // `NotFound` after the run may have been there too, so that's no
-            // change.
-            let current = reader.fingerprint_path(&input_full_path, path_read).ok().filter(|now| {
-                *now != PathFingerprint::NotFound
-                    || *path_fingerprint == PathFingerprint::NotFound
-                    || input_full_path.as_path().try_exists().is_ok_and(|exists| !exists)
-            });
-            let Some(mut current_path_fingerprint) = current else {
-                let path = input_relative_path.clone();
-                return vec![Change::File { kind: InputChangeKind::ContentModified, path }];
-            };
+            let mut current_path_fingerprint =
+                match reader.fingerprint_path(&input_full_path, path_read) {
+                    Ok(fingerprint) => fingerprint,
+                    Err(err) => {
+                        tracing::debug!(?err, "failed to read an inferred input");
+                        let path = input_relative_path.clone();
+                        return vec![Change::File { kind: InputChangeKind::ContentModified, path }];
+                    }
+                };
             // The ignored entries may be missing or present, so the current
             // listing records and leaves out the same names, built-in ignored
             // paths, and the entries the input negative globs exclude.
@@ -400,7 +399,9 @@ fn determine_change_kinds<'a>(
     match (stored, current) {
         (PathFingerprint::NotFound, _) => vec![(InputChangeKind::Added, None)],
         (_, PathFingerprint::NotFound) => vec![(InputChangeKind::Removed, None)],
-        (PathFingerprint::FileContentHash(_), PathFingerprint::FileContentHash(_)) => {
+        (PathFingerprint::FileContentHash(_), PathFingerprint::FileContentHash(_))
+        | (PathFingerprint::Unopenable, _)
+        | (_, PathFingerprint::Unopenable) => {
             vec![(InputChangeKind::ContentModified, None)]
         }
         (PathFingerprint::Folder(old), PathFingerprint::Folder(new)) => {
@@ -511,23 +512,23 @@ fn leave_out_excluded_entries(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::ffi::{OsStr, OsString};
 
     use rustc_hash::FxHashSet;
     use vt_path::AbsolutePathBuf;
 
-    use super::*;
+    use super::{super::fingerprint_reader::tests::create_unopenable, *};
 
     #[cfg(unix)]
-    fn non_utf8_os_string() -> OsString {
+    pub fn non_utf8_os_string() -> OsString {
         use std::os::unix::ffi::OsStringExt;
 
         OsString::from_vec(vec![0xFF])
     }
 
     #[cfg(windows)]
-    fn non_utf8_os_string() -> OsString {
+    pub fn non_utf8_os_string() -> OsString {
         use std::os::windows::ffi::OsStringExt;
 
         OsString::from_wide(&[0xD800])
@@ -743,41 +744,35 @@ mod tests {
         ));
     }
 
-    /// A written input may be missing, but one that is there and can't be
-    /// opened isn't missing: what it holds is unknown.
+    /// An input that can't be opened matches only one that couldn't be opened
+    /// after the run, and isn't missing.
     #[test]
-    fn written_input_that_cannot_be_opened_is_changed() {
+    fn unopenable_input_is_neither_missing_nor_readable() {
         let tmp = tempfile::TempDir::new().unwrap();
         let workspace_root = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
-        let path = RelativePathBuf::new("state.txt").unwrap();
-        let full_path = workspace_root.join(&path);
-        // Root can open any file, so on Unix this is a pipe, which the reader
-        // refuses to open. On Windows, another handle denies sharing the file.
-        #[cfg(unix)]
-        nix::unistd::mkfifo(full_path.as_path(), nix::sys::stat::Mode::S_IRWXU).unwrap();
-        #[cfg(windows)]
-        let _unshared = {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            let mut options = std::fs::File::options();
-            options.write(true).create_new(true).share_mode(0).open(full_path.as_path()).unwrap()
+        let path = RelativePathBuf::new("state").unwrap();
+        create_unopenable(&workspace_root.join(&path));
+        let changes = |fingerprint| {
+            let input = InferredInput { fingerprint, may_be_missing: true };
+            PostRunFingerprint {
+                inferred_inputs: HashMap::from([(path.clone(), input)]),
+                ..PostRunFingerprint::default()
+            }
+            .input_changes(
+                &FingerprintReader::default(),
+                &workspace_root,
+                &PathGlobSet::default(),
+                None,
+                FileCheck::All,
+            )
         };
-        let input = InferredInput {
-            fingerprint: PathFingerprint::FileContentHash(1),
-            may_be_missing: true,
-        };
-        let fingerprint = PostRunFingerprint {
-            inferred_inputs: HashMap::from([(path.clone(), input)]),
-            ..PostRunFingerprint::default()
-        };
-
-        let changes = fingerprint.input_changes(
-            &FingerprintReader::default(),
-            &workspace_root,
-            &PathGlobSet::default(),
-            None,
-            FileCheck::All,
+        let expected = |kind| [Change::File { kind, path: path.clone() }];
+        assert_eq!(changes(PathFingerprint::Unopenable), []);
+        assert_eq!(
+            changes(PathFingerprint::FileContentHash(1)),
+            expected(InputChangeKind::ContentModified)
         );
-        assert_eq!(changes, [Change::File { kind: InputChangeKind::ContentModified, path }]);
+        assert_eq!(changes(PathFingerprint::NotFound), expected(InputChangeKind::Added));
     }
 
     #[test]

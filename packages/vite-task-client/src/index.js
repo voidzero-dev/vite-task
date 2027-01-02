@@ -94,7 +94,8 @@ export function disableCache() {
  * dependency, so a change to its value invalidates this run's cache entry.
  *
  * Has no effect on `process.env`; the caller decides what to do with the
- * returned value. Returns `undefined` when not running inside a runner.
+ * returned value. Returns `undefined` when not running inside a runner. Throws
+ * if the value isn't valid UTF-8.
  *
  * @param {string} name
  * @param {{ tracked?: boolean }} [options]
@@ -122,6 +123,7 @@ export function getEnv(name, options) {
  *
  * Has no effect on `process.env`; the caller decides what to do with the
  * returned values. Returns an empty object when not running inside a runner.
+ * Throws if a matching env's value isn't valid UTF-8.
  *
  * @param {GetEnvsQuery} query
  * @param {GetEnvOptions} [options]

@@ -692,7 +692,7 @@ async fn lookup_cache<'a>(
 /// output files.
 async fn replay_cache_hit(
     stdio_config: &mut StdioConfig,
-    hit: CacheHit,
+    mut hit: CacheHit,
     cache: &ExecutionCache,
     cache_metadata: &CacheMetadata,
     workspace_root: &Arc<AbsolutePath>,
@@ -710,7 +710,7 @@ async fn replay_cache_hit(
     // Failure here means the archive is corrupt, or its files can't be written.
     // The task fails instead of running, since it would run over outputs that
     // may be half restored.
-    if let Err(err) = cache.restore(cache_metadata, &hit, workspace_root).await {
+    if let Err(err) = cache.restore(cache_metadata, &mut hit, workspace_root).await {
         let error = match hit.source {
             CacheHitSource::Local => {
                 ExecutionError::LocalCacheRestore { program_name: program_name.into(), source: err }

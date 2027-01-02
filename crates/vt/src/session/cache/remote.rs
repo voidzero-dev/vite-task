@@ -416,15 +416,14 @@ impl RemoteClients {
     /// configures into `cache_dir`, checking that it decodes as an output
     /// archive as it arrives. It's downloaded to a `.tmp` file, which is
     /// renamed once the check passes and removed otherwise, such as when
-    /// `cancel_token` is cancelled. Returns the archive's file name, and the
-    /// archive opened for reading.
+    /// `cancel_token` is cancelled. Returns the archive's file name.
     pub(super) async fn download_archive(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
         blob_id: &str,
         cache_dir: &AbsolutePath,
         cancel_token: &CancellationToken,
-    ) -> Result<(Str, File), ReadError> {
+    ) -> Result<Str, ReadError> {
         let start = Instant::now();
         let endpoint = self.endpoint(remote_config).map_err(ReadError::Download)?;
         let archive_name = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
@@ -432,10 +431,8 @@ impl RemoteClients {
         let temp_path = cache_dir.join(vt_str::format!("{archive_name}.tmp").as_str());
         let result =
             endpoint.download_checked(blob_id, &temp_path, cancel_token).await.and_then(|()| {
-                let archive = File::open(temp_path.as_path()).map_err(ReadError::WriteArchive)?;
                 std::fs::rename(temp_path.as_path(), archive_path.as_path())
-                    .map_err(ReadError::WriteArchive)?;
-                Ok(archive)
+                    .map_err(ReadError::WriteArchive)
             });
         if result.is_err() {
             // Best-effort cleanup: the file may not have been created.
@@ -443,11 +440,11 @@ impl RemoteClients {
         }
         tracing::debug!(
             ok = result.is_ok(),
-            bytes = result.as_ref().ok().and_then(|_| archive::file_size(&archive_path)),
+            bytes = result.as_ref().ok().and_then(|&()| archive::file_size(&archive_path)),
             elapsed = ?start.elapsed(),
             "downloaded an output archive"
         );
-        result.map(|archive| (archive_name, archive))
+        result.map(|()| archive_name)
     }
 
     /// Prepare to upload an entry that was just recorded locally, along with
@@ -719,7 +716,7 @@ fn decode_key(bytes: &[u8]) -> Result<ExecutionConfig, ReadError> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::session) mod tests {
     use std::{
         collections::BTreeMap,
         io::Read as _,
@@ -1273,7 +1270,7 @@ pub(super) mod tests {
             );
         });
 
-        let (archive_name, _) = RemoteClients::with_retry(FAST_RETRY)
+        let archive_name = RemoteClients::with_retry(FAST_RETRY)
             .download_archive(&remote_config, "1", &cache_dir, &CancellationToken::new())
             .await
             .unwrap();

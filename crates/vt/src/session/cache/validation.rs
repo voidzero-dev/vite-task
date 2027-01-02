@@ -40,7 +40,8 @@ pub(super) struct Validation {
 
 impl Validation {
     /// Check the entry `value`, run with `config`, in the cache `source`: a
-    /// hit if it's valid, whose archive the lookup still has to open, or a miss
+    /// hit if it's valid, whose archive [`CacheHit::open_archive`] still has to
+    /// open, or a miss
     /// with what changed. It reads the entry's inputs, so lookups call it off
     /// the scheduler's thread.
     pub(super) fn check(
@@ -130,6 +131,9 @@ impl Validation {
                     may_be_missing: input.may_be_missing,
                 },
                 PathFingerprint::NotFound => BaselinePath::Missing,
+                PathFingerprint::Unopenable => {
+                    BaselinePath::Unopenable { may_be_missing: input.may_be_missing }
+                }
             };
             inputs.insert(path.clone(), recorded);
         }
