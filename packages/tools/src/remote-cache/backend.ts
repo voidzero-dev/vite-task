@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { unstable_getMiniflareWorkerOptions, unstable_splitSqlQuery } from 'wrangler';
 import { issuer, type repository, type TrustedKey } from './github.ts';
+import type { StartOptions } from './state.ts';
 
 const serviceDirectory = fileURLToPath(
   new URL(
@@ -46,23 +47,22 @@ async function bundle(main: string): Promise<string> {
  *
  * Like a deployment, the database has every migration applied, and the
  * namespace is registered for `endpoint` and the repository `registered`. It
- * keeps the newest `entriesPerKey` entries of each key, or the Worker's
- * default number. The
- * Worker fetches GitHub's key set to verify upload tokens, and gets one with
- * `key` instead. Any other outbound request fails.
+ * keeps the newest entries of each key and takes uploads from pull requests as
+ * `options` says. The Worker fetches GitHub's key set to verify upload tokens,
+ * and gets one with `key` instead. Any other outbound request fails.
  */
 export async function startBackend({
   basePath,
   directory,
   endpoint,
-  entriesPerKey,
+  options: { entriesPerKey, pullRequests },
   key,
   registered,
 }: {
   basePath: string;
   directory: string;
   endpoint: string;
-  entriesPerKey: number | undefined;
+  options: StartOptions;
   key: TrustedKey;
   registered: typeof repository;
 }): Promise<Backend> {
@@ -114,6 +114,7 @@ export async function startBackend({
       repository: registered.name,
       repository_id: registered.id,
       repository_owner_id: registered.ownerId,
+      pull_requests: pullRequests ? 1 : 0,
       ...(entriesPerKey === undefined ? {} : { entries_per_key: entriesPerKey }),
     };
     const columns = Object.keys(scope);

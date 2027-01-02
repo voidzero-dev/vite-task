@@ -16,6 +16,14 @@ export interface ServerInfo {
   tokenRequestUrl: string;
 }
 
+/** What `start` passes on to the backend's process. */
+export interface StartOptions {
+  /** The number of entries the namespace keeps per key, if not the Worker's default. */
+  entriesPerKey?: number;
+  /** Whether the namespace takes uploads from pull requests. */
+  pullRequests: boolean;
+}
+
 /** `/blob` is for downloads only, not uploads. */
 export type FaultRoute = '/fetch' | '/store' | '/blob';
 
@@ -47,4 +55,9 @@ export function serverFile(directory: string): string {
 
 export function logFile(directory: string): string {
   return join(directory, 'server.log');
+}
+
+/** The event of the last `run --github-actions`, as `GITHUB_EVENT_PATH`. */
+export function eventFile(directory: string): string {
+  return join(directory, 'event.json');
 }

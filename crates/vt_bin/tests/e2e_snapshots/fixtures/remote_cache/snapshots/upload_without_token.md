@@ -5,6 +5,13 @@
 ```
 ```
 
+## `vtt write-file .git/HEAD 'ref: refs/heads/main'`
+
+The entry is stored under the branch that's checked out.
+
+```
+```
+
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 remote-cache-server run vt run build`
 
 Outside GitHub Actions, the upload has no token, so the backend rejects it. The task succeeds.

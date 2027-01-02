@@ -14,7 +14,6 @@
                 "Spawn": {
                   "cache_metadata": {
                     "remote_cache": {
-                      "access": "read",
                       "url": "https://cache.example/projects/test",
                       "auth": {
                         "kind": "github-oidc",
@@ -22,6 +21,10 @@
                         "request_token": "<redacted>",
                         "audience": "https://cache.example/projects/test"
                       },
+                      "branches": [
+                        "main"
+                      ],
+                      "upload": null,
                       "headers": {
                         "cf-access-client-id": "<redacted>",
                         "cf-access-client-secret": "<redacted>",

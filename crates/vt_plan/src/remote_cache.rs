@@ -1,6 +1,8 @@
 //! Remote cache settings: the mode requested with `--remote-cache` or
-//! `VP_REMOTE_CACHE`, and the access, headers, and auth resolved for each
-//! `vp run` level.
+//! `VP_REMOTE_CACHE`, and the access, branches, headers, and auth resolved for
+//! each `vp run` level.
+
+mod branches;
 
 use std::{collections::BTreeMap, ffi::OsStr, fmt, sync::Arc};
 
@@ -12,8 +14,11 @@ use vt_graph::config::remote_cache::{
     strip_header_env_prefix_case_insensitive, validate_endpoint_url, validate_header_value,
 };
 pub use vt_graph::config::remote_cache::{HeaderName, Secret};
+use vt_path::AbsolutePath;
 use vt_str::Str;
 
+use self::branches::Branches;
+pub use self::branches::NoUploadBranch;
 use crate::Error;
 
 pub(crate) const MODE_ENV: &str = "VP_REMOTE_CACHE";
@@ -98,16 +103,22 @@ impl Serialize for RemoteCacheHeaders {
     }
 }
 
-/// Remote cache access, endpoint, auth, and custom headers resolved for a `vp run` level.
+/// Remote cache endpoint, auth, branches, and custom headers resolved for a `vp run` level.
 ///
 /// Resolved from the requested mode, `VP_REMOTE_CACHE_URL`, `cache.remote`,
-/// `VP_REMOTE_CACHE_HEADER_*`, and the envs that the auth uses.
+/// `VP_REMOTE_CACHE_HEADER_*`, the envs that the auth and the branches use, and
+/// the workspace's git repository.
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedRemoteCacheConfig {
-    pub access: RemoteCacheAccess,
     /// Validated HTTP or HTTPS endpoint URL.
     pub url: Arc<str>,
     pub auth: RemoteCacheAuth,
+    /// The branches whose results are read, in this order and without
+    /// duplicates: the run's own, its base and the default branch.
+    pub branches: Arc<[Str]>,
+    /// The run's own branch, under which results are uploaded, or why they
+    /// aren't. `None` in `read` mode.
+    pub upload: Option<Result<Str, NoUploadBranch>>,
     /// Custom HTTP headers sent on every remote cache request.
     #[serde(skip_serializing_if = "RemoteCacheHeaders::is_empty")]
     pub headers: RemoteCacheHeaders,
@@ -133,14 +144,6 @@ pub struct GithubOidcAuth {
     pub audience: Arc<str>,
 }
 
-/// Remote cache access after resolution. `off` resolves to no remote cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteCacheAccess {
-    Read,
-    ReadWrite,
-}
-
 /// Reads a control env. An empty value counts as unset, like a CI secret that
 /// isn't available to the job.
 fn env_value<'a>(
@@ -161,10 +164,12 @@ fn strip_header_env_prefix(name: &str) -> Option<&str> {
 }
 
 /// Resolves remote cache access for one `vp run` level from the envs visible at
-/// that level. See `PlanContext::resolved_remote_cache` for what they include.
+/// that level and, for the branches, the git repository that `workspace_path`
+/// is in. See `PlanContext::resolved_remote_cache` for what the envs include.
 pub(crate) fn resolve(
     configured: &ResolvedGlobalRemoteCacheConfig,
     envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
+    workspace_path: &AbsolutePath,
 ) -> Result<Option<ResolvedRemoteCacheConfig>, Error> {
     let mode = match env_value(envs, MODE_ENV) {
         None => None,
@@ -190,21 +195,17 @@ pub(crate) fn resolve(
         None => configured.url.as_ref().filter(|url| !url.is_empty()).cloned(),
     };
 
-    let (access, url) = match (mode, url) {
-        (None, None) => return Ok(None),
-        (Some(RemoteCacheMode::Read) | None, Some(url)) => (RemoteCacheAccess::Read, url),
-        (Some(RemoteCacheMode::ReadWrite), Some(url)) => (RemoteCacheAccess::ReadWrite, url),
-        (Some(RemoteCacheMode::Read | RemoteCacheMode::ReadWrite), None) => {
-            return Err(Error::MissingRemoteCacheEndpoint);
-        }
-        (Some(RemoteCacheMode::Off), _) => unreachable!("handled above"),
+    let Some(url) = url else {
+        return if mode.is_some() { Err(Error::MissingRemoteCacheEndpoint) } else { Ok(None) };
     };
 
     let headers = resolve_headers(configured, envs)?;
     let suppress_oidc = headers.entries().iter().any(|(name, _)| name.is_authorization());
     let auth = if suppress_oidc { RemoteCacheAuth::Anonymous } else { resolve_auth(&url, envs)? };
+    let Branches { read: branches, write } = branches::resolve(envs, workspace_path);
+    let upload = (mode == Some(RemoteCacheMode::ReadWrite)).then_some(write);
 
-    Ok(Some(ResolvedRemoteCacheConfig { access, url, auth, headers }))
+    Ok(Some(ResolvedRemoteCacheConfig { url, auth, branches, upload, headers }))
 }
 
 /// Resolves custom remote cache headers from `cache.remote.headers` and
@@ -298,6 +299,17 @@ mod tests {
 
     use super::*;
 
+    /// [`super::resolve`] in a workspace without a git repository.
+    fn resolve(
+        configured: &ResolvedGlobalRemoteCacheConfig,
+        envs: &FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>,
+    ) -> Result<Option<ResolvedRemoteCacheConfig>, Error> {
+        let dir = tempfile::tempdir().unwrap();
+        // The temp directory may be in a repository. This ends the search.
+        std::fs::write(dir.path().join(".git"), "gitdir: none").unwrap();
+        super::resolve(configured, envs, AbsolutePath::new(dir.path()).unwrap())
+    }
+
     fn envs<'a>(
         pairs: impl IntoIterator<Item = (&'a str, &'a OsStr)>,
     ) -> FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>> {
@@ -348,7 +360,7 @@ mod tests {
         let resolved = resolve(&ResolvedGlobalRemoteCacheConfig::default(), &lower_envs).unwrap();
         if cfg!(windows) {
             let resolved = resolved.unwrap();
-            assert_eq!(resolved.access, RemoteCacheAccess::ReadWrite);
+            assert!(resolved.upload.is_some());
             assert_eq!(&*resolved.url, "https://cache.example");
             assert_eq!(resolved.headers.entries().len(), 1);
             assert_eq!(resolved.headers.entries()[0].0.as_str(), "x-custom");

@@ -1,5 +1,12 @@
 # unreachable_endpoint
 
+## `vtt write-file .git/HEAD 'ref: refs/heads/main'`
+
+The entry is stored under the branch that's checked out.
+
+```
+```
+
 ## `VP_REMOTE_CACHE=read-write VP_REMOTE_CACHE_URL=http://127.0.0.1:0/projects/test VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 vt run build`
 
 Nothing can listen on port 0. The failed fetch is the miss reason, and the upload fails in the background with a warning. The task succeeds.

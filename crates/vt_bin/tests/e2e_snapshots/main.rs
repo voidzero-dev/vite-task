@@ -730,6 +730,9 @@ fn main() {
         _ => tempfile::tempdir().unwrap(),
     };
     let tmp_dir_path = AbsolutePathBuf::new(tmp_dir.path().canonicalize().unwrap()).unwrap();
+    // End the search for a git repository here, whatever the temp directory is
+    // in: a `.git` file that names no repository.
+    std::fs::write(tmp_dir.path().join(".git"), "gitdir: none").unwrap();
 
     let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
 

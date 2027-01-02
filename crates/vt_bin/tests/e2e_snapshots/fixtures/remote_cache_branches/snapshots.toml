@@ -1,0 +1,498 @@
+# These cases use the remote cache backend, so they are ignored because it
+# runs on Node.js, and skipped on musl because workerd's prebuilt binaries
+# require glibc. Each starts its own backend first and stops it last. Request
+# lines list a fetch's entries by blob number, newest first, one list for each
+# branch that the run reads: its own, its base and the default branch.
+# `--github-actions` makes a job of a push to `main`, unless a step sets another
+# branch. Uploads write different outputs, as in `remote_cache_entries`.
+
+[[e2e]]
+name = "branch_reads_default_branch"
+comment = "A branch without its own results reads those of the default branch."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A push to `main`." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "feat",
+    ],
+  ], comment = "The first push to `feat` hits what `main` stored." },
+  [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "feat",
+    ],
+  ], comment = "What changed is stored under `feat`." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "feat",
+    ],
+  ], comment = "`feat`'s own results come first." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "pull_request_reads_its_base"
+comment = "A stacked pull request reads the results of the branch below it. The default branch reads neither."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+    "--pull-requests",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_HEAD_REF",
+      "feat-1",
+    ],
+    [
+      "GITHUB_BASE_REF",
+      "main",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+  ], comment = "A pull request from `feat-1` into `main`." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_HEAD_REF",
+      "feat-2",
+    ],
+    [
+      "GITHUB_BASE_REF",
+      "feat-1",
+    ],
+    [
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "pull-request",
+    ],
+  ], comment = "A pull request from `feat-2` into `feat-1` hits what the first one stored." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], comment = "On `main`, the task runs, although `feat-1` has the same result." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "branches_keep_their_own_entries"
+comment = "The namespace keeps one entry per key. Each branch has its own."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+    "--entries-per-key",
+    "1",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A push to `main`." },
+  [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "2",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "feat",
+    ],
+  ], comment = "The entry for `feat` leaves the one for `main` in place, which explains the miss." },
+  [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "3",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "feat",
+    ],
+  ], comment = "With one key for all branches, this would push out the entry of `main`." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "1",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "`main` still hits." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  [
+    "vtt",
+    "write-file",
+    "src/a.txt",
+    "3",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "feat",
+    ],
+  ], comment = "So does `feat`." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "run_without_a_branch"
+comment = "A run without a branch of its own reads the results of the default branch and stores none. The run says so once, whatever the number of tasks."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "check",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_REF_TYPE",
+      "tag",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "v1",
+    ],
+  ], comment = "A job for the tag `v1`." },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "The details say it for each task." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--summary",
+    "vt",
+    "run",
+    "check",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "A push to `main` stores the results." },
+  [
+    "vt",
+    "cache",
+    "clean",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "vt",
+    "run",
+    "check",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+    [
+      "GITHUB_REF_TYPE",
+      "tag",
+    ],
+    [
+      "GITHUB_REF_NAME",
+      "v1",
+    ],
+  ], comment = "Now the job for the tag hits." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "other_ci_systems_only_read"
+comment = "The CI job's script may have merged another branch into the one in `HEAD`, so its results aren't stored under that."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  [
+    "vtt",
+    "write-file",
+    ".git/HEAD",
+    "ref: refs/heads/feat",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "vt",
+    "run",
+    "build",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "CI",
+      "true",
+    ],
+  ], comment = "It reads the results of `feat` and `main`." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]

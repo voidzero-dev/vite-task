@@ -35,6 +35,19 @@ export type RemoteCacheConfig = {
  * In a GitHub Actions job with `permissions: id-token: write`, uploads
  * authenticate with a GitHub Actions OIDC token whose audience is the
  * endpoint without a trailing slash.
+ *
+ * Results are stored per branch. A run reads those of its own branch, the
+ * base branch of its pull request and the default branch, and uploads under
+ * its own. The local cache is shared by all branches.
+ *
+ * On GitHub Actions, only runs for a push to a branch or for a pull request
+ * upload, and not for a pull request from a fork or from the default branch.
+ *
+ * Elsewhere, the branch comes from the git repository. The default branch is
+ * the one that `origin/HEAD` names, which `git remote set-head origin -a`
+ * sets, or else `main`. Runs without a branch only read, and so do CI systems
+ * that set `CI`, and repositories in git's reftable format, whose branch
+ * can't be read.
  */
 url?: string,
 /**

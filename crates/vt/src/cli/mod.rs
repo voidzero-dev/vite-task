@@ -98,6 +98,10 @@ pub struct RunFlags {
     /// an endpoint is configured (`cache.remote.url` or `VP_REMOTE_CACHE_URL`),
     /// or `off` otherwise.
     ///
+    /// Results are uploaded under the current branch, and read from it, the base
+    /// branch of a pull request and the default branch. On CI systems that set
+    /// `CI`, only GitHub Actions can upload, for a push or a pull request.
+    ///
     /// Custom request headers can be configured via `cache.remote.headers` or
     /// `VP_REMOTE_CACHE_HEADER_<NAME>` environment variables (`_` maps to `-`).
     #[clap(long)]
