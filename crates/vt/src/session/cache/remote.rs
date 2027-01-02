@@ -1,61 +1,46 @@
-//! The remote cache tier. After a local miss, the entry is fetched from the
-//! remote cache, and after a local update in `read-write` mode, the entry is
-//! uploaded to it. Entries are opaque bytes to the remote cache:
+//! The remote cache tier. After a local miss, the task's entries are fetched
+//! from the remote cache, and after a local update in `read-write` mode, the
+//! entry is uploaded to it. Entries are opaque bytes to the remote cache:
 //!
-//! | Field           | Contents                              |
-//! | --------------- | ------------------------------------- |
-//! | `key`           | Header + wincode(`ExecutionConfig`)   |
-//! | `secondary_key` | Header + wincode(`ExecutionCacheKey`) |
-//! | `value`         | zstd(wincode(`CacheEntryValue`))      |
-//! | blob            | The `.tar.zst` output archive         |
-//!
-//! Both keys start with a header containing the cache schema version, the
-//! remote value format, and the target OS and architecture. Platforms share an
-//! endpoint's namespace, but their keys differ.
+//! | Field   | Contents                                                    |
+//! | ------- | ----------------------------------------------------------- |
+//! | key     | The cache schema version, then the task's local key         |
+//! | value   | The [`CacheEntry`], as in the local cache                   |
+//! | blob    | The `.tar.zst` output archive, named by a hash of its bytes |
 
 mod retry;
 
 use std::{
     fs::File,
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use rustc_hash::FxHashMap;
-use tokio::sync::{Semaphore, mpsc};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Semaphore;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument as _;
 use vt_path::{AbsolutePath, AbsolutePathBuf};
-use vt_plan::{
-    cache_metadata::ExecutionCacheKey,
-    remote_cache::{HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig},
+use vt_plan::remote_cache::{
+    HeaderName, RemoteCacheAuth, RemoteCacheHeaders, ResolvedRemoteCacheConfig,
 };
 use vt_remote_cache::{
-    Client, Download, Entry, Fetched, HeaderMap, HeaderName as HttpHeaderName, HeaderValue,
-    RetryHint, TlsConfig,
+    Client, Entry, HeaderMap, HeaderName as HttpHeaderName, HeaderValue, RetryHint, TlsConfig,
     auth::{Anonymous, Auth, GithubOidc},
 };
 use vt_str::Str;
-use wincode::{
-    SchemaWrite,
-    error::{WriteError, WriteResult},
-};
 
-use self::retry::{OutageBreaker, RateLimit, RetryAction, RetryConfig, RetryableError};
+use self::retry::{OperationError, Operations, RetryPolicy};
 use super::{
-    CACHE_SCHEMA_VERSION, CacheEntry, CacheEntryValue, CacheHit, CacheHitSource, CacheMiss,
-    Comparison, ExecutionConfig, FileCheck, TaskCacheConfig, archive, deserialize_cache,
-    entries::{DecodeValueError, EncodeValueError, decode_value, encode_value},
-    serialize_cache,
+    CACHE_SCHEMA_VERSION, CacheEntry, CacheHit, CacheHitSource, CacheMiss, FileCheck, archive,
+    entries::{DecodeValueError, decode_value},
     validation::{EntryMiss, MissReason, Validation},
 };
 
-/// If set, remote cache retries use zero backoff delay while keeping
-/// production attempt counts and circuit-breaker thresholds. Internal: tests
-/// set this so retry and circuit-breaker scenarios run deterministically
-/// without sleeping.
+/// If set, failed remote cache requests are retried without a delay. Internal:
+/// tests set this so that retries don't take time.
 pub const NO_BACKOFF_ENV: &str = "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF";
 
 /// Maximum number of concurrent remote cache uploads in flight per endpoint.
@@ -65,41 +50,43 @@ pub const NO_BACKOFF_ENV: &str = "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF";
 /// archive file handles.
 const MAX_CONCURRENT_STORES: usize = 4;
 
+/// The largest value the server takes. Larger entries stay local.
+const MAX_VALUE_SIZE: usize = 4 * 1024 * 1024;
+
+/// The largest blob the server takes. Entries with larger archives stay local,
+/// and a download is stopped past it.
+const MAX_BLOB_SIZE: u64 = 64 * 1024 * 1024;
+
 /// Why an entry wasn't uploaded.
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
     #[error(transparent)]
     Remote(#[from] vt_remote_cache::Error),
-    #[error("failed to encode the cache entry")]
-    Encode(#[from] WriteError),
-    #[error(transparent)]
-    EncodeValue(#[from] EncodeValueError),
+    #[error("cache entry is larger than {} MiB", MAX_VALUE_SIZE >> 20)]
+    ValueTooLarge,
+    #[error("output archive is larger than {} MiB", MAX_BLOB_SIZE >> 20)]
+    ArchiveTooLarge,
     /// Ctrl-C cancelled the upload before it finished.
     #[error("interrupted")]
     Interrupted,
-    /// The remote cache endpoint recently failed repeatedly, so this upload
-    /// was skipped during the outage cooldown window.
+    /// Another upload to this endpoint failed a moment ago, so this one was
+    /// skipped (see [`Operations::run`]).
     #[error("remote cache temporarily unavailable")]
     Unavailable,
 }
 
-impl RetryableError for UploadError {
-    fn retry_action(&self) -> RetryAction {
+impl OperationError for UploadError {
+    fn retry_hint(&self) -> RetryHint {
         match self {
-            Self::Remote(err) => RetryAction::Failed(err.retry_hint()),
-            Self::Interrupted => RetryAction::Cancelled,
-            Self::Encode(_) | Self::EncodeValue(_) | Self::Unavailable => {
-                RetryAction::Failed(RetryHint::Local)
+            Self::Remote(err) => err.retry_hint(),
+            Self::ValueTooLarge | Self::ArchiveTooLarge | Self::Interrupted | Self::Unavailable => {
+                RetryHint::GiveUp
             }
         }
     }
 
     fn unavailable() -> Self {
         Self::Unavailable
-    }
-
-    fn cancelled() -> Self {
-        Self::Interrupted
     }
 }
 
@@ -114,50 +101,43 @@ pub enum ReadError {
     Download(#[source] vt_remote_cache::Error),
     #[error("remote cache value is corrupt")]
     CorruptValue(#[source] DecodeValueError),
-    #[error("remote cache key is corrupt")]
-    CorruptKey(#[source] Option<wincode::error::ReadError>),
     /// The value has an output archive but the entry has no blob, or the
     /// other way around.
     #[error("remote cache entry's blob doesn't match its value")]
     MismatchedBlob,
+    /// The downloaded bytes don't have the hash that the blob's name states.
     #[error("downloaded archive is corrupt")]
-    CorruptArchive(#[source] io::Error),
+    CorruptArchive,
+    #[error("downloaded archive is larger than {} MiB", MAX_BLOB_SIZE >> 20)]
+    ArchiveTooLarge,
     #[error("failed to write the downloaded archive")]
     WriteArchive(#[source] io::Error),
-    #[error("failed to encode the cache key")]
-    Encode(#[from] WriteError),
     /// The run was cancelled, by Ctrl-C or fast-fail, before the read
     /// finished. The task doesn't start then, so this miss isn't reported.
     #[error("cancelled")]
     Cancelled,
-    /// The remote cache endpoint recently failed repeatedly, so this read was
-    /// skipped during the outage cooldown window.
+    /// Another read from this endpoint failed a moment ago, so this one was
+    /// skipped (see [`Operations::run`]).
     #[error("remote cache temporarily unavailable")]
     Unavailable,
 }
 
-impl RetryableError for ReadError {
-    fn retry_action(&self) -> RetryAction {
+impl OperationError for ReadError {
+    fn retry_hint(&self) -> RetryHint {
         match self {
-            Self::Fetch(err) | Self::Download(err) => RetryAction::Failed(err.retry_hint()),
-            Self::Cancelled => RetryAction::Cancelled,
-            Self::Encode(_) | Self::Unavailable => RetryAction::Failed(RetryHint::Local),
-            // `WriteArchive` happens only after `GET /blob` returned `200 OK`,
-            // so the endpoint is healthy and should close a half-open probe.
-            Self::WriteArchive(_)
-            | Self::CorruptValue(_)
-            | Self::CorruptKey(_)
+            Self::Fetch(err) | Self::Download(err) => err.retry_hint(),
+            Self::CorruptValue(_)
             | Self::MismatchedBlob
-            | Self::CorruptArchive(_) => RetryAction::Failed(RetryHint::Permanent),
+            | Self::CorruptArchive
+            | Self::ArchiveTooLarge
+            | Self::WriteArchive(_)
+            | Self::Cancelled
+            | Self::Unavailable => RetryHint::GiveUp,
         }
     }
 
     fn unavailable() -> Self {
         Self::Unavailable
-    }
-
-    fn cancelled() -> Self {
-        Self::Cancelled
     }
 }
 
@@ -167,24 +147,22 @@ impl ReadError {
     }
 }
 
-/// Turn the result of a fetch into a hit, with the blob to download, or a
-/// miss. An exact match's entries are checked with `validation`, newest first,
-/// and the first valid one is the hit. An entry that doesn't decode, or whose
-/// blob doesn't match its value, is a read failure. A fallback's miss reason
-/// compares the config in its key with the current one, and no match is a miss
-/// without an entry. A failed fetch is a read failure.
+/// The key in the remote cache for the entries of the task with the local key
+/// `task_key`. Clients that encode entries differently share an endpoint, so it
+/// starts with the schema version, which the local cache has in its folder's
+/// name.
+fn remote_key(task_key: &[u8; 32]) -> Vec<u8> {
+    [CACHE_SCHEMA_VERSION.to_be_bytes().as_slice(), task_key].concat()
+}
+
+/// Look for a hit in the fetched `entries`, and return it with the name of the
+/// blob to download. The entries are checked with `validation` in their order,
+/// and the first valid one is the hit. One that doesn't decode, or whose blob
+/// doesn't match its value, is a read failure.
 pub(super) fn resolve(
-    fetched: Result<Option<Fetched>, ReadError>,
+    entries: Vec<Entry>,
     validation: &Validation,
 ) -> Result<(CacheHit, Option<Str>), CacheMiss> {
-    let entries = match fetched.map_err(ReadError::into_miss)? {
-        Some(Fetched::Exact { entries }) => entries,
-        Some(Fetched::Fallback { key }) => {
-            let old_config = decode_key(&key).map_err(ReadError::into_miss)?;
-            return Err(CacheMiss::Changed(Comparison::of_config(&old_config, &validation.config)));
-        }
-        None => return Err(CacheMiss::NotFound),
-    };
     let mut reason = MissReason::default();
     for (index, entry) in entries.into_iter().enumerate() {
         let start = Instant::now();
@@ -205,20 +183,18 @@ pub(super) fn resolve(
     Err(reason.into_miss())
 }
 
-/// Check one entry of an exact match, as [`resolve`] describes. It's stored
-/// under its config, which is the current one.
+/// Check one entry, as [`resolve`] describes.
 fn check_entry(
-    Entry { value, blob_id }: Entry,
+    Entry { value, blob }: Entry,
     validation: &Validation,
     file_check: FileCheck,
 ) -> Result<(CacheHit, Option<Str>), EntryMiss> {
     let failed = |err: ReadError| EntryMiss::Invalid(err.into_miss());
-    let value: CacheEntryValue =
+    let entry: CacheEntry =
         decode_value(&value).map_err(|err| failed(ReadError::CorruptValue(err)))?;
-    if value.outputs.is_some() != blob_id.is_some() {
+    if entry.value.outputs.is_some() != blob.is_some() {
         return Err(failed(ReadError::MismatchedBlob));
     }
-    let entry = CacheEntry { config: ExecutionConfig::clone(&validation.config), value };
     validation.check(&entry, file_check)?;
     let baseline = Validation::describe(&entry, validation.file_check);
     let hit = CacheHit {
@@ -227,7 +203,7 @@ fn check_entry(
         source: CacheHitSource::Remote,
         baseline,
     };
-    Ok((hit, blob_id))
+    Ok((hit, blob))
 }
 
 /// An endpoint, its auth, and its custom headers. Each has its own client.
@@ -238,122 +214,95 @@ struct ClientKey {
     headers: Arc<[(HeaderName, vt_plan::remote_cache::Secret)]>,
 }
 
-/// Per-endpoint client and session resilience state (upload concurrency cap,
-/// `429` cooldown gates, and read/store outage circuit breakers).
+/// An endpoint's client, and what its operations share.
 #[derive(Debug)]
 struct RemoteEndpoint {
     client: Client,
     /// Bounds concurrent uploads in flight for this endpoint.
     store_permits: Semaphore,
-    /// Shared cooldown for `429 Too Many Requests` on read operations so
-    /// upload rate limits do not stall fetches on the task critical path.
-    read_rate_limit: RateLimit,
-    /// Shared cooldown for `429 Too Many Requests` on store operations.
-    store_rate_limit: RateLimit,
-    /// Circuit breaker that short-circuits read requests (fetch and download)
-    /// during sustained outages. Kept separate from stores so store failures
-    /// do not block the task-critical read path.
-    read_outage: OutageBreaker,
-    /// Circuit breaker that short-circuits store requests during sustained
-    /// outages. Kept separate from reads so successful reads cannot reset
-    /// consecutive store failures.
-    store_outage: OutageBreaker,
-    retry: RetryConfig,
+    /// Fetches and downloads. Their pauses are separate from those of uploads,
+    /// so that uploads that fail don't keep tasks from reading.
+    reads: Operations,
+    uploads: Operations,
 }
 
 impl RemoteEndpoint {
     fn new(
         remote_config: &ResolvedRemoteCacheConfig,
-        retry: RetryConfig,
+        no_backoff: bool,
         tls: &TlsConfig,
     ) -> Result<Self, vt_remote_cache::Error> {
         let headers = build_headers(&remote_config.headers)?;
         let client =
             Client::new(&remote_config.url, build_auth(&remote_config.auth), headers, tls)?;
+        let operations = |policy: RetryPolicy| {
+            let base_delay = if no_backoff { Duration::ZERO } else { policy.base_delay };
+            Operations::new(RetryPolicy { base_delay, ..policy })
+        };
         Ok(Self {
             client,
             store_permits: Semaphore::new(MAX_CONCURRENT_STORES),
-            read_rate_limit: RateLimit::default(),
-            store_rate_limit: RateLimit::default(),
-            read_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
-            store_outage: OutageBreaker::new(retry.outage_threshold, retry.outage_cooldown),
-            retry,
+            reads: operations(RetryPolicy::READ),
+            uploads: operations(RetryPolicy::UPLOAD),
         })
     }
 
-    async fn fetch(
-        &self,
-        key: &[u8],
-        secondary_key: &[u8],
-        cancel_token: &CancellationToken,
-    ) -> Result<Option<Fetched>, ReadError> {
-        retry::run(
-            "fetch",
-            self.retry.read,
-            &self.read_rate_limit,
-            &self.read_outage,
-            cancel_token,
-            || async {
-                cancel_token
-                    .run_until_cancelled(self.client.fetch(key, secondary_key))
-                    .await
-                    .ok_or(ReadError::Cancelled)?
-                    .map_err(ReadError::Fetch)
-            },
-        )
-        .await
-    }
-
-    async fn download_checked(
-        &self,
-        blob_id: &str,
-        path: &AbsolutePath,
-        cancel_token: &CancellationToken,
-    ) -> Result<(), ReadError> {
-        // Do not wrap `download_once` in `run_until_cancelled`: `download_once`
-        // handles `cancel_token` itself so it always joins the blocking archive
-        // check task and closes the `.tmp` file handle before returning.
-        retry::run(
-            "download",
-            self.retry.read,
-            &self.read_rate_limit,
-            &self.read_outage,
-            cancel_token,
-            || download_once(&self.client, blob_id, path, cancel_token),
-        )
-        .await
-    }
-
+    /// Upload the output archive at `archive`, if there is one, then store
+    /// `value` under `key` with it.
     async fn store(
         &self,
         key: &[u8],
-        secondary_key: &[u8],
         value: &[u8],
-        blob: Option<&AbsolutePath>,
+        archive: Option<AbsolutePathBuf>,
     ) -> Result<(), UploadError> {
         let queue_start = Instant::now();
-        let permit = self.store_permits.acquire().await.expect("store semaphore is never closed");
+        let _permit = self.store_permits.acquire().await.expect("store semaphore is never closed");
         let queued = queue_start.elapsed();
         if !queued.is_zero() {
             tracing::debug!(?queued, "acquired remote cache upload slot");
         }
-        let never_cancel = CancellationToken::new();
-        let result = retry::run(
-            "store",
-            self.retry.store,
-            &self.store_rate_limit,
-            &self.store_outage,
-            &never_cancel,
-            || async {
-                self.client
-                    .store(key, secondary_key, value, blob)
-                    .await
-                    .map_err(UploadError::Remote)
-            },
-        )
-        .await;
-        drop(permit);
-        result
+        let blob = match archive {
+            Some(path) => {
+                let hashed = tokio::task::spawn_blocking(move || {
+                    let name = hash_file(&path).map_err(vt_remote_cache::Error::ReadBlob)?;
+                    Ok::<_, UploadError>((name, path))
+                });
+                Some(hashed.await.expect("hashing a file doesn't panic")?)
+            }
+            None => None,
+        };
+        self.uploads
+            .run("upload", || async {
+                if let Some((name, path)) = &blob {
+                    self.client.upload(name, path).await?;
+                }
+                let name = blob.as_ref().map(|(name, _)| name.as_str());
+                Ok(self.client.store(key, value, name).await?)
+            })
+            .await
+    }
+}
+
+/// The name of a blob whose bytes were hashed with `hasher`.
+fn blob_name(hasher: Sha256) -> Str {
+    let mut name = Str::from("sha256-");
+    for byte in hasher.finalize() {
+        name.push_str(&vt_str::format!("{byte:02x}"));
+    }
+    name
+}
+
+/// The name of the blob with the contents of the file at `path`.
+fn hash_file(path: &AbsolutePath) -> io::Result<Str> {
+    let mut hasher = Sha256::new();
+    let mut file = File::open(path.as_path())?;
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let len = file.read(&mut buf)?;
+        if len == 0 {
+            return Ok(blob_name(hasher));
+        }
+        hasher.update(&buf[..len]);
     }
 }
 
@@ -362,30 +311,26 @@ impl RemoteEndpoint {
 #[derive(Debug)]
 pub struct RemoteClients {
     clients: Mutex<FxHashMap<ClientKey, Arc<RemoteEndpoint>>>,
-    retry: RetryConfig,
+    /// Retry without a delay.
+    no_backoff: bool,
     /// Resolved when the first client is created.
     tls: LazyLock<TlsConfig, Box<dyn FnOnce() -> TlsConfig + Send>>,
 }
 
 impl Default for RemoteClients {
     fn default() -> Self {
-        Self::with_retry(RetryConfig::DEFAULT)
+        Self::new(false, TlsConfig::default)
     }
 }
 
 impl RemoteClients {
-    /// Clients that skip backoff between retries if `no_backoff` is set.
-    /// `tls` is called once, when the first client is created.
+    /// Clients that retry without a delay if `no_backoff` is set. `tls` is
+    /// called once, when the first client is created.
     pub(super) fn new(no_backoff: bool, tls: impl FnOnce() -> TlsConfig + Send + 'static) -> Self {
-        let retry = if no_backoff { RetryConfig::NO_BACKOFF } else { RetryConfig::DEFAULT };
-        Self { tls: LazyLock::new(Box::new(tls)), ..Self::with_retry(retry) }
-    }
-
-    fn with_retry(retry: RetryConfig) -> Self {
         Self {
             clients: Mutex::new(FxHashMap::default()),
-            retry,
-            tls: LazyLock::new(Box::new(TlsConfig::default)),
+            no_backoff,
+            tls: LazyLock::new(Box::new(tls)),
         }
     }
 
@@ -403,38 +348,37 @@ impl RemoteClients {
             return Ok(Arc::clone(endpoint));
         }
         let tls = LazyLock::force(&self.tls);
-        let endpoint = Arc::new(RemoteEndpoint::new(remote_config, self.retry, tls)?);
+        let endpoint = Arc::new(RemoteEndpoint::new(remote_config, self.no_backoff, tls)?);
         clients.insert(key, Arc::clone(&endpoint));
         drop(clients);
         Ok(endpoint)
     }
 
-    /// Fetch the entries stored under `cache_key` in the remote cache that
-    /// `remote_config` configures, falling back to the key last stored for
-    /// `execution_cache_key`. Returns `None` if neither key matched. Stops
-    /// when `cancel_token` is cancelled.
+    /// Fetch the entries of the task with the local key `task_key` from the
+    /// remote cache that `remote_config` configures, newest first. Stops when
+    /// `cancel_token` is cancelled.
     pub(super) async fn fetch(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
-        cache_key: &ExecutionConfig,
-        execution_cache_key: &ExecutionCacheKey,
+        task_key: &[u8; 32],
         cancel_token: &CancellationToken,
-    ) -> Result<Option<Fetched>, ReadError> {
+    ) -> Result<Vec<Entry>, ReadError> {
         let endpoint = self.endpoint(remote_config).map_err(ReadError::Fetch)?;
-        let key = encode_key(cache_key)?;
-        let secondary_key = encode_key(execution_cache_key)?;
-        endpoint.fetch(&key, &secondary_key, cancel_token).await
+        let keys = [remote_key(task_key)];
+        let fetch = endpoint.reads.run("fetch", || async {
+            endpoint.client.fetch(&keys).await.map_err(ReadError::Fetch)
+        });
+        cancel_token.run_until_cancelled(fetch).await.unwrap_or(Err(ReadError::Cancelled))
     }
 
-    /// Download the blob `blob_id` from the remote cache that `remote_config`
-    /// configures into `cache_dir`, checking that it decodes as an output
-    /// archive as it arrives. It's downloaded to a `.tmp` file, which is
-    /// renamed once the check passes and removed otherwise, such as when
-    /// `cancel_token` is cancelled. Returns the archive's file name.
+    /// Download the blob `blob` from the remote cache that `remote_config`
+    /// configures into `cache_dir`, checking that it has the hash in its name.
+    /// If that fails, or `cancel_token` is cancelled, the file is removed.
+    /// Returns the archive's file name.
     pub(super) async fn download_archive(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
-        blob_id: &str,
+        blob: &str,
         cache_dir: &AbsolutePath,
         cancel_token: &CancellationToken,
     ) -> Result<Str, ReadError> {
@@ -442,15 +386,14 @@ impl RemoteClients {
         let endpoint = self.endpoint(remote_config).map_err(ReadError::Download)?;
         let archive_name = vt_str::format!("{}.tar.zst", uuid::Uuid::new_v4());
         let archive_path = cache_dir.join(archive_name.as_str());
-        let temp_path = cache_dir.join(vt_str::format!("{archive_name}.tmp").as_str());
+        let download = endpoint
+            .reads
+            .run("download", async || download_once(&endpoint.client, blob, &archive_path).await);
         let result =
-            endpoint.download_checked(blob_id, &temp_path, cancel_token).await.and_then(|()| {
-                std::fs::rename(temp_path.as_path(), archive_path.as_path())
-                    .map_err(ReadError::WriteArchive)
-            });
+            cancel_token.run_until_cancelled(download).await.unwrap_or(Err(ReadError::Cancelled));
         if result.is_err() {
             // Best-effort cleanup: the file may not have been created.
-            let _ = std::fs::remove_file(temp_path.as_path());
+            let _ = std::fs::remove_file(archive_path.as_path());
         }
         tracing::debug!(
             ok = result.is_ok(),
@@ -461,31 +404,30 @@ impl RemoteClients {
         result.map(|()| archive_name)
     }
 
-    /// Prepare to upload an entry that was just recorded locally, along with
-    /// its output archive at `archive`, to the remote cache that
-    /// `remote_config` configures: get its client and encode the entry.
+    /// Prepare to upload an entry that was just recorded locally to the remote
+    /// cache that `remote_config` configures: `value`, its encoded bytes, with the
+    /// output archive at `archive`, for the task with the local key `task_key`.
     /// Nothing is sent until the returned future is polled, so an invalid
-    /// endpoint or an entry that doesn't encode fails here. The future owns
+    /// endpoint or an entry that is too large fails here. The future owns
     /// everything the upload needs, so it can run in a spawned task.
     pub(super) fn prepare_upload(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
-        entry: &CacheEntry,
-        execution_cache_key: &ExecutionCacheKey,
+        task_key: &[u8; 32],
+        value: Vec<u8>,
         archive: Option<AbsolutePathBuf>,
     ) -> Result<impl Future<Output = Result<(), UploadError>> + Send + use<>, UploadError> {
-        let start = Instant::now();
+        let key = remote_key(task_key);
         let endpoint = self.endpoint(remote_config)?;
-        let key = encode_key(&entry.config)?;
-        let secondary_key = encode_key(execution_cache_key)?;
-        let value = encode_value(&entry.value)?;
-        tracing::debug!(
-            value_bytes = value.len(),
-            archive = archive.is_some(),
-            elapsed = ?start.elapsed(),
-            "prepared a remote cache upload"
-        );
-        Ok(async move { endpoint.store(&key, &secondary_key, &value, archive.as_deref()).await })
+        if value.len() > MAX_VALUE_SIZE {
+            return Err(UploadError::ValueTooLarge);
+        }
+        let archive_bytes = archive.as_deref().and_then(archive::file_size);
+        if archive_bytes.is_some_and(|size| size > MAX_BLOB_SIZE) {
+            return Err(UploadError::ArchiveTooLarge);
+        }
+        tracing::debug!(value_bytes = value.len(), archive_bytes, "prepared a remote cache upload");
+        Ok(async move { endpoint.store(&key, &value, archive).await })
     }
 }
 
@@ -592,149 +534,32 @@ impl RemoteUploads {
     }
 }
 
-/// Chunks buffered between the download and the archive check.
-const CHECK_BUFFER_CHUNKS: usize = 16;
-
-/// Single attempt to download the blob `blob_id` to `path` while streaming it
-/// through the archive check on a blocking thread, stopping if `cancel_token`
-/// is cancelled. Always waits for the blocking check task to finish so the
-/// file handle is closed before the caller removes it or retries.
-async fn download_once(
-    client: &Client,
-    blob_id: &str,
-    path: &AbsolutePath,
-    cancel_token: &CancellationToken,
-) -> Result<(), ReadError> {
-    let download = cancel_token
-        .run_until_cancelled(client.download(blob_id))
-        .await
-        .ok_or(ReadError::Cancelled)?
-        .map_err(ReadError::Download)?;
-    let file = File::create(path.as_path()).map_err(ReadError::WriteArchive)?;
-    let (sender, receiver) = mpsc::channel(CHECK_BUFFER_CHUNKS);
-    let check = tokio::task::spawn_blocking(move || {
-        let mut reader = DownloadReader { receiver, chunk: Bytes::new(), file, write_error: None };
-        let checked = archive::read_output_archive(&mut reader);
-        if let Some(err) = reader.write_error {
-            return Err(ReadError::WriteArchive(err));
+/// Single attempt to download the blob `name` to `path`, checking its hash.
+async fn download_once(client: &Client, name: &str, path: &AbsolutePath) -> Result<(), ReadError> {
+    let mut download = client.download(name).await.map_err(ReadError::Download)?;
+    let mut file = File::create(path.as_path()).map_err(ReadError::WriteArchive)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0;
+    while let Some(chunk) = download.chunk().await.map_err(ReadError::Download)? {
+        size += chunk.len() as u64;
+        if size > MAX_BLOB_SIZE {
+            return Err(ReadError::ArchiveTooLarge);
         }
-        checked.map_err(ReadError::CorruptArchive)
-    });
-    // Cancelling drops the sender, which ends the check.
-    let sent = cancel_token.run_until_cancelled(send_chunks(download, sender)).await;
-    // Wait for the check even after a network error or cancellation, so the
-    // file is closed before the caller removes it or retries.
-    let checked = check.await.unwrap_or_else(|err| Err(ReadError::CorruptArchive(err.into())));
-    if cancel_token.is_cancelled() {
-        return Err(ReadError::Cancelled);
+        file.write_all(&chunk).map_err(ReadError::WriteArchive)?;
+        hasher.update(&chunk);
     }
-    match sent.ok_or(ReadError::Cancelled)? {
-        Ok(()) => checked,
-        Err(err) => {
-            // Local disk write failures are not transient network drops.
-            if let Err(err @ ReadError::WriteArchive(_)) = checked {
-                return Err(err);
-            }
-            Err(ReadError::Download(err))
-        }
-    }
-}
-
-/// Send the blob's chunks through `sender` until the blob ends or the receiver
-/// is dropped. The check drops the receiver when it fails, which stops the
-/// download without waiting for the next chunk.
-async fn send_chunks(
-    mut download: Download,
-    sender: mpsc::Sender<Bytes>,
-) -> Result<(), vt_remote_cache::Error> {
-    loop {
-        let chunk = tokio::select! {
-            chunk = download.chunk() => chunk?,
-            () = sender.closed() => break,
-        };
-        let Some(chunk) = chunk else { break };
-        if sender.send(chunk).await.is_err() {
-            break;
-        }
+    if blob_name(hasher) != name {
+        return Err(ReadError::CorruptArchive);
     }
     Ok(())
-}
-
-/// Reads the chunks sent through a channel, in order, until the sender is
-/// dropped, and writes each one to `file` as it takes it. Reading blocks, so
-/// it's only for blocking threads.
-struct DownloadReader {
-    receiver: mpsc::Receiver<Bytes>,
-    chunk: Bytes,
-    file: File,
-    /// Why writing to `file` failed. Reading fails after it, and the check's
-    /// error is then just a consequence.
-    write_error: Option<io::Error>,
-}
-
-impl io::Read for DownloadReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.chunk.is_empty() {
-            let Some(chunk) = self.receiver.blocking_recv() else {
-                return Ok(0);
-            };
-            if let Err(err) = self.file.write_all(&chunk) {
-                self.write_error = Some(err);
-                return Err(io::ErrorKind::Other.into());
-            }
-            self.chunk = chunk;
-        }
-        let len = buf.len().min(self.chunk.len());
-        buf[..len].copy_from_slice(&self.chunk.split_to(len));
-        Ok(len)
-    }
-}
-
-/// Bump this whenever the remote value encoding changes incompatibly. Both
-/// keys carry it, so clients that encode values differently never share
-/// entries, and never push out each other's.
-const REMOTE_VALUE_FORMAT: u32 = 1;
-
-#[derive(SchemaWrite)]
-struct KeyHeader {
-    cache_schema_version: u32,
-    remote_value_format: u32,
-    os: Str,
-    arch: Str,
-}
-
-/// The key header for this build.
-fn encode_header() -> WriteResult<Vec<u8>> {
-    serialize_cache(&KeyHeader {
-        cache_schema_version: CACHE_SCHEMA_VERSION,
-        remote_value_format: REMOTE_VALUE_FORMAT,
-        os: Str::from(std::env::consts::OS),
-        arch: Str::from(std::env::consts::ARCH),
-    })
-}
-
-/// Encode a key with the header for this build.
-fn encode_key<K: SchemaWrite<TaskCacheConfig, Src = K>>(key: &K) -> WriteResult<Vec<u8>> {
-    let mut bytes = encode_header()?;
-    bytes.extend(serialize_cache(key)?);
-    Ok(bytes)
-}
-
-/// Decode a key stored with the header for this build.
-fn decode_key(bytes: &[u8]) -> Result<ExecutionConfig, ReadError> {
-    let header = encode_header()?;
-    let key = bytes.strip_prefix(header.as_slice()).ok_or(ReadError::CorruptKey(None))?;
-    deserialize_cache(key).map_err(|err| ReadError::CorruptKey(Some(err)))
 }
 
 #[cfg(test)]
 pub(in crate::session) mod tests {
     use std::{
         collections::BTreeMap,
-        io::Read as _,
         net::TcpListener,
         sync::atomic::{AtomicUsize, Ordering},
-        time::Duration,
     };
 
     use tokio::sync::oneshot;
@@ -744,22 +569,20 @@ pub(in crate::session) mod tests {
         cache_metadata::{EnvValueHash, SpawnFingerprint},
         remote_cache::{GithubOidcAuth, RemoteCacheAccess, Secret},
     };
+    use wincode::SchemaWrite;
 
-    use super::{retry::RetryPolicy, *};
+    use super::*;
     use crate::session::cache::{
-        Change, InputChangeKind, entries::tests::cache_value, validation::tests::validation,
+        CacheEntryValue, Change, ExecutionConfig, InputChangeKind, deserialize_cache,
+        entries::{encode_value, tests::cache_value},
+        serialize_cache,
+        validation::tests::validation,
     };
 
-    /// Zero-delay retry config with production attempt counts so tests
-    /// exercise the full retry loop without sleeping.
-    const FAST_RETRY: RetryConfig = RetryConfig::NO_BACKOFF;
-
-    /// Single-attempt retry config for tests that expect immediate failure.
-    const NO_RETRY: RetryConfig = RetryConfig {
-        read: RetryPolicy { max_retries: 0, ..FAST_RETRY.read },
-        store: RetryPolicy { max_retries: 0, ..FAST_RETRY.store },
-        ..FAST_RETRY
-    };
+    /// Clients that retry without a delay.
+    fn clients() -> RemoteClients {
+        RemoteClients::new(true, TlsConfig::default)
+    }
 
     /// A config whose spawn fingerprint runs `vtt build`. `SpawnFingerprint`'s
     /// fields are private to `vt_plan`, so it's decoded from types with the
@@ -802,14 +625,13 @@ pub(in crate::session) mod tests {
     }
 
     /// A remote entry with `value`, encoded as uploads encode it, and the blob
-    /// `blob_id`.
-    fn entry(value: &CacheEntryValue, blob_id: &str) -> Entry {
-        Entry { value: encode_value(value).unwrap(), blob_id: Some(Str::from(blob_id)) }
+    /// `blob`.
+    fn entry(value: CacheEntryValue, blob: &str) -> Entry {
+        let value = encode_value(&cache_entry(value)).unwrap();
+        Entry { value, blob: Some(Str::from(blob)) }
     }
 
-    fn exact(value: &CacheEntryValue) -> Fetched {
-        Fetched::Exact { entries: vec![entry(value, "1")] }
-    }
+    const KEY: &[u8; 32] = &[7; 32];
 
     /// `cache_value()` with `inputs` as its globbed inputs, each with hash 1.
     fn with_inputs(inputs: &[&str]) -> CacheEntryValue {
@@ -841,19 +663,19 @@ pub(in crate::session) mod tests {
     }
 
     #[test]
-    fn exact_entry_that_validates_is_restored() {
-        let (hit, blob_id) =
-            resolve(Ok(Some(exact(&cache_value()))), &validation(BTreeMap::new())).unwrap();
-        assert_eq!(blob_id.as_deref(), Some("1"));
+    fn entry_that_validates_is_restored() {
+        let (hit, blob) =
+            resolve(vec![entry(cache_value(), "1")], &validation(BTreeMap::new())).unwrap();
+        assert_eq!(blob.as_deref(), Some("1"));
         assert_eq!(hit.entry.value.std_outputs[0].content, b"built\n");
         assert_eq!(hit.entry.value.duration, Duration::from_millis(5));
     }
 
     #[test]
-    fn exact_entry_that_fails_validation_is_a_mismatch() {
+    fn entry_that_fails_validation_is_a_mismatch() {
         let current_inputs = BTreeMap::from([(RelativePathBuf::new("src/a.txt").unwrap(), 1)]);
         let miss =
-            resolve(Ok(Some(exact(&cache_value()))), &validation(current_inputs)).unwrap_err();
+            resolve(vec![entry(cache_value(), "1")], &validation(current_inputs)).unwrap_err();
         let CacheMiss::Changed(comparison) = &miss else { panic!("{miss:?}") };
         assert!(
             matches!(
@@ -866,64 +688,53 @@ pub(in crate::session) mod tests {
 
     #[test]
     fn newest_entry_that_validates_is_restored() {
-        let entries = vec![entry(&cache_value(), "2"), entry(&cache_value(), "1")];
-        let (_, blob_id) =
-            resolve(Ok(Some(Fetched::Exact { entries })), &validation(BTreeMap::new())).unwrap();
-        assert_eq!(blob_id.as_deref(), Some("2"));
+        let entries = vec![entry(cache_value(), "2"), entry(cache_value(), "1")];
+        let (_, blob) = resolve(entries, &validation(BTreeMap::new())).unwrap();
+        assert_eq!(blob.as_deref(), Some("2"));
     }
 
     #[test]
     fn older_entry_that_validates_is_restored_after_newer_ones_fail() {
         let entries = vec![
-            entry(&with_inputs(&["src/c.txt"]), "4"),
-            Entry { value: b"not a cache value".to_vec(), blob_id: Some(Str::from("3")) },
-            entry(&with_inputs(&["src/a.txt"]), "2"),
-            entry(&with_inputs(&["src/a.txt"]), "1"),
+            entry(with_inputs(&["src/c.txt"]), "4"),
+            Entry { value: b"not a cache value".to_vec(), blob: Some(Str::from("3")) },
+            entry(with_inputs(&["src/a.txt"]), "2"),
+            entry(with_inputs(&["src/a.txt"]), "1"),
         ];
-        let fetched = Ok(Some(Fetched::Exact { entries }));
-        let (_, blob_id) = resolve(fetched, &validation(inputs(&["src/a.txt"]))).unwrap();
-        assert_eq!(blob_id.as_deref(), Some("2"));
+        let (_, blob) = resolve(entries, &validation(inputs(&["src/a.txt"]))).unwrap();
+        assert_eq!(blob.as_deref(), Some("2"));
     }
 
     #[test]
     fn newest_entry_explains_the_miss_when_none_validates() {
-        let entries = vec![entry(&cache_value(), "2"), entry(&with_inputs(&["src/b.txt"]), "1")];
-        let miss =
-            resolve(Ok(Some(Fetched::Exact { entries })), &validation(inputs(&["src/a.txt"])))
-                .unwrap_err();
+        let entries = vec![entry(cache_value(), "2"), entry(with_inputs(&["src/b.txt"]), "1")];
+        let miss = resolve(entries, &validation(inputs(&["src/a.txt"]))).unwrap_err();
         assert_eq!(added_input(&miss), "src/a.txt");
 
         let entries = vec![
-            Entry { value: b"not a cache value".to_vec(), blob_id: None },
-            entry(&cache_value(), "1"),
+            Entry { value: b"not a cache value".to_vec(), blob: None },
+            entry(cache_value(), "1"),
         ];
-        let miss =
-            resolve(Ok(Some(Fetched::Exact { entries })), &validation(inputs(&["src/a.txt"])))
-                .unwrap_err();
+        let miss = resolve(entries, &validation(inputs(&["src/a.txt"]))).unwrap_err();
         assert_eq!(read_failure(miss), "remote cache value is corrupt");
     }
 
     #[test]
-    fn fallback_is_a_mismatch_with_the_stored_key() {
-        let stored_key = encode_key(&execution_config(ResolvedGlobConfig::default_auto())).unwrap();
+    fn entry_with_another_config_explains_the_miss() {
         let mut input_config = ResolvedGlobConfig::default_auto();
         input_config.positive_globs.insert(Str::from("src/**"));
         let miss = resolve(
-            Ok(Some(Fetched::Fallback { key: stored_key })),
+            vec![entry(cache_value(), "1")],
             &Validation {
                 config: Arc::new(execution_config(input_config)),
                 ..validation(BTreeMap::new())
             },
         )
         .unwrap_err();
-        // Only the configs are compared, so the files may have changed too, and
-        // there's no run to take a duration from.
         assert!(
             matches!(
                 &miss,
                 CacheMiss::Changed(comparison) if comparison.changes == [Change::InputConfig]
-                    && comparison.changes_partial
-                    && comparison.baseline_duration.is_none()
             ),
             "{miss:?}"
         );
@@ -931,15 +742,8 @@ pub(in crate::session) mod tests {
 
     #[test]
     fn no_match_is_a_miss_without_an_entry() {
-        let miss = resolve(Ok(None), &validation(BTreeMap::new())).unwrap_err();
+        let miss = resolve(Vec::new(), &validation(BTreeMap::new())).unwrap_err();
         assert!(matches!(miss, CacheMiss::NotFound), "{miss:?}");
-    }
-
-    #[test]
-    fn failed_fetch_is_a_read_failure() {
-        let fetched = Err(ReadError::Fetch(vt_remote_cache::Error::InvalidEndpoint(None)));
-        let miss = resolve(fetched, &validation(BTreeMap::new())).unwrap_err();
-        assert_eq!(read_failure(miss), "remote cache fetch failed");
     }
 
     #[test]
@@ -948,37 +752,18 @@ pub(in crate::session) mod tests {
         // Validating the entry would find a changed input, but the blob is checked
         // first.
         let validation = validation(inputs(&["src/a.txt"]));
-        for (value, blob_id) in [(cache_value(), None), (without_archive, Some(Str::from("1")))] {
-            let value = encode_value(&value).unwrap();
-            let fetched = Ok(Some(Fetched::Exact { entries: vec![Entry { value, blob_id }] }));
-            let miss = resolve(fetched, &validation).unwrap_err();
+        for (value, blob) in [(cache_value(), None), (without_archive, Some(Str::from("1")))] {
+            let entry = Entry { blob, ..entry(value, "") };
+            let miss = resolve(vec![entry], &validation).unwrap_err();
             assert_eq!(read_failure(miss), "remote cache entry's blob doesn't match its value");
         }
     }
 
     #[test]
-    fn fallback_key_that_does_not_decode_is_a_corrupt_entry() {
-        let config = execution_config(ResolvedGlobConfig::default_auto());
-        let other_header = |cache_schema_version, remote_value_format| {
-            let mut stored_key = serialize_cache(&KeyHeader {
-                cache_schema_version,
-                remote_value_format,
-                os: Str::from(std::env::consts::OS),
-                arch: Str::from(std::env::consts::ARCH),
-            })
-            .unwrap();
-            stored_key.extend(serialize_cache(&config).unwrap());
-            stored_key
-        };
-        let other_schema = other_header(CACHE_SCHEMA_VERSION + 1, REMOTE_VALUE_FORMAT);
-        let other_format = other_header(CACHE_SCHEMA_VERSION, REMOTE_VALUE_FORMAT + 1);
-        let mut garbage = encode_header().unwrap();
-        garbage.extend(b"not a cache key");
-        for stored_key in [b"not a cache key".to_vec(), other_schema, other_format, garbage] {
-            let fetched = Ok(Some(Fetched::Fallback { key: stored_key }));
-            let miss = resolve(fetched, &validation(BTreeMap::new())).unwrap_err();
-            assert_eq!(read_failure(miss), "remote cache key is corrupt");
-        }
+    fn remote_key_is_the_schema_version_and_the_local_key() {
+        let key = remote_key(&[7; 32]);
+        assert_eq!(key[..4], CACHE_SCHEMA_VERSION.to_be_bytes());
+        assert_eq!(key[4..], [7; 32]);
     }
 
     /// A `read-write` remote cache at `url` without credentials.
@@ -1018,32 +803,120 @@ pub(in crate::session) mod tests {
         (remote_config, responded)
     }
 
-    #[tokio::test]
-    async fn failed_archive_check_stops_the_download() {
-        // The response announces more than it sends, so only the failed check
-        // can end the download.
-        let (remote_config, _) =
-            serve_stalled(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\nnot an archive");
+    /// Download the blob `name` from a server that sends `blob`, and check that
+    /// the failure leaves no file behind.
+    async fn failed_download(name: &str, blob: Vec<u8>) -> ReadError {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            serve_once(&listener, "HTTP/1.1 200 OK", &blob);
+        });
+        let error = clients()
+            .download_archive(&remote_config, name, &cache_dir, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        server.join().unwrap();
+        error
+    }
 
-        let error = RemoteClients::default()
+    #[tokio::test]
+    async fn download_without_the_hash_in_its_name_is_corrupt() {
+        let name = blob_name(Sha256::new_with_prefix(b"archive bytes"));
+        let error = failed_download(&name, b"other bytes".to_vec()).await;
+        assert!(matches!(error, ReadError::CorruptArchive), "{error:?}");
+    }
+
+    /// Download a blob from a server that answers each attempt with one of
+    /// `responses`, and check the failure and that no file is left. Returns
+    /// what a fetch that gets a 404 returns next, if it's sent.
+    async fn fetch_after_failed_download(
+        responses: &'static [&'static [u8]],
+    ) -> Result<Vec<Entry>, ReadError> {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let server = {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                for response in responses {
+                    serve_raw_once(&listener, response);
+                }
+            })
+        };
+        let clients = clients();
+        let error = clients
             .download_archive(&remote_config, "1", &cache_dir, &CancellationToken::new())
             .await
             .unwrap_err();
-        assert!(matches!(error, ReadError::CorruptArchive(_)), "{error:?}");
+        assert!(matches!(error, ReadError::Download(_)), "{error:?}");
+        assert_eq!(error.to_string(), "remote cache download failed");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        server.join().unwrap();
+        assert!(no_request_waiting(&listener));
+
+        // Not joined, since the fetch may be skipped.
+        std::thread::spawn(move || serve_once(&listener, "HTTP/1.1 404 Not Found", b""));
+        clients.fetch(&remote_config, KEY, &CancellationToken::new()).await
+    }
+
+    /// Each attempt writes part of the archive before the connection closes.
+    #[tokio::test]
+    async fn download_that_is_always_cut_off_leaves_no_file_and_pauses_reads() {
+        const CUT_OFF: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart";
+        let fetched = fetch_after_failed_download(&[CUT_OFF; 3]).await;
+        assert!(matches!(fetched, Err(ReadError::Unavailable)), "{fetched:?}");
+    }
+
+    /// The server dropped the blob after the fetch.
+    #[tokio::test]
+    async fn download_of_a_missing_blob_is_not_retried_and_does_not_pause_reads() {
+        let fetched = fetch_after_failed_download(&[
+            b"HTTP/1.1 404 Not Found\r\nvp-remote-cache-protocol: 2\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+        ])
+        .await;
+        assert_eq!(fetched.unwrap(), []);
+    }
+
+    /// The server announces no length, and sends more than it could store.
+    #[tokio::test]
+    async fn endless_download_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote_config =
+            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_ne!(stream.read(&mut [0; 4096]).unwrap(), 0);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n").unwrap();
+            while stream.write_all(&[0; 16 * 1024]).is_ok() {}
+        });
+        let clients = clients();
+        let error = clients
+            .download_archive(&remote_config, "1", &cache_dir, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "downloaded archive is larger than 64 MiB");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // Let the client close the connection, which ends the server.
+        while !server.is_finished() {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test]
     async fn cancelling_stops_a_fetch() {
         let (remote_config, requested) = serve_stalled(b"");
         let cancel_token = CancellationToken::new();
-        let key = execution_config(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
 
-        let clients = RemoteClients::default();
-        let fetch = clients.fetch(&remote_config, &key, &execution_key, &cancel_token);
+        let clients = clients();
+        let fetch = clients.fetch(&remote_config, KEY, &cancel_token);
         let (fetched, ()) = tokio::join!(fetch, async {
             requested.await.unwrap();
             cancel_token.cancel();
@@ -1061,12 +934,12 @@ pub(in crate::session) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
 
-        let clients = RemoteClients::default();
+        let clients = clients();
         let download = clients.download_archive(&remote_config, "1", &cache_dir, &cancel_token);
         let (downloaded, ()) = tokio::join!(download, async {
             responded.await.unwrap();
-            // Cancel once the `.tmp` file exists, so the download has started
-            // writing it.
+            // Cancel once the file exists, so the download has started writing
+            // it.
             while std::fs::read_dir(dir.path()).unwrap().next().is_none() {
                 tokio::task::yield_now().await;
             }
@@ -1082,9 +955,7 @@ pub(in crate::session) mod tests {
         clients: &RemoteClients,
         remote_config: &ResolvedRemoteCacheConfig,
     ) -> Result<impl Future<Output = Result<(), UploadError>> + use<>, UploadError> {
-        let entry = cache_entry(CacheEntryValue { outputs: None, ..cache_value() });
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        clients.prepare_upload(remote_config, &entry, &execution_key, None)
+        clients.prepare_upload(remote_config, KEY, b"value".to_vec(), None)
     }
 
     fn upload_error(error: &OnceLock<UploadError>) -> Option<Str> {
@@ -1094,7 +965,7 @@ pub(in crate::session) mod tests {
     #[test]
     fn upload_to_an_invalid_endpoint_fails_before_it_starts() {
         let remote_config = anonymous("cache.example/projects/test");
-        let Err(error) = prepare_upload(&RemoteClients::default(), &remote_config) else {
+        let Err(error) = prepare_upload(&clients(), &remote_config) else {
             panic!("an invalid endpoint should fail");
         };
         assert!(
@@ -1117,7 +988,7 @@ pub(in crate::session) mod tests {
             }),
             ..unreachable.clone()
         };
-        let clients = RemoteClients::with_retry(NO_RETRY);
+        let clients = clients();
         let uploads = RemoteUploads::default();
 
         for (remote_config, message) in [
@@ -1166,7 +1037,7 @@ pub(in crate::session) mod tests {
 
     fn serve_once(listener: &TcpListener, status_line: &str, body: &[u8]) -> Vec<u8> {
         let head = vt_str::format!(
-            "{status_line}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            "{status_line}\r\nvp-remote-cache-protocol: 2\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
             body.len()
         );
         serve_raw_once(listener, &[head.as_bytes(), body].concat())
@@ -1183,31 +1054,16 @@ pub(in crate::session) mod tests {
         haystack.windows(needle.len()).any(|window| window == needle)
     }
 
-    fn build_valid_archive() -> Vec<u8> {
-        let payload = vec![b'x'; 4096];
-        let mut encoder = zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
-        {
-            let mut tar = tar::Builder::new(&mut encoder);
-            let mut header = tar::Header::new_gnu();
-            header.set_size(u64::try_from(payload.len()).unwrap());
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, "dist/out.txt", payload.as_slice()).unwrap();
-            tar.finish().unwrap();
-        }
-        encoder.finish().unwrap()
-    }
-
     #[tokio::test]
     async fn fetch_retries_transient_statuses_and_network_errors() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote_config =
             anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
         let server = std::thread::spawn(move || {
-            // Attempt 1: 503 with Retry-After: 60 (must not stall or fail).
+            // Attempt 1: 503.
             serve_raw_once(
                 &listener,
-                b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 60\r\nconnection: close\r\ncontent-length: 39\r\n\r\nService unavailable (concurrency_limit)",
+                b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 39\r\n\r\nService unavailable (concurrency_limit)",
             );
             // Attempt 2: connection dropped mid-response (network error).
             serve_raw_once(&listener, b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n");
@@ -1215,15 +1071,9 @@ pub(in crate::session) mod tests {
             serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
         });
 
-        let key = execution_config(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        let start = Instant::now();
-        let fetched = RemoteClients::with_retry(FAST_RETRY)
-            .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(fetched, None);
-        assert!(start.elapsed() < Duration::from_secs(5), "503 Retry-After: 60 should be ignored");
+        let fetched =
+            clients().fetch(&remote_config, KEY, &CancellationToken::new()).await.unwrap();
+        assert_eq!(fetched, []);
         server.join().unwrap();
     }
 
@@ -1231,7 +1081,8 @@ pub(in crate::session) mod tests {
     async fn download_retries_header_and_mid_stream_network_errors() {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = AbsolutePathBuf::new(dir.path().to_path_buf()).unwrap();
-        let archive_bytes = build_valid_archive();
+        let archive_bytes = b"archive bytes";
+        let name = blob_name(Sha256::new_with_prefix(archive_bytes));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote_config =
@@ -1253,7 +1104,7 @@ pub(in crate::session) mod tests {
                 ]
                 .concat(),
             );
-            // Attempt 3: complete valid archive.
+            // Attempt 3: the complete archive.
             serve_raw_once(
                 &listener,
                 &[
@@ -1262,56 +1113,112 @@ pub(in crate::session) mod tests {
                         archive_bytes.len()
                     )
                     .as_bytes(),
-                    &archive_bytes,
+                    archive_bytes,
                 ]
                 .concat(),
             );
         });
 
-        let archive_name = RemoteClients::with_retry(FAST_RETRY)
-            .download_archive(&remote_config, "1", &cache_dir, &CancellationToken::new())
+        let archive_name = clients()
+            .download_archive(&remote_config, &name, &cache_dir, &CancellationToken::new())
             .await
             .unwrap();
-        assert!(cache_dir.join(archive_name.as_str()).as_path().is_file());
+        assert_eq!(
+            std::fs::read(cache_dir.join(archive_name.as_str()).as_path()).unwrap(),
+            archive_bytes
+        );
         server.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn store_retries_transient_errors_and_resends_blob() {
+    /// Upload an archive to a server that responds to each request in turn with
+    /// one of `statuses`, or closes the connection for `None`. Returns the
+    /// result and the request lines, after checking what each request carries.
+    async fn upload_archive(
+        statuses: &'static [Option<&'static str>],
+    ) -> (Result<(), UploadError>, Vec<&'static str>) {
         let dir = tempfile::tempdir().unwrap();
         let archive = AbsolutePathBuf::new(dir.path().join("output.tar.zst")).unwrap();
         std::fs::write(archive.as_path(), b"archive bytes").unwrap();
+        // The SHA-256 of `archive bytes`.
+        let name = "sha256-cc9c340301ad4ba5e54aa24b442ff938d1ed84f7f32c4c5a73773c58af37bd1b";
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote_config =
             anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
-        let server = std::thread::spawn(move || {
-            let first = serve_raw_once(
-                &listener,
-                b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 60\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-            );
-            // Drop connection before sending headers on attempt 2.
-            {
-                let (stream, _) = listener.accept().unwrap();
-                drop(stream);
-            }
-            let third = serve_once(&listener, "HTTP/1.1 200 OK", b"");
-            (first, third)
-        });
+        let server = {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                statuses
+                    .iter()
+                    .map(|status| {
+                        let request = status.map_or_else(
+                            || serve_raw_once(&listener, b""),
+                            |status| {
+                                let status_line = vt_str::format!("HTTP/1.1 {status}");
+                                serve_once(&listener, &status_line, b"message")
+                            },
+                        );
+                        let upload = vt_str::format!("PUT /projects/test/blob/{name} ");
+                        if request.starts_with(upload.as_bytes()) {
+                            assert!(request.ends_with(b"\r\n\r\narchive bytes"));
+                            return "upload";
+                        }
+                        assert!(request.starts_with(b"POST /projects/test/store "));
+                        let blob = vt_str::format!("vp-remote-cache-blob: {name}\r\n");
+                        assert!(contains(&request, blob.as_bytes()));
+                        assert!(request.ends_with(b"\r\n\r\nvalue"));
+                        "store"
+                    })
+                    .collect()
+            })
+        };
 
-        let clients = RemoteClients::with_retry(FAST_RETRY);
-        let entry = cache_entry(cache_value());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        clients
-            .prepare_upload(&remote_config, &entry, &execution_key, Some(archive))
+        let clients = clients();
+        let result = clients
+            .prepare_upload(&remote_config, KEY, b"value".to_vec(), Some(archive))
             .unwrap()
-            .await
-            .unwrap();
-        let (first, third) = server.join().unwrap();
-        let blob_part =
-            b"name=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\narchive bytes\r\n";
-        assert!(contains(&first, blob_part));
-        assert!(contains(&third, blob_part));
+            .await;
+        let requests = server.join().unwrap();
+        assert!(no_request_waiting(&listener));
+        (result, requests)
+    }
+
+    const OK: Option<&str> = Some("200 OK");
+    const BUSY: Option<&str> = Some("503 Service Unavailable");
+    const NOT_FOUND: Option<&str> = Some("404 Not Found");
+
+    #[tokio::test]
+    async fn retried_upload_sends_the_archive_and_the_entry_again() {
+        let (result, requests) = upload_archive(&[BUSY, None, OK, BUSY, OK, OK]).await;
+        result.unwrap();
+        assert_eq!(requests, ["upload", "upload", "upload", "store", "upload", "store"]);
+    }
+
+    #[tokio::test]
+    async fn upload_whose_blob_the_server_dropped_fails() {
+        let (result, requests) = upload_archive(&[OK, NOT_FOUND]).await;
+        assert_eq!(result.unwrap_err().to_string(), "HTTP status 404");
+        assert_eq!(requests, ["upload", "store"]);
+    }
+
+    #[test]
+    fn entries_past_the_server_limits_are_not_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = AbsolutePathBuf::new(dir.path().join("output.tar.zst")).unwrap();
+        let file = File::create(archive.as_path()).unwrap();
+        let clients = clients();
+        let prepare = |value_size| {
+            let archive = Some(archive.clone());
+            let remote_config = anonymous("http://127.0.0.1:0/projects/test");
+            clients.prepare_upload(&remote_config, KEY, vec![0; value_size], archive).err()
+        };
+
+        file.set_len(MAX_BLOB_SIZE).unwrap();
+        assert!(prepare(MAX_VALUE_SIZE).is_none());
+        let error = prepare(MAX_VALUE_SIZE + 1).unwrap();
+        assert_eq!(error.to_string(), "cache entry is larger than 4 MiB");
+        file.set_len(MAX_BLOB_SIZE + 1).unwrap();
+        assert_eq!(prepare(0).unwrap().to_string(), "output archive is larger than 64 MiB");
     }
 
     #[tokio::test]
@@ -1333,7 +1240,7 @@ pub(in crate::session) mod tests {
                 std::thread::spawn(move || serve_once(&listener, status_line, b"nope"))
             };
 
-            let clients = RemoteClients::with_retry(FAST_RETRY);
+            let clients = clients();
             let error = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
             assert!(matches!(error, UploadError::Remote(_)), "{status_line}: {error:?}");
             server.join().unwrap();
@@ -1341,170 +1248,35 @@ pub(in crate::session) mod tests {
         }
     }
 
+    /// An upload that failed after its retries, and a read that got a `429`, each
+    /// pause only the operations of their kind.
     #[tokio::test]
-    async fn rate_limit_429_respects_retry_after() {
+    async fn reads_and_uploads_pause_separately() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote_config =
             anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
-        let cooldown = Duration::from_millis(80);
-        let retry = RetryConfig {
-            read: RetryPolicy { max_retry_after: cooldown, ..FAST_RETRY.read },
-            store: RetryPolicy { max_retry_after: cooldown, ..FAST_RETRY.store },
-            ..FAST_RETRY
-        };
-        let server = std::thread::spawn(move || {
-            // `Retry-After: 5` is clamped to `cooldown` (80 ms).
-            serve_raw_once(
-                &listener,
-                b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-            );
-            serve_once(&listener, "HTTP/1.1 200 OK", b"");
-        });
-
-        let clients = RemoteClients::with_retry(retry);
-        let start = Instant::now();
-        prepare_upload(&clients, &remote_config).unwrap().await.unwrap();
-        assert!(
-            start.elapsed() >= Duration::from_millis(60),
-            "429 Retry-After cooldown was not respected: {:?}",
-            start.elapsed()
-        );
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn rate_limit_429_pauses_same_kind_peers_without_stalling_reads() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let remote_config =
-            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
-        let cooldown = Duration::from_millis(200);
-        let retry = RetryConfig {
-            read: RetryPolicy { max_retries: 0, max_retry_after: cooldown, ..FAST_RETRY.read },
-            store: RetryPolicy { max_retries: 0, max_retry_after: cooldown, ..FAST_RETRY.store },
-            ..FAST_RETRY
-        };
-        let server = std::thread::spawn(move || {
-            serve_raw_once(
-                &listener,
-                b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-            );
-            serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
-            serve_once(&listener, "HTTP/1.1 200 OK", b"");
-        });
-
-        let clients = RemoteClients::with_retry(retry);
-        let rate_limited_at = Instant::now();
-        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
-        assert!(
-            matches!(err, UploadError::Remote(ref r) if matches!(r.retry_hint(), RetryHint::RateLimited { .. })),
-            "{err:?}"
-        );
-
-        let key = execution_config(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-        assert_eq!(
-            clients
-                .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-                .await
-                .unwrap(),
-            None
-        );
-        // Fetch must complete well before the store's 200 ms cooldown elapses.
-        assert!(
-            rate_limited_at.elapsed() < Duration::from_millis(150),
-            "store 429 should not stall fetch: {:?}",
-            rate_limited_at.elapsed()
-        );
-
-        // Peer store must wait until the full 200 ms cooldown measured from the 429.
-        prepare_upload(&clients, &remote_config).unwrap().await.unwrap();
-        assert!(
-            rate_limited_at.elapsed() >= Duration::from_millis(180),
-            "peer store did not wait for shared 429 cooldown: {:?}",
-            rate_limited_at.elapsed()
-        );
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn outage_breaker_short_circuits_per_kind_independently() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let remote_config =
-            anonymous(&vt_str::format!("http://{}/projects/test", listener.local_addr().unwrap()));
-        let retry = RetryConfig {
-            outage_threshold: 2,
-            outage_cooldown: Duration::from_secs(30),
-            ..NO_RETRY
-        };
         let server = {
             let listener = listener.try_clone().unwrap();
             std::thread::spawn(move || {
-                // Store #1 fails, interleaved fetch succeeds (must not reset store failures),
-                // store #2 fails (opens store breaker), fetch still works,
-                // then two fetch failures open read breaker.
-                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
+                for _ in 0..=RetryPolicy::UPLOAD.max_retries {
+                    serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
+                }
                 serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
-                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
-                serve_once(&listener, "HTTP/1.1 404 Not Found", b"");
-                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
-                serve_once(&listener, "HTTP/1.1 503 Service Unavailable", b"down");
+                serve_once(&listener, "HTTP/1.1 429 Too Many Requests", b"");
             })
         };
 
-        let clients = RemoteClients::with_retry(retry);
-        let key = execution_config(ResolvedGlobConfig::default_auto());
-        let execution_key = ExecutionCacheKey::ExecAPI(Arc::from([]));
-
-        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
-        assert!(
-            matches!(err, UploadError::Remote(ref r) if r.retry_hint() == RetryHint::Outage),
-            "{err:?}"
-        );
-        // A successful fetch must not reset consecutive store failures.
-        assert_eq!(
-            clients
-                .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-                .await
-                .unwrap(),
-            None
-        );
-        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
-        assert!(
-            matches!(err, UploadError::Remote(ref r) if r.retry_hint() == RetryHint::Outage),
-            "{err:?}"
-        );
-
-        // Store breaker is now open, but reads still reach the server.
-        assert_eq!(
-            clients
-                .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-                .await
-                .unwrap(),
-            None
-        );
-        let err = prepare_upload(&clients, &remote_config).unwrap().await.unwrap_err();
-        assert!(matches!(err, UploadError::Unavailable), "{err:?}");
-        assert_eq!(err.to_string(), "remote cache temporarily unavailable");
-
-        // Two consecutive fetch failures open the read breaker as well.
-        for _ in 0..2 {
-            let err = clients
-                .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, ReadError::Fetch(ref r) if r.retry_hint() == RetryHint::Outage),
-                "{err:?}"
-            );
-        }
+        let clients = clients();
+        let upload = async || prepare_upload(&clients, &remote_config).unwrap().await;
+        let fetch = async || clients.fetch(&remote_config, KEY, &CancellationToken::new()).await;
+        assert!(matches!(upload().await, Err(UploadError::Remote(_))));
+        assert!(matches!(upload().await, Err(UploadError::Unavailable)));
+        assert_eq!(fetch().await.unwrap(), []);
+        assert!(matches!(fetch().await, Err(ReadError::Fetch(_))));
+        let error = fetch().await.unwrap_err();
+        assert!(matches!(error, ReadError::Unavailable), "{error:?}");
+        assert_eq!(error.to_string(), "remote cache temporarily unavailable");
         server.join().unwrap();
-
-        let err = clients
-            .fetch(&remote_config, &key, &execution_key, &CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ReadError::Unavailable), "{err:?}");
-        assert_eq!(err.to_string(), "remote cache temporarily unavailable");
         assert!(no_request_waiting(&listener));
     }
 
@@ -1576,7 +1348,7 @@ pub(in crate::session) mod tests {
             })
         };
 
-        let clients = RemoteClients::with_retry(FAST_RETRY);
+        let clients = clients();
         let mut tasks = Vec::with_capacity(total_stores);
         for _ in 0..total_stores {
             let upload = prepare_upload(&clients, &remote_config).unwrap();
@@ -1630,7 +1402,7 @@ pub(in crate::session) mod tests {
             }
         });
 
-        let clients = RemoteClients::default();
+        let clients = clients();
         let uploads = RemoteUploads::default();
         let mut errors = Vec::with_capacity(total);
         for _ in 0..total {
@@ -1663,7 +1435,7 @@ pub(in crate::session) mod tests {
 
         use vt_plan::remote_cache::Secret;
 
-        let clients = RemoteClients::with_retry(NO_RETRY);
+        let clients = clients();
         let url = "http://127.0.0.1:1/projects/test";
         let make = |val: &str| ResolvedRemoteCacheConfig {
             headers: RemoteCacheHeaders::new(BTreeMap::from([(
@@ -1722,6 +1494,6 @@ pub(in crate::session) mod tests {
             matches!(err, vt_remote_cache::Error::InvalidHeaderValue(ref h) if h == "x-api-key")
         );
         assert_eq!(err.to_string(), "invalid value for remote cache header 'x-api-key'");
-        assert_eq!(err.retry_hint(), vt_remote_cache::RetryHint::Local);
+        assert_eq!(err.retry_hint(), RetryHint::GiveUp);
     }
 }

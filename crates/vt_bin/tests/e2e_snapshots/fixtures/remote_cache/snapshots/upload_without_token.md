@@ -15,7 +15,7 @@ $ vtt write-file dist/output.txt built
 ---
 vt run: remote-cache#build not uploaded to the remote cache: HTTP status 401. (Run `vt run --last-details` for full details)
 [remote-cache] POST /fetch 404
-[remote-cache] POST /store 401
+[remote-cache] PUT /blob/1 401
 ```
 
 ## `vt run --last-details`

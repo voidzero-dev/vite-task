@@ -15,6 +15,7 @@ The first entry, for `src/a.txt` with 1, has blob 1.
 $ vtt cp src/a.txt output.txt
 
 [remote-cache] POST /fetch 404
+[remote-cache] PUT /blob/1 200
 [remote-cache] POST /store 200
 ```
 
@@ -30,7 +31,8 @@ The fetch returns the key's only entry, which doesn't match. The entry for 2 is 
 ```
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch 200 [1]
+[remote-cache] PUT /blob/2 200
 [remote-cache] POST /store 200
 ```
 
@@ -46,7 +48,8 @@ The entries come newest first.
 ```
 $ vtt cp src/a.txt output.txt ○ cache miss: 'src/a.txt' modified, executing
 
-[remote-cache] POST /fetch 200 exact [2, 1]
+[remote-cache] POST /fetch 200 [2, 1]
+[remote-cache] PUT /blob/3 200
 [remote-cache] POST /store 200
 ```
 
@@ -69,7 +72,7 @@ $ vtt cp src/a.txt output.txt ◉ remote cache hit, replaying
 
 ---
 vt run: remote cache hit.
-[remote-cache] POST /fetch 200 exact [3, 2, 1]
+[remote-cache] POST /fetch 200 [3, 2, 1]
 [remote-cache] GET /blob/1 200
 ```
 

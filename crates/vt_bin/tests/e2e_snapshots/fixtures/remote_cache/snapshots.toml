@@ -34,7 +34,7 @@ steps = [
       "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
       "1",
     ],
-  ], comment = "The fetch finds no entry. The new execution is uploaded with one store request, and vt run waits for it after the task finishes." },
+  ], comment = "The fetch finds no entry. The new execution is uploaded, first its archive and then the entry, and vt run waits for it after the task finishes." },
   { argv = [
     "remote-cache-server",
     "run",
@@ -178,7 +178,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The exact entry fails validation, so the archive isn't downloaded." },
+  ], comment = "The entry fails validation, so the archive isn't downloaded." },
   [
     "remote-cache-server",
     "stop",
@@ -240,7 +240,7 @@ steps = [
 ]
 
 [[e2e]]
-name = "fallback"
+name = "changed_command"
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -283,7 +283,7 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The entry stored for this task has a different key. The miss reason compares it with the current key." },
+  ], comment = "The entry stored for this task ran another command, which explains the miss." },
   [
     "remote-cache-server",
     "stop",
@@ -332,75 +332,20 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The downloaded archive doesn't decode, so the task reruns." },
+  ], comment = "The downloaded archive doesn't have the hash that the entry names, so the task reruns." },
   { argv = [
     "vt",
     "run",
     "--last-details",
-  ], comment = "The details include the underlying error." },
+  ], comment = "The details say so too." },
   { argv = [
     "vtt",
     "list-dir",
     "node_modules/.vite/task-cache",
     "--ext",
-    ".tmp",
+    ".tar.zst",
     "--recursive",
-  ], comment = "The corrupt download was removed." },
-  [
-    "remote-cache-server",
-    "stop",
-  ],
-]
-
-[[e2e]]
-name = "expired_after_fetch"
-cfg = 'not(target_env = "musl")'
-ignore = true
-steps = [
-  [
-    "remote-cache-server",
-    "start",
-  ],
-  { argv = [
-    "remote-cache-server",
-    "run",
-    "--github-actions",
-    "vt",
-    "run",
-    "build",
-  ], envs = [
-    [
-      "VP_REMOTE_CACHE",
-      "read-write",
-    ],
-    [
-      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
-      "1",
-    ],
-  ] },
-  [
-    "vt",
-    "cache",
-    "clean",
-  ],
-  { argv = [
-    "remote-cache-server",
-    "expire-entry",
-    "--before-download",
-    "1",
-  ], comment = "The entry expires after the next fetch returns it, before its archive is downloaded." },
-  { argv = [
-    "remote-cache-server",
-    "run",
-    "vt",
-    "run",
-    "build",
-  ], comment = "The fetch finds the entry, but its archive is gone, so the task reruns." },
-  { argv = [
-    "vt",
-    "run",
-    "--last-details",
-  ], comment = "The details include the underlying error." },
+  ], comment = "The corrupt download was removed, so only the archive of the rerun is left." },
   [
     "remote-cache-server",
     "stop",
@@ -503,6 +448,8 @@ steps = [
     "--github-actions",
     "vtt",
     "stalled-remote-cache",
+    "--stall",
+    "/blob/",
     "--stall",
     "/store",
     "vt",
@@ -781,7 +728,7 @@ steps = [
     "vtt",
     "stalled-remote-cache",
     "--stall",
-    "/store",
+    "/blob/",
     "vt",
     "run",
     "build",
@@ -826,7 +773,7 @@ steps = [
     "vtt",
     "stalled-remote-cache",
     "--stall",
-    "/store",
+    "/blob/",
     "vt",
     "run",
     "fail-after-build",
@@ -861,7 +808,7 @@ steps = [
     "vtt",
     "stalled-remote-cache",
     "--stall",
-    "/store",
+    "/blob/",
     "vt",
     "run",
     "build",

@@ -6,12 +6,11 @@ import { generateKeyPairSync, sign, type KeyObject, type webcrypto } from 'node:
 
 export const issuer = 'https://token.actions.githubusercontent.com';
 
-/** The repository registered with the backend, whose pushes to `main` may upload. */
+/** The repository registered with the backend, whose pushes may upload. */
 export const repository = {
   name: 'owner/repository',
   id: '1',
   ownerId: '1',
-  branch: 'refs/heads/main',
 };
 
 /**
@@ -19,7 +18,7 @@ export const repository = {
  * `ACTIONS_ID_TOKEN_REQUEST_TOKEN`; the default is a push to `main`.
  */
 const runs: Record<string, { event_name: string; ref: string }> = {
-  'main-push': { event_name: 'push', ref: repository.branch },
+  'main-push': { event_name: 'push', ref: 'refs/heads/main' },
   'pull-request': { event_name: 'pull_request', ref: 'refs/pull/1/merge' },
 };
 

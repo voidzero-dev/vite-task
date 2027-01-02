@@ -11,6 +11,7 @@
 $ vtt write-file dist/output.txt built
 
 [remote-cache] POST /fetch 404
+[remote-cache] PUT /blob/1 200
 [remote-cache] POST /store 200
 ```
 
@@ -28,18 +29,18 @@ Overwrite the stored archive.
 
 ## `remote-cache-server run vt run build`
 
-The downloaded archive doesn't decode, so the task reruns.
+The downloaded archive doesn't have the hash that the entry names, so the task reruns.
 
 ```
 $ vtt write-file dist/output.txt built ○ cache miss: downloaded archive is corrupt, executing
 
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch 200 [1]
 [remote-cache] GET /blob/1 200
 ```
 
 ## `vt run --last-details`
 
-The details include the underlying error.
+The details say so too.
 
 ```
 
@@ -54,15 +55,15 @@ Task Details:
 ────────────────────────────────────────────────
   [1] remote-cache#build: $ vtt write-file dist/output.txt built ✓
       → Cache miss: downloaded archive is corrupt
-        ↳ Unknown frame descriptor
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-## `vtt list-dir node_modules/.vite/task-cache --ext .tmp --recursive`
+## `vtt list-dir node_modules/.vite/task-cache --ext .tar.zst --recursive`
 
-The corrupt download was removed.
+The corrupt download was removed, so only the archive of the rerun is left.
 
 ```
+<uuid>.tar.zst
 ```
 
 ## `remote-cache-server stop`

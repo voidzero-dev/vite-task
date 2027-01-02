@@ -16,6 +16,7 @@ export interface ServerInfo {
   tokenRequestUrl: string;
 }
 
+/** `/blob` is for downloads only, not uploads. */
 export type FaultRoute = '/fetch' | '/store' | '/blob';
 
 export type FaultKind = '503' | '429' | 'drop' | 'truncate';

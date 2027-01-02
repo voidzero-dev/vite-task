@@ -13,6 +13,7 @@ A valid local entry whose outputs don't include those of a newer one isn't a hit
 $ vtt fs rm dist copy-folder src dist
 
 [remote-cache] POST /fetch 404
+[remote-cache] PUT /blob/1 200
 [remote-cache] POST /store 200
 ```
 
@@ -26,7 +27,8 @@ $ vtt fs rm dist copy-folder src dist
 ```
 $ vtt fs rm dist copy-folder src dist ○ cache miss: 'a.txt' removed from 'src', executing
 
-[remote-cache] POST /fetch 200 exact [1]
+[remote-cache] POST /fetch 200 [1]
+[remote-cache] PUT /blob/2 200
 [remote-cache] POST /store 200
 ```
 

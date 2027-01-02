@@ -1,12 +1,12 @@
 # Deterministic, zero-sleep e2e tests for remote cache resilience: transient
-# retry (fetch, store, blob download), per-kind outage circuit breaking, and
-# bounded concurrent uploads. These run against the real Cloudflare Worker
+# retry (fetch, upload, blob download), pauses after failures and rate limits,
+# and bounded concurrent uploads. These run against the real Cloudflare Worker
 # backend through `remote-cache-server`'s tap proxy, so they are ignored by
 # default and skipped on musl (like `remote_cache`).
 
 [[e2e]]
 name = "retry_transient_failures"
-comment = "Transient 503, 429, connection-drop, and truncated-download errors are retried across fetch, store, and blob restore."
+comment = "Transient 503, connection-drop, and truncated-download errors are retried across fetch, store, and blob restore."
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -25,8 +25,6 @@ steps = [
     "--fault",
     "/store=503",
     "--fault",
-    "/store=429",
-    "--fault",
     "/store=drop",
     "vt",
     "run",
@@ -44,7 +42,7 @@ steps = [
       "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
       "1",
     ],
-  ], comment = "Fetch recovers from 503 and connection drop to receive 404. Store retries 503, 429, and connection drop, re-streaming the output archive until 200." },
+  ], comment = "Fetch recovers from 503 and connection drop to receive 404. Each time the store fails, with 503 or a connection drop, the archive and the entry are sent again." },
   [
     "vt",
     "cache",
@@ -84,9 +82,9 @@ steps = [
     "list-dir",
     "node_modules/.vite/task-cache",
     "--ext",
-    ".tmp",
+    ".tar.zst",
     "--recursive",
-  ], comment = "No temporary download file was left behind after the truncated attempt." },
+  ], comment = "Only the complete archive is left." },
   [
     "remote-cache-server",
     "stop",
@@ -94,8 +92,8 @@ steps = [
 ]
 
 [[e2e]]
-name = "outage_circuit_breaker_per_kind"
-comment = "Three consecutive exhausted read failures open the read circuit breaker without blocking uploads, and successful uploads do not reset read failures."
+name = "failed_read_pauses_reads"
+comment = "Once a read has failed after its retries, later reads aren't sent for a while. Uploads still are."
 cfg = 'not(target_env = "musl")'
 ignore = true
 steps = [
@@ -126,12 +124,52 @@ steps = [
       "VP_RUN_INTERNAL_REMOTE_CACHE_NO_BACKOFF",
       "1",
     ],
-  ], comment = "step1..step3 exhaust 3 fetch attempts each (9 total) and open the read breaker. step4 skips the fetch request, while all 4 stores succeed." },
+  ], comment = "step1's fetch fails 3 times, which pauses reads. step2..step4 make no fetch, and all 4 stores succeed." },
   { argv = [
     "vt",
     "run",
     "--last-details",
-  ], comment = "step1..step3 report HTTP status 503; step4 reports remote cache temporarily unavailable; no upload warnings." },
+  ], comment = "step1 reports HTTP status 503; step2..step4 report remote cache temporarily unavailable; no upload warnings." },
+  [
+    "remote-cache-server",
+    "stop",
+  ],
+]
+
+[[e2e]]
+name = "rate_limited_reads"
+comment = "A 429 is a miss right away, and later reads aren't sent for a while. Uploads still are."
+cfg = 'not(target_env = "musl")'
+ignore = true
+steps = [
+  [
+    "remote-cache-server",
+    "start",
+  ],
+  { argv = [
+    "remote-cache-server",
+    "run",
+    "--github-actions",
+    "--fault",
+    "/fetch=429",
+    "vt",
+    "run",
+    "step4",
+  ], envs = [
+    [
+      "VP_REMOTE_CACHE",
+      "read-write",
+    ],
+    [
+      "VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS",
+      "1",
+    ],
+  ], comment = "step1's fetch gets the 429. step2..step4 make no fetch, and all 4 stores succeed." },
+  { argv = [
+    "vt",
+    "run",
+    "--last-details",
+  ], comment = "step1 reports HTTP status 429; step2..step4 report remote cache temporarily unavailable." },
   [
     "remote-cache-server",
     "stop",

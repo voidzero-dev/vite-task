@@ -17,10 +17,8 @@ const serviceDirectory = fileURLToPath(
 export interface Backend {
   /** Where the backend listens, e.g. `http://127.0.0.1:1234`, without a path. */
   origin: string;
-  /** Replace the contents of the blob with ID `id`. */
-  writeBlob(id: string, contents: Uint8Array): Promise<void>;
-  /** Make the entry whose blob has ID `id` expire now. */
-  expireEntry(id: string): Promise<void>;
+  /** Replace the contents of the blob `name`. */
+  writeBlob(name: string, contents: Uint8Array): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -116,7 +114,6 @@ export async function startBackend({
       repository: registered.name,
       repository_id: registered.id,
       repository_owner_id: registered.ownerId,
-      branch: registered.branch,
       ...(entriesPerKey === undefined ? {} : { entries_per_key: entriesPerKey }),
     };
     const columns = Object.keys(scope);
@@ -130,25 +127,18 @@ export async function startBackend({
 
     return {
       origin,
-      async writeBlob(id, contents) {
+      async writeBlob(name, contents) {
         const object = await database
-          .prepare('SELECT blob_object FROM generations WHERE blob_id = ?')
-          .bind(id)
-          .first<string>('blob_object');
-        if (object === null) throw new Error(`No blob ${id} is stored`);
+          .prepare('SELECT object FROM blobs WHERE name = ?')
+          .bind(name)
+          .first<string>('object');
+        if (object === null) throw new Error(`No blob ${name} is stored`);
         await bucket.put(object, contents);
         // The Worker checks the size of each blob it serves.
         await database
-          .prepare('UPDATE generations SET blob_size = ? WHERE blob_id = ?')
-          .bind(contents.length, id)
+          .prepare('UPDATE blobs SET size = ? WHERE name = ?')
+          .bind(contents.length, name)
           .run();
-      },
-      async expireEntry(id) {
-        const { meta } = await database
-          .prepare('UPDATE generations SET expires_at = unixepoch() WHERE blob_id = ?')
-          .bind(id)
-          .run();
-        if (meta.changes === 0) throw new Error(`No blob ${id} is stored`);
       },
       close: () => miniflare.dispose(),
     };

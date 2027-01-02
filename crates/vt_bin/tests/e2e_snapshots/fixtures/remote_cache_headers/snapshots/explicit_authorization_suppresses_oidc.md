@@ -9,7 +9,7 @@ Setting `VP_REMOTE_CACHE_HEADER_AUTHORIZATION` suppresses automatic GitHub Actio
 
 ## `VP_REMOTE_CACHE=read-write VP_RUN_INTERNAL_HIDE_PENDING_UPLOADS=1 VP_REMOTE_CACHE_HEADER_AUTHORIZATION=Bearer not-a-github-oidc-jwt remote-cache-server run --github-actions --require-header CF-Access-Client-Id=test-id --require-header CF-Access-Client-Secret=test-secret vt run build`
 
-Because OIDC is suppressed, `POST /store` carries the explicit `Authorization` header instead of a GitHub OIDC token and fails with 401.
+Because OIDC is suppressed, `PUT /blob/1` carries the explicit `Authorization` header instead of a GitHub OIDC token and fails with 401.
 
 ```
 $ vtt write-file dist/output.txt built
@@ -17,7 +17,7 @@ $ vtt write-file dist/output.txt built
 ---
 vt run: remote-cache-headers#build not uploaded to the remote cache: HTTP status 401. (Run `vt run --last-details` for full details)
 [remote-cache] POST /fetch 404
-[remote-cache] POST /store 401
+[remote-cache] PUT /blob/1 401
 ```
 
 ## `vt run --last-details`

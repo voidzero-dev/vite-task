@@ -31,7 +31,7 @@ use vt_plan::{
     cache_metadata::{CacheMetadata, SpawnFingerprint},
     remote_cache::{RemoteCacheAccess, ResolvedRemoteCacheConfig},
 };
-use vt_remote_cache::{Fetched, TlsConfig};
+use vt_remote_cache::TlsConfig;
 use vt_str::Str;
 use wincode::{
     SchemaRead, SchemaReadOwned, SchemaWrite,
@@ -76,11 +76,10 @@ where
 /// How an execution is configured: the command it spawns, and its input and
 /// output configuration.
 ///
-/// Each local entry has it next to its [`CacheEntryValue`], which has what else
-/// the execution depends on, such as the hashes of its input files. An entry
-/// is a hit only if its config equals the current one, and a miss can report
-/// exactly what changed, such as *which env*. The remote cache stores entries
-/// under it.
+/// Each [`CacheEntry`] has it next to its [`CacheEntryValue`], which has what
+/// else the execution depends on, such as the hashes of its input files. An
+/// entry is a hit only if its config equals the current one, and a miss can
+/// report exactly what changed, such as *which env*.
 #[derive(Debug, SchemaWrite, SchemaRead, PartialEq, Eq, Clone)]
 pub struct ExecutionConfig {
     /// The spawn fingerprint (command, args, cwd, envs)
@@ -501,12 +500,16 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// On-disk schema version of the cache database.
+/// Schema version of the cache: of the local database, and of the entries in
+/// both the local and the remote cache.
 ///
-/// Bump this whenever the database layout (table structure, serialization
-/// format, or fingerprint semantics) changes in an incompatible way.
+/// Bump this whenever the database layout (table structure), the serialization
+/// format of a [`CacheEntry`], the compression or the archive format, or the
+/// fingerprint semantics change in an incompatible way. The keys of remote
+/// entries start with it (see [`remote`]), and nothing else keeps builds that
+/// share a remote cache from reading each other's entries.
 ///
-/// The version is encoded *only* in the cache directory name (see
+/// Locally, the version is encoded *only* in the cache directory name (see
 /// [`cache_schema_dir_name`], e.g. `v14`); there is no in-database version
 /// marker. Keying the storage location on this version means Vite+ builds that
 /// pin different schema versions never open each other's database: each keeps
@@ -769,10 +772,10 @@ impl ExecutionCache {
             file_check,
         };
 
+        let key = task_key(&cache_metadata.execution_cache_key)?;
+
         let start = Instant::now();
-        let Some(local_lookup) =
-            self.try_hit_local(cache_metadata, &validation, cancel_token).await?
-        else {
+        let Some(local_lookup) = self.try_hit_local(&key, &validation, cancel_token).await? else {
             return Ok(None);
         };
         tracing::debug!(
@@ -815,9 +818,8 @@ impl ExecutionCache {
             None => return Ok(Some(Err(local_miss))),
         };
         let start = Instant::now();
-        let remote_lookup = self
-            .try_hit_remote(remote_config, cache_metadata, &validation, run_kind, cancel_token)
-            .await?;
+        let remote_lookup =
+            self.try_hit_remote(remote_config, &key, &validation, run_kind, cancel_token).await;
         tracing::debug!(
             outcome = match &remote_lookup {
                 Ok(_) => "hit",
@@ -843,93 +845,71 @@ impl ExecutionCache {
     /// entries are checked.
     async fn try_hit_local(
         &self,
-        cache_metadata: &CacheMetadata,
+        key: &[u8; 32],
         validation: &Validation,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Lookup>> {
-        let key = task_key(&cache_metadata.execution_cache_key)?;
-        let records = self.local.records(&key).await?;
+        let records = self.local.records(key).await?;
         let validation = validation.clone();
         Ok(self.run_off_thread(cancel_token, move || local::resolve(records, &validation)).await)
     }
 
-    /// Fetch the entry from the remote cache that `remote_config` configures.
-    /// An exact entry that passes validation is a hit once its output archive
-    /// is downloaded, or right away in a dry run.
-    /// A fallback entry, a failed validation, or a failed read is a miss. The
-    /// fetched entries are checked off the scheduler's thread.
+    /// Look for a hit in the task's entries in the remote cache that
+    /// `remote_config` configures, as [`remote::resolve`] describes. A valid
+    /// entry is a hit once its output archive is downloaded, or right away in a
+    /// dry run. A failed read is a miss. The fetched entries are checked off the
+    /// scheduler's thread.
     async fn try_hit_remote(
         &self,
         remote_config: &ResolvedRemoteCacheConfig,
-        cache_metadata: &CacheMetadata,
+        key: &[u8; 32],
         validation: &Validation,
         run_kind: RunKind,
         cancel_token: &CancellationToken,
-    ) -> anyhow::Result<Result<CacheHit, CacheMiss>> {
+    ) -> Result<CacheHit, CacheMiss> {
         let start = Instant::now();
-        let fetched = self
-            .remote_clients
-            .fetch(
-                remote_config,
-                &validation.config,
-                &cache_metadata.execution_cache_key,
-                cancel_token,
-            )
-            .await;
-        let (outcome, entries) = match &fetched {
-            Ok(Some(Fetched::Exact { entries })) => ("exact", entries.len()),
-            Ok(Some(Fetched::Fallback { .. })) => ("fallback", 0),
-            Ok(None) => ("not_found", 0),
-            Err(_) => ("failed", 0),
-        };
+        let fetched = self.remote_clients.fetch(remote_config, key, cancel_token).await;
         tracing::debug!(
-            outcome,
-            entries,
+            entries = fetched.as_ref().map_or(0, Vec::len),
             error = fetched.as_ref().err().map(tracing::field::debug),
             elapsed = ?start.elapsed(),
             "fetched from the remote cache"
         );
+        let entries = fetched.map_err(ReadError::into_miss)?;
         let validation = validation.clone();
         let resolved =
-            self.run_off_thread(cancel_token, move || remote::resolve(fetched, &validation)).await;
-        let (hit, blob_id) = match resolved {
-            Some(Ok(valid)) => valid,
-            Some(Err(miss)) => return Ok(Err(miss)),
-            None => return Ok(Err(ReadError::Cancelled.into_miss())),
-        };
+            self.run_off_thread(cancel_token, move || remote::resolve(entries, &validation)).await;
+        let (hit, blob) = resolved.unwrap_or_else(|| Err(ReadError::Cancelled.into_miss()))?;
         // `resolve` checks that the entry has an archive exactly when it has a
         // blob to download, so the hit a dry run shows says whether it restores
         // outputs.
         if run_kind == RunKind::Dry {
-            return Ok(Ok(hit));
+            return Ok(hit);
         }
 
-        let archive = match blob_id {
-            Some(blob_id) => {
-                match self
-                    .remote_clients
-                    .download_archive(remote_config, &blob_id, self.dir(), cancel_token)
+        let archive = match blob {
+            Some(blob) => Some(
+                self.remote_clients
+                    .download_archive(remote_config, &blob, self.dir(), cancel_token)
                     .await
-                {
-                    Ok(archive_name) => Some(archive_name),
-                    Err(err) => return Ok(Err(err.into_miss())),
-                }
-            }
+                    .map_err(ReadError::into_miss)?,
+            ),
             None => None,
         };
-        Ok(hit.open_archive(self.dir(), archive))
+        hit.open_archive(self.dir(), archive)
     }
 
-    /// Record an entry locally, with the name of its output archive in the
-    /// cache directory.
+    /// Record an entry of the task with the key `key` locally, with the name of
+    /// its output archive in the cache directory. Returns the encoded entry.
     async fn record(
         &self,
-        cache_metadata: &CacheMetadata,
+        key: &[u8; 32],
         entry: &CacheEntry,
         archive: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let key = task_key(&cache_metadata.execution_cache_key)?;
-        self.local.store(&key, &encode_value(entry)?, archive).await
+    ) -> anyhow::Result<Vec<u8>> {
+        let value = encode_value(entry)?;
+        self.local.store(key, &value, archive).await?;
+        Ok(value)
     }
 
     /// Archive the output files and folders of a run, and return the archive's
@@ -987,8 +967,10 @@ impl ExecutionCache {
             },
         };
 
+        let key = task_key(&cache_metadata.execution_cache_key)?;
+
         let start = Instant::now();
-        self.record(cache_metadata, &entry, archive.as_deref()).await?;
+        let value = self.record(&key, &entry, archive.as_deref()).await?;
         tracing::debug!(elapsed = ?start.elapsed(), "recorded the cache entry locally");
 
         let upload_error = Arc::new(OnceLock::new());
@@ -1005,8 +987,8 @@ impl ExecutionCache {
         };
         match self.remote_clients.prepare_upload(
             remote_config,
-            &entry,
-            &cache_metadata.execution_cache_key,
+            &key,
+            value,
             archive.map(|name| self.dir().join(name.as_str())),
         ) {
             Ok(upload) => self.uploads.spawn(upload, Arc::clone(&upload_error)),
@@ -1060,7 +1042,13 @@ impl ExecutionCache {
         };
 
         if hit.source == CacheHitSource::Remote
-            && let Err(err) = self.record(cache_metadata, &hit.entry, archive_name.as_deref()).await
+            && let Err(err) = self
+                .record(
+                    &task_key(&cache_metadata.execution_cache_key)?,
+                    &hit.entry,
+                    archive_name.as_deref(),
+                )
+                .await
         {
             // The outputs are restored, so the task still succeeds. The next
             // run fetches the entry from the remote cache again.
