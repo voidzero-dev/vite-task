@@ -6,11 +6,15 @@ license.workspace = true
 publish = false
 exclude = ["/INTERNAL_CRATES_README.md"]
 
+[features]
+# Ships the files that fspy needs at runtime next to the binary instead of
+# embedding them. See the README of `fspy_artifact`.
+sidecar-artifacts = ["fspy_artifact/sidecar"]
+
 [dependencies]
 fspy_artifact = { workspace = true }
-fspy_protocol = { workspace = true }
+fspy_protocol = { workspace = true, features = ["std"] }
 libc = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 which = { workspace = true, features = ["tracing"] }
@@ -40,24 +44,31 @@ fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 fspy_preload_linux = { path = "../fspy_preload_linux", artifact = "bin", target = "aarch64-unknown-none-softfloat" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-fspy_preload_macos = { workspace = true }
+# `target` names the target that fspy itself is built for, so that Cargo
+# resolves the features of the preload's dependencies apart from fspy's. The
+# preload doesn't link `std`, which fspy's features of the same crates need.
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+fspy_preload_macos = { path = "../fspy_preload_macos", artifact = "cdylib", default-features = false, target = "x86_64-apple-darwin" }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+fspy_preload_macos = { path = "../fspy_preload_macos", artifact = "cdylib", default-features = false, target = "aarch64-apple-darwin" }
+
+[target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
+fspy_preload_windows = { path = "../fspy_preload_windows", artifact = "cdylib", default-features = false, target = "x86_64-pc-windows-msvc" }
+
+[target.'cfg(all(target_os = "windows", target_arch = "aarch64"))'.dependencies]
+fspy_preload_windows = { path = "../fspy_preload_windows", artifact = "cdylib", default-features = false, target = "aarch64-pc-windows-msvc" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 fspy_detours_sys = { workspace = true }
 fspy_os = { workspace = true, features = ["alloc"] }
-fspy_preload_windows = { workspace = true }
 ntapi = { workspace = true }
 omnipath = { workspace = true }
 winapi = { workspace = true, features = ["winbase", "securitybaseapi", "handleapi"] }
 wincode = { workspace = true }
-winsafe = { workspace = true, features = ["kernel"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 winapi = { workspace = true, features = ["synchapi"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 elf = { workspace = true }
@@ -70,6 +81,7 @@ csv-async = { workspace = true, features = ["tokio"] }
 ctor = { workspace = true }
 fspy_subprocess_test = { workspace = true, features = ["fspy"] }
 ntest = { workspace = true }
+tempfile = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std"] }
 

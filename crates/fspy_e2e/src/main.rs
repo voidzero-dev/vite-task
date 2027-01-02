@@ -42,14 +42,22 @@ impl AccessCollector {
             path.to_path().strip_prefix(&self.dir).ok().and_then(|p| p.to_str().map(str::to_owned))
         };
         let line = match access {
+            PathAccess::Move { source, target } => {
+                self.accesses.extend(relative(source).map(|path| format!("{path}: MoveSource")));
+                relative(target).map(|path| format!("{path}: MoveTarget"))
+            }
+            PathAccess::Copy { source, target } => {
+                self.accesses.extend(relative(source).map(|path| format!("{path}: CopySource")));
+                relative(target).map(|path| format!("{path}: CopyTarget"))
+            }
             PathAccess::Read(path) => relative(path).map(|path| format!("{path}: Read")),
             PathAccess::Write(path) => relative(path).map(|path| format!("{path}: Write")),
             PathAccess::ReadWrite(path) => relative(path).map(|path| format!("{path}: ReadWrite")),
             PathAccess::ReadDir(path) => relative(path).map(|path| format!("{path}: ReadDir")),
-            PathAccess::RenameTarget(path) => {
-                relative(path).map(|path| format!("{path}: RenameTarget"))
-            }
             PathAccess::Mkdir(path) => relative(path).map(|path| format!("{path}: Mkdir")),
+            PathAccess::BlockedExec(path) => {
+                relative(path).map(|path| format!("{path}: BlockedExec"))
+            }
         };
         self.accesses.extend(line);
     }

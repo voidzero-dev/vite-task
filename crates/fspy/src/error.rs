@@ -30,6 +30,12 @@ pub enum SpawnError {
     #[error("already tracked by an outer fspy session")]
     AlreadyTraced,
 
+    /// macOS doesn't load injected libraries into the program, so it was not
+    /// started: it would have run untracked. Only on macOS. `program` is the
+    /// one that would have run, such as the interpreter of a `#!` script.
+    #[error("cannot track `{}`: macOS does not load injected libraries into it", .program.display())]
+    NotInjectable { program: PathBuf },
+
     #[error("underlying os error: {0}")]
     OsSpawn(std::io::Error),
 }
@@ -84,6 +90,15 @@ pub enum TrackingIncomplete {
         std::io::Error::from_raw_os_error(*.error)
     )]
     HookInstallFailed { program: Option<PathBuf>, error: i32 },
+
+    /// The preload DLL's path can't be loaded in every Windows process as it
+    /// is, and a process couldn't get an alias for it, so it ran untracked.
+    #[error(
+        "could not create an alias for `{}`: {}",
+        .dll_path.display(),
+        std::io::Error::from_raw_os_error(*.error)
+    )]
+    PreloadAliasFailed { dll_path: PathBuf, error: i32 },
 }
 
 struct UnsupportedArchDisplay<'a>(Option<&'a std::path::Path>, u16);
@@ -125,6 +140,9 @@ impl TrackingIncomplete {
                 program: program.map(to_path),
                 error: error.cast_signed(),
             },
+            TrackingLoss::PreloadAliasFailed { dll_path, error } => {
+                Self::PreloadAliasFailed { dll_path: to_path(dll_path), error: error.cast_signed() }
+            }
         }
     }
 }

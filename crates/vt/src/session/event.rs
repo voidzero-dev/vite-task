@@ -160,10 +160,20 @@ pub enum LiveSpawnCacheStatus {
 #[derive(Debug)]
 pub enum SpawnLeafOutcome {
     /// The spawned process exited with status 0.
-    Success { cache_update: CacheUpdateOutcome },
+    Success {
+        cache_update: CacheUpdateOutcome,
+        /// The programs the task wasn't allowed to start, because their file
+        /// accesses can't be tracked.
+        blocked_programs: Vec<Str>,
+    },
     /// The spawned process exited with a non-zero status; the cache is never
     /// updated.
-    Failed { exit_code: NonZeroI32 },
+    Failed {
+        exit_code: NonZeroI32,
+        /// As for a success. Empty if the run was cancelled, by Ctrl-C or
+        /// another task's failure, since that's why the process failed.
+        blocked_programs: Vec<Str>,
+    },
     /// An infrastructure error prevented spawning the process or observing it
     /// to completion (e.g., IPC bind, spawn, output forwarding, or wait error).
     SpawnError(ExecutionError),
@@ -201,6 +211,20 @@ pub enum LeafOutcome {
 }
 
 impl LeafOutcome {
+    /// The programs the task wasn't allowed to start, because their file
+    /// accesses can't be tracked.
+    pub fn blocked_programs(&self) -> &[Str] {
+        match self {
+            Self::Spawned {
+                outcome:
+                    SpawnLeafOutcome::Success { blocked_programs, .. }
+                    | SpawnLeafOutcome::Failed { blocked_programs, .. },
+                ..
+            } => blocked_programs,
+            _ => &[],
+        }
+    }
+
     /// Extract the infrastructure error carried by this outcome, if any.
     pub fn into_error(self) -> Option<ExecutionError> {
         match self {
@@ -209,7 +233,9 @@ impl LeafOutcome {
             | Self::Spawned {
                 outcome:
                     SpawnLeafOutcome::SpawnError(error)
-                    | SpawnLeafOutcome::Success { cache_update: CacheUpdateOutcome::Failed(error) },
+                    | SpawnLeafOutcome::Success {
+                        cache_update: CacheUpdateOutcome::Failed(error), ..
+                    },
                 ..
             } => Some(error),
             Self::CacheHit { .. }
@@ -220,6 +246,7 @@ impl LeafOutcome {
                     SpawnLeafOutcome::Success {
                         cache_update:
                             CacheUpdateOutcome::Updated { .. } | CacheUpdateOutcome::NotUpdated(_),
+                        ..
                     }
                     | SpawnLeafOutcome::Failed { .. }
                     | SpawnLeafOutcome::WouldSpawn,

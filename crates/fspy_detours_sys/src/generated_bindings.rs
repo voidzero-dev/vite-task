@@ -13,14 +13,14 @@ pub struct _DETOUR_TRAMPOLINE {
 }
 pub type PDETOUR_TRAMPOLINE = *mut _DETOUR_TRAMPOLINE;
 /// Binary Typedefs.
-pub type PF_DETOUR_BINARY_BYWAY_CALLBACK = ::std::option::Option<
+pub type PF_DETOUR_BINARY_BYWAY_CALLBACK = ::core::option::Option<
     unsafe extern "system" fn(
         pContext: PVOID,
         pszFile: LPCSTR,
         ppszOutFile: *mut LPCSTR,
     ) -> BOOL,
 >;
-pub type PF_DETOUR_BINARY_FILE_CALLBACK = ::std::option::Option<
+pub type PF_DETOUR_BINARY_FILE_CALLBACK = ::core::option::Option<
     unsafe extern "system" fn(
         pContext: PVOID,
         pszOrigFile: LPCSTR,
@@ -28,7 +28,7 @@ pub type PF_DETOUR_BINARY_FILE_CALLBACK = ::std::option::Option<
         ppszOutFile: *mut LPCSTR,
     ) -> BOOL,
 >;
-pub type PF_DETOUR_BINARY_SYMBOL_CALLBACK = ::std::option::Option<
+pub type PF_DETOUR_BINARY_SYMBOL_CALLBACK = ::core::option::Option<
     unsafe extern "system" fn(
         pContext: PVOID,
         nOrigOrdinal: ULONG,
@@ -39,10 +39,10 @@ pub type PF_DETOUR_BINARY_SYMBOL_CALLBACK = ::std::option::Option<
         ppszOutSymbol: *mut LPCSTR,
     ) -> BOOL,
 >;
-pub type PF_DETOUR_BINARY_COMMIT_CALLBACK = ::std::option::Option<
+pub type PF_DETOUR_BINARY_COMMIT_CALLBACK = ::core::option::Option<
     unsafe extern "system" fn(pContext: PVOID) -> BOOL,
 >;
-pub type PF_DETOUR_ENUMERATE_EXPORT_CALLBACK = ::std::option::Option<
+pub type PF_DETOUR_ENUMERATE_EXPORT_CALLBACK = ::core::option::Option<
     unsafe extern "system" fn(
         pContext: PVOID,
         nOrdinal: ULONG,
@@ -50,10 +50,10 @@ pub type PF_DETOUR_ENUMERATE_EXPORT_CALLBACK = ::std::option::Option<
         pCode: PVOID,
     ) -> BOOL,
 >;
-pub type PF_DETOUR_IMPORT_FILE_CALLBACK = ::std::option::Option<
+pub type PF_DETOUR_IMPORT_FILE_CALLBACK = ::core::option::Option<
     unsafe extern "system" fn(pContext: PVOID, hModule: HMODULE, pszFile: LPCSTR) -> BOOL,
 >;
-pub type PF_DETOUR_IMPORT_FUNC_CALLBACK = ::std::option::Option<
+pub type PF_DETOUR_IMPORT_FUNC_CALLBACK = ::core::option::Option<
     unsafe extern "system" fn(
         pContext: PVOID,
         nOrdinal: DWORD,
@@ -61,7 +61,7 @@ pub type PF_DETOUR_IMPORT_FUNC_CALLBACK = ::std::option::Option<
         pvFunc: PVOID,
     ) -> BOOL,
 >;
-pub type PF_DETOUR_IMPORT_FUNC_CALLBACK_EX = ::std::option::Option<
+pub type PF_DETOUR_IMPORT_FUNC_CALLBACK_EX = ::core::option::Option<
     unsafe extern "system" fn(
         pContext: PVOID,
         nOrdinal: DWORD,
@@ -69,7 +69,7 @@ pub type PF_DETOUR_IMPORT_FUNC_CALLBACK_EX = ::std::option::Option<
         ppvFunc: *mut PVOID,
     ) -> BOOL,
 >;
-pub type PDETOUR_BINARY = *mut ::std::os::raw::c_void;
+pub type PDETOUR_BINARY = *mut ::core::ffi::c_void;
 unsafe extern "system" {
     /// Transaction APIs.
     pub fn DetourTransactionBegin() -> LONG;
@@ -256,7 +256,7 @@ unsafe extern "system" {
         pcbData: *mut DWORD,
     ) -> PVOID;
 }
-pub type PDETOUR_CREATE_PROCESS_ROUTINEA = ::std::option::Option<
+pub type PDETOUR_CREATE_PROCESS_ROUTINEA = ::core::option::Option<
     unsafe extern "system" fn(
         lpApplicationName: LPCSTR,
         lpCommandLine: LPSTR,
@@ -270,7 +270,7 @@ pub type PDETOUR_CREATE_PROCESS_ROUTINEA = ::std::option::Option<
         lpProcessInformation: LPPROCESS_INFORMATION,
     ) -> BOOL,
 >;
-pub type PDETOUR_CREATE_PROCESS_ROUTINEW = ::std::option::Option<
+pub type PDETOUR_CREATE_PROCESS_ROUTINEW = ::core::option::Option<
     unsafe extern "system" fn(
         lpApplicationName: LPCWSTR,
         lpCommandLine: LPWSTR,

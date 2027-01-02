@@ -13,6 +13,11 @@ impl Iterator for PointerIter {
     type Item = CStr<'static, Thin>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // A program can set `environ` to null, which stands for an empty
+        // environment.
+        if self.current.is_null() {
+            return None;
+        }
         // SAFETY: the constructor's caller guarantees that the pointer array
         // remains valid and ends in a null pointer.
         let entry = NonNull::new(unsafe { self.current.read() }.cast_mut())?;
@@ -142,6 +147,11 @@ mod tests {
         let (name, value) = split_thin(empty);
         assert_eq!(name.as_bytes(), b"EMPTY");
         assert_eq!(value.unwrap().count().as_units(), b"");
+    }
+
+    #[test]
+    fn null_array_is_empty() {
+        assert!(PointerIter { current: core::ptr::null() }.next().is_none());
     }
 
     #[test]

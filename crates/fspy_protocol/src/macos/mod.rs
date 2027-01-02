@@ -2,21 +2,21 @@
 //! program's environment, with what the library needs to do the same for the
 //! programs that process runs.
 //!
-//! macOS doesn't load the library into its own programs in `/bin` and
-//! `/usr/bin`. fspy runs its own builds of `sh`, `bash` and the coreutils
-//! instead.
+//! macOS doesn't load the library into its own programs. fspy runs its own
+//! builds of `sh`, `bash` and the tools in [`DARWIN_UTILS_TOOLS`] instead, and
+//! fails the exec of any other program that can't be tracked.
 
 mod env;
 mod file_actions;
+mod injectable;
 
-use std::{
-    alloc::Allocator, ffi::OsStr, fmt, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path,
-};
+use core::{alloc::Allocator, fmt, mem::MaybeUninit};
 
 use env::{append_path_env, ensure_env};
 pub use file_actions::{ChdirAction, ChdirActions, chdir_actions};
 use fspy_exec::{Exec, ExecResolveConfig, absolute};
 use fspy_os::{BorrowedFd, CString, CWD, fs::PATH_MAX, to_vec_in};
+use injectable::is_injectable;
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::access::AccessChannelConf;
@@ -34,8 +34,8 @@ pub struct Payload<'a> {
     pub preload_path: &'a [u8],
     /// Runs in place of the system's `sh` and `bash`.
     pub bash_path: &'a [u8],
-    /// Runs in place of the system's coreutils.
-    pub coreutils_path: &'a [u8],
+    /// Runs in place of the system's tools in [`DARWIN_UTILS_TOOLS`].
+    pub darwin_utils_path: &'a [u8],
     /// Whether this macOS version's `posix_spawn_file_actions_t` has the
     /// layout [`chdir_actions`] reads, which the supervisor checks once.
     pub spawn_file_actions_layout_verified: bool,
@@ -74,6 +74,38 @@ impl fmt::Display for FromEnvError {
             Self::Missing => "Environment variable 'FSPY_PAYLOAD' not found",
             Self::Invalid => "Environment variable 'FSPY_PAYLOAD' is invalid",
         })
+    }
+}
+
+/// Why [`Injection::prepare_exec`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareExecError {
+    /// The exec would fail with this error, or can't be prepared because of it.
+    Exec(fspy_os::Error),
+    /// The program would run, but macOS doesn't load the preload library into
+    /// it, so it would run untracked.
+    NotInjectable,
+}
+
+impl PrepareExecError {
+    /// The error a tracked process gets from the exec.
+    ///
+    /// A program that can't be tracked fails with `EACCES`, as if the user
+    /// wasn't allowed to run it. Callers expect that error from an exec: a shell
+    /// exits with 126, and Node.js emits `error` on the child process, where
+    /// `EPERM` would make `spawn` throw.
+    #[must_use]
+    pub const fn os_error(self) -> fspy_os::Error {
+        match self {
+            Self::Exec(error) => error,
+            Self::NotInjectable => fspy_os::Error::ACCES,
+        }
+    }
+}
+
+impl From<fspy_os::Error> for PrepareExecError {
+    fn from(error: fspy_os::Error) -> Self {
+        Self::Exec(error)
     }
 }
 
@@ -126,35 +158,37 @@ impl<'a> Injection<'a> {
     ///
     /// # Errors
     ///
-    /// Fails as the exec would, if it can't run the program, and with
-    /// [`Error::INVAL`](fspy_os::Error::INVAL) if the environment already
-    /// holds a different payload.
+    /// Fails as the exec would, if it can't run the program, with
+    /// [`PrepareExecError::NotInjectable`] if the program can't be tracked, and
+    /// with [`Error::INVAL`](fspy_os::Error::INVAL) if the environment already
+    /// holds a different payload. When the program can't be tracked, `exec` holds
+    /// the one that would run, such as the interpreter of a `#!` script.
     pub fn prepare_exec<A: Allocator + Clone>(
         &self,
         exec: &mut Exec<A>,
         config: ExecResolveConfig<'_>,
         on_path_read: impl FnMut(&[u8]),
-    ) -> fspy_os::Result<()> {
+    ) -> Result<(), PrepareExecError> {
         let cwd = config.cwd();
         let program_fd = exec.resolve(on_path_read, config)?;
 
-        if self.replace_program(exec, cwd, program_fd.as_fd()) {
-            // Append (don't overwrite) so a user-provided DYLD_INSERT_LIBRARIES
-            // keeps working. fspy's shim goes last so user preloads that
-            // short-circuit a libc call stay invisible to fspy — what the OS
-            // actually executed is what we want to record.
-            append_path_env(&mut exec.envs, DYLD_INSERT_LIBRARIES, self.payload.preload_path);
-            ensure_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded)?;
-        } else {
-            exec.envs.retain(|(name, _)| name != DYLD_INSERT_LIBRARIES && name != PAYLOAD_ENV_NAME);
+        if !self.replace_program(exec, cwd, program_fd.as_fd())
+            && !is_injectable(program_fd.as_fd(), exec.allocator().clone())?
+        {
+            return Err(PrepareExecError::NotInjectable);
         }
+        // Append (don't overwrite) so a user-provided DYLD_INSERT_LIBRARIES
+        // keeps working. fspy's shim goes last so user preloads that
+        // short-circuit a libc call stay invisible to fspy — what the OS
+        // actually executed is what we want to record.
+        append_path_env(&mut exec.envs, DYLD_INSERT_LIBRARIES, self.payload.preload_path);
+        ensure_env(&mut exec.envs, PAYLOAD_ENV_NAME, self.encoded)?;
         Ok(())
     }
 
-    /// Changes the program of `exec`, already resolved, to one that spawns and
-    /// that the preload library can be loaded into: fspy's own build in place of
-    /// the system's `sh`, `bash` and coreutils. Returns whether the library can be
-    /// loaded into the program that runs.
+    /// Changes the program of `exec`, already resolved, to one that spawns, and
+    /// to fspy's own build if it is the system's `sh`, `bash` or one of
+    /// [`DARWIN_UTILS_TOOLS`]. Returns whether fspy's own build runs.
     ///
     /// `cwd` is the open directory the program starts in, or [`CWD`] for the
     /// current one, and `program_fd` is the file [`Exec::resolve`] opened. The
@@ -195,23 +229,33 @@ impl<'a> Injection<'a> {
             }
         }
         let program_path = absolute_program.unwrap_or_else(|_| exec.program.clone());
-        let program_path = Path::new(OsStr::from_bytes(&program_path));
-
-        let (Some(parent), Some(file_name)) = (program_path.parent(), program_path.file_name())
-        else {
-            return true;
+        let Some((parent, file_name)) = split_file_name(&program_path) else {
+            return false;
         };
-        if !matches!(parent.as_os_str().as_bytes(), b"/bin" | b"/usr/bin") {
-            return true;
+        if !matches!(parent, b"/bin" | b"/usr/bin" | b"/sbin") {
+            return false;
         }
-        let replacement = match file_name.as_bytes() {
+        let replacement = match file_name {
             b"sh" | b"bash" => self.payload.bash_path,
-            name if COREUTILS_FUNCTIONS.contains(&name) => self.payload.coreutils_path,
+            name if DARWIN_UTILS_TOOLS.contains(&name) => self.payload.darwin_utils_path,
             _ => return false,
         };
         exec.program = to_vec_in(replacement, exec.allocator().clone());
         true
     }
+}
+
+/// Splits a path into its directory and file name.
+///
+/// Like [`Path::parent`](std::path::Path::parent), leaves out extra slashes
+/// and `.` components between the two.
+fn split_file_name(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    let slash = path.iter().rposition(|&byte| byte == b'/')?;
+    let (mut parent, file_name) = (&path[..slash], &path[slash + 1..]);
+    while let Some(rest) = parent.strip_suffix(b"/").or_else(|| parent.strip_suffix(b"/.")) {
+        parent = rest;
+    }
+    Some((parent, file_name))
 }
 
 /// Returns whether `path` resolves to the same file as the open descriptor `fd`.
@@ -235,23 +279,24 @@ fn same_file<A: Allocator>(path: &[u8], fd: BorrowedFd<'_>, allocator: A) -> boo
     }
 }
 
-/// The programs in fspy's coreutils build.
+/// The tools in [darwin-utils](https://github.com/wan9chi/darwin-utils), macOS's
+/// own command line tools built from Apple's sources.
 #[rustfmt::skip]
-pub const COREUTILS_FUNCTIONS: &[&[u8]] = &[
-    b"[", b"arch", b"b2sum", b"base32", b"base64", b"basename", b"basenc", b"cat",
-    b"chgrp", b"chmod", b"chown", b"chroot", b"cksum", b"comm", b"cp", b"csplit",
-    b"cut", b"date", b"dd", b"df", b"dir", b"dircolors", b"dirname", b"du", b"echo",
-    b"env", b"expand", b"expr", b"factor", b"false", b"fmt", b"fold", b"groups",
-    b"hashsum", b"head", b"hostid", b"hostname", b"id", b"install", b"join", b"kill",
-    b"link", b"ln", b"logname", b"ls", b"md5sum", b"mkdir", b"mkfifo", b"mknod",
-    b"mktemp", b"more", b"mv", b"nice", b"nl", b"nohup", b"nproc", b"numfmt", b"od",
-    b"paste", b"pathchk", b"pinky", b"pr", b"printenv", b"printf", b"ptx", b"pwd",
-    b"readlink", b"realpath", b"rm", b"rmdir", b"seq", b"sha1sum", b"sha224sum",
-    b"sha256sum", b"sha384sum", b"sha512sum", b"shred", b"shuf", b"sleep", b"sort",
-    b"split", b"stat", b"stdbuf", b"stty", b"sum", b"sync", b"tac", b"tail", b"tee",
-    b"test", b"timeout", b"touch", b"tr", b"true", b"truncate", b"tsort", b"tty",
-    b"uname", b"unexpand", b"uniq", b"unlink", b"uptime", b"users", b"vdir", b"wc",
-    b"who", b"whoami", b"yes",
+pub const DARWIN_UTILS_TOOLS: &[&[u8]] = &[
+    b"[", b"awk", b"base64", b"basename", b"bsdtar", b"bzegrep", b"bzfgrep",
+    b"bzgrep", b"cat", b"chgrp", b"chmod", b"cksum", b"comm", b"cp", b"csplit",
+    b"cut", b"date", b"dd", b"df", b"dirname", b"du", b"echo", b"egrep", b"env",
+    b"expand", b"expr", b"false", b"fgrep", b"find", b"fmt", b"fold", b"grep",
+    b"groups", b"head", b"hostname", b"id", b"install", b"join", b"kill", b"link",
+    b"ln", b"logname", b"ls", b"md5sum", b"mkdir", b"mkfifo", b"mknod", b"mktemp",
+    b"more", b"mv", b"nice", b"nl", b"nohup", b"od", b"paste", b"pathchk", b"pr",
+    b"printenv", b"printf", b"pwd", b"readlink", b"realpath", b"rm", b"rmdir",
+    b"rsync", b"sed", b"seq", b"sha1sum", b"sha224sum", b"sha256sum", b"sha384sum",
+    b"sha512sum", b"sleep", b"sort", b"split", b"stat", b"stdbuf", b"stty", b"sum",
+    b"sync", b"tail", b"tar", b"tee", b"test", b"touch", b"tr", b"true",
+    b"truncate", b"tsort", b"tty", b"uname", b"unexpand", b"uniq", b"unlink",
+    b"unzip", b"users", b"wc", b"who", b"whoami", b"xargs", b"yes", b"zegrep",
+    b"zfgrep", b"zgrep", b"zip", b"zipinfo",
 ];
 
 #[cfg(test)]
@@ -259,7 +304,7 @@ mod tests {
     use std::{
         alloc::Global,
         fs::{self, File},
-        os::fd::AsRawFd as _,
+        os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _},
     };
 
     use super::*;
@@ -275,7 +320,7 @@ mod tests {
                 channel,
                 preload_path: b"/tmp/preload.dylib",
                 bash_path: b"/tmp/oils",
-                coreutils_path: b"/tmp/coreutils",
+                darwin_utils_path: b"/tmp/darwin-utils",
                 spawn_file_actions_layout_verified: true,
             },
             Global,
@@ -287,33 +332,48 @@ mod tests {
     }
 
     #[test]
-    fn replaces_or_leaves_untracked_the_system_programs() {
+    fn replaces_or_refuses_the_system_programs() {
         for (program, runs) in [
             (&b"/bin/sh"[..], Some(&b"/tmp/oils"[..])),
             (b"/bin/bash", Some(b"/tmp/oils")),
-            (b"/bin/cat", Some(b"/tmp/coreutils")),
-            (b"/usr/bin/env", Some(b"/tmp/coreutils")),
+            (b"/bin//bash", Some(b"/tmp/oils")),
+            (b"/bin/./bash", Some(b"/tmp/oils")),
+            (b"/bin/cat", Some(b"/tmp/darwin-utils")),
+            (b"/usr/bin/env", Some(b"/tmp/darwin-utils")),
+            (b"/usr/bin/grep", Some(b"/tmp/darwin-utils")),
+            (b"/sbin/sha256sum", Some(b"/tmp/darwin-utils")),
             (b"/bin/zsh", None),
-            (b"/usr/bin/grep", None),
+            (b"/usr/bin/git", None),
+            (b"/sbin/ping", None),
+            (b"/usr/sbin/sysctl", None),
         ] {
             let injection = injection();
-            let injected = vec![
-                (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
-                (b"FSPY_PAYLOAD".to_vec(), Some(injection.encoded.to_vec())),
-            ];
             let mut exec = exec_with_program(program);
-            exec.envs.clone_from(&injected);
-            injection
-                .prepare_exec(&mut exec, ExecResolveConfig::search_path_disabled(), |_| {})
-                .unwrap();
-            assert_eq!(exec.program, runs.unwrap_or(program));
-            assert_eq!(exec.envs, if runs.is_some() { injected } else { vec![] });
+            let result = injection.prepare_exec(
+                &mut exec,
+                ExecResolveConfig::search_path_disabled(),
+                |_| {},
+            );
+            if let Some(runs) = runs {
+                assert_eq!(result, Ok(()));
+                assert_eq!(exec.program, runs);
+                assert_eq!(
+                    exec.envs,
+                    [
+                        (b"DYLD_INSERT_LIBRARIES".to_vec(), Some(b"/tmp/preload.dylib".to_vec())),
+                        (b"FSPY_PAYLOAD".to_vec(), Some(injection.encoded.to_vec())),
+                    ]
+                );
+            } else {
+                assert_eq!(result, Err(PrepareExecError::NotInjectable));
+                assert_eq!(exec.program, program);
+            }
         }
     }
 
     #[test]
     fn rewrites_relative_program_when_cwd_changed_and_same_file() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let dir_path = tmp.path().canonicalize().unwrap();
         let prog_path = dir_path.join("tool");
         fs::write(&prog_path, b"").unwrap();
@@ -325,7 +385,7 @@ mod tests {
         let (cwd, prog_fd) = unsafe {
             (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
         };
-        assert!(injection().replace_program(&mut exec, cwd, prog_fd));
+        assert!(!injection().replace_program(&mut exec, cwd, prog_fd));
         assert_eq!(exec.program, prog_path.as_os_str().as_bytes());
     }
 
@@ -339,7 +399,7 @@ mod tests {
             return;
         }
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let parent = tmp.path().join("parent");
         let dir_path = parent.join("dir");
         fs::create_dir_all(&dir_path).unwrap();
@@ -354,16 +414,16 @@ mod tests {
         let (cwd, prog_fd) = unsafe {
             (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
         };
-        let injectable = injection().replace_program(&mut exec, cwd, prog_fd);
+        let replaced = injection().replace_program(&mut exec, cwd, prog_fd);
         fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
 
-        assert!(injectable);
+        assert!(!replaced);
         assert_eq!(exec.program, b"./tool");
     }
 
     #[test]
     fn keeps_relative_program_when_path_points_to_different_file() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let dir_path = tmp.path().canonicalize().unwrap();
         let prog_path = dir_path.join("tool");
         let other_path = dir_path.join("other");
@@ -377,13 +437,13 @@ mod tests {
         let (cwd, prog_fd) = unsafe {
             (BorrowedFd::borrow_raw(dir.as_raw_fd()), BorrowedFd::borrow_raw(prog.as_raw_fd()))
         };
-        assert!(injection().replace_program(&mut exec, cwd, prog_fd));
+        assert!(!injection().replace_program(&mut exec, cwd, prog_fd));
         assert_eq!(exec.program, b"./tool");
     }
 
     #[test]
     fn keeps_relative_program_when_absolute_would_exceed_path_max() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let mut dir_path = tmp.path().canonicalize().unwrap();
         while dir_path.as_os_str().len() < PATH_MAX - 100 {
             dir_path.push("d".repeat(80));
@@ -405,7 +465,7 @@ mod tests {
         let short_abs = absolute(short_rel.as_bytes(), cwd, Global).unwrap();
         assert!(short_abs.len() < PATH_MAX);
         let mut short_exec = exec_with_program(short_rel.as_bytes());
-        assert!(injection().replace_program(&mut short_exec, cwd, prog_fd));
+        assert!(!injection().replace_program(&mut short_exec, cwd, prog_fd));
         assert_eq!(short_exec.program, short_abs);
 
         let repeats = (PATH_MAX - dir_path.as_os_str().len()) / "../sub/".len() + 2;
@@ -427,13 +487,13 @@ mod tests {
         assert_eq!(stat_res, 0);
 
         let mut long_exec = exec_with_program(long_rel.as_bytes());
-        assert!(injection().replace_program(&mut long_exec, cwd, prog_fd));
+        assert!(!injection().replace_program(&mut long_exec, cwd, prog_fd));
         assert_eq!(long_exec.program, long_rel.as_bytes());
     }
 
     #[test]
     fn prepends_dot_slash_for_bare_program_when_not_rewritten() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = temp_dir::TempDir::new().unwrap();
         let prog_path = tmp.path().join("tool");
         fs::write(&prog_path, b"").unwrap();
         let prog = File::open(&prog_path).unwrap();
@@ -441,7 +501,7 @@ mod tests {
         let mut exec = exec_with_program(b"tool");
         // SAFETY: `prog` stays open for the call.
         let prog_fd = unsafe { BorrowedFd::borrow_raw(prog.as_raw_fd()) };
-        assert!(injection().replace_program(&mut exec, CWD, prog_fd));
+        assert!(!injection().replace_program(&mut exec, CWD, prog_fd));
         assert_eq!(exec.program, b"./tool");
     }
 }

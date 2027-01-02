@@ -7,7 +7,7 @@
 import { extname } from 'node:path';
 
 export interface ArtifactDep {
-  /** The Cargo subcommand that builds it. */
+  /** The Cargo subcommand that builds it, with any flags it needs. */
   build: readonly string[];
   package: string;
   target: string;
@@ -106,21 +106,34 @@ export const artifactDeps: Readonly<Record<string, readonly ArtifactDep[]>> = {
     ),
   ],
   macos: [
-    preload(['build'], 'aarch64-apple-darwin', 'libfspy_preload_macos.dylib', 'aarch64-macos'),
-    preload(['build'], 'x86_64-apple-darwin', 'libfspy_preload_macos.dylib', 'x86_64-macos'),
+    // The default feature is for commands that select the crate itself: see its
+    // Cargo.toml.
+    preload(
+      ['build', '--no-default-features'],
+      'aarch64-apple-darwin',
+      'libfspy_preload_macos.dylib',
+      'aarch64-macos',
+    ),
+    preload(
+      ['build', '--no-default-features'],
+      'x86_64-apple-darwin',
+      'libfspy_preload_macos.dylib',
+      'x86_64-macos',
+    ),
     napiClient(['build'], 'aarch64-apple-darwin', 'libvt_client_napi.dylib', 'aarch64-macos'),
     napiClient(['build'], 'x86_64-apple-darwin', 'libvt_client_napi.dylib', 'x86_64-macos'),
   ],
-  // Cross-compiled with cargo-xwin.
+  // Cross-compiled with cargo-xwin. The preload's default feature is off for
+  // the same reason as on macOS.
   windows: [
     preload(
-      ['xwin', 'build'],
+      ['xwin', 'build', '--no-default-features'],
       'x86_64-pc-windows-msvc',
       'fspy_preload_windows.dll',
       'x86_64-windows',
     ),
     preload(
-      ['xwin', 'build'],
+      ['xwin', 'build', '--no-default-features'],
       'aarch64-pc-windows-msvc',
       'fspy_preload_windows.dll',
       'aarch64-windows',

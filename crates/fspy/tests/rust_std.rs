@@ -8,7 +8,7 @@ use std::{
 
 use fspy::PathAccess;
 use test_log::test;
-use test_utils::assert_contains;
+use test_utils::{assert_contains, assert_moved, assert_not_contains};
 
 #[test(tokio::test)]
 async fn open_read() -> anyhow::Result<()> {
@@ -36,20 +36,39 @@ async fn open_write() -> anyhow::Result<()> {
 }
 
 #[test(tokio::test)]
-async fn rename_destination() -> anyhow::Result<()> {
+async fn rename() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;
-    File::create(tmp_dir.path().join("source"))?;
-    let tmp_dir_str = tmp_dir.path().to_str().unwrap().to_owned();
-    let accesses = track_fn!(tmp_dir_str, |tmp_dir_str: String| {
-        let tmp_dir = std::path::Path::new(&tmp_dir_str);
-        fs::rename(tmp_dir.join("source"), tmp_dir.join("destination")).unwrap();
+    // On Windows the source is recorded from its handle, by its long name,
+    // while `TEMP` may hold an 8.3 short name.
+    let tmp_path = tmp_dir.path().canonicalize()?;
+    File::create(tmp_path.join("source"))?;
+    let tmp_path_str = tmp_path.to_str().unwrap().to_owned();
+    let accesses = track_fn!(tmp_path_str, |tmp_path_str: String| {
+        let tmp_path = std::path::Path::new(&tmp_path_str);
+        fs::rename(tmp_path.join("source"), tmp_path.join("destination")).unwrap();
     })
     .await?;
-    assert_contains(
-        &accesses,
-        tmp_dir.path().join("destination").as_path(),
-        PathAccess::RenameTarget,
-    );
+    assert_moved(&accesses, &tmp_path.join("source"), &tmp_path.join("destination"));
+
+    Ok(())
+}
+
+/// A whole folder is moved in one call, so nothing under it is recorded.
+#[test(tokio::test)]
+async fn rename_folder() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::tempdir()?;
+    let tmp_path = tmp_dir.path().canonicalize()?;
+    fs::create_dir(tmp_path.join("source"))?;
+    File::create(tmp_path.join("source/file"))?;
+    let tmp_path_str = tmp_path.to_str().unwrap().to_owned();
+    let accesses = track_fn!(tmp_path_str, |tmp_path_str: String| {
+        let tmp_path = std::path::Path::new(&tmp_path_str);
+        fs::rename(tmp_path.join("source"), tmp_path.join("destination")).unwrap();
+    })
+    .await?;
+    assert_moved(&accesses, &tmp_path.join("source"), &tmp_path.join("destination"));
+    assert_not_contains(&accesses, &tmp_path.join("source").join("file"));
+    assert_not_contains(&accesses, &tmp_path.join("destination").join("file"));
 
     Ok(())
 }
@@ -70,10 +89,10 @@ async fn hard_link_destination() -> anyhow::Result<()> {
 }
 
 /// The `renameat2` system call, made directly since glibc added its wrapper
-/// in 2.28, with the destination relative to a descriptor for its folder.
+/// in 2.28, with both paths relative to a descriptor for their folder.
 #[cfg(target_os = "linux")]
 #[test(tokio::test)]
-async fn renameat2_destination() -> anyhow::Result<()> {
+async fn renameat2() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;
     let tmp_path = tmp_dir.path().canonicalize()?;
     File::create(tmp_path.join("source"))?;
@@ -96,39 +115,40 @@ async fn renameat2_destination() -> anyhow::Result<()> {
         assert_eq!(result, 0);
     })
     .await?;
-    assert_contains(&accesses, &tmp_path.join("destination"), PathAccess::RenameTarget);
+    assert_moved(&accesses, &tmp_path.join("source"), &tmp_path.join("destination"));
 
     Ok(())
 }
 
-/// macOS's `renamex_np`, and `renameatx_np` with the destination relative to
-/// a descriptor for its folder.
+/// macOS's `renamex_np`, and `renameatx_np` with both paths relative to a
+/// descriptor for their folder.
 #[cfg(target_os = "macos")]
 #[test(tokio::test)]
-async fn renamex_np_destination() -> anyhow::Result<()> {
+async fn renamex_np() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;
     // A descriptor's path is its real path, and `TMPDIR` is under the `/var`
     // link.
     let tmp_path = tmp_dir.path().canonicalize()?;
     File::create(tmp_path.join("source"))?;
+    File::create(tmp_path.join("source_at"))?;
     let tmp_path_str = tmp_path.to_str().unwrap().to_owned();
     let accesses = track_fn!(tmp_path_str, |tmp_path_str: String| {
         use std::{ffi::CString, os::fd::AsRawFd as _};
         let source = CString::new(format!("{tmp_path_str}/source")).unwrap();
-        let moved = CString::new(format!("{tmp_path_str}/moved")).unwrap();
+        let destination = CString::new(format!("{tmp_path_str}/destination")).unwrap();
         // SAFETY: the paths are valid C strings.
-        assert_eq!(unsafe { libc::renamex_np(source.as_ptr(), moved.as_ptr(), 0) }, 0);
+        assert_eq!(unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), 0) }, 0);
         let dir = File::open(tmp_path_str).unwrap();
         let dir_fd = dir.as_raw_fd();
         // SAFETY: the descriptor is open and the names are valid C strings.
         let result = unsafe {
-            libc::renameatx_np(dir_fd, c"moved".as_ptr(), dir_fd, c"destination".as_ptr(), 0)
+            libc::renameatx_np(dir_fd, c"source_at".as_ptr(), dir_fd, c"destination_at".as_ptr(), 0)
         };
         assert_eq!(result, 0);
     })
     .await?;
-    for name in ["moved", "destination"] {
-        assert_contains(&accesses, &tmp_path.join(name), PathAccess::RenameTarget);
+    for (source, destination) in [("source", "destination"), ("source_at", "destination_at")] {
+        assert_moved(&accesses, &tmp_path.join(source), &tmp_path.join(destination));
     }
 
     Ok(())

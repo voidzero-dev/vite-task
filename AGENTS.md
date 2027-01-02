@@ -42,7 +42,7 @@ cargo test                                      # Default suite (also: just test
 
 - Support macOS, Linux, and Windows. Use `#[cfg(unix)]` / `#[cfg(windows)]` for platform-specific implementations, including within tests, and prefer cross-platform libraries for shared operations.
 - Tests for changed behavior must exercise that behavior on both Unix and Windows; CI provides execution on each platform. The only platform-skip exception is musl when an essential dependency or capability is unavailable; document the requirement and scope the skip to musl.
-- After major changes to `fspy*` or platform-specific crates, run `just lint-linux` (requires `cargo-zigbuild`) and `just lint-windows` (requires `cargo-xwin`).
+- After major changes to `fspy*` or platform-specific crates, run `just lint-linux` and `just lint-macos` (both require `cargo-zigbuild`) and `just lint-windows` (requires `cargo-xwin`).
 
 ## Commits, Pull Requests, and Changelog
 

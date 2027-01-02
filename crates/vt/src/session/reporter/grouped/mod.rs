@@ -9,7 +9,7 @@ use vt_plan::{ExecutionItemDisplay, LeafExecutionKind};
 use super::{
     ColorSupport, ColorizeExt, ExitStatus, GraphExecutionReporter, GraphExecutionReporterBuilder,
     LeafExecutionReporter, LeafPath, PipeWriters, StdioConfig, StdioSuggestion,
-    format_command_with_cache_status, format_task_label, maybe_strip_writer,
+    format_command_with_cache_status, format_failure, format_task_label, maybe_strip_writer,
     write_leaf_trailing_output,
 };
 use crate::session::event::{CacheStatus, LeafOutcome, RunKind};
@@ -22,6 +22,8 @@ pub struct GroupedReporterBuilder {
     workspace_path: Arc<AbsolutePath>,
     writer: Box<dyn Write>,
     color_support: ColorSupport,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl GroupedReporterBuilder {
@@ -34,8 +36,9 @@ impl GroupedReporterBuilder {
         workspace_path: Arc<AbsolutePath>,
         writer: Box<dyn Write>,
         color_support: ColorSupport,
+        several_tasks: bool,
     ) -> Self {
-        Self { workspace_path, writer, color_support }
+        Self { workspace_path, writer, color_support, several_tasks }
     }
 }
 
@@ -45,6 +48,7 @@ impl GraphExecutionReporterBuilder for GroupedReporterBuilder {
             writer: Rc::new(RefCell::new(self.writer)),
             workspace_path: self.workspace_path,
             color_support: self.color_support,
+            several_tasks: self.several_tasks,
         })
     }
 }
@@ -53,6 +57,8 @@ struct GroupedGraphReporter {
     writer: Rc<RefCell<Box<dyn Write>>>,
     workspace_path: Arc<AbsolutePath>,
     color_support: ColorSupport,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl GraphExecutionReporter for GroupedGraphReporter {
@@ -71,6 +77,7 @@ impl GraphExecutionReporter for GroupedGraphReporter {
             started: false,
             grouped_buffer: None,
             color_support: self.color_support,
+            several_tasks: self.several_tasks,
         })
     }
 
@@ -89,6 +96,8 @@ struct GroupedLeafReporter {
     started: bool,
     grouped_buffer: Option<Rc<RefCell<Vec<u8>>>>,
     color_support: ColorSupport,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl LeafExecutionReporter for GroupedLeafReporter {
@@ -128,7 +137,8 @@ impl LeafExecutionReporter for GroupedLeafReporter {
     }
 
     fn finish(self: Box<Self>, outcome: LeafOutcome) {
-        let error = outcome.into_error();
+        let task = self.several_tasks.then_some(&self.display.task_display);
+        let failure = format_failure(outcome, task);
 
         // Build grouped block: header + buffered output.
         let mut extra = Vec::new();
@@ -146,7 +156,7 @@ impl LeafExecutionReporter for GroupedLeafReporter {
             }
         }
 
-        write_leaf_trailing_output(&self.writer, error, self.started, &extra);
+        write_leaf_trailing_output(&self.writer, failure.as_deref(), self.started, &extra);
     }
 }
 
@@ -179,6 +189,7 @@ mod tests {
             test_path(),
             Box::new(std::io::sink()),
             ColorSupport::uniform(false),
+            false,
         ));
         let mut reporter = builder.build();
         let mut leaf =

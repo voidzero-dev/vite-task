@@ -2,13 +2,18 @@
 
 pub mod convert;
 
-use std::{alloc::Allocator, fmt::Debug, sync::OnceLock};
+use core::{
+    alloc::Allocator,
+    fmt::Debug,
+    ptr::null_mut,
+    sync::atomic::{AtomicPtr, Ordering},
+};
 
 use convert::{ToAbsolutePath, ToAccessMode};
 use fspy_exec::{ExecResolveConfig, RawExec};
 use fspy_protocol::{
-    access::{AccessMode, AccessSender, Path},
-    macos::Injection,
+    access::{AccessMode, AccessSender, Path, PathAccess},
+    macos::{Injection, PrepareExecError},
 };
 
 pub struct Client<'a> {
@@ -26,7 +31,7 @@ const _: () = {
 };
 
 impl Debug for Client<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Client").finish()
     }
 }
@@ -75,8 +80,61 @@ impl<'a> Client<'a> {
         self.sender.send(&mode.with_path(Path::from_bytes(path)));
     }
 
+    /// Reports one intercepted move of a file or folder.
+    ///
+    /// A target that has no absolute form is not reported, as in
+    /// [`Self::handle_open`]. A source that has none is reported as empty, so
+    /// the target still is.
+    pub fn handle_move(
+        &self,
+        source: impl ToAbsolutePath,
+        target: impl ToAbsolutePath,
+        allocator: impl Allocator,
+    ) {
+        let Some(target) = target.to_absolute_path(&allocator) else {
+            return;
+        };
+        let target = target.as_units();
+        if target.starts_with(b"/dev/") {
+            return;
+        }
+        let source = source.to_absolute_path(&allocator);
+        let source = source.as_ref().map_or(&[][..], |source| source.as_units());
+        self.sender.send(&PathAccess::Move {
+            source: Path::from_bytes(source),
+            target: Path::from_bytes(target),
+        });
+    }
+
+    /// Reports one intercepted copy of a file or folder.
+    ///
+    /// A target that has no absolute form is not reported, as in
+    /// [`Self::handle_open`]. A source that has none is reported as empty, so
+    /// the target still is.
+    pub fn handle_copy(
+        &self,
+        source: impl ToAbsolutePath,
+        target: impl ToAbsolutePath,
+        allocator: impl Allocator,
+    ) {
+        let Some(target) = target.to_absolute_path(&allocator) else {
+            return;
+        };
+        let target = target.as_units();
+        if target.starts_with(b"/dev/") {
+            return;
+        }
+        let source = source.to_absolute_path(&allocator);
+        let source = source.as_ref().map_or(&[][..], |source| source.as_units());
+        self.sender.send(&PathAccess::Copy {
+            source: Path::from_bytes(source),
+            target: Path::from_bytes(target),
+        });
+    }
+
     /// Resolves and reports an exec, returning the transformed arguments to
-    /// forward.
+    /// forward. One that fails because the program can't be tracked is
+    /// reported as [`PathAccess::BlockedExec`] too.
     ///
     /// # Safety
     ///
@@ -86,7 +144,8 @@ impl<'a> Client<'a> {
     ///
     /// # Errors
     ///
-    /// See [`Injection::prepare_exec`].
+    /// Fails with the [`PrepareExecError::os_error`] of
+    /// [`Injection::prepare_exec`]'s error.
     pub unsafe fn handle_exec<A: Allocator>(
         &self,
         config: ExecResolveConfig,
@@ -96,9 +155,16 @@ impl<'a> Client<'a> {
         // SAFETY: raw_exec contains valid pointers to C strings and
         // null-terminated arrays, as provided by the caller.
         let mut exec = unsafe { raw_exec.to_exec(allocator) };
-        self.injection.prepare_exec(&mut exec, config, |path| {
-            self.send(AccessMode::Read, path);
-        })?;
+        self.injection
+            .prepare_exec(&mut exec, config, |path| self.send(AccessMode::Read, path))
+            .map_err(|error| {
+                if error == PrepareExecError::NotInjectable {
+                    let absolute = fspy_exec::absolute(&exec.program, config.cwd(), allocator);
+                    let program = absolute.as_ref().unwrap_or(&exec.program);
+                    self.sender.send(&PathAccess::BlockedExec(Path::from_bytes(program)));
+                }
+                error.os_error()
+            })?;
         Ok(RawExec::from_exec(exec))
     }
 
@@ -119,10 +185,13 @@ impl<'a> Client<'a> {
     }
 }
 
-static CLIENT: OnceLock<Client<'static>> = OnceLock::new();
+/// Null until [`init_client`] has run.
+static CLIENT: AtomicPtr<Client<'static>> = AtomicPtr::new(null_mut());
 
 pub fn global_client() -> Option<&'static Client<'static>> {
-    CLIENT.get()
+    // SAFETY: the pointer is null or the one that `init_client` stored, which
+    // is to a static that nothing writes to again.
+    unsafe { CLIENT.load(Ordering::Acquire).as_ref() }
 }
 
 // The handler needs no re-entry guard: dyld never applies `__interpose`
@@ -130,7 +199,33 @@ pub fn global_client() -> Option<&'static Client<'static>> {
 // `original()` forward relies on.
 pub fn handle_open(path: impl ToAbsolutePath, mode: impl ToAccessMode) {
     if let Some(client) = global_client() {
-        preserve_errno(|| client.handle_open(path, mode, fspy_os::pooled_bump()));
+        preserve_errno(|| {
+            #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+            let bump = fspy_os::pooled_bump();
+            client.handle_open(path, mode, &bump);
+        });
+    }
+}
+
+/// Reports a move, as [`handle_open`] reports an access of one path.
+pub fn handle_move(source: impl ToAbsolutePath, target: impl ToAbsolutePath) {
+    if let Some(client) = global_client() {
+        preserve_errno(|| {
+            #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+            let bump = fspy_os::pooled_bump();
+            client.handle_move(source, target, &bump);
+        });
+    }
+}
+
+/// Reports a copy, as [`handle_open`] reports an access of one path.
+pub fn handle_copy(source: impl ToAbsolutePath, target: impl ToAbsolutePath) {
+    if let Some(client) = global_client() {
+        preserve_errno(|| {
+            #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+            let bump = fspy_os::pooled_bump();
+            client.handle_copy(source, target, &bump);
+        });
     }
 }
 
@@ -160,11 +255,12 @@ fn init_client() {
     // Sync, so this handle cannot be stored globally by any safe code, and
     // the Send/Sync assertion on Client proves the client keeps no handle.
     static BUMP: static_cell::StaticCell<fspy_os::PageBump> = static_cell::StaticCell::new();
+    static STORAGE: static_cell::StaticCell<Client<'static>> = static_cell::StaticCell::new();
 
     // SAFETY: the ctor only reads the process environment while constructing
     // the client and does not retain borrowed environment views.
     let current = unsafe { fspy_os::env::current() }.unwrap();
     let bump: &'static fspy_os::PageBump = BUMP.init(fspy_os::page_bump());
     let client = Client::from_env(current.envs(), bump);
-    CLIENT.set(client).unwrap();
+    CLIENT.store(STORAGE.init(client), Ordering::Release);
 }

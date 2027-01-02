@@ -28,6 +28,9 @@ const USAGE: &str = "Usage: vtt fs <op> <arg>... [<op> <arg>...]...";
 ///   `mkdir -p`.
 /// - `rename <from> <to>`: move the file or folder `<from>` to `<to>`, like
 ///   a tool writing under a temporary name and renaming it into place.
+/// - `copy-folder <from> <to>`: copy the folder `<from>` to `<to>`, which must
+///   not exist. On macOS, this is one `clonefile` call, as in Bun's
+///   `fs.cpSync`, which opens nothing in the folder.
 ///
 /// Prints nothing. The first call that fails stops the sequence with an error
 /// naming the operation.
@@ -49,6 +52,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ["rm", path, rest @ ..] => (allow_missing(remove(path)), rest),
             ["mkdir", dir, rest @ ..] => (fs::create_dir_all(dir), rest),
             ["rename", from, to, rest @ ..] => (fs::rename(from, to), rest),
+            ["copy-folder", from, to, rest @ ..] => (copy_folder(from, to), rest),
             _ => return Err(format!("{USAGE}\nunexpected arguments: {}", ops.join(" ")).into()),
         };
         let op = &ops[..ops.len() - rest.len()];
@@ -78,6 +82,23 @@ fn remove(path: &str) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_folder(from: &str, to: &str) -> io::Result<()> {
+    let from = std::ffi::CString::new(from)?;
+    let to = std::ffi::CString::new(to)?;
+    // SAFETY: both paths end with a NUL.
+    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_folder(from: &str, to: &str) -> io::Result<()> {
+    crate::cp::copy_dir_recursive(Path::new(from), Path::new(to))
+        .map_err(|err| io::Error::other(err.to_string()))
 }
 
 fn allow_missing<T>(result: io::Result<T>) -> io::Result<()> {

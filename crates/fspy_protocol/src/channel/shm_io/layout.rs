@@ -175,11 +175,8 @@ pub enum SlotState {
     /// yet, or died or gave it up before finishing. The receiver ignores
     /// such slots.
     #[cfg_attr(
-        target_os = "none",
-        expect(
-            dead_code,
-            reason = "target-none builds only the writer; the hosted reader uses it"
-        )
+        not(feature = "std"),
+        expect(dead_code, reason = "only the reader, which needs `std`, uses it")
     )]
     Unfinished,
     /// A payload is committed: the receiver may read its span, once
@@ -198,11 +195,8 @@ impl SlotState {
     /// Decodes a slot value into its state. The two processes sharing a
     /// value run on one machine, so native byte order is fine.
     #[cfg_attr(
-        target_os = "none",
-        expect(
-            dead_code,
-            reason = "target-none builds only the writer; the hosted reader uses it"
-        )
+        not(feature = "std"),
+        expect(dead_code, reason = "only the reader, which needs `std`, uses it")
     )]
     pub const fn decode(slot_value: u64) -> Self {
         let [offset, len] = bytemuck::must_cast::<u64, [u32; 2]>(slot_value);
@@ -234,11 +228,8 @@ const EMPTY_ABORT_SLOT: u64 = bytemuck::must_cast::<[u32; 2], u64>([u32::MAX, 0]
 pub enum AbortSlotState {
     /// No abort payload has been committed yet.
     #[cfg_attr(
-        target_os = "none",
-        expect(
-            dead_code,
-            reason = "target-none builds only the writer; the hosted reader uses it"
-        )
+        not(feature = "std"),
+        expect(dead_code, reason = "only the reader, which needs `std`, uses it")
     )]
     Empty,
     /// A 0-byte abort payload has been committed.
@@ -255,11 +246,8 @@ pub enum AbortSlotState {
 impl AbortSlotState {
     /// Decodes a raw `abort_slot` value into its state.
     #[cfg_attr(
-        target_os = "none",
-        expect(
-            dead_code,
-            reason = "target-none builds only the writer; the hosted reader uses it"
-        )
+        not(feature = "std"),
+        expect(dead_code, reason = "only the reader, which needs `std`, uses it")
     )]
     pub const fn decode(slot_value: u64) -> Self {
         if slot_value == 0 {
@@ -368,7 +356,6 @@ impl MappedLayout {
 
 #[cfg(test)]
 mod tests {
-    use assert2::assert;
 
     use super::*;
 
@@ -407,19 +394,19 @@ mod tests {
 
     #[test]
     fn abort_slot_codec_roundtrips() {
-        assert!(AbortSlotState::decode(0) == AbortSlotState::Empty);
-        assert!(AbortSlotState::Empty.encode() == 0);
+        assert_eq!(AbortSlotState::decode(0), AbortSlotState::Empty);
+        assert_eq!(AbortSlotState::Empty.encode(), 0);
 
         let empty_encoded = AbortSlotState::CommittedEmpty.encode();
         assert!(empty_encoded != 0);
-        assert!(AbortSlotState::decode(empty_encoded) == AbortSlotState::CommittedEmpty);
+        assert_eq!(AbortSlotState::decode(empty_encoded), AbortSlotState::CommittedEmpty);
 
         for (offset, len) in [(0, 1), (3, 5), (u32::MAX - 1, 1), (0, u32::MAX)] {
             let len = NonZeroU32::new(len).unwrap();
             let state = AbortSlotState::Committed { offset, len };
             let encoded = state.encode();
             assert!(encoded != 0 && encoded != empty_encoded);
-            assert!(AbortSlotState::decode(encoded) == state);
+            assert_eq!(AbortSlotState::decode(encoded), state);
         }
     }
 

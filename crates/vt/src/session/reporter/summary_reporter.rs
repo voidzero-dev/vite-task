@@ -234,6 +234,7 @@ impl LeafExecutionReporter for SummaryLeafReporter {
                     command: self.display.command.clone(),
                     cwd: cwd_relative,
                     result,
+                    blocked_programs: outcome.blocked_programs().to_vec(),
                 };
                 self.tasks.borrow_mut().push(RecordedTask { summary, upload_error });
             }
@@ -288,6 +289,7 @@ mod tests {
                 Box::new(std::io::sink()),
                 ColorSupport::uniform(false),
                 RunKind::Real,
+                false,
             )),
             test_path(),
             Box::new(output.clone()),
@@ -304,6 +306,7 @@ mod tests {
         leaf.finish(LeafOutcome::Spawned {
             cache_status: LiveSpawnCacheStatus::Miss(CacheMiss::NotFound),
             outcome: SpawnLeafOutcome::Success {
+                blocked_programs: Vec::new(),
                 cache_update: CacheUpdateOutcome::Updated {
                     upload_error: Arc::clone(&upload_error),
                 },
@@ -338,6 +341,7 @@ mod tests {
                     Box::new(std::io::sink()),
                     ColorSupport::uniform(false),
                     run_kind,
+                    false,
                 )),
                 test_path(),
                 Box::new(std::io::sink()),

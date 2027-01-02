@@ -65,7 +65,7 @@ fn readlinkat_returns_the_initialized_target() {
 fn faccessat_checks_execute_permission() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir::TempDir::new().unwrap();
     let path = dir.path().join("file");
     std::fs::write(&path, b"").unwrap();
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -83,7 +83,7 @@ fn faccessat_checks_execute_permission() {
 fn fgetattrlist_user_access_reports_exec_permission() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir::TempDir::new().unwrap();
     let path = dir.path().join("file");
     std::fs::write(&path, b"").unwrap();
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();

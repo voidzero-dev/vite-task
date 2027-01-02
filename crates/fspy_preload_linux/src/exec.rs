@@ -58,6 +58,7 @@ pub unsafe fn handle(
     if path == 0 || flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
         return SyscallAction::Replay;
     }
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let bump = pooled_bump();
     // SAFETY: the caller passes `path` as a C string.
     let c_path = unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(path)) };

@@ -1,8 +1,8 @@
-use std::{alloc::Allocator, cell::UnsafeCell, ffi::CStr, mem::MaybeUninit};
+use core::{alloc::Allocator, cell::UnsafeCell, mem::MaybeUninit};
 
 use fspy_detours_sys::DetourCopyPayloadToProcess;
 use fspy_protocol::{
-    access::{AccessSender, PathAccess, TrackingLoss},
+    access::{AccessSender, IpcStr, PathAccess, TrackingLoss},
     windows::{PAYLOAD_ID, Payload},
 };
 use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
@@ -15,7 +15,8 @@ pub struct Client<'a> {
 
 impl<'a> Client<'a> {
     pub fn from_payload_bytes(payload_bytes: &'a [u8], allocator: impl Allocator) -> Self {
-        let payload: Payload<'a> = wincode::deserialize_exact(payload_bytes).unwrap();
+        let payload: Payload<'a> = wincode::deserialize_exact(payload_bytes)
+            .expect("the payload that fspy gave this process is invalid");
         let ipc_sender = payload.channel_conf.sender(allocator);
 
         Self { payload, payload_bytes, ipc_sender }
@@ -50,14 +51,13 @@ impl<'a> Client<'a> {
         }
     }
 
-    pub const fn ansi_dll_path(&self) -> &'a CStr {
-        // SAFETY: payload.ansi_dll_path_with_nul is guaranteed to be a valid null-terminated byte string
-        unsafe { CStr::from_bytes_with_nul_unchecked(self.payload.ansi_dll_path_with_nul) }
+    pub const fn dll_path(&self) -> &'a IpcStr {
+        self.payload.dll_path
     }
 }
 
 /// An `UnsafeCell` that can be a `static`, like the unstable
-/// `std::cell::SyncUnsafeCell`: whoever accesses it upholds the aliasing rules.
+/// `core::cell::SyncUnsafeCell`: whoever accesses it upholds the aliasing rules.
 struct SyncUnsafeCell<T>(UnsafeCell<T>);
 
 // SAFETY: sharing it across threads only hands out the raw pointer from `get`;

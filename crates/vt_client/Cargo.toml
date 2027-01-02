@@ -7,7 +7,7 @@ publish = false
 rust-version.workspace = true
 
 [dependencies]
-fspy_ipc_str = { workspace = true }
+fspy_ipc_str = { workspace = true, features = ["std"] }
 rustc-hash = { workspace = true }
 vt_socket_ipc = { workspace = true }
 vt_casefold = { workspace = true }

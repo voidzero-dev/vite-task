@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::{alloc::Allocator, ptr::with_exposed_provenance};
 
 use fspy_os::{BorrowedFd, CStr, Thin, pooled_bump};
-use fspy_protocol::access::{AccessMode, Path};
+use fspy_protocol::access::{AccessMode, Path, PathAccess};
 #[cfg(target_arch = "x86_64")]
 use linux_raw_sys::general::AT_FDCWD;
 use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, open_how};
@@ -47,36 +47,93 @@ pub fn join_at<A: Allocator>(allocator: A, dirfd: i32, path: &[u8]) -> Option<Ve
     Some(joined)
 }
 
-/// Reports `path`, resolved against `dirfd` if relative. An empty path
-/// stands for `dirfd` itself.
-pub fn path_bytes_at(dirfd: i32, path: &[u8], mode: AccessMode) {
+/// Resolves `path` against `dirfd` if relative, in `allocator`. An empty path
+/// stands for `dirfd` itself. `None` if `dirfd` is needed and not open.
+fn absolute_at<'a, A: Allocator>(allocator: &'a A, dirfd: i32, path: &'a [u8]) -> Option<&'a [u8]> {
     if path.starts_with(b"/") {
-        send(mode, path);
-    } else if let Some(path) = join_at(pooled_bump(), dirfd, path) {
-        send(mode, &path);
+        Some(path)
+    } else {
+        join_at(allocator, dirfd, path).map(|path| &*path.leak())
     }
 }
 
-/// Reports the path at `path`, resolved against `dirfd` if relative.
+/// Reports `path`, resolved against `dirfd` if relative, in `allocator`. An
+/// empty path stands for `dirfd` itself.
+fn path_bytes_at<A: Allocator>(allocator: &A, dirfd: i32, path: &[u8], mode: AccessMode) {
+    if let Some(path) = absolute_at(allocator, dirfd, path) {
+        send(mode, path);
+    }
+}
+
+/// The path at `path`, or `None` if it is NULL.
+///
+/// # Safety
+///
+/// `path` must be NULL or a C string that outlives the returned path.
+unsafe fn path_bytes<'a>(path: usize) -> Option<&'a [u8]> {
+    if path == 0 {
+        return None;
+    }
+    // SAFETY: the caller passes `path` as a C string.
+    Some(unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(path)) }.count().as_units())
+}
+
+/// Reports the path at `path`, resolved against `dirfd` if relative, in
+/// `allocator`.
 ///
 /// # Safety
 ///
 /// `path` must be NULL or a C string.
-unsafe fn path_at(dirfd: i32, path: usize, mode: AccessMode) {
-    if path == 0 {
+unsafe fn path_at<A: Allocator>(allocator: &A, dirfd: i32, path: usize, mode: AccessMode) {
+    // SAFETY: the caller passes `path` as NULL or a C string.
+    if let Some(path) = unsafe { path_bytes(path) } {
+        path_bytes_at(allocator, dirfd, path, mode);
+    }
+}
+
+/// Reports a move from the path at `source` to the one at `target`, each
+/// resolved against its own descriptor if relative, in `allocator`. A target
+/// that can't be resolved is not reported. A source that can't be is reported
+/// as empty, so the target still is.
+///
+/// # Safety
+///
+/// `source` and `target` must each be NULL or a C string.
+unsafe fn move_at<A: Allocator>(
+    allocator: &A,
+    source_dirfd: i32,
+    source: usize,
+    target_dirfd: i32,
+    target: usize,
+) {
+    // SAFETY: the caller passes `target` as NULL or a C string.
+    let target = unsafe { path_bytes(target) };
+    let Some(target) = target.and_then(|path| absolute_at(allocator, target_dirfd, path)) else {
+        return;
+    };
+    if is_kernel_path(target) {
         return;
     }
-    // SAFETY: the caller passes `path` as a C string.
-    let path = unsafe { CStr::<Thin>::from_ptr(with_exposed_provenance(path)) }.count();
-    path_bytes_at(dirfd, path.as_units(), mode);
+    // SAFETY: the caller passes `source` as NULL or a C string.
+    let source = unsafe { path_bytes(source) };
+    let source = source.and_then(|path| absolute_at(allocator, source_dirfd, path));
+    runtime().sender.send(&PathAccess::Move {
+        source: Path::from_bytes(source.unwrap_or_default()),
+        target: Path::from_bytes(target),
+    });
+}
+
+/// Whether the absolute `path` is in a file system the kernel makes up, whose
+/// files aren't reported.
+fn is_kernel_path(path: &[u8]) -> bool {
+    path.starts_with(b"/dev/") || path.starts_with(b"/proc/") || path.starts_with(b"/sys/")
 }
 
 /// Reports the absolute `path`.
 pub fn send(mode: AccessMode, path: &[u8]) {
-    if path.starts_with(b"/dev/") || path.starts_with(b"/proc/") || path.starts_with(b"/sys/") {
-        return;
+    if !is_kernel_path(path) {
+        runtime().sender.send(&mode.with_path(Path::from_bytes(path)));
     }
-    runtime().sender.send(&mode.with_path(Path::from_bytes(path)));
 }
 
 const fn open_mode(flags: u32) -> AccessMode {
@@ -98,6 +155,8 @@ const fn open_mode(flags: u32) -> AccessMode {
 ///
 /// `args` must be the arguments the traced program passed for `sysno`.
 pub unsafe fn syscall(sysno: Sysno, args: [usize; 6]) {
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+    let bump = pooled_bump();
     let dirfd = |index: usize| arg_i32(args[index]);
     let (dir, path, mode) = match sysno {
         #[cfg(target_arch = "x86_64")]
@@ -118,11 +177,11 @@ pub unsafe fn syscall(sysno: Sysno, args: [usize; 6]) {
         Sysno::creat => (AT_FDCWD, args[0], AccessMode::Write),
         #[cfg(target_arch = "x86_64")]
         Sysno::getdents => {
-            path_bytes_at(dirfd(0), b"", AccessMode::ReadDir);
+            path_bytes_at(&bump, dirfd(0), b"", AccessMode::ReadDir);
             return;
         }
         Sysno::getdents64 => {
-            path_bytes_at(dirfd(0), b"", AccessMode::ReadDir);
+            path_bytes_at(&bump, dirfd(0), b"", AccessMode::ReadDir);
             return;
         }
         #[cfg(target_arch = "x86_64")]
@@ -138,8 +197,16 @@ pub unsafe fn syscall(sysno: Sysno, args: [usize; 6]) {
         Sysno::mkdir => (AT_FDCWD, args[0], AccessMode::Mkdir),
         Sysno::mkdirat => (dirfd(0), args[1], AccessMode::Mkdir),
         #[cfg(target_arch = "x86_64")]
-        Sysno::rename => (AT_FDCWD, args[1], AccessMode::RenameTarget),
-        Sysno::renameat | Sysno::renameat2 => (dirfd(2), args[3], AccessMode::RenameTarget),
+        Sysno::rename => {
+            // SAFETY: as for `path_at` below.
+            unsafe { move_at(&bump, AT_FDCWD, args[0], AT_FDCWD, args[1]) };
+            return;
+        }
+        Sysno::renameat | Sysno::renameat2 => {
+            // SAFETY: as for `path_at` below.
+            unsafe { move_at(&bump, dirfd(0), args[1], dirfd(2), args[3]) };
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         Sysno::link | Sysno::symlink => (AT_FDCWD, args[1], AccessMode::Write),
         Sysno::linkat => (dirfd(2), args[3], AccessMode::Write),
@@ -148,5 +215,5 @@ pub unsafe fn syscall(sysno: Sysno, args: [usize; 6]) {
     };
     // SAFETY: the caller passes the traced program's arguments, so `path` is
     // NULL or a C string.
-    unsafe { path_at(dir, path, mode) };
+    unsafe { path_at(&bump, dir, path, mode) };
 }

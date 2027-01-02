@@ -1,6 +1,7 @@
 //! Puts the paths the preload tracks in verbatim Win32 form (`\\?\…`).
 
-use std::alloc::{AllocError, Allocator};
+use alloc::vec::Vec;
+use core::alloc::{AllocError, Allocator};
 
 const SEP: u16 = b'\\' as u16;
 const QUERY: u16 = b'?' as u16;

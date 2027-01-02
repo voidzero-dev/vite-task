@@ -82,13 +82,13 @@ const MACOS_BINARY_DOWNLOADS: &[(&str, &[BinaryDownload])] = &[
                 path_in_targz: "oils-for-unix",
                 expected_sha256: "ac12f48c03f18edd39f509b9a12e162ba38702a4c6461fd3f1650b2d67406467",
             },
-            // https://github.com/uutils/coreutils/releases/tag/0.4.0
+            // https://github.com/wan9chi/darwin-utils/releases/tag/v0.2.0
             BinaryDownload {
-                name: "coreutils",
-                env_var: "FSPY_MACOS_ARTIFACT_COREUTILS",
-                url: "https://github.com/uutils/coreutils/releases/download/0.4.0/coreutils-0.4.0-aarch64-apple-darwin.tar.gz",
-                path_in_targz: "coreutils-0.4.0-aarch64-apple-darwin/coreutils",
-                expected_sha256: "8e8f38d9323135a19a73d617336fce85380f3c46fcb83d3ae3e031d1c0372f21",
+                name: "darwin_utils",
+                env_var: "FSPY_MACOS_ARTIFACT_DARWIN_UTILS",
+                url: "https://github.com/wan9chi/darwin-utils/releases/download/v0.2.0/darwin-utils-0.2.0-arm64.tar.gz",
+                path_in_targz: "darwin-utils-0.2.0-arm64/darwin-utils",
+                expected_sha256: "322687bc00ebe75e9dffc52404c792fead60b55ee17c5e2989b9c20308c14032",
             },
         ],
     ),
@@ -103,13 +103,13 @@ const MACOS_BINARY_DOWNLOADS: &[(&str, &[BinaryDownload])] = &[
                 path_in_targz: "oils-for-unix",
                 expected_sha256: "0193ef17d601b0e3c190e20c8a6144a5f9c62f65794aae4a1d7db7d873dd8149",
             },
-            // https://github.com/uutils/coreutils/releases/tag/0.4.0
+            // https://github.com/wan9chi/darwin-utils/releases/tag/v0.2.0
             BinaryDownload {
-                name: "coreutils",
-                env_var: "FSPY_MACOS_ARTIFACT_COREUTILS",
-                url: "https://github.com/uutils/coreutils/releases/download/0.4.0/coreutils-0.4.0-x86_64-apple-darwin.tar.gz",
-                path_in_targz: "coreutils-0.4.0-x86_64-apple-darwin/coreutils",
-                expected_sha256: "6be8bee6e8b91fc44a465203b9cc30538af00084b6657dc136d9e55837753eb1",
+                name: "darwin_utils",
+                env_var: "FSPY_MACOS_ARTIFACT_DARWIN_UTILS",
+                url: "https://github.com/wan9chi/darwin-utils/releases/download/v0.2.0/darwin-utils-0.2.0-x86_64.tar.gz",
+                path_in_targz: "darwin-utils-0.2.0-x86_64/darwin-utils",
+                expected_sha256: "dafbdbe02dd3547dd25fa39c7e8561daa1242a46adf65a0851e44d1e961a59fb",
             },
         ],
     ),

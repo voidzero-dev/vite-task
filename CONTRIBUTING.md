@@ -92,6 +92,7 @@ After changes to `fspy*` or platform-specific crates, run cross-platform clippy:
 just lint           # Native (host platform)
 just lint-linux     # Linux via cargo-zigbuild
 just lint-windows   # Windows via cargo-xwin
+just lint-macos     # macOS via cargo-zigbuild
 ```
 
 ## Code Conventions

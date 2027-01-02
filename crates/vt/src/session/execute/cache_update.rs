@@ -45,9 +45,8 @@ struct TrackingOutcome {
     /// archived as folders: all of them when `output_config.includes_auto`,
     /// otherwise those a positive output glob matches.
     empty_folders: FxHashSet<RelativePathBuf>,
-    /// What the task can rebuild, from every write, rename target and mkdir
-    /// fspy recorded before output exclusions and `ignoreOutput` paths are
-    /// applied, with the files under a renamed folder in place of the folder.
+    /// What the task can rebuild, from every write and mkdir fspy recorded
+    /// before output exclusions and `ignoreOutput` paths are applied.
     rebuildable: Rebuildable,
 }
 
@@ -211,9 +210,9 @@ pub(super) async fn update_cache(
 ///
 /// `path_reads` is gated on `input_config.includes_auto`, filtered by
 /// user-configured input negatives, and by tool-reported `ignoreInput` paths.
-/// `rebuildable` takes every write, rename target and mkdir unfiltered, since
-/// what the task can rebuild doesn't depend on what is archived, and expands
-/// renamed folders into the files under them. `path_writes` and
+/// It includes the files and folders the task copied without opening them.
+/// `rebuildable` takes every write and mkdir unfiltered, since what the task
+/// can rebuild doesn't depend on what is archived. `path_writes` and
 /// `empty_folders` are its written files and empty folders filtered by
 /// user-configured output negatives and tool-reported `ignoreOutput` paths,
 /// which decide what is archived; `path_writes` is gated on
@@ -237,14 +236,13 @@ fn observe_fspy(
         use super::tracked_accesses::TrackedPathAccesses;
 
         path_accesses.map(|raw| {
-            let tracked = TrackedPathAccesses::from_raw(raw, workspace_root, cache_root);
-            let mut rebuildable = Rebuildable::new(
-                tracked.path_writes,
-                tracked.rename_targets,
-                tracked.mkdirs,
+            let tracked = TrackedPathAccesses::from_raw(
+                raw.iter(),
                 workspace_root,
                 cache_root,
+                metadata.input_config.includes_auto,
             );
+            let mut rebuildable = Rebuildable::new(tracked.path_writes, tracked.mkdirs);
             let filtered_path_reads: HashMap<RelativePathBuf, PathRead> =
                 // fspy can be attached for auto-output-only tasks. In that
                 // mode reads must not become inferred inputs.

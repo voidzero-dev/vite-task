@@ -1,6 +1,7 @@
 //! Environment edits for injecting fspy into an exec.
 
-use std::alloc::Allocator;
+use alloc::vec::Vec;
+use core::alloc::Allocator;
 
 use fspy_exec::Env;
 use fspy_os::{Error, Result, to_vec_in};

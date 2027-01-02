@@ -1,7 +1,7 @@
 mod file_actions;
 mod macos_artifacts;
 
-use std::{io, os::unix::ffi::OsStrExt as _, path::PathBuf};
+use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use file_actions::verify_file_actions_layout;
 use fspy_artifact::{Artifact, artifact};
@@ -9,7 +9,7 @@ use fspy_exec::ExecResolveConfig;
 use fspy_os::{CWD, OwnedFd};
 use fspy_protocol::{
     access::{self, AccessSender, PathAccess},
-    macos::{Injection, Payload},
+    macos::{Injection, Payload, PrepareExecError},
     probe::{PROBE_DIRFD, PROBE_FLAGS, PROBE_MODE, PROBE_REPLY},
 };
 use tokio::process::Child;
@@ -29,30 +29,25 @@ pub fn is_traced_by_outer_fspy() -> bool {
 #[derive(Debug)]
 pub struct SpyImpl {
     bash_path: PathBuf,
-    coreutils_path: PathBuf,
+    darwin_utils_path: PathBuf,
     preload_path: PathBuf,
     spawn_file_actions_layout_verified: bool,
 }
 
 impl SpyImpl {
-    /// Initialize the fs access spy by writing the preload library on disk, in
-    /// the current user's own `fspy` folder in the system temp dir.
+    /// Initialize the fs access spy with the paths of the preload library, the
+    /// shell and the command line tools on disk.
     pub fn init() -> io::Result<Self> {
         const PRELOAD_CDYLIB: Artifact =
-            artifact!("fspy_preload", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS");
+            artifact!("fspy_preload.dylib", "CARGO_CDYLIB_FILE_FSPY_PRELOAD_MACOS");
 
-        let preload_path =
-            PRELOAD_CDYLIB.materialize().suffix(".dylib").at_user_temp_dir("fspy")?;
-        let bash_path =
-            macos_artifacts::OILS_BINARY.materialize().executable().at_user_temp_dir("fspy")?;
-        let coreutils_path = macos_artifacts::COREUTILS_BINARY
-            .materialize()
-            .executable()
-            .at_user_temp_dir("fspy")?;
+        let preload_path = PRELOAD_CDYLIB.path("fspy")?;
+        let bash_path = macos_artifacts::OILS_BINARY.path("fspy")?;
+        let darwin_utils_path = macos_artifacts::DARWIN_UTILS_BINARY.path("fspy")?;
         Ok(Self {
             preload_path,
             bash_path,
-            coreutils_path,
+            darwin_utils_path,
             spawn_file_actions_layout_verified: verify_file_actions_layout(),
         })
     }
@@ -70,7 +65,7 @@ impl SpyImpl {
             channel: tracker.conf(),
             preload_path: self.preload_path.as_os_str().as_bytes(),
             bash_path: self.bash_path.as_os_str().as_bytes(),
-            coreutils_path: self.coreutils_path.as_os_str().as_bytes(),
+            darwin_utils_path: self.darwin_utils_path.as_os_str().as_bytes(),
             spawn_file_actions_layout_verified: self.spawn_file_actions_layout_verified,
         };
         let injection = Injection::new(payload, &bump);
@@ -87,8 +82,13 @@ impl SpyImpl {
                 ExecResolveConfig::search_path_disabled().with_cwd(cwd),
                 |path| sender.send(&PathAccess::Read(access::Path::from_bytes(path))),
             )
-            .map_err(|error| {
-                SpawnError::OsSpawn(io::Error::from_raw_os_error(error.raw_os_error()))
+            .map_err(|error| match error {
+                PrepareExecError::Exec(error) => {
+                    SpawnError::OsSpawn(io::Error::from_raw_os_error(error.raw_os_error()))
+                }
+                PrepareExecError::NotInjectable => {
+                    SpawnError::NotInjectable { program: OsStr::from_bytes(&exec.program).into() }
+                }
             })?;
         drop(sender);
         command.set_exec(exec);
@@ -96,5 +96,31 @@ impl SpyImpl {
 
         let child = command.into_tokio_command().spawn().map_err(SpawnError::OsSpawn)?;
         Ok((child, tracker))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, os::unix::process::ExitStatusExt as _, process};
+
+    use super::*;
+
+    /// The library doesn't link `std`, so its panic handler is fspy's own.
+    #[test]
+    fn preload_panic_prints_its_message_and_aborts() {
+        let preload_path = SpyImpl::init().unwrap().preload_path;
+        // Any program that accepts the library: it aborts before `main`.
+        let output = process::Command::new(env::current_exe().unwrap())
+            .arg("--list")
+            .env("DYLD_INSERT_LIBRARIES", preload_path)
+            .env("FSPY_PAYLOAD", "invalid")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+        assert!(
+            stderr.contains("Environment variable 'FSPY_PAYLOAD' is invalid"),
+            "unexpected stderr: {stderr}"
+        );
     }
 }

@@ -8,6 +8,11 @@ publish = false
 readme = "README.md"
 rust-version.workspace = true
 
+[features]
+# Ships the files that vt and fspy need at runtime next to the binary instead of
+# embedding them. See the README of `fspy_artifact`.
+sidecar-artifacts = ["fspy/sidecar-artifacts", "fspy_artifact/sidecar"]
+
 [lints]
 workspace = true
 
@@ -73,6 +78,7 @@ wax = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+fspy_ipc_str = { workspace = true, features = ["std"] }
 # `preserve_order` keeps the schema's properties in declaration order, as the document prints them.
 schemars = { workspace = true, features = ["preserve_order"] }
 tempfile = { workspace = true }

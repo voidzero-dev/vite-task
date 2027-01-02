@@ -39,6 +39,7 @@ unsafe fn handle_posix_spawn(
     let client = global_client()
         .expect("posix_spawn(p) unexpectedly called before client initialized in ctor");
 
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     let raw_exec = RawExec { prog: file, argv: argv.cast(), envp: envp.cast() };
     let handled = preserve_errno(|| {

@@ -58,13 +58,13 @@ fn image(path: Option<&[u8]>) -> Vec<u8> {
 
 /// A temporary working directory for the exec.
 struct Dir {
-    dir: tempfile::TempDir,
+    dir: temp_dir::TempDir,
     fd: File,
 }
 
 impl Dir {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir::TempDir::new().unwrap();
         let fd = File::open(dir.path()).unwrap();
         Self { dir, fd }
     }

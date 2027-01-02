@@ -15,7 +15,7 @@ use super::{
     COMMAND_STYLE, ColorSupport, ColorizeExt as _, ExitStatus, GraphExecutionReporter,
     GraphExecutionReporterBuilder, LeafExecutionReporter, LeafPath, PipeWriters, RetryingWriter,
     StdioConfig, StdioSuggestion, format_command_display, format_command_with_cache_status,
-    maybe_strip_writer, write_leaf_trailing_output,
+    format_failure, maybe_strip_writer, write_leaf_trailing_output,
 };
 use crate::session::event::{CacheStatus, LeafOutcome, RunKind};
 
@@ -24,6 +24,8 @@ pub struct InterleavedReporterBuilder {
     writer: Box<dyn Write>,
     color_support: ColorSupport,
     run_kind: RunKind,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl InterleavedReporterBuilder {
@@ -37,8 +39,9 @@ impl InterleavedReporterBuilder {
         writer: Box<dyn Write>,
         color_support: ColorSupport,
         run_kind: RunKind,
+        several_tasks: bool,
     ) -> Self {
-        Self { workspace_path, writer, color_support, run_kind }
+        Self { workspace_path, writer, color_support, run_kind, several_tasks }
     }
 }
 
@@ -49,6 +52,7 @@ impl GraphExecutionReporterBuilder for InterleavedReporterBuilder {
             workspace_path: self.workspace_path,
             color_support: self.color_support,
             run_kind: self.run_kind,
+            several_tasks: self.several_tasks,
         })
     }
 }
@@ -58,6 +62,8 @@ struct InterleavedGraphReporter {
     workspace_path: Arc<AbsolutePath>,
     color_support: ColorSupport,
     run_kind: RunKind,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl GraphExecutionReporter for InterleavedGraphReporter {
@@ -80,6 +86,7 @@ impl GraphExecutionReporter for InterleavedGraphReporter {
             started: false,
             color_support: self.color_support,
             run_kind: self.run_kind,
+            several_tasks: self.several_tasks,
         })
     }
 
@@ -98,6 +105,8 @@ struct InterleavedLeafReporter {
     started: bool,
     color_support: ColorSupport,
     run_kind: RunKind,
+    /// Whether the run has several tasks, so a message about a task names it.
+    several_tasks: bool,
 }
 
 impl LeafExecutionReporter for InterleavedLeafReporter {
@@ -131,19 +140,25 @@ impl LeafExecutionReporter for InterleavedLeafReporter {
     }
 
     fn finish(self: Box<Self>, outcome: LeafOutcome) {
-        let error = outcome.into_error();
+        let task = self.several_tasks.then_some(&self.display.task_display);
+        let failure = format_failure(outcome, task);
         let (command_line, blank_line) = match self.run_kind {
             RunKind::Real => (Str::default(), self.started),
             // A dry run prints only the commands' lines. An error that comes
             // without `start()`, such as a failed cache lookup, is printed
             // under its command's line, so it reads as that command's.
-            RunKind::Dry if error.is_some() && !self.started => {
+            RunKind::Dry if failure.is_some() && !self.started => {
                 let command = format_command_display(&self.display, &self.workspace_path);
                 (vt_str::format!("{}\n", command.style(COMMAND_STYLE)), false)
             }
             RunKind::Dry => (Str::default(), false),
         };
-        write_leaf_trailing_output(&self.writer, error, blank_line, command_line.as_bytes());
+        write_leaf_trailing_output(
+            &self.writer,
+            failure.as_deref(),
+            blank_line,
+            command_line.as_bytes(),
+        );
     }
 }
 
@@ -180,6 +195,7 @@ mod tests {
             Box::new(std::io::sink()),
             ColorSupport::uniform(false),
             RunKind::Real,
+            false,
         ));
         let mut reporter = builder.build();
         let mut leaf = reporter.new_leaf_execution(&[], display, leaf_kind);
@@ -216,6 +232,7 @@ mod tests {
             Box::new(output.clone()),
             ColorSupport::uniform(false),
             RunKind::Dry,
+            false,
         ))
         .build();
         let mut leaf =

@@ -1,4 +1,5 @@
-use std::{alloc::Allocator, ffi::VaList, ptr::null};
+use alloc::vec::Vec;
+use core::{alloc::Allocator, ffi::VaList, ptr::null};
 
 use fspy_exec::{ExecResolveConfig, RawExec};
 use libc::{c_char, c_int};
@@ -76,7 +77,9 @@ unsafe extern "C" fn execve(
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
 ) -> libc::c_int {
-    handle_exec(fspy_os::pooled_bump(), ExecResolveConfig::search_path_disabled(), prog, argv, envp)
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+    let arena = fspy_os::pooled_bump();
+    handle_exec(&arena, ExecResolveConfig::search_path_disabled(), prog, argv, envp)
 }
 
 intercept!(execl(64): unsafe extern "C" fn(path: *const c_char, arg0: *const c_char, ...) -> c_int);
@@ -86,6 +89,7 @@ unsafe extern "C" fn execl(path: *const c_char, arg: *const c_char, mut valist: 
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execl::original;
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     // SAFETY: valist holds execl's NULL-terminated argument list after arg,
     // and environ() returns the valid process environment pointer
@@ -100,6 +104,7 @@ unsafe extern "C" fn execlp(path: *const c_char, arg: *const c_char, mut valist:
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execlp::original;
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     // SAFETY: valist holds execlp's NULL-terminated argument list after arg,
     // and environ() returns the valid process environment pointer
@@ -120,6 +125,7 @@ unsafe extern "C" fn execle(path: *const c_char, arg: *const c_char, mut valist:
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execle::original;
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
     let arena = fspy_os::pooled_bump();
     // SAFETY: valist holds execle's NULL-terminated argument list after arg,
     // followed by envp
@@ -137,16 +143,10 @@ unsafe extern "C" fn execv(path: *const c_char, argv: *const *const c_char) -> c
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execv::original;
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+    let arena = fspy_os::pooled_bump();
     // SAFETY: path, argv are valid pointers forwarded from the interposed function; environ() returns the process environment
-    unsafe {
-        handle_exec(
-            fspy_os::pooled_bump(),
-            ExecResolveConfig::search_path_disabled(),
-            path,
-            argv,
-            environ(),
-        )
-    }
+    unsafe { handle_exec(&arena, ExecResolveConfig::search_path_disabled(), path, argv, environ()) }
 }
 
 intercept!(execvp(64): unsafe extern "C" fn(
@@ -159,8 +159,10 @@ unsafe extern "C" fn execvp(prog: *const c_char, argv: *const *const c_char) -> 
         reason = "suppresses unused warning on *::original"
     )]
     let _unused = execvp::original;
+    #[expect(clippy::disallowed_methods, reason = "the interception's one bump")]
+    let arena = fspy_os::pooled_bump();
     handle_exec(
-        fspy_os::pooled_bump(),
+        &arena,
         ExecResolveConfig::search_path_enabled(caller_path()),
         prog,
         argv,

@@ -7,6 +7,14 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = ["std"]
+# Links `std` for its panic handler and global allocator. fspy builds the
+# library that it injects without this feature. It is for commands that select
+# this crate itself, such as `cargo test`: they build its dependencies with the
+# features that the rest of the workspace needs, which link `std` anyway.
+std = []
+
 [target.'cfg(target_os = "macos")'.dependencies]
 fspy_exec = { workspace = true }
 ctor = { workspace = true }
@@ -15,8 +23,10 @@ libc = { workspace = true }
 fspy_os = { workspace = true, features = ["alloc"] }
 static_cell = { workspace = true }
 
+# Cargo unifies the features that these enable into the library that fspy
+# injects, which doesn't build if a dependency links `std`: see the README.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-tempfile = { workspace = true }
+temp-dir = { workspace = true }
 
 [lints]
 workspace = true

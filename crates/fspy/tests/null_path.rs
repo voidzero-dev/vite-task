@@ -63,6 +63,48 @@ async fn null_paths_fail_with_efault() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn open_dprotected_np(
+        path: *const c_char,
+        flags: c_int,
+        class: c_int,
+        dpflags: c_int,
+        ...
+    ) -> c_int;
+}
+
+/// The calls that only macOS has: the clones, and the `open` that
+/// `copyfile(3)` uses.
+#[cfg(target_os = "macos")]
+#[test(tokio::test)]
+async fn null_paths_of_macos_copies_fail_with_efault() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::tempdir()?;
+    let source = tmp_dir.path().join("source");
+    std::fs::write(&source, "")?;
+    track_fn!(source.to_str().unwrap().to_owned(), |source: String| {
+        use std::os::fd::AsRawFd as _;
+        const CWD: c_int = libc::AT_FDCWD;
+        // Read at run time, so the compiler can't see that it is null.
+        let path = std::hint::black_box(null::<c_char>());
+        let source_file = std::fs::File::open(&source).unwrap();
+        let source = std::ffi::CString::new(source).unwrap();
+        let source = source.as_ptr();
+        // SAFETY: the kernel checks the null path and fails the call; every
+        // other argument is valid.
+        unsafe {
+            assert_efault(libc::clonefile(path, path, 0));
+            assert_efault(libc::clonefile(source, path, 0));
+            assert_efault(libc::clonefileat(CWD, path, CWD, path, 0));
+            assert_efault(libc::clonefileat(CWD, source, CWD, path, 0));
+            assert_efault(libc::fclonefileat(source_file.as_raw_fd(), CWD, path, 0));
+            assert_efault(open_dprotected_np(path, libc::O_RDONLY, 0, 0));
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[test(tokio::test)]
 async fn freopen_with_null_path() -> anyhow::Result<()> {
     let tmp_dir = tempfile::tempdir()?;

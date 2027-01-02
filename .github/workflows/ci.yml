@@ -56,9 +56,10 @@ jobs:
         with:
           save-cache: ${{ github.ref_name == 'main' }}
           cache-key: clippy
-          components: clippy
+          # llvm-tools is for cargo-xwin, as in `build-windows-tests`.
+          components: clippy llvm-tools
 
-      - run: rustup target add x86_64-unknown-linux-musl
+      - run: rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin
       - run: pipx install cargo-zigbuild
       # pipx isolates cargo-zigbuild in its own venv, so its ziglang dependency
       # (which bundles zig) isn't on PATH. Install zig separately.
@@ -66,9 +67,39 @@ jobs:
 
       # --locked: verify Cargo.lock is up to date (replaces the removed `cargo check --locked`)
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # The `sidecar` feature replaces the code that embeds files.
+      - run: cargo clippy --locked -p fspy_artifact --all-targets -- -D warnings
       - run: |
           cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher -p fspy_preload_linux --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p fspy_elf_loader -p fspy_elf_loader_test_launcher -p fspy_preload_linux --target aarch64-unknown-none-softfloat -- -D warnings
+
+      # The code for macOS and Windows, which the commands above skip. Zig has
+      # the macOS headers and linker that building it needs.
+      - name: Clippy for macOS
+        env:
+          # See `lint-macos` in the justfile.
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -D warnings -C link-arg=-Wl,-undefined,dynamic_lookup
+        run: |
+          cargo-zigbuild clippy --locked --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
+
+      - uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        with:
+          tool: cargo-xwin
+
+      # `build-windows-tests` saves this cache.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cargo-xwin
+          key: cargo-xwin-msvc-17
+
+      - name: Clippy for Windows
+        env:
+          XWIN_ACCEPT_LICENSE: '1'
+          # See `build-windows-tests`.
+          CXXFLAGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+        run: |
+          cargo-xwin clippy --locked --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings
+          cargo-xwin clippy --locked -p fspy_artifact --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
   # fspy builds only on Windows, macOS, and Linux, but vp must still build
   # without it on other platforms. Cross-building `vt_bin` for FreeBSD catches
@@ -151,6 +182,26 @@ jobs:
       # and pnpm enter the picture.
       - name: Run tests
         run: $TEST_CARGO_CMD test --target $TEST_BUILD_TARGET
+
+      # The other tests build fspy with its files embedded. A separate target
+      # folder keeps this feature from rebuilding what the other steps use.
+      - name: Test fspy with its files next to the binary
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/sidecar-target"
+          $TEST_CARGO_CMD build -p fspy --example cli --features sidecar-artifacts --target $TEST_BUILD_TARGET
+          cargo run -p fspy_artifact --bin fspy_extract_artifacts -- \
+            "$CARGO_TARGET_DIR/$TEST_TARGET/debug/examples/cli" "$RUNNER_TEMP/sidecar"
+          mkdir "$RUNNER_TEMP/sidecar-temp"
+          TMPDIR="$RUNNER_TEMP/sidecar-temp" "$RUNNER_TEMP/sidecar/cli" \
+            -o "$RUNNER_TEMP/accesses.csv" /bin/sh -c 'cat Cargo.toml >/dev/null'
+          grep -F "$PWD/Cargo.toml" "$RUNNER_TEMP/accesses.csv"
+          # Fails if anything was left there.
+          rmdir "$RUNNER_TEMP/sidecar-temp"
+
+      # Artifact slots are changed after the build. Only an optimized build can
+      # break that, by compiling a slot's original value into the code.
+      - name: Run artifact tests (release)
+        run: $TEST_CARGO_CMD test --release -p fspy_artifact_tests --target $TEST_BUILD_TARGET
 
       - name: Run ELF loader tests (release)
         if: ${{ env.TEST_TARGET == 'x86_64-unknown-linux-gnu' }}
@@ -273,6 +324,22 @@ jobs:
           path: windows-${{ env.WINDOWS_ARCH }}-tests.tar.zst
           retention-days: 7
 
+      # The archive has fspy with its files embedded.
+      - name: Build fspy with its files next to the binary
+        run: |
+          eval "$(cargo xwin env --target "$WINDOWS_TARGET" | grep '^export ')"
+          unset RUSTFLAGS
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/sidecar-target"
+          cargo build -p fspy --example cli --features sidecar-artifacts --target "$WINDOWS_TARGET"
+          cargo run -p fspy_artifact --bin fspy_extract_artifacts -- \
+            "$CARGO_TARGET_DIR/$WINDOWS_TARGET/debug/examples/cli.exe" "$RUNNER_TEMP/sidecar"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-${{ env.WINDOWS_ARCH }}-sidecar
+          path: ${{ runner.temp }}/sidecar
+          retention-days: 7
+
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.xwin-cache.outputs.cache-hit != 'true'
         with:
@@ -338,6 +405,23 @@ jobs:
       - name: Run tests
         if: matrix.mode == 'default'
         run: cargo-nextest nextest run --archive-file "windows-${WINDOWS_ARCH}-tests.tar.zst" --workspace-remap . --partition "$PARTITION"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: matrix.partition == 'count:1/2'
+        with:
+          name: windows-${{ env.WINDOWS_ARCH }}-sidecar
+          path: sidecar
+
+      - name: Test fspy with its files next to the binary
+        if: matrix.partition == 'count:1/2'
+        run: |
+          mkdir sidecar-temp
+          # `//c` keeps Git Bash from turning `/c` into a path.
+          TMP="$PWD/sidecar-temp" TEMP="$PWD/sidecar-temp" sidecar/cli.exe \
+            -o accesses.csv "$(cygpath -w "$COMSPEC")" //c 'type Cargo.toml >NUL'
+          grep -F Cargo.toml accesses.csv
+          # Fails if anything was left there.
+          rmdir sidecar-temp
 
       - uses: oxc-project/setup-node@f46a72f95efdc55273fcd042d61c84e723b2892c # v1.4.1
         if: matrix.mode == 'ignored'

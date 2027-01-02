@@ -1,4 +1,4 @@
-use std::{
+use core::{
     cell::UnsafeCell,
     ffi::{CStr, c_void},
     mem::transmute_copy,
@@ -7,7 +7,6 @@ use std::{
 
 use fspy_detours_sys::DetourAttach;
 use fspy_os::{Thin, get_module_handle, get_proc_address, wide_cstr};
-use winsafe::SysResult;
 
 use crate::windows::winapi_utils::ck_long;
 
@@ -40,7 +39,7 @@ impl<T: Copy> Detour<T> {
         T: Copy,
     {
         DetourAny {
-            symbol_name: std::ptr::addr_of!(self.symbol_name),
+            symbol_name: core::ptr::addr_of!(self.symbol_name),
             target: self.target.get(),
             new: (&raw const self.new).cast(),
         }
@@ -72,7 +71,7 @@ impl AttachContext {
 // SAFETY: DetourAny is only used during DLL attach (single-threaded DLL_PROCESS_ATTACH)
 unsafe impl Sync for DetourAny {}
 impl DetourAny {
-    pub unsafe fn attach(&self, ctx: &AttachContext) -> SysResult<()> {
+    pub unsafe fn attach(&self, ctx: &AttachContext) -> fspy_os::Result<()> {
         // SAFETY: dereferencing pointer to static `&'static CStr` symbol name.
         let symbol_name = fspy_os::CStr::<Thin>::from(unsafe { *self.symbol_name });
         if let Some(kernelbase) = ctx.kernelbase {
@@ -104,7 +103,7 @@ impl DetourAny {
             return Ok(());
         }
         // SAFETY: DetourAttach FFI call with valid target and detour function pointers
-        ck_long(unsafe { DetourAttach(self.target, *self.new) })?;
+        ck_long(unsafe { DetourAttach(self.target.cast(), (*self.new).cast()) })?;
         Ok(())
     }
 }

@@ -14,13 +14,23 @@ A tracked process's `/proc/<pid>/exe` link names the launcher. The launcher poin
 
 It uses `DYLD_INSERT_LIBRARIES` to inject a shared library that intercepts file system calls. The implementation is in `src/macos`.
 
-macOS doesn't load injected libraries into the programs it ships. In place of `sh`, `bash` and the coreutils in `/bin` and `/usr/bin`, `fspy` runs its own builds, which it can track. Every other program that comes with macOS, such as `zsh`, `grep`, `sed`, `find` or `git`, runs untracked, and so does every program it starts. The same goes for programs from elsewhere that are signed to refuse injected libraries (hardened runtime without the `com.apple.security.cs.allow-dyld-environment-variables` entitlement). `fspy` does not report this yet: `Tracker::finish` succeeds without their accesses. Homebrew's builds of the tools above are tracked.
+macOS doesn't load injected libraries into the programs it ships. In place of `sh`, `bash` and common tools such as `ls`, `cp`, `grep`, `sed`, `find`, `xargs`, `tar` and `sha256sum` in `/bin`, `/usr/bin` and `/sbin`, `fspy` runs its own builds, which it can track: [Oils](https://github.com/wan9chi/oils-for-unix-build) for the shells, and [darwin-utils](https://github.com/wan9chi/darwin-utils), built from Apple's sources, for the tools, which `DARWIN_UTILS_TOOLS` in `fspy_protocol` lists. Homebrew's builds of these tools are tracked.
+
+Any other program that macOS doesn't load injected libraries into fails to start, so that no access goes unrecorded. `Command::spawn` returns `SpawnError::NotInjectable`. In a tracked process, the exec or `posix_spawn` fails with `EACCES`, the run goes on, and `Tracker::finish` returns its accesses as usual, with a `PathAccess::BlockedExec` record that names the program. These programs are:
+
+- The others that come with macOS, such as `zsh`, `git` or `make`.
+- Programs signed to refuse injected libraries: with the hardened runtime but without both the `com.apple.security.cs.allow-dyld-environment-variables` and the `com.apple.security.cs.disable-library-validation` entitlements, such as `go`, or with the `library` or `restrict` signing option.
+- Programs for another architecture, such as x86-64 ones on Apple silicon, or arm64e ones.
+
+`fspy_protocol` decides this from the program's file. It doesn't recognize set-user-ID programs, or the few Apple programs outside the system folders that macOS restricts for their private entitlements, such as Xcode's `createml`. Those still run untracked, with no error.
 
 ## Windows implementation
 
 It uses [Detours](https://github.com/microsoft/Detours) to intercept file system calls. The implementation is in `src/windows`.
 
 Only same-architecture processes can be injected with the preload DLL. When a tracked run launches a cross-architecture process (such as a 32-bit x86 binary on 64-bit Windows, or an emulated x64 binary from a native ARM64 process), `fspy` lets it run untracked and reports `TrackingIncomplete::UnsupportedProcessArchitecture` so the task result is not cached.
+
+The loader reads the path of the preload DLL in the ANSI code page of each process, so a path that isn't ASCII, or is too long, gets an alias, `\\.\fspy-<pid>.dll`, which Windows removes when the process ends. If the alias can't be created, or the process is in an AppContainer, which may not be allowed to use it, the process runs untracked and `fspy` reports `TrackingIncomplete::PreloadAliasFailed`.
 
 When the hooks can't be installed in a process, such as one that Windows forbids to generate code (Arbitrary Code Guard), the process runs untracked and `fspy` reports `TrackingIncomplete::HookInstallFailed`.
 
@@ -43,6 +53,8 @@ for access in tracker.finish()?.iter() {
 ## Preload Libraries
 
 `DYLD_INSERT_LIBRARIES` and `Detours` require a shared library to be injected. The shared library of macOS is in the `fspy_preload_macos` crate, and the shared library of Windows is in the `fspy_preload_windows` crate. The Linux launcher is in the `fspy_preload_linux` crate.
+
+By default, these files are embedded into the binary that uses `fspy`, and written to the system temp dir when first needed. With the `sidecar-artifacts` feature, they ship next to the binary instead, which takes a step after the build: see the [README of `fspy_artifact`](../fspy_artifact/README.md#shipping-the-files-next-to-the-binary).
 
 ## Stable Rust
 
